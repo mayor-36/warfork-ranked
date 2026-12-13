@@ -1,0 +1,63 @@
+import type { APIRoute } from "astro";
+import { isValidRegion, REGIONS } from "@warfork-ranked/shared";
+import { getDb } from "../../../lib/db.js";
+import { buildR2PublicUrl, getWebEnv } from "../../../lib/env.js";
+import {
+  ALLOWED_GAMETYPES,
+  isAllowedGametype,
+  MAX_API_OFFSET,
+  parseBooleanParam,
+  parseIntParam,
+  sanitizeSearchQuery,
+} from "../../../lib/format.js";
+import { errorResponse, jsonResponse } from "../../../lib/http.js";
+import { getMatches } from "../../../lib/queries/matches.js";
+
+export const GET: APIRoute = async ({ url }) => {
+  try {
+    const params = url.searchParams;
+    const gametype = params.get("gametype")?.trim().toLowerCase() || "duel";
+    if (!isAllowedGametype(gametype)) {
+      return errorResponse(
+        "BAD_REQUEST",
+        `Unknown gametype. Valid gametypes: ${ALLOWED_GAMETYPES.join(", ")}.`,
+        400,
+      );
+    }
+    const rawRegion = params.get("region")?.trim().toLowerCase() ?? "";
+    if (rawRegion.length > 0 && !isValidRegion(rawRegion)) {
+      return errorResponse(
+        "BAD_REQUEST",
+        `Unknown region. Valid regions: ${REGIONS.join(", ")}.`,
+        400,
+      );
+    }
+    const map = sanitizeSearchQuery(params.get("map"));
+    const player = sanitizeSearchQuery(params.get("player"));
+    const rankedOnly = parseBooleanParam(params.get("rankedOnly"), false);
+    const limit = parseIntParam(params.get("limit"), 25, 1, 100);
+    const offset = parseIntParam(params.get("offset"), 0, 0, MAX_API_OFFSET);
+
+    const env = getWebEnv();
+    const result = await getMatches(getDb(), {
+      gametype,
+      region: rawRegion || undefined,
+      map,
+      player,
+      rankedOnly,
+      limit,
+      offset,
+    });
+
+    return jsonResponse({
+      ...result,
+      items: result.items.map((item) => ({
+        ...item,
+        demoUrl: buildR2PublicUrl(item.demoR2Key, env),
+      })),
+    });
+  } catch (err) {
+    console.error("[api/v1/matches] Failed to query matches:", err);
+    return errorResponse("INTERNAL_ERROR", "Failed to fetch matches.", 500);
+  }
+};

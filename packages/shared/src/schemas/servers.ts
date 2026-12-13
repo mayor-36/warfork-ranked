@@ -1,0 +1,146 @@
+import { z } from "zod";
+import { normalizeRegionSlug, REGIONS } from "../warfork/regions.js";
+
+const SERVER_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const SFTP_USERNAME_REGEX = /^[a-z_][a-z0-9._-]{0,63}$/i;
+const SSH_SHA256_FINGERPRINT_REGEX = /^SHA256:[A-Za-z0-9+/]{43}=?$/;
+
+function isPlaceholderHostOrUser(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return (
+    lower.length === 0 ||
+    lower.startsWith("your_") ||
+    lower.startsWith("your.")
+  );
+}
+
+function isSafeServerHost(value: string): boolean {
+  if (isPlaceholderHostOrUser(value)) {
+    return false;
+  }
+  if (value.length > 253) {
+    return false;
+  }
+  // Disallow whitespace, control chars, URI delimiters, and credentials/path syntax
+  return !/[\s\0/\\@?#:]/.test(value) && !value.includes("://");
+}
+
+function isSafePosixBasePath(value: string): boolean {
+  if (!value.startsWith("/") || value.length > 512) {
+    return false;
+  }
+  if (/[\0\r\n]/.test(value)) {
+    return false;
+  }
+  return !value.split("/").some((segment) => segment === "..");
+}
+
+const optionalNullableNonEmptyString = z
+  .string()
+  .trim()
+  .min(1, "Value must not be empty when provided")
+  .nullable()
+  .optional()
+  .transform((val) => (val === undefined ? null : val));
+
+export const serverEntrySchema = z
+  .object({
+    slug: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(
+        SERVER_SLUG_REGEX,
+        "Server slug must be 2-64 lowercase alphanumeric/hyphen characters starting with a-z or 0-9",
+      ),
+    name: z
+      .string()
+      .trim()
+      .min(1, "Server name must not be empty")
+      .max(120, "Server name must be at most 120 characters"),
+    host: z
+      .string()
+      .trim()
+      .min(1, "Server host must not be empty")
+      .refine(
+        (val) => isSafeServerHost(val),
+        "Server host must be a valid hostname or IPv4 address (not a template placeholder or URL)",
+      ),
+    udpPort: z
+      .number()
+      .int("UDP port must be an integer")
+      .min(1, "UDP port must be between 1 and 65535")
+      .max(65_535, "UDP port must be between 1 and 65535")
+      .default(44_400),
+    region: z
+      .string()
+      .trim()
+      .min(1, "Region must not be empty")
+      .transform((val, ctx) => {
+        const normalized = normalizeRegionSlug(val);
+        if (!normalized) {
+          ctx.addIssue({
+            code: "custom",
+            message: `Invalid region "${val}". Valid regions: ${REGIONS.join(", ")}`,
+          });
+          return z.NEVER;
+        }
+        return normalized;
+      }),
+    sftpEnabled: z.boolean().default(true),
+    sftpBasePath: optionalNullableNonEmptyString.refine(
+      (val) => val === null || isSafePosixBasePath(val),
+      "SFTP base path must be an absolute POSIX path without '..' traversal segments",
+    ),
+    sftpPort: z
+      .number()
+      .int("SFTP port must be an integer")
+      .min(1, "SFTP port must be between 1 and 65535")
+      .max(65_535, "SFTP port must be between 1 and 65535")
+      .nullable()
+      .optional()
+      .transform((val) => (val === undefined ? null : val)),
+    sftpUsername: optionalNullableNonEmptyString.refine(
+      (val) =>
+        val === null ||
+        (!isPlaceholderHostOrUser(val) && SFTP_USERNAME_REGEX.test(val)),
+      "SFTP username must be a valid POSIX username and not a template placeholder",
+    ),
+    sftpHostKeyFingerprint: optionalNullableNonEmptyString
+      .refine(
+        (val) => val === null || SSH_SHA256_FINGERPRINT_REGEX.test(val),
+        "SFTP host key fingerprint must be in OpenSSH SHA256:<base64> format",
+      )
+      .transform((val) => (val === null ? null : val.replace(/=+$/, ""))),
+    isActive: z.boolean().default(true),
+  })
+  .strict();
+
+export type ServerEntryInput = z.input<typeof serverEntrySchema>;
+export type ServerEntry = z.output<typeof serverEntrySchema>;
+
+export const serversConfigSchema = z
+  .object({
+    servers: z
+      .array(serverEntrySchema)
+      .min(1, "At least one server entry is required"),
+  })
+  .strict()
+  .superRefine((config, ctx) => {
+    const seen = new Map<string, number>();
+    config.servers.forEach((srv, idx) => {
+      const firstIdx = seen.get(srv.slug);
+      if (firstIdx !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["servers", idx, "slug"],
+          message: `Duplicate server slug "${srv.slug}" (already defined at index ${firstIdx})`,
+        });
+      } else {
+        seen.set(srv.slug, idx);
+      }
+    });
+  });
+
+export type ServersConfigInput = z.input<typeof serversConfigSchema>;
+export type ServersConfig = z.output<typeof serversConfigSchema>;

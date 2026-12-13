@@ -1,0 +1,972 @@
+import { createHash } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import type { MatchLog } from "@warfork-ranked/shared";
+import type { IngestMatchResult } from "../src/ingest/processor.js";
+import type { Logger } from "../src/logger.js";
+import {
+  MAX_DEMO_BYTES,
+  MAX_MATCHLOG_BYTES,
+  createHostKeyVerifier,
+  hasSftpConfig,
+  pollServerSftp,
+  resolveSftpConnectConfig,
+  resolveSftpHost,
+  type SftpClientLike,
+  type SftpFileEntry,
+  type SftpServerTarget,
+} from "../src/sftp/poller.js";
+import { createR2Uploader, type R2Uploader } from "../src/storage/r2.js";
+
+const BASE_PATH = "/root/.local/share/warfork-2.1/basewf";
+
+const SAMPLE_SERVER: SftpServerTarget = {
+  id: 1,
+  slug: "eu-duel-1",
+  host: "198.51.100.10",
+  sftpBasePath: BASE_PATH,
+};
+
+const TEST_SFTP_CONFIG = {
+  host: "198.51.100.10",
+  port: 22,
+  username: "warfork",
+  password: "test-password",
+  basePath: BASE_PATH,
+};
+
+function createTestLogger() {
+  const entries: Array<{
+    level: string;
+    event: string;
+    fields?: Record<string, unknown>;
+  }> = [];
+
+  const logger: Logger = {
+    debug: (event, fields) => entries.push({ level: "debug", event, fields }),
+    info: (event, fields) => entries.push({ level: "info", event, fields }),
+    warn: (event, fields) => entries.push({ level: "warn", event, fields }),
+    error: (event, fields) => entries.push({ level: "error", event, fields }),
+  };
+
+  return { logger, entries };
+}
+
+function createValidMatchLog(overrides: Partial<MatchLog> = {}): MatchLog {
+  return {
+    schemaVersion: 1,
+    matchUuid: "1787850600_duel_wfdm12_a4f9c2",
+    serverSlug: "eu-duel-1",
+    gametype: "duel",
+    gametypeVariant: "duel_ranked",
+    map: "wfdm12",
+    startedAt: "2026-08-27T17:10:00Z",
+    endedAt: "2026-08-27T17:20:00Z",
+    durationSeconds: 600,
+    timeLimitSeconds: 600,
+    overtimeSeconds: 0,
+    forfeit: false,
+    forfeitWinnerTeam: null,
+    demoFilename:
+      "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_TETO_Maine_auto9417.wfdz22",
+    clips: [],
+    teams: [
+      {
+        teamIndex: 0,
+        score: 14,
+        players: [
+          {
+            steamId: "76561198000000001",
+            clientNum: 0,
+            rawName: "^1ESCAPE^7 twinks",
+            isBot: false,
+            score: 14,
+            frags: 14,
+            deaths: 9,
+            suicides: 0,
+            damageGiven: 2840,
+            damageTaken: 2110,
+            healthTaken: 825,
+            armorTaken: 1150,
+            items: {
+              megaHealth: 6,
+              redArmor: 8,
+              yellowArmor: 11,
+              greenArmor: 5,
+              armorShards: 19,
+            },
+            weapons: {},
+          },
+        ],
+      },
+      {
+        teamIndex: 1,
+        score: 9,
+        players: [
+          {
+            steamId: "76561198000000002",
+            clientNum: 1,
+            rawName: "^4TETO^7 Maine",
+            isBot: false,
+            score: 9,
+            frags: 9,
+            deaths: 14,
+            suicides: 1,
+            damageGiven: 2110,
+            damageTaken: 2840,
+            healthTaken: 640,
+            armorTaken: 890,
+            items: {
+              megaHealth: 3,
+              redArmor: 4,
+              yellowArmor: 9,
+              greenArmor: 7,
+              armorShards: 12,
+            },
+            weapons: {},
+          },
+        ],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+interface MockSftpFsOptions {
+  dirs: Record<string, SftpFileEntry[]>;
+  files?: Record<string, Buffer | string>;
+}
+
+function createMockSftpClient(fs: MockSftpFsOptions) {
+  const dirs = new Map<string, SftpFileEntry[]>(Object.entries(fs.dirs));
+  const files = new Map<string, Buffer>(
+    Object.entries(fs.files ?? {}).map(([k, v]) => [
+      k,
+      typeof v === "string" ? Buffer.from(v, "utf8") : v,
+    ]),
+  );
+
+  const client = {
+    connect: vi.fn(async () => undefined),
+    exists: vi.fn(async (remotePath: string): Promise<false | string> => {
+      if (dirs.has(remotePath)) return "d";
+      if (files.has(remotePath)) return "-";
+      return false;
+    }),
+    list: vi.fn(async (remoteDirPath: string): Promise<SftpFileEntry[]> => {
+      const entries = dirs.get(remoteDirPath);
+      if (!entries) {
+        throw new Error(`ENOENT: ${remoteDirPath}`);
+      }
+      return entries;
+    }),
+    get: vi.fn(async (remoteFilePath: string): Promise<Buffer> => {
+      const content = files.get(remoteFilePath);
+      if (!content) {
+        throw new Error(`ENOENT: ${remoteFilePath}`);
+      }
+      return content;
+    }),
+    mkdir: vi.fn(async (remoteDirPath: string) => {
+      if (!dirs.has(remoteDirPath)) {
+        dirs.set(remoteDirPath, []);
+      }
+      return remoteDirPath;
+    }),
+    rename: vi.fn(async (fromPath: string, toPath: string) => {
+      const data = files.get(fromPath);
+      if (data) {
+        files.delete(fromPath);
+        files.set(toPath, data);
+      }
+      return toPath;
+    }),
+    end: vi.fn(async () => true),
+  } satisfies SftpClientLike;
+
+  return { client, dirs, files };
+}
+
+describe("resolveSftpConnectConfig", () => {
+  it("falls back automatically to SFTP_PASSWORD when private key path is unreadable", async () => {
+    const { logger, entries } = createTestLogger();
+    const config = await resolveSftpConnectConfig(
+      {
+        host: "198.51.100.10",
+        port: 2222,
+        username: "root",
+        privateKeyPath: "/nonexistent/path/to/id_ed25519",
+        password: "fallback-password",
+      },
+      undefined,
+      logger,
+    );
+
+    expect(config).toEqual({
+      host: "198.51.100.10",
+      port: 2222,
+      username: "root",
+      password: "fallback-password",
+    });
+    expect(
+      entries.some(
+        (e) => e.event === "sftp_private_key_fallback_to_password",
+      ),
+    ).toBe(true);
+  });
+  it("prefers each server's own host over global SFTP_HOST across multiple servers", async () => {
+    const authWithGlobalHost = {
+      host: "198.51.100.1",
+      port: 22,
+      username: "warfork",
+      password: "shared-password",
+    };
+
+    const euConfig = await resolveSftpConnectConfig(authWithGlobalHost, {
+      host: "203.0.113.10",
+    });
+    const naConfig = await resolveSftpConnectConfig(authWithGlobalHost, {
+      host: "203.0.113.20",
+    });
+
+    expect(euConfig.host).toBe("203.0.113.10");
+    expect(naConfig.host).toBe("203.0.113.20");
+    expect(resolveSftpHost(authWithGlobalHost, "203.0.113.20")).toBe(
+      "203.0.113.20",
+    );
+  });
+
+  it("falls back to global SFTP_HOST when server.host is empty or a placeholder", async () => {
+    const auth = {
+      host: "198.51.100.1",
+      port: 22,
+      username: "warfork",
+      password: "test-password",
+    };
+
+    expect(resolveSftpHost(auth, "")).toBe("198.51.100.1");
+    expect(resolveSftpHost(auth, "your.gameserver.ip")).toBe("198.51.100.1");
+    expect(resolveSftpHost({ username: "warfork" }, "your.gameserver.ip")).toBeUndefined();
+    expect(
+      hasSftpConfig(
+        { username: "warfork", password: "pw" },
+        { host: "your.gameserver.ip" },
+      ),
+    ).toBe(false);
+    expect(
+      hasSftpConfig(
+        { password: "pw" },
+        { host: "203.0.113.30", sftpUsername: "wfuser" },
+      ),
+    ).toBe(true);
+  });
+
+  it("prefers per-server sftpPort and sftpUsername over .env defaults and falls back when null", async () => {
+    const auth = {
+      host: "198.51.100.1",
+      port: 22,
+      username: "root",
+      password: "test-password",
+    };
+
+    const overridden = await resolveSftpConnectConfig(auth, {
+      host: "203.0.113.50",
+      sftpPort: 2222,
+      sftpUsername: "warfork",
+    });
+    expect(overridden).toEqual({
+      host: "203.0.113.50",
+      port: 2222,
+      username: "warfork",
+      password: "test-password",
+    });
+
+    const fallback = await resolveSftpConnectConfig(auth, {
+      host: "203.0.113.51",
+      sftpPort: null,
+      sftpUsername: null,
+    });
+    expect(fallback).toEqual({
+      host: "203.0.113.51",
+      port: 22,
+      username: "root",
+      password: "test-password",
+    });
+  });
+});
+
+describe("pollServerSftp", () => {
+  it("dryRun: true lists demos/server/ and matchlogs/ with zero writes, zero R2 uploads, and zero DB writes", async () => {
+    const { logger } = createTestLogger();
+    const demoEntries: SftpFileEntry[] = [
+      { name: "2026-08-27_17-01_duel_wfdm2_a_vs_b.wfdz22", type: "-", size: 1000, modifyTime: 1000 },
+      { name: "2026-08-27_17-02_duel_wfdm5_a_vs_b.wfdz22", type: "-", size: 1000, modifyTime: 2000 },
+      { name: "2026-08-27_17-03_duel_wfdm6_a_vs_b.wfdz22", type: "-", size: 1000, modifyTime: 3000 },
+      { name: "2026-08-27_17-04_duel_wfdm10_a_vs_b.wfdz22", type: "-", size: 1000, modifyTime: 4000 },
+      { name: "2026-08-27_17-05_duel_wfdm11_a_vs_b.wfdz22", type: "-", size: 1000, modifyTime: 5000 },
+      { name: "2026-08-27_17-06_duel_wfdm12_a_vs_b.wfdz22", type: "-", size: 1000, modifyTime: 6000 },
+      { name: "readme.txt", type: "-", size: 50, modifyTime: 7000 },
+    ];
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: demoEntries,
+        [`${BASE_PATH}/matchlogs`]: [
+          { name: "1787850600_duel_wfdm12_a4f9c2.json", type: "-", size: 1200, modifyTime: 6000 },
+          { name: "1787851500_duel_wfdm2_b7e31d.json", type: "-", size: 1200, modifyTime: 6500 },
+        ],
+      },
+    });
+
+    const uploadDemoSpy = vi.fn(async () => "demos/duel/2026/08/should-not-upload.wfdz22");
+    const r2Uploader: R2Uploader = {
+      enabled: true,
+      uploadDemo: uploadDemoSpy,
+    };
+    const ingestMatchSpy = vi.fn();
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: true,
+      archiveProcessed: true,
+      r2Uploader,
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () =>
+        new Set(["1787850600_duel_wfdm12_a4f9c2"]),
+      logger,
+    });
+
+    expect(summary.dryRun).toBe(true);
+    expect(summary.demosFound).toBe(6);
+    expect(summary.latestDemos).toEqual([
+      "2026-08-27_17-06_duel_wfdm12_a_vs_b.wfdz22",
+      "2026-08-27_17-05_duel_wfdm11_a_vs_b.wfdz22",
+      "2026-08-27_17-04_duel_wfdm10_a_vs_b.wfdz22",
+      "2026-08-27_17-03_duel_wfdm6_a_vs_b.wfdz22",
+      "2026-08-27_17-02_duel_wfdm5_a_vs_b.wfdz22",
+    ]);
+    expect(summary.matchlogsDirExists).toBe(true);
+    expect(summary.totalJsonFiles).toBe(2);
+    expect(summary.pendingJsonFiles).toEqual([
+      "1787851500_duel_wfdm2_b7e31d.json",
+    ]);
+
+    // Strictly read-only guarantees
+    expect(client.get).not.toHaveBeenCalled();
+    expect(client.mkdir).not.toHaveBeenCalled();
+    expect(client.rename).not.toHaveBeenCalled();
+    expect(uploadDemoSpy).not.toHaveBeenCalled();
+    expect(ingestMatchSpy).not.toHaveBeenCalled();
+    expect(client.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("exits cleanly without throwing when matchlogs/ directory does not exist yet", async () => {
+    const { logger, entries } = createTestLogger();
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_TETO_Maine_auto9417.wfdz22",
+            type: "-",
+            size: 184320,
+            modifyTime: 1_700_000_000_000,
+          },
+        ],
+      },
+    });
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: createR2Uploader({}, { logger }),
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      logger,
+    });
+
+    expect(summary.matchlogsDirExists).toBe(false);
+    expect(summary.demosFound).toBe(1);
+    expect(summary.ingested).toBe(0);
+    expect(summary.errors).toBe(0);
+    expect(entries.some((e) => e.event === "matchlogs_dir_missing")).toBe(true);
+    expect(client.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs and skips invalid JSON and invalid schema files without blocking subsequent valid files", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const validMatch = createValidMatchLog({ demoFilename: null });
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [],
+        [`${BASE_PATH}/matchlogs`]: [
+          { name: "1787850100_broken_syntax.json", type: "-", size: 12, modifyTime: nowMs - 60_000 },
+          { name: "1787850200_bad_schema.json", type: "-", size: 30, modifyTime: nowMs - 60_000 },
+          { name: "1787850600_duel_wfdm12_a4f9c2.json", type: "-", size: 900, modifyTime: nowMs - 60_000 },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850100_broken_syntax.json`]: "{not-json",
+        [`${BASE_PATH}/matchlogs/1787850200_bad_schema.json`]: JSON.stringify({
+          schemaVersion: 99,
+          matchUuid: "bad",
+        }),
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(validMatch),
+      },
+    });
+
+    const ingestMatchSpy = vi.fn(
+      async (): Promise<IngestMatchResult> => ({
+        status: "ingested",
+        matchUuid: validMatch.matchUuid,
+        matchId: 42,
+        isRanked: true,
+        unrankedReason: null,
+        winnerTeam: 0,
+        demoFilename: null,
+        ratingResult: null,
+      }),
+    );
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: createR2Uploader({}, { logger }),
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () => new Set(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.invalid).toBe(2);
+    expect(summary.ingested).toBe(1);
+    expect(summary.archived).toBe(1);
+    expect(summary.errors).toBe(0);
+    expect(ingestMatchSpy).toHaveBeenCalledTimes(1);
+    expect(
+      entries.filter((e) => e.event === "sftp_invalid_match_log"),
+    ).toHaveLength(2);
+    expect(client.rename).toHaveBeenCalledWith(
+      `${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`,
+      `${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`,
+    );
+  });
+
+  it("defers ingestion safely when matched demo was modified less than 15 seconds ago", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const demoFilename =
+      "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_TETO_Maine_auto9417.wfdz22";
+    const validMatch = createValidMatchLog({ demoFilename });
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoFilename,
+            type: "-",
+            size: 184320,
+            modifyTime: nowMs - 5_000, // Only 5 seconds old (< 15s threshold)
+          },
+        ],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_a4f9c2.json",
+            type: "-",
+            size: 1200,
+            modifyTime: nowMs - 5_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(validMatch),
+        [`${BASE_PATH}/demos/server/${demoFilename}`]: Buffer.from("partial"),
+      },
+    });
+
+    const uploadDemoSpy = vi.fn(async () => "demos/duel/2026/08/should-not-run");
+    const r2Uploader: R2Uploader = {
+      enabled: true,
+      uploadDemo: uploadDemoSpy,
+    };
+    const ingestMatchSpy = vi.fn();
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader,
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () => new Set(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.deferred).toBe(1);
+    expect(summary.ingested).toBe(0);
+    expect(summary.archived).toBe(0);
+    expect(uploadDemoSpy).not.toHaveBeenCalled();
+    expect(ingestMatchSpy).not.toHaveBeenCalled();
+    expect(client.rename).not.toHaveBeenCalled();
+    expect(
+      entries.some((e) => e.event === "sftp_demo_unstable_deferring"),
+    ).toBe(true);
+  });
+
+  it("uploads stable demo to R2, ingests match, archives JSON to matchlogs/processed/, and never deletes .wfdz22 demos", async () => {
+    const { logger } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const demoFilename =
+      "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_TETO_Maine_auto9417.wfdz22";
+    const demoPayload = Buffer.from("complete-wfdz22-demo-bytes");
+    const validMatch = createValidMatchLog({ demoFilename: null });
+
+    const { client, files } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoFilename,
+            type: "-",
+            size: demoPayload.byteLength,
+            modifyTime: nowMs - 30_000, // 30s old (>= 15s threshold)
+          },
+        ],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_a4f9c2.json",
+            type: "-",
+            size: 1200,
+            modifyTime: nowMs - 30_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(validMatch),
+        [`${BASE_PATH}/demos/server/${demoFilename}`]: demoPayload,
+      },
+    });
+
+    const expectedKey = `demos/duel/2026/08/${demoFilename}`;
+    const uploadDemoSpy = vi.fn(async () => expectedKey);
+    const r2Uploader: R2Uploader = {
+      enabled: true,
+      uploadDemo: uploadDemoSpy,
+    };
+
+    const ingestMatchSpy = vi.fn(
+      async (_db, _payload, opts): Promise<IngestMatchResult> => ({
+        status: "ingested",
+        matchUuid: validMatch.matchUuid,
+        matchId: 101,
+        isRanked: true,
+        unrankedReason: null,
+        winnerTeam: 0,
+        demoFilename: opts?.demoFilename ?? null,
+        ratingResult: null,
+      }),
+    );
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader,
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () => new Set(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.ingested).toBe(1);
+    expect(summary.demosUploaded).toBe(1);
+    expect(summary.archived).toBe(1);
+    expect(summary.errors).toBe(0);
+
+    expect(uploadDemoSpy).toHaveBeenCalledTimes(1);
+    expect(uploadDemoSpy).toHaveBeenCalledWith({
+      gametype: "duel",
+      startedAt: validMatch.startedAt,
+      demoFilename,
+      body: demoPayload,
+    });
+
+    expect(ingestMatchSpy).toHaveBeenCalledTimes(1);
+    expect(ingestMatchSpy).toHaveBeenCalledWith(null, validMatch, {
+      demoFilename,
+      demoSizeBytes: demoPayload.byteLength,
+      demoR2Key: expectedKey,
+    });
+
+    expect(client.mkdir).toHaveBeenCalledWith(
+      `${BASE_PATH}/matchlogs/processed`,
+      true,
+    );
+    expect(client.rename).toHaveBeenCalledWith(
+      `${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`,
+      `${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`,
+    );
+
+    // JSON was moved to processed/, while .wfdz22 demo remains completely intact
+    expect(
+      files.has(`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`),
+    ).toBe(false);
+    expect(
+      files.has(
+        `${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`,
+      ),
+    ).toBe(true);
+    expect(files.has(`${BASE_PATH}/demos/server/${demoFilename}`)).toBe(true);
+    expect(client.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("ingests with demoR2Key=null without downloading .wfdz22 bytes when R2 is disabled", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const demoFilename =
+      "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_TETO_Maine_auto9417.wfdz22";
+    const validMatch = createValidMatchLog({ demoFilename });
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoFilename,
+            type: "-",
+            size: 184320,
+            modifyTime: nowMs - 30_000,
+          },
+        ],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_a4f9c2.json",
+            type: "-",
+            size: 1200,
+            modifyTime: nowMs - 30_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(validMatch),
+      },
+    });
+
+    const ingestMatchSpy = vi.fn(
+      async (_db, _payload, opts): Promise<IngestMatchResult> => ({
+        status: "ingested",
+        matchUuid: validMatch.matchUuid,
+        matchId: 102,
+        isRanked: true,
+        unrankedReason: null,
+        winnerTeam: 0,
+        demoFilename: opts?.demoFilename ?? null,
+        ratingResult: null,
+      }),
+    );
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: false,
+      r2Uploader: createR2Uploader({}, { logger }),
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () => new Set(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.ingested).toBe(1);
+    expect(summary.demosUploaded).toBe(0);
+    expect(summary.archived).toBe(0);
+    expect(client.get).toHaveBeenCalledTimes(1); // Only JSON downloaded, not demo
+    expect(client.rename).not.toHaveBeenCalled();
+    expect(ingestMatchSpy).toHaveBeenCalledWith(null, validMatch, {
+      demoFilename,
+      demoSizeBytes: 184320,
+      demoR2Key: null,
+    });
+    expect(
+      entries.some((e) => e.event === "r2_disabled_skipping_upload"),
+    ).toBe(true);
+  });
+
+  it("defers ingestion when no demo matches yet and JSON is within the 45s postmatch flush grace window", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const validMatch = createValidMatchLog({ demoFilename: null });
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_a4f9c2.json",
+            type: "-",
+            size: 1200,
+            modifyTime: nowMs - 5_000, // 5s old (< 45s grace window)
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(validMatch),
+      },
+    });
+
+    const ingestMatchSpy = vi.fn();
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: createR2Uploader({}, { logger }),
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () => new Set(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.deferred).toBe(1);
+    expect(summary.ingested).toBe(0);
+    expect(summary.archived).toBe(0);
+    expect(ingestMatchSpy).not.toHaveBeenCalled();
+    expect(client.rename).not.toHaveBeenCalled();
+    expect(
+      entries.some((e) => e.event === "sftp_demo_missing_deferring"),
+    ).toBe(true);
+  });
+
+  it("ingests with demoFilename=null once the 45s missing-demo grace window has elapsed", async () => {
+    const { logger } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const validMatch = createValidMatchLog({ demoFilename: null });
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_a4f9c2.json",
+            type: "-",
+            size: 1200,
+            modifyTime: nowMs - 60_000, // 60s old (>= 45s grace window)
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(validMatch),
+      },
+    });
+
+    const ingestMatchSpy = vi.fn(
+      async (): Promise<IngestMatchResult> => ({
+        status: "ingested",
+        matchUuid: validMatch.matchUuid,
+        matchId: 103,
+        isRanked: true,
+        unrankedReason: null,
+        winnerTeam: 0,
+        demoFilename: null,
+        ratingResult: null,
+      }),
+    );
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: createR2Uploader({}, { logger }),
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () => new Set(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.deferred).toBe(0);
+    expect(summary.ingested).toBe(1);
+    expect(summary.archived).toBe(1);
+    expect(ingestMatchSpy).toHaveBeenCalledWith(null, validMatch, {
+      demoFilename: null,
+      demoSizeBytes: null,
+      demoR2Key: null,
+    });
+  });
+
+  it("enforces SSH host-key pinning and disables password fallback when strict mode is enabled", async () => {
+    const rawKey = Buffer.from("ssh-ed25519-test-host-key-material");
+    const sha256Hex = createHash("sha256").update(rawKey).digest("hex");
+    const sha256B64 = createHash("sha256")
+      .update(rawKey)
+      .digest("base64")
+      .replace(/=+$/, "");
+    const pinned = `SHA256:${sha256B64}`;
+
+    const verifier = createHostKeyVerifier(pinned);
+    expect(verifier(sha256Hex)).toBe(true);
+    expect(verifier(pinned)).toBe(true);
+    expect(verifier("0".repeat(64))).toBe(false);
+    expect(verifier("not-a-digest")).toBe(false);
+
+    await expect(
+      resolveSftpConnectConfig(
+        {
+          host: "198.51.100.10",
+          username: "warfork",
+          privateKeyPath: "/nonexistent/key",
+          password: "pw",
+          strictHostKey: true,
+          allowPasswordAuth: false,
+        },
+        undefined,
+      ),
+    ).rejects.toThrow(/host key fingerprint is required/i);
+
+    await expect(
+      resolveSftpConnectConfig(
+        {
+          host: "198.51.100.10",
+          username: "warfork",
+          privateKeyPath: "/nonexistent/key",
+          password: "pw",
+          hostKeyFingerprint: pinned,
+          strictHostKey: true,
+          allowPasswordAuth: false,
+        },
+        undefined,
+      ),
+    ).rejects.toThrow(/password auth disabled/i);
+  });
+
+  it("rejects and quarantines cross-server serverSlug mismatches, future timestamps, oversized files, and traversal names", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const spoofedServerMatch = createValidMatchLog({
+      matchUuid: "1787850600_duel_wfdm12_spoof1",
+      serverSlug: "na-east-1", // Mismatches SAMPLE_SERVER.slug ("eu-duel-1")
+      demoFilename: null,
+    });
+    const futureMatch = createValidMatchLog({
+      matchUuid: "1787850600_duel_wfdm12_futur1",
+      startedAt: new Date(nowMs + 3_600_000).toISOString(),
+      endedAt: new Date(nowMs + 4_200_000).toISOString(),
+      demoFilename: null,
+    });
+
+    const { client, files } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [],
+        [`${BASE_PATH}/matchlogs`]: [
+          { name: "../escape.json", type: "-", size: 100, modifyTime: nowMs - 60_000 },
+          { name: "oversized.json", type: "-", size: MAX_MATCHLOG_BYTES + 1, modifyTime: nowMs - 60_000 },
+          { name: "1787850600_duel_wfdm12_spoof1.json", type: "-", size: 1000, modifyTime: nowMs - 60_000 },
+          { name: "1787850600_duel_wfdm12_futur1.json", type: "-", size: 1000, modifyTime: nowMs - 60_000 },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/oversized.json`]: "{}",
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_spoof1.json`]:
+          JSON.stringify(spoofedServerMatch),
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_futur1.json`]:
+          JSON.stringify(futureMatch),
+      },
+    });
+
+    const ingestMatchSpy = vi.fn();
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: createR2Uploader({}, { logger }),
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () => new Set(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.ingested).toBe(0);
+    expect(summary.invalid).toBe(3);
+    expect(ingestMatchSpy).not.toHaveBeenCalled();
+    expect(entries.some((e) => e.event === "sftp_server_slug_mismatch")).toBe(true);
+    expect(entries.some((e) => e.event === "sftp_match_future_timestamp")).toBe(true);
+    expect(files.has(`${BASE_PATH}/matchlogs/rejected/oversized.json`)).toBe(true);
+    expect(files.has(`${BASE_PATH}/matchlogs/rejected/1787850600_duel_wfdm12_spoof1.json`)).toBe(true);
+    expect(files.has(`${BASE_PATH}/matchlogs/rejected/1787850600_duel_wfdm12_futur1.json`)).toBe(true);
+  });
+
+  it("skips R2 upload when demo exceeds MAX_DEMO_BYTES", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const demoFilename =
+      "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_TETO_Maine_auto9417.wfdz22";
+    const validMatch = createValidMatchLog({ demoFilename: null });
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoFilename,
+            type: "-",
+            size: MAX_DEMO_BYTES + 1,
+            modifyTime: nowMs - 30_000,
+          },
+        ],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_a4f9c2.json",
+            type: "-",
+            size: 1000,
+            modifyTime: nowMs - 30_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(validMatch),
+      },
+    });
+
+    const uploadDemoSpy = vi.fn();
+    const ingestMatchSpy = vi.fn(
+      async (): Promise<IngestMatchResult> => ({
+        status: "ingested",
+        matchUuid: validMatch.matchUuid,
+        matchId: 104,
+        isRanked: true,
+        unrankedReason: null,
+        winnerTeam: 0,
+        demoFilename,
+        ratingResult: null,
+      }),
+    );
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: false,
+      r2Uploader: { enabled: true, uploadDemo: uploadDemoSpy },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () => new Set(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.ingested).toBe(1);
+    expect(summary.demosUploaded).toBe(0);
+    expect(uploadDemoSpy).not.toHaveBeenCalled();
+    expect(entries.some((e) => e.event === "sftp_demo_oversized_skipping_upload")).toBe(true);
+  });
+});

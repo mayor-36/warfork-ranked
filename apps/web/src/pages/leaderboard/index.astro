@@ -1,0 +1,360 @@
+---
+import {
+  ALL_MAPS_SCOPE,
+  DEFAULT_REGION,
+  getRegionLabel,
+  isValidRegion,
+  normalizeMapSlug,
+  REGIONS,
+  type RegionSlug,
+} from "@warfork-ranked/shared";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import Pagination from "../../components/Pagination.astro";
+import WarforkName from "../../components/WarforkName.astro";
+import { getDb } from "../../lib/db.js";
+import { getLeaderboard } from "../../lib/queries/leaderboard.js";
+import { getRegisteredMapsForGametype } from "../../lib/queries/maps.js";
+import {
+  formatPercent,
+  formatUtcDate,
+  MAX_PAGE,
+  MAX_SEARCH_QUERY_LENGTH,
+  parseBooleanParam,
+  parseIntParam,
+  sanitizeSearchQuery,
+} from "../../lib/format.js";
+
+const db = getDb();
+const params = Astro.url.searchParams;
+
+const rawRegion = params.get("region")?.trim().toLowerCase() ?? "";
+const region: RegionSlug = isValidRegion(rawRegion) ? rawRegion : DEFAULT_REGION;
+const regionLabel = getRegionLabel(region);
+
+const registeredMaps = await getRegisteredMapsForGametype(db, "duel");
+const registeredMapSlugs = new Set(registeredMaps.map((m) => m.slug));
+const rawMap = normalizeMapSlug(params.get("map"));
+const activeMap =
+  rawMap.length > 0 && registeredMapSlugs.has(rawMap) ? rawMap : ALL_MAPS_SCOPE;
+const isMapView = activeMap !== ALL_MAPS_SCOPE;
+
+const q = sanitizeSearchQuery(params.get("q"));
+const includeProvisional = parseBooleanParam(params.get("provisional"), false);
+const page = parseIntParam(params.get("page"), 1, 1, MAX_PAGE);
+const pageSize = 50;
+const offset = (page - 1) * pageSize;
+
+const leaderboard = await getLeaderboard(db, {
+  gametype: "duel",
+  region,
+  map: activeMap,
+  includeProvisional,
+  q,
+  limit: pageSize,
+  offset,
+});
+
+const provisionalThreshold = leaderboard.provisionalThreshold;
+const scopeLabel = isMapView ? `${regionLabel} · ${activeMap}` : regionLabel;
+
+function buildLeaderboardHref(opts: {
+  targetRegion?: RegionSlug;
+  targetMap?: string;
+  includeSearch?: boolean;
+  provisional?: boolean;
+}): string {
+  const next = new URLSearchParams();
+  next.set("region", opts.targetRegion ?? region);
+  const mapVal = opts.targetMap ?? activeMap;
+  if (mapVal !== ALL_MAPS_SCOPE) {
+    next.set("map", mapVal);
+  }
+  if (opts.includeSearch !== false && q) {
+    next.set("q", q);
+  }
+  if (opts.provisional ?? includeProvisional) {
+    next.set("provisional", "1");
+  }
+  return `/leaderboard?${next.toString()}`;
+}
+
+const provisionalHref = buildLeaderboardHref({ provisional: true });
+const resetHref = buildLeaderboardHref({
+  includeSearch: false,
+  provisional: false,
+});
+---
+
+<BaseLayout
+  title={`${scopeLabel} Leaderboard`}
+  description={`Ranked Warfork 1v1 Duel OpenSkill leaderboard for ${scopeLabel}.`}
+>
+  <div class="space-y-4">
+    <div
+      class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3"
+    >
+      <div class="flex flex-wrap items-baseline gap-3">
+        <h1 class="text-ink text-xl font-semibold tracking-tight">
+          Leaderboard
+        </h1>
+        <span class="border-border bg-surface text-fork tabular-mono border px-2 py-0.5 text-xs font-semibold">
+          {regionLabel}
+        </span>
+        {
+          isMapView && (
+            <span class="border-border bg-surface text-ink tabular-mono border px-2 py-0.5 text-xs font-semibold">
+              {activeMap}
+            </span>
+          )
+        }
+        <span class="text-dim tabular-mono text-sm">
+          {leaderboard.total} {leaderboard.total === 1 ? "player" : "players"}
+          {includeProvisional
+            ? " · incl. provisional"
+            : ` · ${provisionalThreshold}+ ranked matches`}
+        </span>
+      </div>
+      <a href="/docs/ratings" class="text-muted hover:text-fork text-sm">
+        Regional rating formula &rarr;
+      </a>
+    </div>
+
+    {/* Regional filter tabs (strictly per-region pools, no global ladder) */}
+    <div class="space-y-2">
+      <nav
+        aria-label="Leaderboard region"
+        class="border-border bg-surface flex flex-wrap items-center gap-1.5 border p-2"
+      >
+        {
+          REGIONS.map((slug) => {
+            const isActive = slug === region;
+            return (
+              <a
+                href={buildLeaderboardHref({ targetRegion: slug })}
+                aria-current={isActive ? "page" : undefined}
+                class:list={[
+                  "tabular-mono border px-3 py-1.5 text-sm no-underline transition-colors hover:no-underline",
+                  isActive
+                    ? "border-fork bg-surface-alt text-fork font-semibold"
+                    : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
+                ]}
+              >
+                {getRegionLabel(slug)}
+              </a>
+            );
+          })
+        }
+      </nav>
+
+      {/* Map filter tabs ("All Maps" + each registered map in lowercase) */}
+      <nav
+        aria-label="Leaderboard map"
+        class="border-border bg-surface flex flex-wrap items-center gap-1.5 border p-2"
+      >
+        <a
+          href={buildLeaderboardHref({ targetMap: ALL_MAPS_SCOPE })}
+          aria-current={!isMapView ? "page" : undefined}
+          class:list={[
+            "tabular-mono border px-2.5 py-1 text-xs no-underline transition-colors hover:no-underline",
+            !isMapView
+              ? "border-fork bg-surface-alt text-fork font-semibold"
+              : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
+          ]}
+        >
+          All Maps
+        </a>
+        {
+          registeredMaps.map((m) => {
+            const isActive = m.slug === activeMap;
+            return (
+              <a
+                href={buildLeaderboardHref({ targetMap: m.slug })}
+                aria-current={isActive ? "page" : undefined}
+                class:list={[
+                  "tabular-mono border px-2.5 py-1 text-xs no-underline transition-colors hover:no-underline",
+                  isActive
+                    ? "border-fork bg-surface-alt text-fork font-semibold"
+                    : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
+                ]}
+              >
+                {m.slug}
+              </a>
+            );
+          })
+        }
+      </nav>
+    </div>
+
+    <form
+      method="get"
+      action="/leaderboard"
+      class="border-border bg-surface flex flex-col gap-3 border p-3 sm:flex-row sm:items-center"
+    >
+      <input type="hidden" name="region" value={region} />
+      {isMapView && <input type="hidden" name="map" value={activeMap} />}
+
+      <div class="flex-1">
+        <label for="leaderboard-q" class="sr-only">
+          Search by player name, alias, or SteamID64
+        </label>
+        <input
+          id="leaderboard-q"
+          name="q"
+          type="search"
+          maxlength={MAX_SEARCH_QUERY_LENGTH}
+          value={q}
+          placeholder={`Search ${scopeLabel} players by name, alias, or SteamID64...`}
+          class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork w-full border px-2.5 py-1.5 text-sm focus:outline-none"
+        />
+      </div>
+
+      <label
+        class="text-muted hover:text-ink flex cursor-pointer items-center gap-2 text-sm select-none"
+      >
+        <input
+          type="checkbox"
+          name="provisional"
+          value="1"
+          checked={includeProvisional}
+          class="accent-fork h-4 w-4"
+        />
+        <span>Show provisional (&lt; {provisionalThreshold} matches)</span>
+      </label>
+
+      <div class="flex items-center gap-2">
+        <button
+          type="submit"
+          class="border-fork/60 bg-surface-alt text-ink hover:border-fork hover:text-fork cursor-pointer border px-3.5 py-1.5 text-sm font-medium transition-colors"
+        >
+          Apply
+        </button>
+        {
+          (q || includeProvisional) && (
+            <a
+              href={resetHref}
+              class="text-muted hover:text-ink px-2 py-1.5 text-sm no-underline hover:underline"
+            >
+              Reset
+            </a>
+          )
+        }
+      </div>
+    </form>
+
+    <div class="border-border bg-surface overflow-hidden border">
+      {
+        leaderboard.items.length === 0 ? (
+          <div class="text-muted space-y-1.5 px-4 py-8 text-center text-sm">
+            {q ? (
+              <p>
+                No players in <span class="text-ink font-medium">{scopeLabel}</span>{" "}
+                match <code class="tabular-mono text-fork">{q}</code>.
+              </p>
+            ) : includeProvisional ? (
+              <p>
+                No ranked Duel players recorded in{" "}
+                <span class="text-ink font-medium">{scopeLabel}</span> yet.
+              </p>
+            ) : (
+              <p>
+                No non-provisional players in{" "}
+                <span class="text-ink font-medium">{scopeLabel}</span> yet (
+                {provisionalThreshold}+ ranked matches required).
+              </p>
+            )}
+            {!includeProvisional && (
+              <p class="text-xs">
+                <a href={provisionalHref}>
+                  Include {scopeLabel} provisional players (&lt;{" "}
+                  {provisionalThreshold} matches)
+                </a>
+              </p>
+            )}
+          </div>
+        ) : (
+          <div class="overflow-x-auto">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="w-14 text-left">Rank</th>
+                  <th class="text-left">Player</th>
+                  <th class="text-right">Rating</th>
+                  <th
+                    class="text-right"
+                    title="OpenSkill uncertainty (sigma); hover values for mu"
+                  >
+                    ±σ
+                  </th>
+                  <th class="text-right">W-L-D</th>
+                  <th class="text-right">Win %</th>
+                  <th class="text-right">Last Played</th>
+                </tr>
+              </thead>
+              <tbody>
+                {leaderboard.items.map((entry) => {
+                  const playerHref = isMapView
+                    ? `/players/${entry.steamId}?region=${encodeURIComponent(region)}&map=${encodeURIComponent(activeMap)}`
+                    : `/players/${entry.steamId}?region=${encodeURIComponent(region)}`;
+                  return (
+                    <tr>
+                      <td class="tabular-mono text-dim text-sm">#{entry.rank}</td>
+                      <td>
+                        <a
+                          href={playerHref}
+                          class="font-medium no-underline hover:underline"
+                        >
+                          <WarforkName raw={entry.latestNameRaw} />
+                        </a>
+                        {entry.isProvisional && (
+                          <span
+                            class="text-war tabular-mono ml-2 text-xs"
+                            title={`${entry.matchesPlayed} of ${provisionalThreshold} ranked matches played in ${regionLabel}${isMapView ? ` on ${activeMap}` : ""}`}
+                          >
+                            [prov]
+                          </span>
+                        )}
+                      </td>
+                      <td class="tabular-mono text-ink text-right font-semibold">
+                        {entry.displayRating}
+                      </td>
+                      <td
+                        class="tabular-mono text-muted cursor-help text-right text-sm"
+                        title={`μ = ${entry.mu.toFixed(2)}, σ = ${entry.sigma.toFixed(2)}, ordinal = ${entry.ordinal.toFixed(2)}`}
+                      >
+                        ±{entry.sigma.toFixed(2)}
+                      </td>
+                      <td class="tabular-mono text-muted text-right text-sm whitespace-nowrap">
+                        <span class="text-positive">{entry.wins}</span>-<span
+                          class="text-negative"
+                        >{entry.losses}</span>-<span>{entry.draws}</span>
+                      </td>
+                      <td class="tabular-mono text-ink text-right text-sm">
+                        {formatPercent(entry.wins, entry.matchesPlayed, 1)}
+                      </td>
+                      <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
+                        {formatUtcDate(entry.lastMatchAt)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )
+      }
+    </div>
+
+    <Pagination
+      basePath="/leaderboard"
+      currentPage={page}
+      totalItems={leaderboard.total}
+      pageSize={pageSize}
+      queryParams={{
+        region,
+        map: isMapView ? activeMap : undefined,
+        q: q || undefined,
+        provisional: includeProvisional ? "1" : undefined,
+      }}
+    />
+  </div>
+</BaseLayout>

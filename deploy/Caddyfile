@@ -1,0 +1,38 @@
+{
+	# Cloudflare Proxy handles HTTP -> HTTPS redirects; keep port 80 closed on VPS
+	auto_https disable_redirects
+
+	servers {
+		# Trust Cloudflare edge proxy IPs for X-Forwarded-For / CF-Connecting-IP
+		# Verify current ranges at https://www.cloudflare.com/ips/
+		trusted_proxies static 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+	}
+}
+
+https://{$PUBLIC_SITE_DOMAIN} {
+	tls {$CADDY_TLS_CERT:/run/secrets/cf-origin.pem} {$CADDY_TLS_KEY:/run/secrets/cf-origin.key}
+	encode zstd gzip
+
+	request_body {
+		max_size 64KB
+	}
+
+	@disallowed_methods not method GET HEAD
+	respond @disallowed_methods "Method Not Allowed" 405
+
+	@blocked_internal path /_image /_image/* /_server-islands /_server-islands/*
+	respond @blocked_internal 404
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		-Server
+		-X-Powered-By
+	}
+
+	reverse_proxy web:4321
+}

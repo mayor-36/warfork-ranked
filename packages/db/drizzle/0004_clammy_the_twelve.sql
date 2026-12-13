@@ -1,0 +1,1 @@
+ALTER TABLE "servers" ADD COLUMN "sftp_host_key_fingerprint" text;

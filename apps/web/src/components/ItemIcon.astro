@@ -1,0 +1,33 @@
+---
+import type { PlayerItems } from "@warfork-ranked/shared";
+
+export type ItemKey = keyof PlayerItems;
+
+interface Props {
+  itemKey: ItemKey;
+  name: string;
+  class?: string;
+}
+
+const ITEM_ICON_FILE: Record<ItemKey, string> = {
+  megaHealth: "mega-health.png",
+  redArmor: "red-armor.png",
+  yellowArmor: "yellow-armor.png",
+  greenArmor: "green-armor.png",
+  armorShards: "armor-shards.png",
+};
+
+const { itemKey, name, class: className } = Astro.props;
+const src = `/icons/items/${ITEM_ICON_FILE[itemKey]}`;
+---
+
+<img
+  src={src}
+  alt=""
+  aria-hidden="true"
+  title={name}
+  width="20"
+  height="20"
+  decoding="async"
+  class:list={["h-5 w-5 shrink-0 object-contain select-none", className]}
+/>

@@ -1,0 +1,30 @@
+{
+  "servers": [
+    {
+      "slug": "eu-west-duel-1",
+      "name": "Warfork Ranked EU-West Duel #1",
+      "host": "203.0.113.10",
+      "udpPort": 44400,
+      "region": "eu-west",
+      "sftpEnabled": true,
+      "sftpPort": 22,
+      "sftpUsername": "warfork",
+      "sftpBasePath": "/home/warfork/.local/share/warfork-2.1/basewf",
+      "sftpHostKeyFingerprint": "SHA256:REPLACEWITHOPENSSHKEYSCANFINGERPRINTBASE64",
+      "isActive": true
+    },
+    {
+      "slug": "na-east-duel-1",
+      "name": "Warfork Ranked NA-East Duel #1",
+      "host": "203.0.113.20",
+      "udpPort": 44400,
+      "region": "na-east",
+      "sftpEnabled": true,
+      "sftpPort": 22,
+      "sftpUsername": "warfork",
+      "sftpBasePath": "/home/warfork/.local/share/warfork-2.1/basewf",
+      "sftpHostKeyFingerprint": "SHA256:REPLACEWITHOPENSSHKEYSCANFINGERPRINTBASE64",
+      "isActive": true
+    }
+  ]
+}

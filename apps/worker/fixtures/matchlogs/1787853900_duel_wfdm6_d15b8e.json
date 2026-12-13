@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 1,
+  "matchUuid": "1787853900_duel_wfdm6_d15b8e",
+  "serverSlug": "eu-duel-1",
+  "gametype": "duel",
+  "gametypeVariant": "duel_ranked",
+  "map": "wfdm6",
+  "startedAt": "2026-08-27T18:05:00Z",
+  "endedAt": "2026-08-27T18:15:00Z",
+  "durationSeconds": 600,
+  "timeLimitSeconds": 600,
+  "overtimeSeconds": 0,
+  "forfeit": false,
+  "forfeitWinnerTeam": null,
+  "demoFilename": null,
+  "clips": [],
+  "teams": [
+    {
+      "teamIndex": 0,
+      "score": 10,
+      "players": [
+        {
+          "steamId": "76561198000000002",
+          "clientNum": 0,
+          "rawName": "^4TETO^7 Maine",
+          "isBot": false,
+          "score": 10,
+          "frags": 10,
+          "deaths": 10,
+          "suicides": 0,
+          "damageGiven": 2580,
+          "damageTaken": 2595,
+          "healthTaken": 720,
+          "armorTaken": 1010,
+          "items": {
+            "megaHealth": 5,
+            "redArmor": 6,
+            "yellowArmor": 9,
+            "greenArmor": 6,
+            "armorShards": 14
+          },
+          "weapons": {
+            "gb": { "shots": 5, "hits": 2, "damage": 60 },
+            "mg": { "shots": 110, "hits": 38, "damage": 304 },
+            "rg": { "shots": 35, "hits": 14, "damage": 182 },
+            "gl": { "shots": 16, "hits": 4, "damage": 230 },
+            "rl": { "shots": 33, "hits": 13, "damage": 740 },
+            "pg": { "shots": 70, "hits": 20, "damage": 280 },
+            "lg": { "shots": 175, "hits": 64, "damage": 384 },
+            "eb": { "shots": 11, "hits": 5, "damage": 400 }
+          }
+        }
+      ]
+    },
+    {
+      "teamIndex": 1,
+      "score": 10,
+      "players": [
+        {
+          "steamId": "76561198000000003",
+          "clientNum": 1,
+          "rawName": "^2Kaze^7-EU",
+          "isBot": false,
+          "score": 10,
+          "frags": 10,
+          "deaths": 10,
+          "suicides": 0,
+          "damageGiven": 2595,
+          "damageTaken": 2580,
+          "healthTaken": 715,
+          "armorTaken": 1025,
+          "items": {
+            "megaHealth": 5,
+            "redArmor": 6,
+            "yellowArmor": 10,
+            "greenArmor": 5,
+            "armorShards": 15
+          },
+          "weapons": {
+            "gb": { "shots": 6, "hits": 2, "damage": 60 },
+            "mg": { "shots": 118, "hits": 42, "damage": 336 },
+            "rg": { "shots": 38, "hits": 15, "damage": 195 },
+            "gl": { "shots": 14, "hits": 3, "damage": 180 },
+            "rl": { "shots": 32, "hits": 13, "damage": 720 },
+            "pg": { "shots": 66, "hits": 19, "damage": 266 },
+            "lg": { "shots": 182, "hits": 68, "damage": 408 },
+            "eb": { "shots": 12, "hits": 6, "damage": 430 }
+          }
+        }
+      ]
+    }
+  ]
+}

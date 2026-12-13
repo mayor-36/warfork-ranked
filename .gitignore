@@ -1,0 +1,27 @@
+# Dependencies & build output
+node_modules/
+dist/
+.astro/
+coverage/
+*.tsbuildinfo
+
+# Environment & SSH secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+id_ed25519*
+secrets/
+servers.json
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+
+# Local-only reference files (e.g. stock Warfork .as scripts for Milestone 6)
+.reference/
+gametypes/reference/
+
+# Local-only project specs
+specs/

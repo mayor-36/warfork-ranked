@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "matchUuid": "1787854920_duel_wfdm10_e48c21",
+  "serverSlug": "eu-duel-1",
+  "gametype": "duel",
+  "gametypeVariant": "duel_ranked",
+  "map": "wfdm10",
+  "startedAt": "2026-08-27T18:22:00Z",
+  "endedAt": "2026-08-27T18:24:30Z",
+  "durationSeconds": 150,
+  "timeLimitSeconds": 600,
+  "overtimeSeconds": 0,
+  "forfeit": true,
+  "forfeitWinnerTeam": 1,
+  "demoFilename": null,
+  "clips": [],
+  "teams": [
+    {
+      "teamIndex": 0,
+      "score": 4,
+      "players": [
+        {
+          "steamId": "76561198000000001",
+          "clientNum": 0,
+          "rawName": "^3ESC^7 twinks^1!",
+          "isBot": false,
+          "score": 4,
+          "frags": 4,
+          "deaths": 3,
+          "suicides": 0,
+          "damageGiven": 860,
+          "damageTaken": 790,
+          "healthTaken": 225,
+          "armorTaken": 325,
+          "items": {
+            "megaHealth": 2,
+            "redArmor": 2,
+            "yellowArmor": 3,
+            "greenArmor": 2,
+            "armorShards": 5
+          },
+          "weapons": {
+            "mg": { "shots": 45, "hits": 16, "damage": 128 },
+            "rg": { "shots": 12, "hits": 5, "damage": 65 },
+            "rl": { "shots": 14, "hits": 6, "damage": 330 },
+            "lg": { "shots": 68, "hits": 27, "damage": 162 },
+            "eb": { "shots": 5, "hits": 2, "damage": 175 }
+          }
+        }
+      ]
+    },
+    {
+      "teamIndex": 1,
+      "score": 3,
+      "players": [
+        {
+          "steamId": "76561198000000002",
+          "clientNum": 1,
+          "rawName": "^4TETO^7 Maine",
+          "isBot": false,
+          "score": 3,
+          "frags": 3,
+          "deaths": 4,
+          "suicides": 0,
+          "damageGiven": 790,
+          "damageTaken": 860,
+          "healthTaken": 200,
+          "armorTaken": 275,
+          "items": {
+            "megaHealth": 1,
+            "redArmor": 2,
+            "yellowArmor": 3,
+            "greenArmor": 1,
+            "armorShards": 4
+          },
+          "weapons": {
+            "mg": { "shots": 38, "hits": 14, "damage": 112 },
+            "rl": { "shots": 12, "hits": 5, "damage": 280 },
+            "pg": { "shots": 28, "hits": 9, "damage": 126 },
+            "lg": { "shots": 55, "hits": 20, "damage": 122 },
+            "eb": { "shots": 4, "hits": 2, "damage": 150 }
+          }
+        }
+      ]
+    }
+  ]
+}

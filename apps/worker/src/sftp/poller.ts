@@ -1,0 +1,1060 @@
+import { timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { posix } from "node:path";
+import SftpClient from "ssh2-sftp-client";
+import { inArray } from "drizzle-orm";
+import { matchLogSchema } from "@warfork-ranked/shared";
+import { matches, type Database, type Server } from "@warfork-ranked/db";
+import {
+  DEFAULT_SFTP_BASE_PATH,
+  DEFAULT_SFTP_PORT,
+  isPlaceholderOrEmpty,
+  type WorkerEnv,
+} from "../env.js";
+import { ingestMatch } from "../ingest/processor.js";
+import { defaultLogger, serializeError, type Logger } from "../logger.js";
+import type { R2Uploader } from "../storage/r2.js";
+import {
+  DEFAULT_DEMO_MIN_STABLE_AGE_MS,
+  isDemoFileStable,
+  matchDemoFile,
+  type DemoFileCandidate,
+} from "./demoMatcher.js";
+
+export const MAX_MATCHLOG_BYTES = 256 * 1024;
+export const MAX_DEMO_BYTES = 50 * 1024 * 1024;
+export const MAX_FILES_PER_POLL = 100;
+export const MAX_FUTURE_SKEW_MS = 10 * 60 * 1000;
+export const SFTP_READY_TIMEOUT_MS = 15_000;
+
+export interface SftpConnectConfig {
+  host: string;
+  port: number;
+  username: string;
+  privateKey?: Buffer;
+  password?: string;
+  hostHash?: "sha256";
+  hostVerifier?: (hashedKey: string) => boolean;
+}
+
+export interface SftpAuthConfig {
+  host?: string;
+  port?: number;
+  username?: string;
+  privateKeyPath?: string;
+  password?: string;
+  hostKeyFingerprint?: string;
+  strictHostKey?: boolean;
+  allowPasswordAuth?: boolean;
+  basePath?: string;
+}
+
+export interface SftpFileEntry {
+  name: string;
+  type: string;
+  size: number;
+  modifyTime: number;
+}
+
+/**
+ * Minimal, injectable SFTP client contract used by `pollServerSftp`.
+ * Intentionally omits any `delete`/`rmdir` operations so `.wfdz22` demos
+ * can never be deleted by the worker.
+ */
+export interface SftpClientLike {
+  connect(config: SftpConnectConfig): Promise<unknown>;
+  list(remoteDirPath: string): Promise<SftpFileEntry[]>;
+  exists(remotePath: string): Promise<false | string>;
+  get(remoteFilePath: string): Promise<Buffer | Uint8Array | string>;
+  mkdir(remoteDirPath: string, recursive?: boolean): Promise<unknown>;
+  rename(fromPath: string, toPath: string): Promise<unknown>;
+  end(): Promise<unknown>;
+}
+
+export type SftpServerTarget = Pick<
+  Server,
+  "id" | "slug" | "host" | "sftpBasePath"
+> & {
+  sftpPort?: number | null;
+  sftpUsername?: string | null;
+  sftpHostKeyFingerprint?: string | null;
+};
+
+export type SftpServerOverrides =
+  | string
+  | {
+      host?: string | null;
+      sftpPort?: number | null;
+      sftpUsername?: string | null;
+      sftpHostKeyFingerprint?: string | null;
+    };
+
+export const DEFAULT_MISSING_DEMO_GRACE_MS = 45_000;
+
+export interface PollServerSftpOptions {
+  dryRun: boolean;
+  archiveProcessed: boolean;
+  r2Uploader: R2Uploader;
+  sftpConfig?: SftpAuthConfig;
+  createClient?: () => SftpClientLike;
+  ingestMatchFn?: typeof ingestMatch;
+  findExistingMatchUuidsFn?: (
+    matchUuids: readonly string[],
+  ) => Promise<Set<string>>;
+  logger?: Logger;
+  now?: () => number;
+  minDemoStableAgeMs?: number;
+  missingDemoGraceMs?: number;
+}
+
+export interface PollServerSftpSummary {
+  serverSlug: string;
+  host: string;
+  basePath: string;
+  dryRun: boolean;
+  demosFound: number;
+  latestDemos: string[];
+  matchlogsDirExists: boolean;
+  totalJsonFiles: number;
+  pendingJsonFiles: string[];
+  ingested: number;
+  skippedDuplicates: number;
+  invalid: number;
+  deferred: number;
+  archived: number;
+  demosUploaded: number;
+  errors: number;
+}
+
+export function sftpAuthFromEnv(env: WorkerEnv): SftpAuthConfig {
+  return {
+    host: env.sftpHost,
+    port: env.sftpPort,
+    username: env.sftpUsername,
+    privateKeyPath: env.sftpPrivateKeyPath,
+    password: env.sftpPassword,
+    hostKeyFingerprint: env.sftpHostKeyFingerprint,
+    strictHostKey: env.sftpStrictHostKey,
+    allowPasswordAuth: env.sftpAllowPasswordAuth,
+    basePath: env.sftpBasePath,
+  };
+}
+
+function normalizeServerOverrides(
+  server?: SftpServerOverrides,
+): {
+  host?: string;
+  sftpPort?: number | null;
+  sftpUsername?: string | null;
+  sftpHostKeyFingerprint?: string | null;
+} {
+  if (typeof server === "string") {
+    return { host: server };
+  }
+  if (!server) {
+    return {};
+  }
+  return {
+    host: server.host ?? undefined,
+    sftpPort: server.sftpPort,
+    sftpUsername: server.sftpUsername,
+    sftpHostKeyFingerprint: server.sftpHostKeyFingerprint,
+  };
+}
+
+/**
+ * Resolves the target SFTP host, preferring the server's own database `host`
+ * and falling back to global `SFTP_HOST` only when `serverHost` is empty/placeholder.
+ */
+export function resolveSftpHost(
+  auth: SftpAuthConfig,
+  serverHost?: string,
+): string | undefined {
+  if (!isPlaceholderOrEmpty(serverHost)) {
+    return serverHost!.trim();
+  }
+  if (!isPlaceholderOrEmpty(auth.host)) {
+    return auth.host!.trim();
+  }
+  return undefined;
+}
+
+function resolveSftpUsername(
+  auth: SftpAuthConfig,
+  serverUsername?: string | null,
+): string | undefined {
+  if (!isPlaceholderOrEmpty(serverUsername)) {
+    return serverUsername!.trim();
+  }
+  if (!isPlaceholderOrEmpty(auth.username)) {
+    return auth.username!.trim();
+  }
+  return undefined;
+}
+
+function resolveSftpPort(
+  auth: SftpAuthConfig,
+  serverPort?: number | null,
+): number {
+  if (
+    typeof serverPort === "number" &&
+    Number.isInteger(serverPort) &&
+    serverPort > 0 &&
+    serverPort <= 65_535
+  ) {
+    return serverPort;
+  }
+  return auth.port ?? DEFAULT_SFTP_PORT;
+}
+
+const OPENSSH_SHA256_REGEX = /^SHA256:([A-Za-z0-9+/]{43}=?)$/;
+
+function resolveHostKeyFingerprint(
+  auth: SftpAuthConfig,
+  serverFingerprint?: string | null,
+): string | undefined {
+  if (!isPlaceholderOrEmpty(serverFingerprint)) {
+    return serverFingerprint!.trim();
+  }
+  if (!isPlaceholderOrEmpty(auth.hostKeyFingerprint)) {
+    return auth.hostKeyFingerprint!.trim();
+  }
+  return undefined;
+}
+
+/**
+ * Verifies an SSH server's SHA-256 host key digest against an OpenSSH
+ * `SHA256:<base64>` fingerprint using constant-time comparison.
+ * Accepts both hex-encoded SHA-256 digests (emitted by `ssh2` when `hostHash: "sha256"`)
+ * and base64 / `SHA256:<base64>` digests.
+ */
+export function createHostKeyVerifier(
+  expectedFingerprint: string,
+): (hashedKey: string) => boolean {
+  const trimmed = expectedFingerprint.trim();
+  const match = OPENSSH_SHA256_REGEX.exec(trimmed);
+  if (!match || !match[1]) {
+    throw new Error(
+      `Invalid SFTP host key fingerprint "${expectedFingerprint}": expected OpenSSH SHA256:<base64> format.`,
+    );
+  }
+  const expectedDigest = Buffer.from(match[1], "base64");
+  if (expectedDigest.length !== 32) {
+    throw new Error("Invalid SFTP SHA-256 host key fingerprint length.");
+  }
+
+  return (hashedKey: string): boolean => {
+    if (typeof hashedKey !== "string") {
+      return false;
+    }
+    const candidate = hashedKey.trim();
+    let actualDigest: Buffer;
+
+    if (/^[0-9a-f]{64}$/i.test(candidate)) {
+      actualDigest = Buffer.from(candidate, "hex");
+    } else if (candidate.startsWith("SHA256:")) {
+      const b64 = candidate.slice("SHA256:".length);
+      if (!/^[A-Za-z0-9+/]{43}=?$/.test(b64)) {
+        return false;
+      }
+      actualDigest = Buffer.from(b64, "base64");
+    } else if (/^[A-Za-z0-9+/]{43}=?$/.test(candidate)) {
+      actualDigest = Buffer.from(candidate, "base64");
+    } else {
+      return false;
+    }
+
+    if (actualDigest.length !== expectedDigest.length) {
+      return false;
+    }
+    return timingSafeEqual(actualDigest, expectedDigest);
+  };
+}
+
+/**
+ * Checks whether minimum SFTP host, username, and at least one allowed auth mechanism
+ * (privateKeyPath, or password when `allowPasswordAuth !== false`) are present and not template placeholders.
+ */
+export function hasSftpConfig(
+  auth: SftpAuthConfig,
+  server?: string | Pick<SftpServerTarget, "host" | "sftpUsername">,
+): boolean {
+  const target = normalizeServerOverrides(server);
+  const host = resolveSftpHost(auth, target.host);
+  const username = resolveSftpUsername(auth, target.sftpUsername);
+
+  if (!host || !username) {
+    return false;
+  }
+
+  const allowPasswordAuth = auth.allowPasswordAuth ?? true;
+  const hasKeyPath = !isPlaceholderOrEmpty(auth.privateKeyPath);
+  const hasPassword = allowPasswordAuth && !isPlaceholderOrEmpty(auth.password);
+  return hasKeyPath || hasPassword;
+}
+
+/**
+ * Resolves SSH connection credentials for SFTP.
+ * Prefers each server's own `host`, `sftpUsername`, `sftpPort`, and `sftpHostKeyFingerprint`
+ * over global `.env` defaults. When `strictHostKey` is true, requires a pinned SHA-256
+ * host key fingerprint. When `allowPasswordAuth` is false, disables `SFTP_PASSWORD` fallback.
+ */
+export async function resolveSftpConnectConfig(
+  auth: SftpAuthConfig,
+  server?: SftpServerOverrides,
+  logger: Logger = defaultLogger,
+): Promise<SftpConnectConfig> {
+  const target = normalizeServerOverrides(server);
+  const host = resolveSftpHost(auth, target.host);
+
+  if (!host) {
+    throw new Error(
+      "SFTP host is not configured (set a valid server host in database or SFTP_HOST).",
+    );
+  }
+
+  const username = resolveSftpUsername(auth, target.sftpUsername);
+  if (!username) {
+    throw new Error(
+      "SFTP username is not configured (set server sftp_username or SFTP_USERNAME).",
+    );
+  }
+  const port = resolveSftpPort(auth, target.sftpPort);
+
+  const strictHostKey = auth.strictHostKey ?? false;
+  const hostKeyFingerprint = resolveHostKeyFingerprint(
+    auth,
+    target.sftpHostKeyFingerprint,
+  );
+  if (strictHostKey && !hostKeyFingerprint) {
+    throw new Error(
+      `SFTP host key fingerprint is required for "${host}" when SFTP_STRICT_HOST_KEY is enabled.`,
+    );
+  }
+
+  const hostPinConfig: Pick<SftpConnectConfig, "hostHash" | "hostVerifier"> =
+    hostKeyFingerprint
+      ? {
+          hostHash: "sha256",
+          hostVerifier: createHostKeyVerifier(hostKeyFingerprint),
+        }
+      : {};
+
+  const allowPasswordAuth = auth.allowPasswordAuth ?? true;
+  const password =
+    allowPasswordAuth && !isPlaceholderOrEmpty(auth.password)
+      ? auth.password!
+      : undefined;
+  const keyPath = !isPlaceholderOrEmpty(auth.privateKeyPath)
+    ? auth.privateKeyPath!.trim()
+    : undefined;
+
+  if (keyPath) {
+    try {
+      const privateKey = await readFile(keyPath);
+      return {
+        host,
+        port,
+        username,
+        privateKey,
+        ...hostPinConfig,
+      };
+    } catch (err: unknown) {
+      if (password !== undefined) {
+        logger.warn("sftp_private_key_fallback_to_password", {
+          privateKeyPath: keyPath,
+          error: serializeError(err),
+        });
+        return {
+          host,
+          port,
+          username,
+          password,
+          ...hostPinConfig,
+        };
+      }
+      throw new Error(
+        `Failed to read SFTP private key at "${keyPath}"${allowPasswordAuth ? " and no SFTP_PASSWORD fallback is configured" : " (password auth disabled)"}: ${serializeError(err).message}`,
+        { cause: err },
+      );
+    }
+  }
+
+  if (password !== undefined) {
+    return {
+      host,
+      port,
+      username,
+      password,
+      ...hostPinConfig,
+    };
+  }
+
+  throw new Error(
+    allowPasswordAuth
+      ? "SFTP authentication is not configured: set a readable SFTP_PRIVATE_KEY_PATH or SFTP_PASSWORD."
+      : "SFTP key authentication is required (SFTP_ALLOW_PASSWORD_AUTH=false): set a readable SFTP_PRIVATE_KEY_PATH.",
+  );
+}
+
+/**
+ * Default adapter backed by `ssh2-sftp-client`.
+ */
+export function createSsh2SftpClient(): SftpClientLike {
+  const client = new SftpClient("warfork-ranked-worker");
+
+  return {
+    connect: (config) =>
+      client.connect({ readyTimeout: SFTP_READY_TIMEOUT_MS, ...config }),
+    list: async (remoteDirPath) => {
+      const entries = await client.list(remoteDirPath);
+      return entries.map((entry) => ({
+        name: entry.name,
+        type: entry.type,
+        size: entry.size,
+        modifyTime: entry.modifyTime,
+      }));
+    },
+    exists: (remotePath) => client.exists(remotePath),
+    get: (remoteFilePath) => client.get(remoteFilePath),
+    mkdir: (remoteDirPath, recursive = true) =>
+      client.mkdir(remoteDirPath, recursive),
+    rename: (fromPath, toPath) => client.rename(fromPath, toPath),
+    end: () => client.end(),
+  };
+}
+
+function isSafeRemoteFilename(name: string): boolean {
+  if (!name || name.length > 255) {
+    return false;
+  }
+  if (name.startsWith(".") || name.includes("..")) {
+    return false;
+  }
+  if (/[/\\]/.test(name)) {
+    return false;
+  }
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeRemoteBasePath(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, "/");
+  if (!trimmed || trimmed === "/") {
+    return "/";
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+function toBuffer(data: Buffer | Uint8Array | string): Buffer {
+  if (Buffer.isBuffer(data)) {
+    return data;
+  }
+  if (typeof data === "string") {
+    return Buffer.from(data, "utf8");
+  }
+  return Buffer.from(data);
+}
+
+function toUtf8String(data: Buffer | Uint8Array | string): string {
+  if (typeof data === "string") {
+    return data;
+  }
+  return Buffer.from(data).toString("utf8");
+}
+
+function extractMatchUuidFromFilename(filename: string): string {
+  return filename.replace(/\.json$/i, "");
+}
+
+async function queryExistingMatchUuids(
+  db: Database,
+  matchUuids: readonly string[],
+): Promise<Set<string>> {
+  if (matchUuids.length === 0) {
+    return new Set();
+  }
+  const rows = await db
+    .select({ matchUuid: matches.matchUuid })
+    .from(matches)
+    .where(inArray(matches.matchUuid, [...matchUuids]));
+  return new Set(rows.map((row) => row.matchUuid));
+}
+
+/**
+ * Polls a single game server over SFTP for `.wfdz22` demos and `matchlogs/*.json`
+ * files, pairing stable demos, uploading to R2 when configured, ingesting into
+ * PostgreSQL, and optionally archiving processed JSON files to `matchlogs/processed/`.
+ *
+ * In `dryRun: true` mode, strictly performs read-only listing and disconnects without
+ * uploading to R2, writing to PostgreSQL, or modifying any remote files.
+ */
+export async function pollServerSftp(
+  db: Database | null,
+  server: SftpServerTarget,
+  options: PollServerSftpOptions,
+): Promise<PollServerSftpSummary> {
+  const logger = options.logger ?? defaultLogger;
+  const now = options.now ?? (() => Date.now());
+  const minDemoStableAgeMs =
+    options.minDemoStableAgeMs ?? DEFAULT_DEMO_MIN_STABLE_AGE_MS;
+  const missingDemoGraceMs =
+    options.missingDemoGraceMs ?? DEFAULT_MISSING_DEMO_GRACE_MS;
+  const ingestFn = options.ingestMatchFn ?? ingestMatch;
+  const sftpConfig = options.sftpConfig ?? {};
+
+  const basePath = normalizeRemoteBasePath(
+    server.sftpBasePath?.trim() ||
+      sftpConfig.basePath?.trim() ||
+      DEFAULT_SFTP_BASE_PATH,
+  );
+  const demosDir = posix.join(basePath, "demos/server");
+  const matchlogsDir = posix.join(basePath, "matchlogs");
+  const processedDir = posix.join(matchlogsDir, "processed");
+  const rejectedDir = posix.join(matchlogsDir, "rejected");
+
+  const connectConfig = await resolveSftpConnectConfig(
+    sftpConfig,
+    server,
+    logger,
+  );
+
+  const client = (options.createClient ?? createSsh2SftpClient)();
+  let connected = false;
+
+  const findExistingUuids = async (
+    uuids: readonly string[],
+  ): Promise<Set<string>> => {
+    if (uuids.length === 0) {
+      return new Set();
+    }
+    if (options.findExistingMatchUuidsFn) {
+      return options.findExistingMatchUuidsFn(uuids);
+    }
+    if (!db) {
+      return new Set();
+    }
+    return queryExistingMatchUuids(db, uuids);
+  };
+
+  try {
+    await client.connect(connectConfig);
+    connected = true;
+
+    // 1. Check matchlogs/ first so the subsequent demos/server/ listing is at least as fresh as any written JSON
+    const matchlogsExists = await client.exists(matchlogsDir);
+    const jsonMtimeByName = new Map<string, number>();
+    const jsonSizeByName = new Map<string, number>();
+    let jsonFiles: string[] = [];
+
+    if (matchlogsExists === "d") {
+      const matchlogEntries = await client.list(matchlogsDir);
+      const jsonEntries = matchlogEntries.filter(
+        (entry) =>
+          entry.type === "-" &&
+          entry.name.toLowerCase().endsWith(".json") &&
+          isSafeRemoteFilename(entry.name),
+      );
+      for (const entry of jsonEntries) {
+        if (typeof entry.modifyTime === "number" && Number.isFinite(entry.modifyTime)) {
+          jsonMtimeByName.set(entry.name, entry.modifyTime);
+        }
+        if (typeof entry.size === "number" && Number.isFinite(entry.size)) {
+          jsonSizeByName.set(entry.name, entry.size);
+        }
+      }
+      jsonFiles = jsonEntries
+        .map((entry) => entry.name)
+        .sort((a, b) => a.localeCompare(b));
+      if (!options.dryRun && jsonFiles.length > MAX_FILES_PER_POLL) {
+        logger.warn("sftp_poll_batch_capped", {
+          serverSlug: server.slug,
+          totalFound: jsonFiles.length,
+          cap: MAX_FILES_PER_POLL,
+        });
+        jsonFiles = jsonFiles.slice(0, MAX_FILES_PER_POLL);
+      }
+    }
+
+    // 2. List demos/server/*.wfdz22
+    const demoCandidates: DemoFileCandidate[] = [];
+    const demosDirExists = await client.exists(demosDir);
+
+    if (demosDirExists === "d") {
+      const demoEntries = await client.list(demosDir);
+      for (const entry of demoEntries) {
+        if (
+          entry.type === "-" &&
+          entry.name.toLowerCase().endsWith(".wfdz22") &&
+          isSafeRemoteFilename(entry.name)
+        ) {
+          demoCandidates.push({
+            filename: entry.name,
+            sizeBytes: entry.size,
+            mtimeMs: entry.modifyTime,
+          });
+        }
+      }
+    } else {
+      logger.info("sftp_demos_dir_missing", {
+        serverSlug: server.slug,
+        demosDir,
+      });
+    }
+
+    const latestDemos = [...demoCandidates]
+      .sort((a, b) => {
+        const mtimeDiff = (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0);
+        if (mtimeDiff !== 0) {
+          return mtimeDiff;
+        }
+        return b.filename.localeCompare(a.filename);
+      })
+      .slice(0, 5)
+      .map((demo) => demo.filename);
+
+    logger.info("sftp_demos_listed", {
+      serverSlug: server.slug,
+      demosDir,
+      count: demoCandidates.length,
+      latestDemos,
+    });
+
+    if (matchlogsExists !== "d") {
+      logger.info("matchlogs_dir_missing", {
+        serverSlug: server.slug,
+        matchlogsDir,
+        demosFound: demoCandidates.length,
+      });
+
+      return {
+        serverSlug: server.slug,
+        host: connectConfig.host,
+        basePath,
+        dryRun: options.dryRun,
+        demosFound: demoCandidates.length,
+        latestDemos,
+        matchlogsDirExists: false,
+        totalJsonFiles: 0,
+        pendingJsonFiles: [],
+        ingested: 0,
+        skippedDuplicates: 0,
+        invalid: 0,
+        deferred: 0,
+        archived: 0,
+        demosUploaded: 0,
+        errors: 0,
+      };
+    }
+
+    // 3. Identify pending matchlogs/*.json
+
+    const candidateUuids = jsonFiles.map(extractMatchUuidFromFilename);
+    const existingUuids = await findExistingUuids(candidateUuids);
+    const pendingJsonFiles = jsonFiles.filter(
+      (filename) => !existingUuids.has(extractMatchUuidFromFilename(filename)),
+    );
+
+    // 4. Dry-run mode: strictly read-only summary and immediate disconnect
+    if (options.dryRun) {
+      logger.info("sftp_dry_run_summary", {
+        serverSlug: server.slug,
+        host: connectConfig.host,
+        basePath,
+        demosFound: demoCandidates.length,
+        latestDemos,
+        matchlogsDirExists: true,
+        totalJsonFiles: jsonFiles.length,
+        pendingJsonFiles,
+      });
+
+      return {
+        serverSlug: server.slug,
+        host: connectConfig.host,
+        basePath,
+        dryRun: true,
+        demosFound: demoCandidates.length,
+        latestDemos,
+        matchlogsDirExists: true,
+        totalJsonFiles: jsonFiles.length,
+        pendingJsonFiles,
+        ingested: 0,
+        skippedDuplicates: jsonFiles.length - pendingJsonFiles.length,
+        invalid: 0,
+        deferred: 0,
+        archived: 0,
+        demosUploaded: 0,
+        errors: 0,
+      };
+    }
+
+    if (!db && !options.ingestMatchFn) {
+      throw new Error("Database connection is required for live SFTP ingestion.");
+    }
+
+    // 5. Live ingestion loop
+    let ingested = 0;
+    let skippedDuplicates = 0;
+    let invalid = 0;
+    let deferred = 0;
+    let archived = 0;
+    let demosUploaded = 0;
+    let errors = 0;
+    let processedDirEnsured = false;
+    let rejectedDirEnsured = false;
+
+    const archiveJsonFile = async (filename: string): Promise<void> => {
+      if (!processedDirEnsured) {
+        const processedExists = await client.exists(processedDir);
+        if (processedExists !== "d") {
+          await client.mkdir(processedDir, true);
+        }
+        processedDirEnsured = true;
+      }
+
+      const fromPath = posix.join(matchlogsDir, filename);
+      const toPath = posix.join(processedDir, filename);
+      await client.rename(fromPath, toPath);
+      archived += 1;
+
+      logger.info("sftp_match_archived", {
+        serverSlug: server.slug,
+        filename,
+        destination: toPath,
+      });
+    };
+
+    const quarantineRejectedFile = async (
+      filename: string,
+      reason: string,
+    ): Promise<void> => {
+      if (!options.archiveProcessed) {
+        return;
+      }
+      if (!rejectedDirEnsured) {
+        const rejectedExists = await client.exists(rejectedDir);
+        if (rejectedExists !== "d") {
+          await client.mkdir(rejectedDir, true);
+        }
+        rejectedDirEnsured = true;
+      }
+
+      const fromPath = posix.join(matchlogsDir, filename);
+      const toPath = posix.join(rejectedDir, filename);
+      await client.rename(fromPath, toPath);
+
+      logger.warn("sftp_match_quarantined", {
+        serverSlug: server.slug,
+        filename,
+        reason,
+        destination: toPath,
+      });
+    };
+
+    for (const filename of jsonFiles) {
+      try {
+        const stemUuid = extractMatchUuidFromFilename(filename);
+
+        if (existingUuids.has(stemUuid)) {
+          skippedDuplicates += 1;
+          logger.info("sftp_match_skipped_duplicate", {
+            serverSlug: server.slug,
+            filename,
+            matchUuid: stemUuid,
+            source: "prefilter",
+          });
+
+          if (options.archiveProcessed) {
+            await archiveJsonFile(filename);
+          }
+          continue;
+        }
+
+        const declaredSize = jsonSizeByName.get(filename);
+        if (declaredSize !== undefined && declaredSize > MAX_MATCHLOG_BYTES) {
+          invalid += 1;
+          logger.error("sftp_invalid_match_log", {
+            serverSlug: server.slug,
+            filename,
+            stage: "size_limit",
+            sizeBytes: declaredSize,
+            maxBytes: MAX_MATCHLOG_BYTES,
+          });
+          await quarantineRejectedFile(filename, "oversized_json_entry");
+          continue;
+        }
+
+        const remoteJsonPath = posix.join(matchlogsDir, filename);
+        const rawBytes = await client.get(remoteJsonPath);
+        const rawBuffer = toBuffer(rawBytes);
+        if (rawBuffer.byteLength > MAX_MATCHLOG_BYTES) {
+          invalid += 1;
+          logger.error("sftp_invalid_match_log", {
+            serverSlug: server.slug,
+            filename,
+            stage: "size_limit",
+            sizeBytes: rawBuffer.byteLength,
+            maxBytes: MAX_MATCHLOG_BYTES,
+          });
+          await quarantineRejectedFile(filename, "oversized_json_payload");
+          continue;
+        }
+        const rawText = toUtf8String(rawBuffer);
+
+        let rawPayload: unknown;
+        try {
+          rawPayload = JSON.parse(rawText);
+        } catch (parseErr: unknown) {
+          invalid += 1;
+          logger.error("sftp_invalid_match_log", {
+            serverSlug: server.slug,
+            filename,
+            stage: "json_parse",
+            error: serializeError(parseErr),
+          });
+          await quarantineRejectedFile(filename, "json_parse");
+          continue;
+        }
+
+        const validation = matchLogSchema.safeParse(rawPayload);
+        if (!validation.success) {
+          invalid += 1;
+          logger.error("sftp_invalid_match_log", {
+            serverSlug: server.slug,
+            filename,
+            stage: "schema_validation",
+            issues: validation.error.issues.map((issue) => ({
+              path: issue.path.join("."),
+              message: issue.message,
+            })),
+          });
+          await quarantineRejectedFile(filename, "schema_validation");
+          continue;
+        }
+
+        const parsedMatch = validation.data;
+
+        if (parsedMatch.serverSlug !== server.slug) {
+          invalid += 1;
+          logger.error("sftp_server_slug_mismatch", {
+            serverSlug: server.slug,
+            payloadServerSlug: parsedMatch.serverSlug,
+            filename,
+            matchUuid: parsedMatch.matchUuid,
+          });
+          await quarantineRejectedFile(filename, "server_slug_mismatch");
+          continue;
+        }
+
+        const parsedEndedMs = Date.parse(parsedMatch.endedAt);
+        if (
+          Number.isFinite(parsedEndedMs) &&
+          parsedEndedMs > now() + MAX_FUTURE_SKEW_MS
+        ) {
+          invalid += 1;
+          logger.error("sftp_match_future_timestamp", {
+            serverSlug: server.slug,
+            filename,
+            matchUuid: parsedMatch.matchUuid,
+            endedAt: parsedMatch.endedAt,
+          });
+          await quarantineRejectedFile(filename, "future_timestamp");
+          continue;
+        }
+
+        // If JSON matchUuid differs from filename stem, check DB before downloading/uploading demo
+        if (parsedMatch.matchUuid !== stemUuid) {
+          const alreadyExists = await findExistingUuids([
+            parsedMatch.matchUuid,
+          ]);
+          if (alreadyExists.has(parsedMatch.matchUuid)) {
+            existingUuids.add(parsedMatch.matchUuid);
+            skippedDuplicates += 1;
+            logger.info("sftp_match_skipped_duplicate", {
+              serverSlug: server.slug,
+              filename,
+              matchUuid: parsedMatch.matchUuid,
+              source: "payload_check",
+            });
+
+            if (options.archiveProcessed) {
+              await archiveJsonFile(filename);
+            }
+            continue;
+          }
+        }
+
+        const matchedDemo = matchDemoFile(parsedMatch, demoCandidates);
+        if (matchedDemo === null) {
+          const jsonMtimeMs = jsonMtimeByName.get(filename);
+          const parsedEndedAtMs = Date.parse(parsedMatch.endedAt);
+          const referenceMs =
+            typeof jsonMtimeMs === "number" &&
+            Number.isFinite(jsonMtimeMs) &&
+            jsonMtimeMs > 0
+              ? jsonMtimeMs
+              : parsedEndedAtMs;
+          const ageMs = now() - referenceMs;
+          if (
+            missingDemoGraceMs > 0 &&
+            Number.isFinite(referenceMs) &&
+            ageMs < missingDemoGraceMs &&
+            ageMs > -300_000
+          ) {
+            deferred += 1;
+            logger.info("sftp_demo_missing_deferring", {
+              serverSlug: server.slug,
+              filename,
+              matchUuid: parsedMatch.matchUuid,
+              referenceMs,
+              ageMs,
+              missingDemoGraceMs,
+            });
+            continue;
+          }
+        } else if (matchedDemo.mtimeMs != null) {
+          if (!isDemoFileStable(matchedDemo.mtimeMs, now(), minDemoStableAgeMs)) {
+            deferred += 1;
+            logger.info("sftp_demo_unstable_deferring", {
+              serverSlug: server.slug,
+              filename,
+              matchUuid: parsedMatch.matchUuid,
+              demoFilename: matchedDemo.filename,
+              mtimeMs: matchedDemo.mtimeMs,
+              minDemoStableAgeMs,
+            });
+            continue;
+          }
+        }
+
+        let demoR2Key: string | null = null;
+        if (matchedDemo !== null) {
+          if (options.r2Uploader.enabled) {
+            if (
+              matchedDemo.sizeBytes != null &&
+              matchedDemo.sizeBytes > MAX_DEMO_BYTES
+            ) {
+              logger.error("sftp_demo_oversized_skipping_upload", {
+                serverSlug: server.slug,
+                filename,
+                demoFilename: matchedDemo.filename,
+                sizeBytes: matchedDemo.sizeBytes,
+                maxBytes: MAX_DEMO_BYTES,
+              });
+            } else {
+              const remoteDemoPath = posix.join(demosDir, matchedDemo.filename);
+              const rawDemo = await client.get(remoteDemoPath);
+              const demoBuffer = toBuffer(rawDemo);
+
+              if (demoBuffer.byteLength > MAX_DEMO_BYTES) {
+                logger.error("sftp_demo_oversized_skipping_upload", {
+                  serverSlug: server.slug,
+                  filename,
+                  demoFilename: matchedDemo.filename,
+                  sizeBytes: demoBuffer.byteLength,
+                  maxBytes: MAX_DEMO_BYTES,
+                });
+              } else {
+                demoR2Key = await options.r2Uploader.uploadDemo({
+                  gametype: parsedMatch.gametype,
+                  startedAt: parsedMatch.startedAt,
+                  demoFilename: matchedDemo.filename,
+                  body: demoBuffer,
+                });
+
+                if (demoR2Key !== null) {
+                  demosUploaded += 1;
+                }
+              }
+            }
+          } else {
+            // Invoke no-op uploader without downloading demo bytes over SFTP
+            demoR2Key = await options.r2Uploader.uploadDemo({
+              gametype: parsedMatch.gametype,
+              startedAt: parsedMatch.startedAt,
+              demoFilename: matchedDemo.filename,
+              body: Buffer.alloc(0),
+            });
+          }
+        }
+
+        const ingestResult = await ingestFn(db as Database, parsedMatch, {
+          demoFilename: matchedDemo?.filename ?? null,
+          demoSizeBytes: matchedDemo?.sizeBytes ?? null,
+          demoR2Key,
+        });
+
+        existingUuids.add(parsedMatch.matchUuid);
+
+        if (ingestResult.status === "ingested") {
+          ingested += 1;
+          logger.info("sftp_match_ingested", {
+            serverSlug: server.slug,
+            filename,
+            matchUuid: ingestResult.matchUuid,
+            matchId: ingestResult.matchId,
+            isRanked: ingestResult.isRanked,
+            unrankedReason: ingestResult.unrankedReason,
+            demoFilename: ingestResult.demoFilename,
+            demoR2Key,
+          });
+        } else {
+          skippedDuplicates += 1;
+          logger.info("sftp_match_skipped_duplicate", {
+            serverSlug: server.slug,
+            filename,
+            matchUuid: ingestResult.matchUuid,
+            matchId: ingestResult.matchId,
+            source: "ingest",
+          });
+        }
+
+        if (options.archiveProcessed) {
+          await archiveJsonFile(filename);
+        }
+      } catch (err: unknown) {
+        errors += 1;
+        logger.error("sftp_match_processing_error", {
+          serverSlug: server.slug,
+          filename,
+          error: serializeError(err),
+        });
+      }
+    }
+
+    return {
+      serverSlug: server.slug,
+      host: connectConfig.host,
+      basePath,
+      dryRun: false,
+      demosFound: demoCandidates.length,
+      latestDemos,
+      matchlogsDirExists: true,
+      totalJsonFiles: jsonFiles.length,
+      pendingJsonFiles,
+      ingested,
+      skippedDuplicates,
+      invalid,
+      deferred,
+      archived,
+      demosUploaded,
+      errors,
+    };
+  } finally {
+    if (connected) {
+      try {
+        await client.end();
+      } catch (closeErr: unknown) {
+        logger.warn("sftp_disconnect_error", {
+          serverSlug: server.slug,
+          error: serializeError(closeErr),
+        });
+      }
+    }
+  }
+}

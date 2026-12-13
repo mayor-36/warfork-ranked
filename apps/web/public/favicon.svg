@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <clipPath id="left-half">
+      <rect x="0" y="0" width="274" height="512"/>
+    </clipPath>
+    <clipPath id="right-half">
+      <rect x="274" y="0" width="238" height="512"/>
+    </clipPath>
+  </defs>
+  <rect width="512" height="512" fill="#0d1015"/>
+  <!-- standalone zig-zag arrow shaft split at valley x=274 -->
+  <path d="M64,412 L190,236 L274,316 L406,154" fill="none" stroke="#eb8c8a" stroke-width="58" stroke-linejoin="miter" stroke-linecap="square" clip-path="url(#left-half)"/>
+  <path d="M64,412 L190,236 L274,316 L406,154" fill="none" stroke="#8bb7e4" stroke-width="58" stroke-linejoin="miter" stroke-linecap="square" clip-path="url(#right-half)"/>
+  <!-- arrowhead -->
+  <path d="M324,96 H456 V228 Z" fill="#8bb7e4"/>
+</svg>

@@ -1,0 +1,603 @@
+import { and, asc, count, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
+import {
+  matches,
+  matchParticipants,
+  playerAliases,
+  playerRatings,
+  players,
+  ratingHistory,
+  type Database,
+} from "@warfork-ranked/db";
+import {
+  ALL_MAPS_SCOPE,
+  calculateAccuracy,
+  DEFAULT_REGION,
+  getProvisionalMatchThreshold,
+  isValidRegion,
+  normalizeMapSlug,
+  STEAM_ID_64_REGEX,
+  WEAPONS_ORDERED,
+  type WeaponKey,
+} from "@warfork-ranked/shared";
+import { DEFAULT_GAMETYPE, DEFAULT_SEASON_ID } from "./leaderboard.js";
+import {
+  getRegisteredMapsForGametype,
+  type RegisteredMapOption,
+} from "./maps.js";
+
+export interface PlayerRegionalRating {
+  region: string;
+  gametype: string;
+  seasonId: string;
+  mu: number;
+  sigma: number;
+  ordinal: number;
+  displayRating: number;
+  peakDisplayRating: number;
+  matchesPlayed: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRate: number;
+  isProvisional: boolean;
+  lastMatchAt: Date;
+}
+
+export interface PlayerMapRating extends PlayerRegionalRating {
+  mapName: string;
+}
+
+export interface PlayerRatingPoint {
+  id: number;
+  matchId: number;
+  region: string;
+  mapName: string;
+  displayBefore: number;
+  displayAfter: number;
+  displayDelta: number;
+  muAfter: number;
+  sigmaAfter: number;
+  recordedAt: Date;
+}
+
+export interface PlayerMapStat {
+  mapName: string;
+  matchesPlayed: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRate: number;
+  isRegistered: boolean;
+  rating: PlayerMapRating | null;
+}
+
+export interface PlayerWeaponAggregate {
+  key: WeaponKey;
+  shortLabel: string;
+  name: string;
+  shots: number;
+  hits: number;
+  damage: number;
+  accuracy: number;
+}
+
+export interface PlayerMatchHistoryItem {
+  matchId: number;
+  region: string;
+  mapName: string;
+  endedAt: Date;
+  durationSeconds: number;
+  overtimeSeconds: number;
+  forfeit: boolean;
+  isRanked: boolean;
+  unrankedReason: string | null;
+  demoFilename: string | null;
+  demoR2Key: string | null;
+  outcome: "win" | "loss" | "draw";
+  playerScore: number;
+  opponentScore: number | null;
+  opponent: {
+    steamId: string | null;
+    nameClean: string;
+    nameRaw: string;
+    isBot: boolean;
+  } | null;
+  ratingDelta: {
+    region: string;
+    displayBefore: number;
+    displayAfter: number;
+    displayDelta: number;
+  } | null;
+}
+
+export interface PlayerProfile {
+  player: {
+    steamId: string;
+    latestName: string;
+    latestNameRaw: string;
+    countryCode: string | null;
+    firstSeenAt: Date;
+    lastSeenAt: Date;
+  };
+  activeRegion: string;
+  activeMap: string;
+  provisionalThreshold: number;
+  activeRating: PlayerRegionalRating | null;
+  regionalRatings: PlayerRegionalRating[];
+  mapRatings: PlayerMapRating[];
+  registeredMaps: RegisteredMapOption[];
+  ratingHistory: PlayerRatingPoint[];
+  mapStats: PlayerMapStat[];
+  weaponStats: PlayerWeaponAggregate[];
+  aliases: {
+    name: string;
+    nameRaw: string;
+    firstUsedAt: Date;
+    lastUsedAt: Date;
+  }[];
+  matches: {
+    items: PlayerMatchHistoryItem[];
+    total: number;
+    limit: number;
+    offset: number;
+  };
+}
+
+export interface PlayerProfileOptions {
+  gametype?: string;
+  seasonId?: string;
+  region?: string;
+  map?: string;
+  matchLimit?: number;
+  matchOffset?: number;
+}
+
+export async function getPlayerProfile(
+  db: Database,
+  steamId: string,
+  options: PlayerProfileOptions = {},
+): Promise<PlayerProfile | null> {
+  const trimmedSteamId = steamId.trim();
+  if (!STEAM_ID_64_REGEX.test(trimmedSteamId)) {
+    return null;
+  }
+
+  const gametype = options.gametype?.trim().toLowerCase() || DEFAULT_GAMETYPE;
+  const seasonId = options.seasonId?.trim() || DEFAULT_SEASON_ID;
+  const requestedRegion = options.region?.trim().toLowerCase() ?? "";
+  const requestedMap = normalizeMapSlug(options.map);
+  const matchLimit = Math.min(100, Math.max(1, options.matchLimit ?? 15));
+  const matchOffset = Math.min(10_000, Math.max(0, options.matchOffset ?? 0));
+
+  const playerRows = await db
+    .select()
+    .from(players)
+    .where(eq(players.steamId, trimmedSteamId))
+    .limit(1);
+
+  const playerRow = playerRows[0];
+  if (!playerRow) {
+    return null;
+  }
+
+  const weaponSelect: Record<string, SQL<number>> = {};
+  for (const w of WEAPONS_ORDERED) {
+    const k = w.key;
+    weaponSelect[`${k}_shots`] = sql<number>`coalesce(sum(case when (${matchParticipants.weaponsJson}->${k}->>'shots') ~ '^[0-9]+$' then (${matchParticipants.weaponsJson}->${k}->>'shots')::bigint else 0 end), 0)::double precision`;
+    weaponSelect[`${k}_hits`] = sql<number>`coalesce(sum(case when (${matchParticipants.weaponsJson}->${k}->>'hits') ~ '^[0-9]+$' then (${matchParticipants.weaponsJson}->${k}->>'hits')::bigint else 0 end), 0)::double precision`;
+    weaponSelect[`${k}_damage`] = sql<number>`coalesce(sum(case when (${matchParticipants.weaponsJson}->${k}->>'damage') ~ '^[0-9]+$' then (${matchParticipants.weaponsJson}->${k}->>'damage')::bigint else 0 end), 0)::double precision`;
+  }
+
+  const [ratingRows, registeredMaps, aliasRows, mapAggRows, weaponAggRows] =
+    await Promise.all([
+      db
+        .select()
+        .from(playerRatings)
+        .where(
+          and(
+            eq(playerRatings.steamId, trimmedSteamId),
+            eq(playerRatings.gametype, gametype),
+            eq(playerRatings.seasonId, seasonId),
+            eq(playerRatings.mapName, ALL_MAPS_SCOPE),
+          ),
+        )
+        .orderBy(
+          desc(playerRatings.matchesPlayed),
+          desc(playerRatings.lastMatchAt),
+          asc(playerRatings.region),
+        ),
+      getRegisteredMapsForGametype(db, gametype),
+      db
+        .select({
+          name: playerAliases.name,
+          nameRaw: playerAliases.nameRaw,
+          firstUsedAt: playerAliases.firstUsedAt,
+          lastUsedAt: playerAliases.lastUsedAt,
+        })
+        .from(playerAliases)
+        .where(eq(playerAliases.steamId, trimmedSteamId))
+        .orderBy(desc(playerAliases.lastUsedAt))
+        .limit(50),
+      db
+        .select({
+          mapName: matches.mapName,
+          matchesPlayed: count(),
+          wins: sql<number>`coalesce(sum(case when ${matches.winnerTeam} = ${matchParticipants.teamIndex} then 1 else 0 end), 0)::int`,
+          losses: sql<number>`coalesce(sum(case when ${matches.winnerTeam} is not null and ${matches.winnerTeam} <> ${matchParticipants.teamIndex} then 1 else 0 end), 0)::int`,
+          draws: sql<number>`coalesce(sum(case when ${matches.winnerTeam} is null then 1 else 0 end), 0)::int`,
+        })
+        .from(matchParticipants)
+        .innerJoin(matches, eq(matchParticipants.matchId, matches.id))
+        .where(
+          and(
+            eq(matchParticipants.steamId, trimmedSteamId),
+            eq(matches.gametype, gametype),
+          ),
+        )
+        .groupBy(matches.mapName),
+      db
+        .select(weaponSelect)
+        .from(matchParticipants)
+        .innerJoin(matches, eq(matchParticipants.matchId, matches.id))
+        .where(
+          and(
+            eq(matchParticipants.steamId, trimmedSteamId),
+            eq(matches.gametype, gametype),
+          ),
+        ),
+    ]);
+
+  const regionalRatings: PlayerRegionalRating[] = ratingRows.map((row) => ({
+    region: row.region,
+    gametype: row.gametype,
+    seasonId: row.seasonId,
+    mu: row.mu,
+    sigma: row.sigma,
+    ordinal: row.ordinal,
+    displayRating: row.displayRating,
+    peakDisplayRating: row.peakDisplayRating,
+    matchesPlayed: row.matchesPlayed,
+    wins: row.wins,
+    losses: row.losses,
+    draws: row.draws,
+    winRate: row.matchesPlayed > 0 ? row.wins / row.matchesPlayed : 0,
+    isProvisional: row.isProvisional,
+    lastMatchAt: row.lastMatchAt,
+  }));
+
+  const activeRegion: string =
+    requestedRegion.length > 0 && isValidRegion(requestedRegion)
+      ? requestedRegion
+      : (regionalRatings[0]?.region ?? DEFAULT_REGION);
+
+  const registeredMapSet = new Set(registeredMaps.map((m) => m.slug));
+  const activeMap: string =
+    requestedMap.length > 0 && registeredMapSet.has(requestedMap)
+      ? requestedMap
+      : ALL_MAPS_SCOPE;
+  const provisionalThreshold = getProvisionalMatchThreshold(activeMap);
+
+  const matchHistoryWhere =
+    activeMap === ALL_MAPS_SCOPE
+      ? and(
+          eq(matchParticipants.steamId, trimmedSteamId),
+          eq(matches.gametype, gametype),
+        )
+      : and(
+          eq(matchParticipants.steamId, trimmedSteamId),
+          eq(matches.gametype, gametype),
+          eq(matches.region, activeRegion),
+          eq(matches.mapName, activeMap),
+        );
+
+  const [mapRatingRows, historyRowsDesc, totalMatchRows, pageParticipations] =
+    await Promise.all([
+      db
+        .select()
+        .from(playerRatings)
+        .where(
+          and(
+            eq(playerRatings.steamId, trimmedSteamId),
+            eq(playerRatings.gametype, gametype),
+            eq(playerRatings.seasonId, seasonId),
+            eq(playerRatings.region, activeRegion),
+            ne(playerRatings.mapName, ALL_MAPS_SCOPE),
+          ),
+        )
+        .orderBy(
+          desc(playerRatings.matchesPlayed),
+          desc(playerRatings.displayRating),
+          asc(playerRatings.mapName),
+        ),
+      db
+        .select({
+          id: ratingHistory.id,
+          matchId: ratingHistory.matchId,
+          region: ratingHistory.region,
+          mapName: matches.mapName,
+          displayBefore: ratingHistory.displayBefore,
+          displayAfter: ratingHistory.displayAfter,
+          displayDelta: ratingHistory.displayDelta,
+          muAfter: ratingHistory.muAfter,
+          sigmaAfter: ratingHistory.sigmaAfter,
+          recordedAt: ratingHistory.recordedAt,
+        })
+        .from(ratingHistory)
+        .innerJoin(matches, eq(ratingHistory.matchId, matches.id))
+        .where(
+          and(
+            eq(ratingHistory.steamId, trimmedSteamId),
+            eq(ratingHistory.gametype, gametype),
+            eq(ratingHistory.seasonId, seasonId),
+            eq(ratingHistory.region, activeRegion),
+            eq(ratingHistory.mapName, activeMap),
+          ),
+        )
+        .orderBy(desc(ratingHistory.recordedAt), desc(ratingHistory.id))
+        .limit(500),
+      db
+        .select({ total: count() })
+        .from(matchParticipants)
+        .innerJoin(matches, eq(matchParticipants.matchId, matches.id))
+        .where(matchHistoryWhere),
+      db
+        .select({
+          matchId: matches.id,
+          region: matches.region,
+          gametype: matches.gametype,
+          mapName: matches.mapName,
+          endedAt: matches.endedAt,
+          durationSeconds: matches.durationSeconds,
+          overtimeSeconds: matches.overtimeSeconds,
+          forfeit: matches.forfeit,
+          winnerTeam: matches.winnerTeam,
+          isRanked: matches.isRanked,
+          unrankedReason: matches.unrankedReason,
+          demoFilename: matches.demoFilename,
+          demoR2Key: matches.demoR2Key,
+          teamIndex: matchParticipants.teamIndex,
+          score: matchParticipants.score,
+        })
+        .from(matchParticipants)
+        .innerJoin(matches, eq(matchParticipants.matchId, matches.id))
+        .where(matchHistoryWhere)
+        .orderBy(desc(matches.endedAt), desc(matches.id))
+        .limit(matchLimit)
+        .offset(matchOffset),
+    ]);
+
+  const historyRows = [...historyRowsDesc].reverse();
+
+  const mapRatings: PlayerMapRating[] = mapRatingRows
+    .map((row) => ({
+      mapName: normalizeMapSlug(row.mapName),
+      region: row.region,
+      gametype: row.gametype,
+      seasonId: row.seasonId,
+      mu: row.mu,
+      sigma: row.sigma,
+      ordinal: row.ordinal,
+      displayRating: row.displayRating,
+      peakDisplayRating: row.peakDisplayRating,
+      matchesPlayed: row.matchesPlayed,
+      wins: row.wins,
+      losses: row.losses,
+      draws: row.draws,
+      winRate: row.matchesPlayed > 0 ? row.wins / row.matchesPlayed : 0,
+      isProvisional: row.isProvisional,
+      lastMatchAt: row.lastMatchAt,
+    }))
+    .filter((r) => registeredMapSet.has(r.mapName));
+
+  const mapRatingBySlug = new Map<string, PlayerMapRating>();
+  for (const mr of mapRatings) {
+    mapRatingBySlug.set(mr.mapName, mr);
+  }
+
+  const activeRating =
+    activeMap === ALL_MAPS_SCOPE
+      ? (regionalRatings.find((r) => r.region === activeRegion) ?? null)
+      : (mapRatingBySlug.get(activeMap) ?? null);
+
+  // Aggregate per-map stats from SQL GROUP BY
+  const mapMap = new Map<
+    string,
+    { matchesPlayed: number; wins: number; losses: number; draws: number }
+  >();
+  for (const row of mapAggRows) {
+    const normalizedRowMap = normalizeMapSlug(row.mapName);
+    const prev = mapMap.get(normalizedRowMap) ?? {
+      matchesPlayed: 0,
+      wins: 0,
+      losses: 0,
+      draws: 0,
+    };
+    prev.matchesPlayed += Number(row.matchesPlayed);
+    prev.wins += Number(row.wins);
+    prev.losses += Number(row.losses);
+    prev.draws += Number(row.draws);
+    mapMap.set(normalizedRowMap, prev);
+  }
+
+  for (const mr of mapRatings) {
+    if (!mapMap.has(mr.mapName)) {
+      mapMap.set(mr.mapName, {
+        matchesPlayed: mr.matchesPlayed,
+        wins: mr.wins,
+        losses: mr.losses,
+        draws: mr.draws,
+      });
+    }
+  }
+
+  const mapStats: PlayerMapStat[] = [...mapMap.entries()]
+    .map(([mapName, stats]) => ({
+      mapName,
+      matchesPlayed: stats.matchesPlayed,
+      wins: stats.wins,
+      losses: stats.losses,
+      draws: stats.draws,
+      winRate: stats.matchesPlayed > 0 ? stats.wins / stats.matchesPlayed : 0,
+      isRegistered: registeredMapSet.has(mapName),
+      rating: mapRatingBySlug.get(mapName) ?? null,
+    }))
+    .sort(
+      (a, b) =>
+        b.matchesPlayed - a.matchesPlayed ||
+        a.mapName.localeCompare(b.mapName, undefined, { numeric: true }),
+    );
+
+  const weaponAggRow = (weaponAggRows[0] ?? {}) as Record<string, number>;
+  const weaponStats: PlayerWeaponAggregate[] = WEAPONS_ORDERED.map((w) => {
+    const shots = Number(weaponAggRow[`${w.key}_shots`] ?? 0);
+    const hits = Number(weaponAggRow[`${w.key}_hits`] ?? 0);
+    const damage = Number(weaponAggRow[`${w.key}_damage`] ?? 0);
+    return {
+      key: w.key,
+      shortLabel: w.shortLabel,
+      name: w.name,
+      shots,
+      hits,
+      damage,
+      accuracy: calculateAccuracy(hits, shots),
+    };
+  });
+
+  const totalMatches = Number(totalMatchRows[0]?.total ?? 0);
+  const pageMatchIds = pageParticipations.map((p) => p.matchId);
+
+  const historyConditions = [
+    eq(ratingHistory.steamId, trimmedSteamId),
+    eq(ratingHistory.gametype, gametype),
+    eq(ratingHistory.seasonId, seasonId),
+    eq(ratingHistory.mapName, activeMap),
+    inArray(ratingHistory.matchId, pageMatchIds),
+  ];
+  if (activeMap !== ALL_MAPS_SCOPE) {
+    historyConditions.push(eq(ratingHistory.region, activeRegion));
+  }
+
+  const [opponentRows, pageHistoryRows] =
+    pageMatchIds.length > 0
+      ? await Promise.all([
+          db
+            .select({
+              matchId: matchParticipants.matchId,
+              steamId: matchParticipants.steamId,
+              teamIndex: matchParticipants.teamIndex,
+              nameClean: matchParticipants.nameClean,
+              nameRaw: matchParticipants.nameRaw,
+              isBot: matchParticipants.isBot,
+              score: matchParticipants.score,
+            })
+            .from(matchParticipants)
+            .where(inArray(matchParticipants.matchId, pageMatchIds))
+            .orderBy(asc(matchParticipants.teamIndex), asc(matchParticipants.id)),
+          db
+            .select({
+              matchId: ratingHistory.matchId,
+              region: ratingHistory.region,
+              displayBefore: ratingHistory.displayBefore,
+              displayAfter: ratingHistory.displayAfter,
+              displayDelta: ratingHistory.displayDelta,
+            })
+            .from(ratingHistory)
+            .where(and(...historyConditions)),
+        ])
+      : [[], []];
+
+  const historyByMatchId = new Map<
+    number,
+    {
+      region: string;
+      displayBefore: number;
+      displayAfter: number;
+      displayDelta: number;
+    }
+  >();
+  for (const h of pageHistoryRows) {
+    historyByMatchId.set(h.matchId, {
+      region: h.region,
+      displayBefore: h.displayBefore,
+      displayAfter: h.displayAfter,
+      displayDelta: h.displayDelta,
+    });
+  }
+
+  const participantsByMatchId = new Map<number, typeof opponentRows>();
+  for (const p of opponentRows) {
+    const list = participantsByMatchId.get(p.matchId) ?? [];
+    list.push(p);
+    participantsByMatchId.set(p.matchId, list);
+  }
+
+  const matchItems: PlayerMatchHistoryItem[] = pageParticipations.map((row) => {
+    const allInMatch = participantsByMatchId.get(row.matchId) ?? [];
+    const opp =
+      allInMatch.find((p) => p.teamIndex !== row.teamIndex) ?? null;
+
+    const outcome: "win" | "loss" | "draw" =
+      row.winnerTeam === null
+        ? "draw"
+        : row.winnerTeam === row.teamIndex
+          ? "win"
+          : "loss";
+
+    return {
+      matchId: row.matchId,
+      region: row.region,
+      mapName: normalizeMapSlug(row.mapName),
+      endedAt: row.endedAt,
+      durationSeconds: row.durationSeconds,
+      overtimeSeconds: row.overtimeSeconds,
+      forfeit: row.forfeit,
+      isRanked: row.isRanked,
+      unrankedReason: row.unrankedReason,
+      demoFilename: row.demoFilename,
+      demoR2Key: row.demoR2Key,
+      outcome,
+      playerScore: row.score,
+      opponentScore: opp?.score ?? null,
+      opponent: opp
+        ? {
+            steamId: opp.steamId,
+            nameClean: opp.nameClean,
+            nameRaw: opp.nameRaw,
+            isBot: opp.isBot,
+          }
+        : null,
+      ratingDelta: historyByMatchId.get(row.matchId) ?? null,
+    };
+  });
+
+  return {
+    player: {
+      steamId: playerRow.steamId,
+      latestName: playerRow.latestName,
+      latestNameRaw: playerRow.latestNameRaw,
+      countryCode: playerRow.countryCode,
+      firstSeenAt: playerRow.firstSeenAt,
+      lastSeenAt: playerRow.lastSeenAt,
+    },
+    activeRegion,
+    activeMap,
+    provisionalThreshold,
+    activeRating,
+    regionalRatings,
+    mapRatings,
+    registeredMaps,
+    ratingHistory: historyRows.map((h) => ({
+      ...h,
+      mapName: normalizeMapSlug(h.mapName),
+    })),
+    mapStats,
+    weaponStats,
+    aliases: aliasRows,
+    matches: {
+      items: matchItems,
+      total: totalMatches,
+      limit: matchLimit,
+      offset: matchOffset,
+    },
+  };
+}

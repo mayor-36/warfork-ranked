@@ -1,0 +1,78 @@
+import type { APIRoute } from "astro";
+import {
+  ALL_MAPS_SCOPE,
+  isValidRegion,
+  normalizeMapSlug,
+  REGIONS,
+  STEAM_ID_64_REGEX,
+} from "@warfork-ranked/shared";
+import { getDb } from "../../../../lib/db.js";
+import { MAX_API_OFFSET, parseIntParam } from "../../../../lib/format.js";
+import { errorResponse, jsonResponse } from "../../../../lib/http.js";
+import { getRegisteredMapsForGametype } from "../../../../lib/queries/maps.js";
+import { getPlayerProfile } from "../../../../lib/queries/players.js";
+
+export const GET: APIRoute = async ({ params, url }) => {
+  const steamId = params.steamId?.trim() ?? "";
+  if (!STEAM_ID_64_REGEX.test(steamId)) {
+    return errorResponse(
+      "BAD_REQUEST",
+      "Invalid SteamID64 format.",
+      400,
+    );
+  }
+
+  const rawRegion = url.searchParams.get("region")?.trim().toLowerCase() ?? "";
+  if (rawRegion.length > 0 && !isValidRegion(rawRegion)) {
+    return errorResponse(
+      "BAD_REQUEST",
+      `Unknown region. Valid regions: ${REGIONS.join(", ")}.`,
+      400,
+    );
+  }
+
+  try {
+    const db = getDb();
+    const rawMap = normalizeMapSlug(url.searchParams.get("map"));
+    if (rawMap.length > 0 && rawMap !== ALL_MAPS_SCOPE) {
+      const registeredMaps = await getRegisteredMapsForGametype(db, "duel");
+      const validSlugs = registeredMaps.map((m) => m.slug);
+      if (!validSlugs.includes(rawMap)) {
+        return errorResponse(
+          "BAD_REQUEST",
+          `Unknown map. Valid maps: ${ALL_MAPS_SCOPE}, ${validSlugs.join(", ")}.`,
+          400,
+        );
+      }
+    }
+
+    const matchLimit = parseIntParam(url.searchParams.get("limit"), 15, 1, 100);
+    const matchOffset = parseIntParam(
+      url.searchParams.get("offset"),
+      0,
+      0,
+      MAX_API_OFFSET,
+    );
+
+    const profile = await getPlayerProfile(db, steamId, {
+      gametype: "duel",
+      region: rawRegion || undefined,
+      map: rawMap || undefined,
+      matchLimit,
+      matchOffset,
+    });
+
+    if (!profile) {
+      return errorResponse(
+        "NOT_FOUND",
+        `Player with SteamID64 "${steamId}" was not found.`,
+        404,
+      );
+    }
+
+    return jsonResponse(profile);
+  } catch (err) {
+    console.error("[api/v1/players/:steamId] Failed to query player:", err);
+    return errorResponse("INTERNAL_ERROR", "Failed to fetch player profile.", 500);
+  }
+};

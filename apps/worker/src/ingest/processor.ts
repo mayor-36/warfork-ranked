@@ -1,0 +1,321 @@
+import { eq, sql } from "drizzle-orm";
+import {
+  evaluateDuelEligibility,
+  matchLogSchema,
+  normalizeMapSlug,
+  normalizeRegionSlug,
+  stripWarforkColors,
+  type MatchLog,
+  type UnrankedReason,
+} from "@warfork-ranked/shared";
+import {
+  matches,
+  matchParticipants,
+  playerAliases,
+  players,
+  servers,
+  type Database,
+} from "@warfork-ranked/db";
+import {
+  applyDuelMatchRatingsForScopes,
+  DEFAULT_SEASON_ID,
+  type ApplyDuelRatingResult,
+} from "./applyDuelRating.js";
+
+export interface IngestMatchOptions {
+  demoFilename?: string | null;
+  demoSizeBytes?: number | null;
+  demoR2Key?: string | null;
+  seasonId?: string;
+  expectedServerSlug?: string;
+}
+
+export type IngestMatchResult =
+  | {
+      status: "skipped_duplicate";
+      matchUuid: string;
+      matchId: number;
+    }
+  | {
+      status: "ingested";
+      matchUuid: string;
+      matchId: number;
+      region?: string;
+      isRanked: boolean;
+      unrankedReason: UnrankedReason | null;
+      winnerTeam: number | null;
+      demoFilename: string | null;
+      ratingResult: ApplyDuelRatingResult | null;
+      mapRatingResult?: ApplyDuelRatingResult | null;
+    };
+
+/**
+ * Determines the winning team index (0, 1, ...) or null for a draw.
+ * Honors `forfeitWinnerTeam` when `forfeit === true`.
+ */
+export function determineWinnerTeam(match: MatchLog): number | null {
+  if (match.forfeit && match.forfeitWinnerTeam !== null) {
+    return match.forfeitWinnerTeam;
+  }
+
+  if (match.teams.length < 2) {
+    return null;
+  }
+
+  const sortedTeams = [...match.teams].sort((a, b) => b.score - a.score);
+  const top = sortedTeams[0];
+  const second = sortedTeams[1];
+
+  if (!top || !second) {
+    return null;
+  }
+
+  if (top.score === second.score) {
+    return null;
+  }
+
+  return top.teamIndex;
+}
+
+/**
+ * Validates and ingests a single match log into PostgreSQL inside a single
+ * transaction. Handles idempotency, player/alias upserts, match + participant
+ * persistence, and OpenSkill rating updates for eligible ranked matches.
+ */
+export async function ingestMatch(
+  db: Database,
+  rawPayload: unknown,
+  options: IngestMatchOptions = {},
+): Promise<IngestMatchResult> {
+  const match = matchLogSchema.parse(rawPayload);
+  if (
+    options.expectedServerSlug &&
+    match.serverSlug !== options.expectedServerSlug
+  ) {
+    throw new Error(
+      `Match "${match.matchUuid}" serverSlug "${match.serverSlug}" does not match expected server "${options.expectedServerSlug}".`,
+    );
+  }
+  const seasonId = options.seasonId ?? DEFAULT_SEASON_ID;
+
+  const startedAt = new Date(match.startedAt);
+  const endedAt = new Date(match.endedAt);
+
+  const resolvedDemoFilename =
+    options.demoFilename !== undefined
+      ? options.demoFilename
+      : match.demoFilename;
+  const resolvedDemoSizeBytes = options.demoSizeBytes ?? null;
+  const resolvedDemoR2Key = options.demoR2Key ?? null;
+
+  return db.transaction(async (tx) => {
+    // 1. Idempotency check
+    const existingMatch = await tx
+      .select({ id: matches.id })
+      .from(matches)
+      .where(eq(matches.matchUuid, match.matchUuid))
+      .limit(1);
+
+    if (existingMatch[0]) {
+      return {
+        status: "skipped_duplicate",
+        matchUuid: match.matchUuid,
+        matchId: existingMatch[0].id,
+      };
+    }
+
+    // 2. Server resolution
+    const serverRows = await tx
+      .select({ id: servers.id, region: servers.region })
+      .from(servers)
+      .where(eq(servers.slug, match.serverSlug))
+      .limit(1);
+
+    const server = serverRows[0];
+    if (!server) {
+      throw new Error(
+        `Unknown serverSlug "${match.serverSlug}" for match "${match.matchUuid}". Seed the server before ingesting matches.`,
+      );
+    }
+
+    const matchRegion =
+      normalizeRegionSlug(server.region) ?? server.region.trim().toLowerCase();
+
+    // 3. Eligibility & outcome
+    const eligibility = evaluateDuelEligibility(match);
+    const winnerTeam = determineWinnerTeam(match);
+
+    // 4. Upsert players & player_aliases for every human participant with valid SteamID64
+    for (const team of match.teams) {
+      for (const participant of team.players) {
+        if (participant.isBot || participant.steamId === null) {
+          continue;
+        }
+
+        const cleanName = stripWarforkColors(participant.rawName);
+
+        await tx
+          .insert(players)
+          .values({
+            steamId: participant.steamId,
+            latestName: cleanName,
+            latestNameRaw: participant.rawName,
+            firstSeenAt: startedAt,
+            lastSeenAt: endedAt,
+          })
+          .onConflictDoUpdate({
+            target: players.steamId,
+            set: {
+              latestName: sql`CASE WHEN excluded.last_seen_at >= ${players.lastSeenAt} THEN excluded.latest_name ELSE ${players.latestName} END`,
+              latestNameRaw: sql`CASE WHEN excluded.last_seen_at >= ${players.lastSeenAt} THEN excluded.latest_name_raw ELSE ${players.latestNameRaw} END`,
+              firstSeenAt: sql`LEAST(${players.firstSeenAt}, excluded.first_seen_at)`,
+              lastSeenAt: sql`GREATEST(${players.lastSeenAt}, excluded.last_seen_at)`,
+            },
+          });
+
+        await tx
+          .insert(playerAliases)
+          .values({
+            steamId: participant.steamId,
+            name: cleanName,
+            nameRaw: participant.rawName,
+            firstUsedAt: startedAt,
+            lastUsedAt: endedAt,
+          })
+          .onConflictDoUpdate({
+            target: [playerAliases.steamId, playerAliases.nameRaw],
+            set: {
+              name: cleanName,
+              firstUsedAt: sql`LEAST(${playerAliases.firstUsedAt}, excluded.first_used_at)`,
+              lastUsedAt: sql`GREATEST(${playerAliases.lastUsedAt}, excluded.last_used_at)`,
+            },
+          });
+      }
+    }
+
+    // 5. Insert matches & match_participants
+    const insertedMatches = await tx
+      .insert(matches)
+      .values({
+        matchUuid: match.matchUuid,
+        serverId: server.id,
+        region: matchRegion,
+        gametype: match.gametype,
+        gametypeVariant: match.gametypeVariant,
+        mapName: match.map.toLowerCase(),
+        startedAt,
+        endedAt,
+        durationSeconds: match.durationSeconds,
+        overtimeSeconds: match.overtimeSeconds,
+        forfeit: match.forfeit,
+        winnerTeam,
+        isRanked: eligibility.isRanked,
+        unrankedReason: eligibility.unrankedReason,
+        demoFilename: resolvedDemoFilename,
+        demoR2Key: resolvedDemoR2Key,
+        demoSizeBytes: resolvedDemoSizeBytes,
+        clips: match.clips,
+        rawJson: match,
+      })
+      .returning({ id: matches.id });
+
+    const insertedMatch = insertedMatches[0];
+    if (!insertedMatch) {
+      throw new Error(`Failed to insert match "${match.matchUuid}"`);
+    }
+
+    const participantRows = match.teams.flatMap((team) =>
+      team.players.map((player) => ({
+        matchId: insertedMatch.id,
+        steamId: !player.isBot && player.steamId !== null ? player.steamId : null,
+        teamIndex: team.teamIndex,
+        nameClean: stripWarforkColors(player.rawName),
+        nameRaw: player.rawName,
+        isBot: player.isBot,
+        score: player.score,
+        frags: player.frags,
+        deaths: player.deaths,
+        suicides: player.suicides,
+        damageGiven: player.damageGiven,
+        damageTaken: player.damageTaken,
+        healthTaken: player.healthTaken,
+        armorTaken: player.armorTaken,
+        itemsJson: player.items,
+        weaponsJson: player.weapons,
+      })),
+    );
+
+    if (participantRows.length > 0) {
+      await tx.insert(matchParticipants).values(participantRows);
+    }
+
+    // 6. OpenSkill rating update (only when eligible ranked Duel)
+    let ratingResult: ApplyDuelRatingResult | null = null;
+    let mapRatingResult: ApplyDuelRatingResult | null = null;
+
+    if (eligibility.isRanked) {
+      const sortedTeams = [...match.teams].sort(
+        (a, b) => a.teamIndex - b.teamIndex,
+      );
+      const team0 = sortedTeams[0];
+      const team1 = sortedTeams[1];
+      const player0 = team0?.players[0];
+      const player1 = team1?.players[0];
+
+      if (
+        !team0 ||
+        !team1 ||
+        !player0 ||
+        !player1 ||
+        player0.steamId === null ||
+        player1.steamId === null
+      ) {
+        throw new Error(
+          `Ranked match "${match.matchUuid}" is missing valid Duel team participants`,
+        );
+      }
+
+      const dualResult = await applyDuelMatchRatingsForScopes(tx, {
+        matchId: insertedMatch.id,
+        gametype: match.gametype,
+        region: matchRegion,
+        matchMapName: normalizeMapSlug(match.map),
+        seasonId,
+        endedAt,
+        winnerTeam,
+        team0SteamId: player0.steamId,
+        team1SteamId: player1.steamId,
+        team0Index: team0.teamIndex,
+        team1Index: team1.teamIndex,
+      });
+      ratingResult = dualResult.overall;
+      mapRatingResult = dualResult.map;
+    }
+
+    return {
+      status: "ingested",
+      matchUuid: match.matchUuid,
+      matchId: insertedMatch.id,
+      region: matchRegion,
+      isRanked: eligibility.isRanked,
+      unrankedReason: eligibility.unrankedReason,
+      winnerTeam,
+      demoFilename: resolvedDemoFilename,
+      ratingResult,
+      mapRatingResult,
+    };
+  });
+}
+
+export {
+  applyDuelMatchRating,
+  applyDuelMatchRatingsForScopes,
+  DEFAULT_SEASON_ID,
+  isMapRegisteredForGametype,
+  resolveDuelOutcome,
+  type AppliedPlayerRating,
+  type ApplyDuelRatingParams,
+  type ApplyDuelRatingResult,
+  type DbTransaction,
+  type DualScopeDuelRatingResult,
+} from "./applyDuelRating.js";

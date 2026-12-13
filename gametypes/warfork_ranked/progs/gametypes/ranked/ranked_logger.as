@@ -1,0 +1,968 @@
+/*
+Warfork Ranked — Server-Side Match Logger (AngelScript)
+License: MIT
+
+Isolated match-tracking and JSON serialization module for Warfork 1v1 Duel.
+Loaded alongside `duel_ranked.as` via `duel_ranked.gt`. Emits schemaVersion 1 JSON files into:
+    matchlogs/{unix_ts}_duel_{map}_{rand}.json
+matching `@warfork-ranked/shared`'s `matchLogSchema` verbatim.
+*/
+
+const int WF_RANKED_SCHEMA_VERSION = 1;
+const int WF_RANKED_WEAP_COUNT = 8;
+const uint WF_RANKED_SNAPSHOT_INTERVAL_MS = 1000;
+const String WF_RANKED_DUEL_ITEMS_CFG = "configs/server/ranked_duel_items.cfg";
+
+class WfRankedPlayerSlot
+{
+    bool active;
+    int teamIndex;
+    int clientNum;
+    String steamId;
+    bool steamIdTampered;
+    String rawName;
+    bool isBot;
+    int score;
+    int frags;
+    int deaths;
+    int suicides;
+    int damageGiven;
+    int damageTaken;
+    int healthTaken;
+    int armorTaken;
+
+    int megaHealth;
+    int redArmor;
+    int yellowArmor;
+    int greenArmor;
+    int armorShards;
+
+    int[] weapShots;
+    int[] weapHits;
+    int[] weapDamage;
+
+    WfRankedPlayerSlot()
+    {
+        this.weapShots.resize( WF_RANKED_WEAP_COUNT );
+        this.weapHits.resize( WF_RANKED_WEAP_COUNT );
+        this.weapDamage.resize( WF_RANKED_WEAP_COUNT );
+        this.reset( 0 );
+    }
+
+    void reset( int idx )
+    {
+        this.active = false;
+        this.teamIndex = idx;
+        this.clientNum = 0;
+        this.steamId = "";
+        this.steamIdTampered = false;
+        this.rawName = "";
+        this.isBot = false;
+        this.score = 0;
+        this.frags = 0;
+        this.deaths = 0;
+        this.suicides = 0;
+        this.damageGiven = 0;
+        this.damageTaken = 0;
+        this.healthTaken = 0;
+        this.armorTaken = 0;
+
+        this.megaHealth = 0;
+        this.redArmor = 0;
+        this.yellowArmor = 0;
+        this.greenArmor = 0;
+        this.armorShards = 0;
+
+        for ( int i = 0; i < WF_RANKED_WEAP_COUNT; i++ )
+        {
+            this.weapShots[i] = 0;
+            this.weapHits[i] = 0;
+            this.weapDamage[i] = 0;
+        }
+    }
+}
+
+WfRankedPlayerSlot g_wfRankedTeam0;
+WfRankedPlayerSlot g_wfRankedTeam1;
+
+bool g_wfRankedMatchActive = false;
+bool g_wfRankedMatchWritten = false;
+int64 g_wfRankedStartUnix = 0;
+int64 g_wfRankedStartLevelTime = 0;
+int64 g_wfRankedLastSnapshotTime = 0;
+bool g_wfRankedForfeit = false;
+int g_wfRankedForfeitWinnerTeam = -1;
+bool g_wfRankedDuelItemsRestored = false;
+
+// ---------------------------------------------------------------------------
+// Utility Helpers
+// ---------------------------------------------------------------------------
+
+int WF_Ranked_MaxInt( int a, int b )
+{
+    return a > b ? a : b;
+}
+
+String WF_Ranked_HexDigit( int nibble )
+{
+    const String HEX = "0123456789abcdef";
+    int idx = nibble & 15;
+    return HEX.substr( idx, 1 );
+}
+
+String WF_Ranked_Pad2( int value )
+{
+    if ( value < 0 )
+        value = 0;
+    if ( value < 10 )
+        return "0" + value;
+    return "" + value;
+}
+
+String WF_Ranked_Pad4( int value )
+{
+    if ( value < 0 )
+        value = 0;
+    if ( value < 10 )
+        return "000" + value;
+    if ( value < 100 )
+        return "00" + value;
+    if ( value < 1000 )
+        return "0" + value;
+    return "" + value;
+}
+
+// Converts Unix epoch seconds (UTC) into strict ISO-8601 UTC format:
+// YYYY-MM-DDTHH:MM:SSZ using Howard Hinnant's civil_from_days algorithm.
+String WF_Ranked_FormatIsoUtc( int64 unixSeconds )
+{
+    if ( unixSeconds < 0 )
+        unixSeconds = 0;
+
+    int64 days = unixSeconds / 86400;
+    int64 rem = unixSeconds % 86400;
+    int hour = int( rem / 3600 );
+    rem = rem % 3600;
+    int minute = int( rem / 60 );
+    int second = int( rem % 60 );
+
+    int64 z = days + 719468;
+    int64 era = ( z >= 0 ? z : z - 146096 ) / 146097;
+    int64 doe = z - era * 146097;
+    int64 yoe = ( doe - doe / 1460 + doe / 36524 - doe / 146096 ) / 365;
+    int64 y = yoe + era * 400;
+    int64 doy = doe - ( 365 * yoe + yoe / 4 - yoe / 100 );
+    int64 mp = ( 5 * doy + 2 ) / 153;
+    int day = int( doy - ( 153 * mp + 2 ) / 5 + 1 );
+    int month = int( mp + ( mp < 10 ? 3 : -9 ) );
+    int year = int( y + ( month <= 2 ? 1 : 0 ) );
+
+    return WF_Ranked_Pad4( year ) + "-" + WF_Ranked_Pad2( month ) + "-" + WF_Ranked_Pad2( day )
+        + "T" + WF_Ranked_Pad2( hour ) + ":" + WF_Ranked_Pad2( minute ) + ":" + WF_Ranked_Pad2( second ) + "Z";
+}
+
+// Strict JSON string escaping for arbitrary Warfork strings (including ^0-^9
+// color codes, quotes, backslashes, and ASCII control characters).
+String WF_Ranked_JsonEscape( const String &in input )
+{
+    String jsonOut = "";
+    uint length = input.len();
+
+    for ( uint i = 0; i < length; i++ )
+    {
+        uint8 ch = input[i];
+
+        if ( ch == 34 ) // '"'
+        {
+            jsonOut += "\\\"";
+        }
+        else if ( ch == 92 ) // '\'
+        {
+            jsonOut += "\\\\";
+        }
+        else if ( ch == 8 ) // '\b'
+        {
+            jsonOut += "\\b";
+        }
+        else if ( ch == 12 ) // '\f'
+        {
+            jsonOut += "\\f";
+        }
+        else if ( ch == 10 ) // '\n'
+        {
+            jsonOut += "\\n";
+        }
+        else if ( ch == 13 ) // '\r'
+        {
+            jsonOut += "\\r";
+        }
+        else if ( ch == 9 ) // '\t'
+        {
+            jsonOut += "\\t";
+        }
+        else if ( ch < 32 )
+        {
+            jsonOut += "\\u00" + WF_Ranked_HexDigit( int( ch >> 4 ) ) + WF_Ranked_HexDigit( int( ch & 15 ) );
+        }
+        else
+        {
+            jsonOut += input.substr( i, 1 );
+        }
+    }
+
+    return jsonOut;
+}
+
+String WF_Ranked_JsonString( const String &in input )
+{
+    return "\"" + WF_Ranked_JsonEscape( input ) + "\"";
+}
+
+String WF_Ranked_JsonNullableString( const String &in input )
+{
+    if ( input.empty() )
+        return "null";
+    return WF_Ranked_JsonString( input );
+}
+
+String WF_Ranked_SanitizeFileToken( const String &in input )
+{
+    String lower = input.tolower();
+    String jsonOut = "";
+    uint length = lower.len();
+
+    for ( uint i = 0; i < length; i++ )
+    {
+        uint8 ch = lower[i];
+        bool isDigit = ( ch >= 48 && ch <= 57 );
+        bool isLower = ( ch >= 97 && ch <= 122 );
+        bool isSafePunct = ( ch == 45 || ch == 95 ); // '-' or '_'
+
+        if ( isDigit || isLower || isSafePunct )
+            jsonOut += lower.substr( i, 1 );
+        else
+            jsonOut += "_";
+    }
+
+    if ( jsonOut.empty() )
+        return "unknown";
+    return jsonOut;
+}
+
+String WF_Ranked_RandomHex6()
+{
+    String jsonOut = "";
+    for ( int i = 0; i < 6; i++ )
+    {
+        int mixed = ( rand() ^ int( ( levelTime >> i ) + localTime + i * 31 ) ) & 15;
+        jsonOut += WF_Ranked_HexDigit( mixed );
+    }
+    return jsonOut;
+}
+
+String WF_Ranked_GetServerSlug()
+{
+    Cvar slugCvar( "wf_ranked_server_slug", "eu-duel-1", 0 );
+    String slug = slugCvar.string.getToken( 0 );
+    if ( slug.empty() )
+        return "eu-duel-1";
+    return slug;
+}
+
+String WF_Ranked_GetMapName()
+{
+    Cvar mapCvar( "mapname", "unknown", 0 );
+    String map = mapCvar.string.getToken( 0 ).tolower();
+    if ( map.empty() )
+        return "unknown";
+    return map;
+}
+
+int WF_Ranked_GetTimeLimitSeconds()
+{
+    Cvar tlCvar( "g_timelimit", "10", 0 );
+    if ( tlCvar.integer > 0 )
+        return tlCvar.integer * 60;
+    return 0;
+}
+
+// Validates that a candidate SteamID64 is strictly 17 ASCII decimal digits
+// with the individual Steam account universe prefix ("7656119").
+bool WF_Ranked_IsValidSteamId64( const String &in candidate )
+{
+    if ( candidate.len() != 17 )
+        return false;
+
+    if ( candidate.substr( 0, 7 ) != "7656119" )
+        return false;
+
+    for ( uint i = 0; i < 17; i++ )
+    {
+        uint8 ch = candidate[i];
+        if ( ch < 48 || ch > 57 )
+            return false;
+    }
+
+    return true;
+}
+
+bool WF_Ranked_IsSteamAuthEnabled()
+{
+    Cvar authCvar( "sv_useSteamAuth", "0", 0 );
+    return authCvar.integer != 0;
+}
+
+String WF_Ranked_GetSteamIdKey()
+{
+    Cvar keyCvar( "wf_ranked_steamid_key", "steam_id", 0 );
+    String key = keyCvar.string.getToken( 0 );
+    if ( key.empty() )
+        return "steam_id";
+    return key;
+}
+
+// Extracts the player's 17-digit SteamID64, returning "" (serialized as JSON null)
+// for bots, when sv_useSteamAuth is disabled, or when the authoritative server key
+// does not contain a valid SteamID64.
+//
+// MANDATORY LIVE SERVER VERIFICATION (`sv_useSteamAuth 1`):
+// Verify that clients cannot overwrite the `wf_ranked_steamid_key` userinfo key via
+// `setu <key> 76561198000000099` before enabling ranked matches in production.
+String WF_Ranked_ExtractSteamId( Client @client )
+{
+    if ( @client == null || client.isBot() )
+        return "";
+
+    if ( !WF_Ranked_IsSteamAuthEnabled() )
+        return "";
+
+    String key = WF_Ranked_GetSteamIdKey();
+    String candidate = client.getUserInfoKey( key );
+
+    if ( WF_Ranked_IsValidSteamId64( candidate ) )
+        return candidate;
+
+    return "";
+}
+
+int WF_Ranked_WeaponTagForIndex( int idx )
+{
+    switch ( idx )
+    {
+    case 0: return WEAP_GUNBLADE;
+    case 1: return WEAP_MACHINEGUN;
+    case 2: return WEAP_RIOTGUN;
+    case 3: return WEAP_GRENADELAUNCHER;
+    case 4: return WEAP_ROCKETLAUNCHER;
+    case 5: return WEAP_PLASMAGUN;
+    case 6: return WEAP_LASERGUN;
+    case 7: return WEAP_ELECTROBOLT;
+    default: return WEAP_GUNBLADE;
+    }
+}
+
+String WF_Ranked_WeaponKeyForIndex( int idx )
+{
+    switch ( idx )
+    {
+    case 0: return "gb";
+    case 1: return "mg";
+    case 2: return "rg";
+    case 3: return "gl";
+    case 4: return "rl";
+    case 5: return "pg";
+    case 6: return "lg";
+    case 7: return "eb";
+    default: return "gb";
+    }
+}
+
+WfRankedPlayerSlot @WF_Ranked_GetSlotForTeam( int gameTeam )
+{
+    if ( gameTeam == TEAM_ALPHA )
+        return @g_wfRankedTeam0;
+    if ( gameTeam == TEAM_BETA )
+        return @g_wfRankedTeam1;
+    return null;
+}
+
+WfRankedPlayerSlot @WF_Ranked_GetSlotForClient( Client @client )
+{
+    if ( @client == null )
+        return null;
+
+    Entity @ent = @client.getEnt();
+    if ( @ent != null )
+    {
+        WfRankedPlayerSlot @byTeam = @WF_Ranked_GetSlotForTeam( ent.team );
+        if ( @byTeam != null )
+            return @byTeam;
+    }
+
+    int cnum = ( @ent != null ) ? ent.playerNum : -1;
+    if ( cnum >= 0 )
+    {
+        if ( g_wfRankedTeam0.active && g_wfRankedTeam0.clientNum == cnum )
+            return @g_wfRankedTeam0;
+        if ( g_wfRankedTeam1.active && g_wfRankedTeam1.clientNum == cnum )
+            return @g_wfRankedTeam1;
+    }
+
+    return null;
+}
+
+void WF_Ranked_CaptureSlotFromEntity( WfRankedPlayerSlot @slot, Entity @ent )
+{
+    if ( @slot == null || @ent == null || @ent.client == null )
+        return;
+
+    Client @client = @ent.client;
+    int nextClientNum = WF_Ranked_MaxInt( 0, ent.playerNum );
+    bool sameClient = ( slot.active && slot.clientNum == nextClientNum );
+    if ( !sameClient )
+    {
+        slot.steamId = "";
+        slot.steamIdTampered = false;
+    }
+
+    slot.active = true;
+    slot.clientNum = nextClientNum;
+    slot.isBot = client.isBot();
+
+    if ( slot.isBot )
+    {
+        slot.steamId = "";
+        slot.steamIdTampered = false;
+    }
+    else if ( !slot.steamIdTampered )
+    {
+        String extractedSteamId = WF_Ranked_ExtractSteamId( @client );
+        if ( !extractedSteamId.empty() )
+        {
+            if ( !slot.steamId.empty() && slot.steamId != extractedSteamId )
+            {
+                slot.steamId = "";
+                slot.steamIdTampered = true;
+                G_Print( "[warfork-ranked] SECURITY WARNING: SteamID changed mid-match for clientNum="
+                    + slot.clientNum + "; marking slot unverified.\n" );
+            }
+            else if ( slot.steamId.empty() )
+            {
+                slot.steamId = extractedSteamId;
+            }
+        }
+    }
+
+    String name = client.name;
+    if ( name.empty() )
+        name = "Player" + slot.clientNum;
+    if ( name.len() > 128 )
+        name = name.substr( 0, 128 );
+    slot.rawName = name;
+
+    slot.score = client.stats.score;
+    slot.frags = client.stats.frags;
+    slot.deaths = WF_Ranked_MaxInt( 0, client.stats.deaths );
+    slot.suicides = WF_Ranked_MaxInt( 0, client.stats.suicides );
+    slot.damageGiven = WF_Ranked_MaxInt( 0, client.stats.totalDamageGiven );
+    slot.damageTaken = WF_Ranked_MaxInt( 0, client.stats.totalDamageReceived );
+    slot.healthTaken = WF_Ranked_MaxInt( 0, client.stats.healthTaken );
+    slot.armorTaken = WF_Ranked_MaxInt( 0, client.stats.armorTaken );
+
+    // In Qfusion/Warfork, Stats::accuracyShots / accuracyHits / accuracyDamage
+    // are indexed by ammo tag (AMMO_GUNBLADE..AMMO_TOTAL - 1), NOT weapon tag
+    // (WEAP_GUNBLADE..WEAP_ELECTROBOLT). Resolve both strong and weak ammo tags
+    // from each weapon's Item definition and sum them for complete weapon stats.
+    for ( int i = 0; i < WF_RANKED_WEAP_COUNT; i++ )
+    {
+        int weapTag = WF_Ranked_WeaponTagForIndex( i );
+        int shots = 0;
+        int hits = 0;
+        int damage = 0;
+
+        Item @weapItem = @G_GetItem( weapTag );
+        if ( @weapItem != null )
+        {
+            if ( weapItem.ammoTag != AMMO_NONE )
+            {
+                shots += WF_Ranked_MaxInt( 0, client.stats.accuracyShots( weapItem.ammoTag ) );
+                hits += WF_Ranked_MaxInt( 0, client.stats.accuracyHits( weapItem.ammoTag ) );
+                damage += WF_Ranked_MaxInt( 0, client.stats.accuracyDamage( weapItem.ammoTag ) );
+            }
+            if ( weapItem.weakAmmoTag != AMMO_NONE && weapItem.weakAmmoTag != weapItem.ammoTag )
+            {
+                shots += WF_Ranked_MaxInt( 0, client.stats.accuracyShots( weapItem.weakAmmoTag ) );
+                hits += WF_Ranked_MaxInt( 0, client.stats.accuracyHits( weapItem.weakAmmoTag ) );
+                damage += WF_Ranked_MaxInt( 0, client.stats.accuracyDamage( weapItem.weakAmmoTag ) );
+            }
+        }
+
+        slot.weapShots[i] = shots;
+        slot.weapHits[i] = hits;
+        slot.weapDamage[i] = damage;
+    }
+}
+
+void WF_Ranked_SnapshotActiveTeams()
+{
+    Team @alpha = @G_GetTeam( TEAM_ALPHA );
+    if ( @alpha != null && @alpha.ent( 0 ) != null )
+        WF_Ranked_CaptureSlotFromEntity( @g_wfRankedTeam0, @alpha.ent( 0 ) );
+
+    Team @beta = @G_GetTeam( TEAM_BETA );
+    if ( @beta != null && @beta.ent( 0 ) != null )
+        WF_Ranked_CaptureSlotFromEntity( @g_wfRankedTeam1, @beta.ent( 0 ) );
+}
+
+void WF_Ranked_ResetState()
+{
+    g_wfRankedTeam0.reset( 0 );
+    g_wfRankedTeam1.reset( 1 );
+    g_wfRankedMatchActive = false;
+    g_wfRankedMatchWritten = false;
+    g_wfRankedStartUnix = 0;
+    g_wfRankedStartLevelTime = 0;
+    g_wfRankedLastSnapshotTime = 0;
+    g_wfRankedForfeit = false;
+    g_wfRankedForfeitWinnerTeam = -1;
+}
+
+void WF_Ranked_RecordForfeitByTeam( int abandoningGameTeam, Entity @ent )
+{
+    if ( !g_wfRankedMatchActive || g_wfRankedForfeit )
+        return;
+
+    WfRankedPlayerSlot @abandonSlot = @WF_Ranked_GetSlotForTeam( abandoningGameTeam );
+    if ( @abandonSlot != null && @ent != null )
+        WF_Ranked_CaptureSlotFromEntity( @abandonSlot, @ent );
+
+    // Snapshot remaining opponent before match state tears down
+    WF_Ranked_SnapshotActiveTeams();
+
+    g_wfRankedForfeit = true;
+    if ( abandoningGameTeam == TEAM_ALPHA && g_wfRankedTeam1.active )
+        g_wfRankedForfeitWinnerTeam = 1;
+    else if ( abandoningGameTeam == TEAM_BETA && g_wfRankedTeam0.active )
+        g_wfRankedForfeitWinnerTeam = 0;
+    else
+        g_wfRankedForfeitWinnerTeam = -1;
+}
+
+// ---------------------------------------------------------------------------
+// JSON Serialization
+// ---------------------------------------------------------------------------
+
+String WF_Ranked_SerializeWeapons( WfRankedPlayerSlot @slot )
+{
+    String jsonOut = "{";
+    bool first = true;
+
+    for ( int i = 0; i < WF_RANKED_WEAP_COUNT; i++ )
+    {
+        int shots = slot.weapShots[i];
+        int hits = slot.weapHits[i];
+        int damage = slot.weapDamage[i];
+
+        if ( shots == 0 && hits == 0 && damage == 0 )
+            continue;
+
+        if ( !first )
+            jsonOut += ",";
+        first = false;
+
+        jsonOut += WF_Ranked_JsonString( WF_Ranked_WeaponKeyForIndex( i ) ) + ":{"
+            + "\"shots\":" + shots
+            + ",\"hits\":" + hits
+            + ",\"damage\":" + damage
+            + "}";
+    }
+
+    jsonOut += "}";
+    return jsonOut;
+}
+
+String WF_Ranked_SerializePlayer( WfRankedPlayerSlot @slot )
+{
+    String jsonOut = "{";
+    jsonOut += "\"steamId\":" + WF_Ranked_JsonNullableString( slot.steamId );
+    jsonOut += ",\"clientNum\":" + slot.clientNum;
+    jsonOut += ",\"rawName\":" + WF_Ranked_JsonString( slot.rawName );
+    jsonOut += ",\"isBot\":" + ( slot.isBot ? "true" : "false" );
+    jsonOut += ",\"score\":" + slot.score;
+    jsonOut += ",\"frags\":" + slot.frags;
+    jsonOut += ",\"deaths\":" + slot.deaths;
+    jsonOut += ",\"suicides\":" + slot.suicides;
+    jsonOut += ",\"damageGiven\":" + slot.damageGiven;
+    jsonOut += ",\"damageTaken\":" + slot.damageTaken;
+    jsonOut += ",\"healthTaken\":" + slot.healthTaken;
+    jsonOut += ",\"armorTaken\":" + slot.armorTaken;
+    jsonOut += ",\"items\":{"
+        + "\"megaHealth\":" + slot.megaHealth
+        + ",\"redArmor\":" + slot.redArmor
+        + ",\"yellowArmor\":" + slot.yellowArmor
+        + ",\"greenArmor\":" + slot.greenArmor
+        + ",\"armorShards\":" + slot.armorShards
+        + "}";
+    jsonOut += ",\"weapons\":" + WF_Ranked_SerializeWeapons( @slot );
+    jsonOut += "}";
+    return jsonOut;
+}
+
+String WF_Ranked_SerializeTeam( WfRankedPlayerSlot @slot )
+{
+    String jsonOut = "{";
+    jsonOut += "\"teamIndex\":" + slot.teamIndex;
+    jsonOut += ",\"score\":" + slot.score;
+    jsonOut += ",\"players\":[" + WF_Ranked_SerializePlayer( @slot ) + "]";
+    jsonOut += "}";
+    return jsonOut;
+}
+
+void WF_Ranked_WriteMatchLog()
+{
+    if ( g_wfRankedMatchWritten )
+        return;
+
+    // Refresh final stats from any players still on the teams
+    WF_Ranked_SnapshotActiveTeams();
+
+    if ( !g_wfRankedTeam0.active && !g_wfRankedTeam1.active )
+    {
+        g_wfRankedMatchActive = false;
+        return;
+    }
+
+    g_wfRankedMatchWritten = true;
+    g_wfRankedMatchActive = false;
+
+    int64 endUnix = localTime;
+    int64 startUnix = g_wfRankedStartUnix;
+    if ( startUnix <= 0 )
+        startUnix = endUnix;
+    if ( endUnix < startUnix )
+        endUnix = startUnix;
+
+    int durationSeconds = int( ( levelTime - g_wfRankedStartLevelTime ) / 1000 );
+    if ( durationSeconds <= 0 && endUnix > startUnix )
+        durationSeconds = int( endUnix - startUnix );
+    if ( durationSeconds < 0 )
+        durationSeconds = 0;
+
+    int timeLimitSeconds = WF_Ranked_GetTimeLimitSeconds();
+    int overtimeSeconds = 0;
+    if ( timeLimitSeconds > 0 && durationSeconds > timeLimitSeconds )
+        overtimeSeconds = durationSeconds - timeLimitSeconds;
+
+    String mapName = WF_Ranked_GetMapName();
+    String safeMapToken = WF_Ranked_SanitizeFileToken( mapName );
+    String randomHex = WF_Ranked_RandomHex6();
+    String matchUuid = "" + startUnix + "_duel_" + safeMapToken + "_" + randomHex;
+    String serverSlug = WF_Ranked_GetServerSlug();
+    String variant = gametype.name;
+    if ( variant.empty() )
+        variant = "duel_ranked";
+
+    String teamsJson = "[";
+    bool firstTeam = true;
+    if ( g_wfRankedTeam0.active )
+    {
+        teamsJson += WF_Ranked_SerializeTeam( @g_wfRankedTeam0 );
+        firstTeam = false;
+    }
+    if ( g_wfRankedTeam1.active )
+    {
+        if ( !firstTeam )
+            teamsJson += ",";
+        teamsJson += WF_Ranked_SerializeTeam( @g_wfRankedTeam1 );
+    }
+    teamsJson += "]";
+
+    String forfeitWinnerJson = ( g_wfRankedForfeit && g_wfRankedForfeitWinnerTeam >= 0 )
+        ? ( "" + g_wfRankedForfeitWinnerTeam )
+        : "null";
+
+    String json = "{";
+    json += "\"schemaVersion\":" + WF_RANKED_SCHEMA_VERSION;
+    json += ",\"matchUuid\":" + WF_Ranked_JsonString( matchUuid );
+    json += ",\"serverSlug\":" + WF_Ranked_JsonString( serverSlug );
+    json += ",\"gametype\":\"duel\"";
+    json += ",\"gametypeVariant\":" + WF_Ranked_JsonString( variant );
+    json += ",\"map\":" + WF_Ranked_JsonString( mapName );
+    json += ",\"startedAt\":" + WF_Ranked_JsonString( WF_Ranked_FormatIsoUtc( startUnix ) );
+    json += ",\"endedAt\":" + WF_Ranked_JsonString( WF_Ranked_FormatIsoUtc( endUnix ) );
+    json += ",\"durationSeconds\":" + durationSeconds;
+    json += ",\"timeLimitSeconds\":" + timeLimitSeconds;
+    json += ",\"overtimeSeconds\":" + overtimeSeconds;
+    json += ",\"forfeit\":" + ( g_wfRankedForfeit ? "true" : "false" );
+    json += ",\"forfeitWinnerTeam\":" + forfeitWinnerJson;
+    json += ",\"demoFilename\":null";
+    json += ",\"clips\":[]";
+    json += ",\"teams\":" + teamsJson;
+    json += "}\n";
+
+    String filePath = "matchlogs/" + matchUuid + ".json";
+    G_WriteFile( filePath, json );
+    G_Print( "[warfork-ranked] Wrote match log: " + filePath + "\n" );
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle Hooks Called from duel_ranked.as
+// ---------------------------------------------------------------------------
+
+void WF_Ranked_Init()
+{
+    g_wfRankedDuelItemsRestored = false;
+    WF_Ranked_ResetState();
+    String serverSlug = WF_Ranked_GetServerSlug();
+    String variant = gametype.name.empty() ? "duel_ranked" : gametype.name;
+    G_Print( "[warfork-ranked] Match logger active (serverSlug=" + serverSlug + ", variant=" + variant + ")\n" );
+    if ( !WF_Ranked_IsSteamAuthEnabled() )
+    {
+        G_Print( "[warfork-ranked] WARNING: sv_useSteamAuth is 0; SteamIDs will not be trusted and matches will be logged as unranked.\n" );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-Finish Native Duel Item Restoration (for duel_ranked)
+// ---------------------------------------------------------------------------
+
+bool WF_Ranked_LookupDuelMegaOriginFromConfig( const String &in mapName, Vec3 &out origin )
+{
+    if ( !G_FileExists( WF_RANKED_DUEL_ITEMS_CFG ) )
+        return false;
+
+    const String @loaded = @G_LoadFile( WF_RANKED_DUEL_ITEMS_CFG );
+    if ( @loaded == null )
+        return false;
+
+    int idx = 0;
+    while ( true )
+    {
+        String tokMap = loaded.getToken( idx );
+        if ( tokMap.empty() )
+            break;
+
+        String tokX = loaded.getToken( idx + 1 );
+        String tokY = loaded.getToken( idx + 2 );
+        String tokZ = loaded.getToken( idx + 3 );
+        idx += 4;
+
+        if ( tokX.empty() || tokY.empty() || tokZ.empty() )
+            break;
+
+        if ( tokMap.tolower() == mapName )
+        {
+            origin = Vec3( float( tokX.toInt() ), float( tokY.toInt() ), float( tokZ.toInt() ) );
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool WF_Ranked_LookupDuelMegaOrigin( const String &in mapName, Vec3 &out origin )
+{
+    if ( WF_Ranked_LookupDuelMegaOriginFromConfig( mapName, origin ) )
+        return true;
+
+    if ( mapName == "wfdm1" )
+    {
+        origin = Vec3( 288.0f, -288.0f, 192.0f );
+        return true;
+    }
+    if ( mapName == "wdm1_014" )
+    {
+        origin = Vec3( -144.0f, -720.0f, -16.0f );
+        return true;
+    }
+    if ( mapName == "#q3dm6" )
+    {
+        origin = Vec3( -576.0f, -256.0f, 136.0f );
+        return true;
+    }
+
+    return false;
+}
+
+void WF_Ranked_EnsureDuelItems()
+{
+    if ( g_wfRankedDuelItemsRestored )
+        return;
+
+    String mapName = WF_Ranked_GetMapName();
+    Vec3 origin;
+    if ( !WF_Ranked_LookupDuelMegaOrigin( mapName, origin ) )
+    {
+        g_wfRankedDuelItemsRestored = true;
+        return;
+    }
+
+    g_wfRankedDuelItemsRestored = true;
+
+    Entity @mh = @G_SpawnEntity( "item_health_mega" );
+    if ( @mh != null )
+    {
+        mh.origin = origin;
+        mh.angles = Vec3( 0.0f, 0.0f, 0.0f );
+        mh.spawnFlags = 0;
+        GENERIC_SpawnItem( @mh, HEALTH_MEGA );
+        G_Print( "[warfork-ranked] Restored native duel item_health_mega on " + mapName
+            + " at (" + int( origin.x ) + ", " + int( origin.y ) + ", " + int( origin.z ) + ")\n" );
+    }
+}
+
+void WF_Ranked_OnSpawnGametype()
+{
+    if ( g_wfRankedDuelItemsRestored )
+        return;
+
+    String mapName = WF_Ranked_GetMapName();
+    Vec3 origin;
+    if ( WF_Ranked_LookupDuelMegaOrigin( mapName, origin ) )
+    {
+        G_Print( "[warfork-ranked] WARNING: Map '" + mapName + "' had no pre-finish hook entity; duel item_health_mega was not restored.\n" );
+    }
+}
+
+void WF_Ranked_OnWarmup()
+{
+    WF_Ranked_ResetState();
+}
+
+void WF_Ranked_OnMatchStart()
+{
+    WF_Ranked_ResetState();
+    g_wfRankedMatchActive = true;
+    g_wfRankedStartUnix = localTime;
+    g_wfRankedStartLevelTime = levelTime;
+    g_wfRankedLastSnapshotTime = levelTime;
+    WF_Ranked_SnapshotActiveTeams();
+}
+
+void WF_Ranked_OnThink()
+{
+    if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
+        return;
+
+    if ( levelTime - g_wfRankedLastSnapshotTime >= WF_RANKED_SNAPSHOT_INTERVAL_MS )
+    {
+        g_wfRankedLastSnapshotTime = levelTime;
+        WF_Ranked_SnapshotActiveTeams();
+    }
+}
+
+void WF_Ranked_OnScoreEvent( Client @client, const String &in score_event, const String &in args )
+{
+    if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
+        return;
+
+    if ( score_event == "pickup" )
+    {
+        WfRankedPlayerSlot @slot = @WF_Ranked_GetSlotForClient( @client );
+        if ( @slot == null )
+            return;
+
+        String itemClass = args.getToken( 0 ).tolower();
+        if ( itemClass == "item_health_mega" )
+            slot.megaHealth++;
+        else if ( itemClass == "item_armor_ra" )
+            slot.redArmor++;
+        else if ( itemClass == "item_armor_ya" )
+            slot.yellowArmor++;
+        else if ( itemClass == "item_armor_ga" )
+            slot.greenArmor++;
+        else if ( itemClass == "item_armor_shard" )
+            slot.armorShards++;
+    }
+    else if ( score_event == "disconnect" )
+    {
+        if ( @client == null )
+            return;
+
+        Entity @ent = @client.getEnt();
+        if ( @ent != null && ( ent.team == TEAM_ALPHA || ent.team == TEAM_BETA ) )
+            WF_Ranked_RecordForfeitByTeam( ent.team, @ent );
+    }
+    else if ( score_event == "kill" )
+    {
+        WF_Ranked_SnapshotActiveTeams();
+    }
+}
+
+void WF_Ranked_OnPlayerTeamChange( Entity @ent, int old_team, int new_team )
+{
+    if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
+        return;
+
+    if ( @ent == null || old_team == new_team )
+        return;
+
+    if ( ( old_team == TEAM_ALPHA || old_team == TEAM_BETA ) && new_team == TEAM_SPECTATOR )
+    {
+        WF_Ranked_RecordForfeitByTeam( old_team, @ent );
+    }
+    else if ( new_team == TEAM_ALPHA || new_team == TEAM_BETA )
+    {
+        WfRankedPlayerSlot @slot = @WF_Ranked_GetSlotForTeam( new_team );
+        if ( @slot != null )
+            WF_Ranked_CaptureSlotFromEntity( @slot, @ent );
+    }
+}
+
+void WF_Ranked_OnMatchEnd()
+{
+    if ( !g_wfRankedMatchActive )
+        return;
+
+    WF_Ranked_WriteMatchLog();
+}
+
+void WF_Ranked_OnShutdown()
+{
+    // If a mid-match forfeit triggered a sudden shutdown without entering
+    // MATCH_STATE_POSTMATCH, flush the completed forfeit match log once.
+    if ( g_wfRankedMatchActive && !g_wfRankedMatchWritten && g_wfRankedForfeit )
+    {
+        WF_Ranked_WriteMatchLog();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-Finish Map Entity Spawn Callbacks
+// ---------------------------------------------------------------------------
+
+void misc_capture_area_indicator( Entity @ent )
+{
+    WF_Ranked_EnsureDuelItems();
+    if ( @ent != null )
+        ent.freeEntity();
+}
+
+void weapon_lplasmagun( Entity @ent )
+{
+    WF_Ranked_EnsureDuelItems();
+    if ( @ent != null )
+        ent.freeEntity();
+}
+
+void light( Entity @ent )
+{
+    WF_Ranked_EnsureDuelItems();
+    if ( @ent != null )
+        ent.freeEntity();
+}
+
+// Replaces legacy_items.as so maps with item_health (e.g. #q3dm6) also
+// trigger pre-finish Mega Health restoration without duplicate definitions.
+void item_health( Entity @ent )
+{
+    Cvar cmMapHeader( "cm_mapHeader", "", 0 );
+    Cvar cmMapVersion( "cm_mapVersion", "0", 0 );
+
+    if ( cmMapHeader.string.empty() )
+        Q1_item_health( @ent );
+    else
+        Q3_item_health( @ent );
+
+    WF_Ranked_EnsureDuelItems();
+}

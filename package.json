@@ -1,0 +1,44 @@
+{
+  "name": "warfork-ranked",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Competitive match-tracking, OpenSkill rating, demo archival, and community hub for Warfork",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.23.4",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --if-present build",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "pnpm -r --if-present test",
+    "lint": "eslint .",
+    "db:generate": "pnpm --filter @warfork-ranked/db db:generate",
+    "db:migrate": "pnpm --filter @warfork-ranked/db db:migrate",
+    "db:seed": "pnpm --filter @warfork-ranked/db db:seed",
+    "db:studio": "pnpm --filter @warfork-ranked/db db:studio",
+    "worker:start": "pnpm --filter @warfork-ranked/worker start",
+    "worker:poll-udp": "pnpm --filter @warfork-ranked/worker poll:udp",
+    "worker:sftp-dry-run": "pnpm --filter @warfork-ranked/worker sftp:dry-run",
+    "worker:ingest-local": "pnpm --filter @warfork-ranked/worker ingest:local",
+    "rating:recalculate": "pnpm --filter @warfork-ranked/worker rating:recalculate",
+    "servers:list": "pnpm --filter @warfork-ranked/worker servers list",
+    "servers:upsert": "pnpm --filter @warfork-ranked/worker servers upsert",
+    "servers:sync": "pnpm --filter @warfork-ranked/worker servers sync",
+    "servers:enable": "pnpm --filter @warfork-ranked/worker servers enable",
+    "servers:disable": "pnpm --filter @warfork-ranked/worker servers disable",
+    "web:dev": "pnpm --filter @warfork-ranked/web dev",
+    "web:build": "pnpm --filter @warfork-ranked/web build",
+    "web:start": "node apps/web/dist/server/entry.mjs",
+    "gametype:package": "node scripts/package-gametype.mjs",
+    "maps:optimize": "node scripts/optimize-map-images.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.0.2",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.56.1",
+    "vitest": "^3.0.8"
+  }
+}

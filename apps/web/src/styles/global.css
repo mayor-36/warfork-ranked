@@ -1,0 +1,253 @@
+@import "tailwindcss";
+
+@theme {
+  /* Warfork banner palette: deep obsidian-slate, WAR coral-rose, FORK ice-blue */
+  --color-canvas: #0d1015;
+  --color-surface: #131720;
+  --color-surface-alt: #181d28;
+  --color-surface-hover: #1d2432;
+  --color-border: #252d3b;
+  --color-border-strong: #323c4e;
+
+  --color-ink: #dce2ea;
+  --color-muted: #8893a4;
+  --color-dim: #5e6878;
+
+  /* Banner accent pair */
+  --color-war: #eea4a4;
+  --color-war-dim: #c97777;
+  --color-fork: #9bc0ee;
+  --color-accent: #7cb4ef;
+
+  /* Semantic outcomes aligned with the banner */
+  --color-positive: #63c29b;
+  --color-negative: #e08282;
+
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+    "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    "Liberation Mono", "Courier New", monospace;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 17px;
+    color-scheme: dark;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    min-height: 100vh;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+  }
+
+  a {
+    color: var(--color-fork);
+    text-decoration: none;
+  }
+
+  a:hover {
+    color: var(--color-accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  :focus-visible {
+    outline: 1px solid var(--color-fork);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Warfork ^0-^9 color classes (CSP-safe replacement for inline styles) */
+.wf-c-0 { color: #788290; }
+.wf-c-1 { color: #E05A5A; }
+.wf-c-2 { color: #5BB98C; }
+.wf-c-3 { color: #E8C547; }
+.wf-c-4 { color: #5BA4E6; }
+.wf-c-5 { color: #4FD1E8; }
+.wf-c-6 { color: #D66BD6; }
+.wf-c-7 { color: #D8DCE2; }
+.wf-c-8 { color: #E8924A; }
+.wf-c-9 { color: #939CA8; }
+
+/* Split coral / ice-blue hairline echoing the Warfork logo */
+.wf-accent-rule {
+  background: linear-gradient(
+    90deg,
+    var(--color-war) 0%,
+    var(--color-war) 50%,
+    var(--color-fork) 50%,
+    var(--color-fork) 100%
+  );
+}
+
+/* Dense table defaults for AFPS stats */
+@layer components {
+  .wf-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.875rem;
+  }
+
+  .wf-table thead tr {
+    background-color: var(--color-surface-alt);
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .wf-table th {
+    padding: 0.45rem 0.5rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--color-muted);
+    white-space: nowrap;
+  }
+
+  .wf-table tbody tr {
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .wf-table tbody tr:last-child {
+    border-bottom: 0;
+  }
+
+  .wf-table tbody tr:hover {
+    background-color: var(--color-surface-hover);
+  }
+
+  .wf-table td {
+    padding: 0.45rem 0.5rem;
+  }
+
+  @media (min-width: 640px) {
+    .wf-table {
+      font-size: 0.9375rem;
+    }
+
+    .wf-table th,
+    .wf-table td {
+      padding: 0.55rem 0.8rem;
+    }
+  }
+}
+
+/* Technical documentation prose */
+.wf-prose {
+  color: var(--color-ink);
+  line-height: 1.7;
+  font-size: 1rem;
+}
+
+.wf-prose h1 {
+  font-size: 1.65rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--color-ink);
+  margin-bottom: 0.75rem;
+}
+
+.wf-prose h2 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--color-ink);
+  margin-top: 1.75rem;
+  margin-bottom: 0.65rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.wf-prose h3 {
+  font-size: 1.075rem;
+  font-weight: 600;
+  color: var(--color-ink);
+  margin-top: 1.25rem;
+  margin-bottom: 0.4rem;
+}
+
+.wf-prose p {
+  margin-bottom: 0.9rem;
+}
+
+.wf-prose ul,
+.wf-prose ol {
+  margin-bottom: 0.9rem;
+  padding-left: 1.4rem;
+}
+
+.wf-prose ul {
+  list-style-type: disc;
+}
+
+.wf-prose ol {
+  list-style-type: decimal;
+}
+
+.wf-prose li {
+  margin-bottom: 0.3rem;
+}
+
+.wf-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background-color: var(--color-canvas);
+  border: 1px solid var(--color-border);
+  padding: 0.08rem 0.3rem;
+  color: var(--color-fork);
+}
+
+.wf-prose pre {
+  background-color: var(--color-canvas);
+  border: 1px solid var(--color-border);
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  margin-bottom: 1rem;
+}
+
+.wf-prose pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--color-ink);
+  font-size: 0.84rem;
+}
+
+.wf-prose blockquote {
+  border-left: 2px solid var(--color-war);
+  padding-left: 0.9rem;
+  margin: 0.9rem 0;
+  color: var(--color-muted);
+}
+
+.wf-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 0.875rem;
+}
+
+.wf-prose th,
+.wf-prose td {
+  border: 1px solid var(--color-border);
+  padding: 0.45rem 0.7rem;
+  text-align: left;
+}
+
+.wf-prose th {
+  background-color: var(--color-surface-alt);
+  color: var(--color-muted);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}

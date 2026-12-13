@@ -1,0 +1,21 @@
+---
+import { parseWarforkColors } from "@warfork-ranked/shared";
+
+interface Props {
+  raw: string;
+  class?: string;
+}
+
+const { raw, class: className } = Astro.props;
+const segments = parseWarforkColors(raw);
+---
+
+<span class={className}>{
+  segments.map((seg) =>
+    seg.colorCode !== null ? (
+      <span class={`wf-c-${seg.colorCode}`}>{seg.text}</span>
+    ) : (
+      seg.text
+    ),
+  )
+}</span>

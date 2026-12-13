@@ -1,0 +1,81 @@
+---
+import { DEFAULT_REGION } from "@warfork-ranked/shared";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import { getDb } from "../../lib/db.js";
+import { resolveMapImageUrl } from "../../lib/mapImages.js";
+import { getMapsWithStats } from "../../lib/queries/maps.js";
+
+const mapsList = await getMapsWithStats(getDb());
+---
+
+<BaseLayout
+  title="Maps"
+  description="Warfork Ranked Duel map pool and regional leaderboards."
+>
+  <div class="space-y-4">
+    <div
+      class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3"
+    >
+      <div class="flex flex-wrap items-baseline gap-3">
+        <h1 class="text-ink text-xl font-semibold tracking-tight">Maps</h1>
+        <span class="text-dim tabular-mono text-sm">
+          {mapsList.length} {mapsList.length === 1 ? "map" : "maps"}
+        </span>
+      </div>
+    </div>
+
+    {
+      mapsList.length === 0 ? (
+        <div class="border-border bg-surface text-muted border px-4 py-6 text-center text-sm">
+          No maps found in the database.
+        </div>
+      ) : (
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {mapsList.map((m) => {
+            const targetRegion = m.rankedRegions[0] ?? DEFAULT_REGION;
+            const href = `/leaderboard?region=${encodeURIComponent(targetRegion)}&map=${encodeURIComponent(m.slug)}`;
+            const imageUrl = resolveMapImageUrl(m.slug);
+            const hasDistinctName = m.displayName !== m.slug;
+            const altText = hasDistinctName
+              ? `${m.slug} — ${m.displayName}`
+              : m.slug;
+
+            return (
+              <a
+                href={href}
+                class="group border-border bg-surface hover:border-fork flex flex-col overflow-hidden border no-underline transition-colors hover:no-underline"
+              >
+                <div class="bg-canvas border-border aspect-video w-full overflow-hidden border-b">
+                  {imageUrl ? (
+                    <img
+                      src={imageUrl}
+                      alt={altText}
+                      loading="lazy"
+                      decoding="async"
+                      class="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                    />
+                  ) : (
+                    <div class="text-dim tabular-mono flex h-full w-full items-center justify-center text-sm">
+                      {m.slug}
+                    </div>
+                  )}
+                </div>
+
+                <div class="flex items-baseline gap-2.5 px-3.5 py-2.5">
+                  <span class="tabular-mono text-ink group-hover:text-fork shrink-0 text-sm font-semibold transition-colors">
+                    {m.slug}
+                  </span>
+                  {hasDistinctName && (
+                    <span class="text-muted truncate text-sm">
+                      {m.displayName}
+                    </span>
+                  )}
+                </div>
+              </a>
+            );
+          })}
+        </div>
+      )
+    }
+  </div>
+</BaseLayout>

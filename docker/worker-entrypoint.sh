@@ -1,0 +1,42 @@
+#!/bin/sh
+set -e
+
+case "${1:-}" in
+  db:migrate)
+    shift
+    exec node packages/db/dist/migrate.js "$@"
+    ;;
+  db:seed)
+    shift
+    exec node packages/db/dist/seed.js "$@"
+    ;;
+  db:ensure-ro-role)
+    shift
+    exec node packages/db/dist/ensureReadOnlyRole.js "$@"
+    ;;
+  rating:recalculate)
+    shift
+    exec node apps/worker/dist/cli/recalculate.js "$@"
+    ;;
+  worker:poll-udp)
+    shift
+    exec node apps/worker/dist/cli/pollUdp.js "$@"
+    ;;
+  worker:sftp-dry-run)
+    shift
+    exec node apps/worker/dist/cli/sftpDryRun.js "$@"
+    ;;
+  servers)
+    shift
+    exec node apps/worker/dist/cli/servers.js "$@"
+    ;;
+  "")
+    exec node apps/worker/dist/index.js
+    ;;
+  --*)
+    exec node apps/worker/dist/index.js "$@"
+    ;;
+  *)
+    exec "$@"
+    ;;
+esac

@@ -1,0 +1,45 @@
+---
+import { getCollection } from "astro:content";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+
+const docs = (await getCollection("docs")).sort(
+  (a, b) =>
+    a.data.order - b.data.order || a.data.title.localeCompare(b.data.title),
+);
+---
+
+<BaseLayout
+  title="Docs"
+  description="Documentation for Warfork Ranked: ratings, demo playback, and platform details."
+>
+  <div class="space-y-4">
+    <div class="border-border border-b pb-3">
+      <h1 class="text-ink text-xl font-semibold tracking-tight">
+        Documentation
+      </h1>
+    </div>
+
+    <div class="border-border bg-surface divide-border divide-y border">
+      {
+        docs.map((doc) => (
+          <a
+            href={`/docs/${doc.id}`}
+            class="hover:bg-surface-hover flex flex-col justify-between gap-1 px-4 py-3.5 no-underline transition-colors hover:no-underline sm:flex-row sm:items-baseline sm:gap-6"
+          >
+            <div class="min-w-0">
+              <div class="text-fork text-base font-semibold">
+                {doc.data.title}
+              </div>
+              <p class="text-muted mt-0.5 text-sm leading-relaxed">
+                {doc.data.description}
+              </p>
+            </div>
+            <span class="tabular-mono text-dim shrink-0 text-sm">
+              /docs/{doc.id}
+            </span>
+          </a>
+        ))
+      }
+    </div>
+  </div>
+</BaseLayout>

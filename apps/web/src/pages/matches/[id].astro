@@ -1,0 +1,591 @@
+---
+import {
+  calculateAccuracy,
+  getRegionLabel,
+  WEAPONS_ORDERED,
+} from "@warfork-ranked/shared";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import WarforkName from "../../components/WarforkName.astro";
+import WeaponIcon from "../../components/WeaponIcon.astro";
+import ItemIcon from "../../components/ItemIcon.astro";
+import { getDb } from "../../lib/db.js";
+import { buildR2PublicUrl } from "../../lib/env.js";
+import { getMatchDetail } from "../../lib/queries/matches.js";
+import {
+  formatBytes,
+  formatDelta,
+  formatDuration,
+  formatUnrankedReason,
+  formatUtcTimestamp,
+} from "../../lib/format.js";
+
+const rawId = Astro.params.id ?? "";
+const isNumericId = /^\d+$/.test(rawId);
+const matchId = isNumericId ? Number.parseInt(rawId, 10) : NaN;
+
+const match =
+  Number.isSafeInteger(matchId) && matchId > 0
+    ? await getMatchDetail(getDb(), matchId)
+    : null;
+
+if (!match) {
+  Astro.response.status = 404;
+}
+
+const p0 = match?.participants[0] ?? null;
+const p1 = match?.participants[1] ?? null;
+const p0Won =
+  match !== null &&
+  p0 !== null &&
+  match.winnerTeam !== null &&
+  match.winnerTeam === p0.teamIndex;
+const p1Won =
+  match !== null &&
+  p1 !== null &&
+  match.winnerTeam !== null &&
+  match.winnerTeam === p1.teamIndex;
+
+const demoUrl = match ? buildR2PublicUrl(match.demoR2Key) : null;
+const matchRegionLabel = match ? getRegionLabel(match.region) : "";
+const matchMapSlug = match ? match.mapName.toLowerCase() : "";
+const matchMapLabel = match
+  ? (match.mapDisplayName ?? matchMapSlug).toLowerCase()
+  : "";
+
+const itemRows = [
+  { key: "megaHealth", label: "Mega Health" },
+  { key: "redArmor", label: "Red Armor" },
+  { key: "yellowArmor", label: "Yellow Armor" },
+  { key: "greenArmor", label: "Green Armor" },
+  { key: "armorShards", label: "Armor Shards" },
+] as const;
+
+const pageTitle = match
+  ? `${p0?.nameClean ?? "Player 1"} vs ${p1?.nameClean ?? "Player 2"} (${matchMapSlug})`
+  : "Match Not Found";
+---
+
+<BaseLayout title={pageTitle}>
+  {
+    !match ? (
+      <section class="border-border bg-surface mx-auto max-w-lg border p-6">
+        <h1 class="text-ink text-lg font-semibold">Match not found</h1>
+        <p class="text-muted mt-2 text-sm">
+          No Duel match exists with ID <code class="tabular-mono">{rawId}</code>.
+        </p>
+        <p class="mt-4 text-xs">
+          <a href="/matches">&larr; Return to match history</a>
+        </p>
+      </section>
+    ) : (
+      <div class="space-y-6">
+        <div class="text-dim tabular-mono flex items-center gap-2 text-sm">
+          <a href="/matches" class="text-muted hover:text-fork">
+            matches
+          </a>
+          <span>/</span>
+          <span class="text-ink">#{match.id}</span>
+        </div>
+
+        {/* Post-match scoreboard header */}
+        <section class="border-border bg-surface border">
+          <div class="wf-accent-rule h-[2px] w-full opacity-75" aria-hidden="true" />
+
+          <div
+            class="bg-surface-alt border-border flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-sm"
+          >
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <a
+                href={`/leaderboard?region=${encodeURIComponent(match.region)}&map=${encodeURIComponent(matchMapSlug)}`}
+                class="text-ink hover:text-fork tabular-mono font-semibold no-underline hover:underline"
+                title={`View ${matchRegionLabel} ${matchMapSlug} leaderboard`}
+              >
+                {matchMapSlug}
+                {matchMapLabel !== matchMapSlug && (
+                  <span class="text-muted font-normal"> · {matchMapLabel}</span>
+                )}
+              </a>
+              <span class="text-dim">|</span>
+              <span class="text-muted">{match.server.name}</span>
+              <a
+                href={`/matches?region=${encodeURIComponent(match.region)}`}
+                class="border-border bg-canvas text-fork hover:border-fork tabular-mono border px-1.5 py-0.5 text-xs font-semibold no-underline hover:no-underline"
+              >
+                {matchRegionLabel}
+              </a>
+            </div>
+
+            <div class="tabular-mono flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span class="text-muted">{formatUtcTimestamp(match.endedAt)}</span>
+              <span class="text-ink">{formatDuration(match.durationSeconds)}</span>
+              {match.overtimeSeconds > 0 && (
+                <span class="text-fork font-semibold">
+                  OT +{formatDuration(match.overtimeSeconds)}
+                </span>
+              )}
+              {match.forfeit && (
+                <span class="text-war font-semibold">FORFEIT</span>
+              )}
+              {match.isRanked ? (
+                <span class="text-positive">RANKED</span>
+              ) : (
+                <span class="text-muted">
+                  UNRANKED ({formatUnrankedReason(match.unrankedReason)})
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div class="grid items-center gap-4 px-5 py-5 md:grid-cols-11">
+            {/* Team 0 */}
+            <div class="space-y-1 md:col-span-4 md:text-right">
+              {p0 ? (
+                <>
+                  <div class="text-xl font-semibold">
+                    {p0.steamId ? (
+                      <a
+                        href={`/players/${p0.steamId}?region=${encodeURIComponent(match.region)}`}
+                        class="no-underline hover:underline"
+                      >
+                        <WarforkName raw={p0.nameRaw} />
+                      </a>
+                    ) : (
+                      <span>
+                        <WarforkName raw={p0.nameRaw} />
+                        {p0.isBot && (
+                          <span class="text-dim tabular-mono ml-1 text-xs">
+                            [bot]
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                  {p0.ratingDelta && (
+                    <div class="tabular-mono text-sm">
+                      <span class="text-fork mr-1.5 text-xs font-medium">
+                        {matchRegionLabel}
+                      </span>
+                      <span class="text-muted">
+                        {p0.ratingDelta.displayBefore} &rarr;{" "}
+                      </span>
+                      <span class="text-ink font-semibold">
+                        {p0.ratingDelta.displayAfter}
+                      </span>{" "}
+                      <span
+                        class:list={[
+                          "font-semibold",
+                          p0.ratingDelta.displayDelta > 0
+                            ? "text-positive"
+                            : p0.ratingDelta.displayDelta < 0
+                              ? "text-negative"
+                              : "text-muted",
+                        ]}
+                      >
+                        ({formatDelta(p0.ratingDelta.displayDelta)})
+                      </span>
+                    </div>
+                  )}
+                  {p0.mapRatingDelta && (
+                    <div class="tabular-mono text-xs">
+                      <span class="text-muted mr-1.5 font-medium">
+                        {matchRegionLabel} · {matchMapSlug}
+                      </span>
+                      <span class="text-muted">
+                        {p0.mapRatingDelta.displayBefore} &rarr;{" "}
+                      </span>
+                      <span class="text-ink font-semibold">
+                        {p0.mapRatingDelta.displayAfter}
+                      </span>{" "}
+                      <span
+                        class:list={[
+                          "font-semibold",
+                          p0.mapRatingDelta.displayDelta > 0
+                            ? "text-positive"
+                            : p0.mapRatingDelta.displayDelta < 0
+                              ? "text-negative"
+                              : "text-muted",
+                        ]}
+                      >
+                        ({formatDelta(p0.mapRatingDelta.displayDelta)})
+                      </span>
+                    </div>
+                  )}
+                  <div class="tabular-mono text-dim text-sm">
+                    {p0.frags}F / {p0.deaths}D / {p0.suicides}S ·{" "}
+                    {p0.damageGiven.toLocaleString("en-US")} dmg
+                  </div>
+                </>
+              ) : (
+                <span class="text-dim">—</span>
+              )}
+            </div>
+
+            {/* Score */}
+            <div class="flex flex-col items-center justify-center md:col-span-3">
+              <div class="tabular-mono flex items-center gap-3 text-3xl font-bold tracking-tight">
+                <span
+                  class={
+                    p0Won
+                      ? "text-positive"
+                      : p1Won
+                        ? "text-negative"
+                        : "text-ink"
+                  }
+                >
+                  {p0?.score ?? "—"}
+                </span>
+                <span class="text-dim text-xl">:</span>
+                <span
+                  class={
+                    p1Won
+                      ? "text-positive"
+                      : p0Won
+                        ? "text-negative"
+                        : "text-ink"
+                  }
+                >
+                  {p1?.score ?? "—"}
+                </span>
+              </div>
+              <span class="text-dim tabular-mono mt-0.5 text-[11px] uppercase">
+                {match.winnerTeam === null ? "Draw" : "Final"}
+              </span>
+            </div>
+
+            {/* Team 1 */}
+            <div class="space-y-1 md:col-span-4 md:text-left">
+              {p1 ? (
+                <>
+                  <div class="text-xl font-semibold">
+                    {p1.steamId ? (
+                      <a
+                        href={`/players/${p1.steamId}?region=${encodeURIComponent(match.region)}`}
+                        class="no-underline hover:underline"
+                      >
+                        <WarforkName raw={p1.nameRaw} />
+                      </a>
+                    ) : (
+                      <span>
+                        <WarforkName raw={p1.nameRaw} />
+                        {p1.isBot && (
+                          <span class="text-dim tabular-mono ml-1 text-xs">
+                            [bot]
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                  {p1.ratingDelta && (
+                    <div class="tabular-mono text-sm">
+                      <span class="text-fork mr-1.5 text-xs font-medium">
+                        {matchRegionLabel}
+                      </span>
+                      <span class="text-muted">
+                        {p1.ratingDelta.displayBefore} &rarr;{" "}
+                      </span>
+                      <span class="text-ink font-semibold">
+                        {p1.ratingDelta.displayAfter}
+                      </span>{" "}
+                      <span
+                        class:list={[
+                          "font-semibold",
+                          p1.ratingDelta.displayDelta > 0
+                            ? "text-positive"
+                            : p1.ratingDelta.displayDelta < 0
+                              ? "text-negative"
+                              : "text-muted",
+                        ]}
+                      >
+                        ({formatDelta(p1.ratingDelta.displayDelta)})
+                      </span>
+                    </div>
+                  )}
+                  {p1.mapRatingDelta && (
+                    <div class="tabular-mono text-xs">
+                      <span class="text-muted mr-1.5 font-medium">
+                        {matchRegionLabel} · {matchMapSlug}
+                      </span>
+                      <span class="text-muted">
+                        {p1.mapRatingDelta.displayBefore} &rarr;{" "}
+                      </span>
+                      <span class="text-ink font-semibold">
+                        {p1.mapRatingDelta.displayAfter}
+                      </span>{" "}
+                      <span
+                        class:list={[
+                          "font-semibold",
+                          p1.mapRatingDelta.displayDelta > 0
+                            ? "text-positive"
+                            : p1.mapRatingDelta.displayDelta < 0
+                              ? "text-negative"
+                              : "text-muted",
+                        ]}
+                      >
+                        ({formatDelta(p1.mapRatingDelta.displayDelta)})
+                      </span>
+                    </div>
+                  )}
+                  <div class="tabular-mono text-dim text-sm">
+                    {p1.frags}F / {p1.deaths}D / {p1.suicides}S ·{" "}
+                    {p1.damageGiven.toLocaleString("en-US")} dmg
+                  </div>
+                </>
+              ) : (
+                <span class="text-dim">—</span>
+              )}
+            </div>
+          </div>
+
+          {/* Demo Bar */}
+          <div
+            class="border-border bg-canvas/60 flex flex-col justify-between gap-2 border-t px-4 py-2.5 text-sm sm:flex-row sm:items-center"
+          >
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <span class="text-muted uppercase tracking-wider">Demo</span>
+              {match.demoFilename ? (
+                <>
+                  <code class="tabular-mono text-ink truncate">
+                    {match.demoFilename}
+                  </code>
+                  {match.demoSizeBytes !== null && (
+                    <span class="tabular-mono text-dim">
+                      ({formatBytes(match.demoSizeBytes)})
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span class="text-dim">None recorded</span>
+              )}
+            </div>
+
+            <div class="shrink-0">
+              {demoUrl && match.demoFilename ? (
+                <a
+                  href={demoUrl}
+                  download={match.demoFilename}
+                  rel="noopener noreferrer"
+                  class="border-fork/60 text-fork hover:bg-fork/10 inline-block border px-3 py-1 font-medium no-underline hover:no-underline"
+                >
+                  Download .wfdz22
+                </a>
+              ) : match.demoFilename ? (
+                <span class="text-muted tabular-mono">Awaiting R2 upload</span>
+              ) : null}
+            </div>
+          </div>
+        </section>
+
+        {/* Weapon Accuracy & Damage */}
+        <section class="space-y-2">
+          <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+            Weapon Accuracy &amp; Damage
+          </h2>
+          <div class="border-border bg-surface overflow-hidden border">
+            <div class="overflow-x-auto">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-right">
+                      {p0 ? <WarforkName raw={p0.nameRaw} /> : "P1"} Acc
+                    </th>
+                    <th class="text-right">Dmg</th>
+                    <th class="text-center">Weapon</th>
+                    <th class="text-left">Dmg</th>
+                    <th class="text-left">
+                      {p1 ? <WarforkName raw={p1.nameRaw} /> : "P2"} Acc
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {WEAPONS_ORDERED.map((w) => {
+                    const s0 = p0?.weapons[w.key];
+                    const s1 = p1?.weapons[w.key];
+                    const acc0 = s0 ? calculateAccuracy(s0.hits, s0.shots) : 0;
+                    const acc1 = s1 ? calculateAccuracy(s1.hits, s1.shots) : 0;
+
+                    return (
+                      <tr>
+                        <td class="tabular-mono text-right text-sm">
+                          {s0 && s0.shots > 0 ? (
+                            <>
+                              <span class="text-ink font-medium">
+                                {(acc0 * 100).toFixed(0)}%
+                              </span>
+                              <span class="text-dim ml-1.5">
+                                {s0.hits}/{s0.shots}
+                              </span>
+                            </>
+                          ) : (
+                            <span class="text-dim">—</span>
+                          )}
+                        </td>
+                        <td class="tabular-mono text-ink text-right text-sm">
+                          {s0 && s0.damage > 0
+                            ? s0.damage.toLocaleString("en-US")
+                            : "—"}
+                        </td>
+                        <td class="text-center whitespace-nowrap">
+                          <span class="inline-flex items-center justify-center gap-2 align-middle">
+                            <WeaponIcon weaponKey={w.key} name={w.name} />
+                            <span class="text-muted sr-only text-sm sm:not-sr-only">
+                              {w.name}
+                            </span>
+                          </span>
+                        </td>
+                        <td class="tabular-mono text-ink text-left text-sm">
+                          {s1 && s1.damage > 0
+                            ? s1.damage.toLocaleString("en-US")
+                            : "—"}
+                        </td>
+                        <td class="tabular-mono text-left text-sm">
+                          {s1 && s1.shots > 0 ? (
+                            <>
+                              <span class="text-ink font-medium">
+                                {(acc1 * 100).toFixed(0)}%
+                              </span>
+                              <span class="text-dim ml-1.5">
+                                {s1.hits}/{s1.shots}
+                              </span>
+                            </>
+                          ) : (
+                            <span class="text-dim">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        {/* Item Control & Combat Totals */}
+        <div class="grid gap-6 md:grid-cols-2">
+          <section class="space-y-2">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Item Control
+            </h2>
+            <div class="border-border bg-surface overflow-hidden border">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-right">
+                      {p0 ? <WarforkName raw={p0.nameRaw} /> : "P1"}
+                    </th>
+                    <th class="text-center">Item</th>
+                    <th class="text-left">
+                      {p1 ? <WarforkName raw={p1.nameRaw} /> : "P2"}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {itemRows.map((item) => {
+                    const v0 = p0?.items[item.key] ?? 0;
+                    const v1 = p1?.items[item.key] ?? 0;
+                    return (
+                      <tr>
+                        <td
+                          class:list={[
+                            "tabular-mono text-right text-sm",
+                            v0 > v1 ? "text-positive font-semibold" : "text-ink",
+                          ]}
+                        >
+                          {v0}
+                        </td>
+                        <td class="text-center whitespace-nowrap">
+                          <span class="inline-flex items-center justify-center gap-2 align-middle">
+                            <ItemIcon itemKey={item.key} name={item.label} />
+                            <span class="text-muted text-sm">{item.label}</span>
+                          </span>
+                        </td>
+                        <td
+                          class:list={[
+                            "tabular-mono text-left text-sm",
+                            v1 > v0 ? "text-positive font-semibold" : "text-ink",
+                          ]}
+                        >
+                          {v1}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="space-y-2">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Combat Totals
+            </h2>
+            <div class="border-border bg-surface overflow-hidden border">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-right">
+                      {p0 ? <WarforkName raw={p0.nameRaw} /> : "P1"}
+                    </th>
+                    <th class="text-center">Metric</th>
+                    <th class="text-left">
+                      {p1 ? <WarforkName raw={p1.nameRaw} /> : "P2"}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="tabular-mono text-ink text-right">
+                      {p0?.damageGiven.toLocaleString("en-US") ?? "—"}
+                    </td>
+                    <td class="text-muted text-center text-sm">Damage Given</td>
+                    <td class="tabular-mono text-ink text-left">
+                      {p1?.damageGiven.toLocaleString("en-US") ?? "—"}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td class="tabular-mono text-ink text-right">
+                      {p0?.damageTaken.toLocaleString("en-US") ?? "—"}
+                    </td>
+                    <td class="text-muted text-center text-sm">Damage Taken</td>
+                    <td class="tabular-mono text-ink text-left">
+                      {p1?.damageTaken.toLocaleString("en-US") ?? "—"}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td class="tabular-mono text-ink text-right">
+                      {p0?.healthTaken.toLocaleString("en-US") ?? "—"}
+                    </td>
+                    <td class="text-muted text-center text-sm">Health Taken</td>
+                    <td class="tabular-mono text-ink text-left">
+                      {p1?.healthTaken.toLocaleString("en-US") ?? "—"}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td class="tabular-mono text-ink text-right">
+                      {p0?.armorTaken.toLocaleString("en-US") ?? "—"}
+                    </td>
+                    <td class="text-muted text-center text-sm">Armor Taken</td>
+                    <td class="tabular-mono text-ink text-left">
+                      {p1?.armorTaken.toLocaleString("en-US") ?? "—"}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td class="tabular-mono text-ink text-right">
+                      {p0 ? `${p0.frags} / ${p0.deaths}` : "—"}
+                    </td>
+                    <td class="text-muted text-center text-sm">
+                      Frags / Deaths
+                    </td>
+                    <td class="tabular-mono text-ink text-left">
+                      {p1 ? `${p1.frags} / ${p1.deaths}` : "—"}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </div>
+    )
+  }
+</BaseLayout>

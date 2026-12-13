@@ -1,0 +1,37 @@
+# Dependencies & caches
+node_modules
+**/node_modules
+.pnpm-store
+coverage
+*.tsbuildinfo
+
+# VCS & local secrets
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+secrets
+*.key
+*.pem
+id_ed25519*
+
+# Build artifacts
+dist
+**/dist
+.astro
+**/.astro
+
+# Local-only game reference scripts, packaging scripts & test fixtures
+gametypes
+scripts
+apps/worker/fixtures
+**/tests
+**/*.test.ts
+
+# Docs & OS clutter
+DEPLOY.md
+specs
+README.md
+.DS_Store
+Thumbs.db

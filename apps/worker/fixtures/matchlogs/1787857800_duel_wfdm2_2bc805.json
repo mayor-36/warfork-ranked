@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "matchUuid": "1787857800_duel_wfdm2_2bc805",
+  "serverSlug": "eu-duel-1",
+  "gametype": "duel",
+  "gametypeVariant": "duel_ranked",
+  "map": "wfdm2",
+  "startedAt": "2026-08-27T19:10:00Z",
+  "endedAt": "2026-08-27T19:10:42Z",
+  "durationSeconds": 42,
+  "timeLimitSeconds": 600,
+  "overtimeSeconds": 0,
+  "forfeit": true,
+  "forfeitWinnerTeam": 0,
+  "demoFilename": null,
+  "clips": [],
+  "teams": [
+    {
+      "teamIndex": 0,
+      "score": 1,
+      "players": [
+        {
+          "steamId": "76561198000000001",
+          "clientNum": 0,
+          "rawName": "^3ESC^7 twinks^1!",
+          "isBot": false,
+          "score": 1,
+          "frags": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "damageGiven": 240,
+          "damageTaken": 135,
+          "healthTaken": 75,
+          "armorTaken": 100,
+          "items": {
+            "megaHealth": 1,
+            "redArmor": 1,
+            "yellowArmor": 1,
+            "greenArmor": 0,
+            "armorShards": 2
+          },
+          "weapons": {
+            "mg": { "shots": 18, "hits": 7, "damage": 56 },
+            "rl": { "shots": 4, "hits": 2, "damage": 124 },
+            "lg": { "shots": 24, "hits": 10, "damage": 60 }
+          }
+        }
+      ]
+    },
+    {
+      "teamIndex": 1,
+      "score": 0,
+      "players": [
+        {
+          "steamId": "76561198000000004",
+          "clientNum": 1,
+          "rawName": "^6vortex^7",
+          "isBot": false,
+          "score": 0,
+          "frags": 0,
+          "deaths": 1,
+          "suicides": 0,
+          "damageGiven": 135,
+          "damageTaken": 240,
+          "healthTaken": 50,
+          "armorTaken": 50,
+          "items": {
+            "megaHealth": 0,
+            "redArmor": 0,
+            "yellowArmor": 1,
+            "greenArmor": 1,
+            "armorShards": 1
+          },
+          "weapons": {
+            "mg": { "shots": 14, "hits": 5, "damage": 40 },
+            "rl": { "shots": 3, "hits": 1, "damage": 55 },
+            "lg": { "shots": 18, "hits": 7, "damage": 40 }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,362 @@
+---
+import { getRegionLabel, isValidRegion, REGIONS } from "@warfork-ranked/shared";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import Pagination from "../../components/Pagination.astro";
+import WarforkName from "../../components/WarforkName.astro";
+import { getDb } from "../../lib/db.js";
+import {
+  getAvailableMatchMaps,
+  getMatches,
+} from "../../lib/queries/matches.js";
+import {
+  formatDuration,
+  formatUnrankedReason,
+  formatUtcTimestamp,
+  MAX_PAGE,
+  MAX_SEARCH_QUERY_LENGTH,
+  parseBooleanParam,
+  parseIntParam,
+  sanitizeSearchQuery,
+} from "../../lib/format.js";
+
+const db = getDb();
+const params = Astro.url.searchParams;
+
+const rawRegion = params.get("region")?.trim().toLowerCase() ?? "";
+const regionFilter = isValidRegion(rawRegion) ? rawRegion : "";
+const mapFilter = sanitizeSearchQuery(params.get("map")).toLowerCase();
+const playerFilter = sanitizeSearchQuery(params.get("player"));
+const rankedOnly = parseBooleanParam(params.get("rankedOnly"), false);
+const page = parseIntParam(params.get("page"), 1, 1, MAX_PAGE);
+const pageSize = 25;
+const offset = (page - 1) * pageSize;
+
+const [matchResult, availableMaps] = await Promise.all([
+  getMatches(db, {
+    gametype: "duel",
+    region: regionFilter || undefined,
+    map: mapFilter,
+    player: playerFilter,
+    rankedOnly,
+    limit: pageSize,
+    offset,
+  }),
+  getAvailableMatchMaps(db),
+]);
+---
+
+<BaseLayout
+  title="Matches"
+  description="Warfork 1v1 Duel match history, scorelines, and server demos."
+>
+  <div class="space-y-4">
+    <div
+      class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3"
+    >
+      <div class="flex flex-wrap items-baseline gap-3">
+        <h1 class="text-ink text-xl font-semibold tracking-tight">Matches</h1>
+        <span class="text-dim tabular-mono text-sm">
+          {matchResult.total} {matchResult.total === 1 ? "match" : "matches"}
+        </span>
+      </div>
+    </div>
+
+    <form
+      method="get"
+      action="/matches"
+      class="border-border bg-surface grid gap-3 border p-3 sm:grid-cols-12 sm:items-center"
+    >
+      <div class="sm:col-span-2">
+        <label for="filter-region" class="sr-only">Region</label>
+        <select
+          id="filter-region"
+          name="region"
+          class="border-border bg-canvas text-ink focus:border-fork w-full border px-2.5 py-1.5 text-sm focus:outline-none"
+        >
+          <option value="">All regions</option>
+          {
+            REGIONS.map((slug) => (
+              <option value={slug} selected={slug === regionFilter}>
+                {getRegionLabel(slug)}
+              </option>
+            ))
+          }
+        </select>
+      </div>
+
+      <div class="sm:col-span-2">
+        <label for="filter-map" class="sr-only">Map</label>
+        <select
+          id="filter-map"
+          name="map"
+          class="border-border bg-canvas text-ink focus:border-fork w-full border px-2.5 py-1.5 text-sm focus:outline-none"
+        >
+          <option value="">All maps</option>
+          {
+            availableMaps.map((m) => (
+              <option value={m.slug} selected={m.slug === mapFilter}>
+                {m.displayName !== m.slug ? `${m.slug} · ${m.displayName}` : m.slug}
+              </option>
+            ))
+          }
+        </select>
+      </div>
+
+      <div class="sm:col-span-4">
+        <label for="filter-player" class="sr-only">
+          Player name or SteamID64
+        </label>
+        <input
+          id="filter-player"
+          name="player"
+          type="search"
+          maxlength={MAX_SEARCH_QUERY_LENGTH}
+          value={playerFilter}
+          placeholder="Player name or SteamID64..."
+          class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork w-full border px-2.5 py-1.5 text-sm focus:outline-none"
+        />
+      </div>
+
+      <div class="sm:col-span-2">
+        <label
+          class="text-muted hover:text-ink flex cursor-pointer items-center gap-2 text-sm select-none"
+        >
+          <input
+            type="checkbox"
+            name="rankedOnly"
+            value="1"
+            checked={rankedOnly}
+            class="accent-fork h-4 w-4"
+          />
+          <span>Ranked only</span>
+        </label>
+      </div>
+
+      <div class="flex items-center justify-end gap-2 sm:col-span-2">
+        <button
+          type="submit"
+          class="border-fork/60 bg-surface-alt text-ink hover:border-fork hover:text-fork cursor-pointer border px-3.5 py-1.5 text-sm font-medium transition-colors"
+        >
+          Filter
+        </button>
+        {
+          (regionFilter || mapFilter || playerFilter || rankedOnly) && (
+            <a
+              href="/matches"
+              class="text-muted hover:text-ink px-2 py-1.5 text-sm no-underline hover:underline"
+            >
+              Reset
+            </a>
+          )
+        }
+      </div>
+    </form>
+
+    <div class="border-border bg-surface overflow-hidden border">
+      {
+        matchResult.items.length === 0 ? (
+          <div class="text-muted px-4 py-6 text-center text-sm">
+            No matches found for the selected filters.
+          </div>
+        ) : (
+          <div class="overflow-x-auto">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">Matchup</th>
+                  <th class="text-left">Region</th>
+                  <th class="text-left">Map</th>
+                  <th class="text-left">Duration &amp; Flags</th>
+                  <th class="text-center">Demo</th>
+                  <th class="text-right">Played</th>
+                </tr>
+              </thead>
+              <tbody>
+                {matchResult.items.map((match) => {
+                  const p0 = match.participants[0];
+                  const p1 = match.participants[1];
+                  const p0Won =
+                    p0 !== undefined &&
+                    match.winnerTeam !== null &&
+                    match.winnerTeam === p0.teamIndex;
+                  const p1Won =
+                    p1 !== undefined &&
+                    match.winnerTeam !== null &&
+                    match.winnerTeam === p1.teamIndex;
+
+                  return (
+                    <tr>
+                      <td>
+                        <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          {p0 ? (
+                            p0.steamId ? (
+                              <a
+                                href={`/players/${p0.steamId}`}
+                                class:list={[
+                                  "no-underline hover:underline",
+                                  p0Won ? "font-semibold" : "opacity-80",
+                                ]}
+                              >
+                                <WarforkName raw={p0.nameRaw} />
+                              </a>
+                            ) : (
+                              <span class="opacity-80">
+                                <WarforkName raw={p0.nameRaw} />
+                                {p0.isBot && (
+                                  <span class="text-dim tabular-mono ml-1 text-xs">
+                                    [bot]
+                                  </span>
+                                )}
+                              </span>
+                            )
+                          ) : null}
+
+                          <a
+                            href={`/matches/${match.id}`}
+                            class="border-border bg-canvas hover:border-fork tabular-mono inline-flex items-center gap-1 border px-1.5 py-0.5 text-sm font-semibold no-underline hover:no-underline"
+                          >
+                            <span
+                              class={
+                                p0Won
+                                  ? "text-positive"
+                                  : p1Won
+                                    ? "text-negative"
+                                    : "text-ink"
+                              }
+                            >
+                              {p0?.score ?? "—"}
+                            </span>
+                            <span class="text-dim">:</span>
+                            <span
+                              class={
+                                p1Won
+                                  ? "text-positive"
+                                  : p0Won
+                                    ? "text-negative"
+                                    : "text-ink"
+                              }
+                            >
+                              {p1?.score ?? "—"}
+                            </span>
+                          </a>
+
+                          {p1 ? (
+                            p1.steamId ? (
+                              <a
+                                href={`/players/${p1.steamId}`}
+                                class:list={[
+                                  "no-underline hover:underline",
+                                  p1Won ? "font-semibold" : "opacity-80",
+                                ]}
+                              >
+                                <WarforkName raw={p1.nameRaw} />
+                              </a>
+                            ) : (
+                              <span class="opacity-80">
+                                <WarforkName raw={p1.nameRaw} />
+                                {p1.isBot && (
+                                  <span class="text-dim tabular-mono ml-1 text-xs">
+                                    [bot]
+                                  </span>
+                                )}
+                              </span>
+                            )
+                          ) : null}
+                        </div>
+                      </td>
+
+                      <td class="tabular-mono text-xs whitespace-nowrap">
+                        <a
+                          href={`/matches?region=${encodeURIComponent(match.region)}`}
+                          class="border-border bg-canvas text-fork hover:border-fork inline-block border px-1.5 py-0.5 font-medium no-underline hover:no-underline"
+                        >
+                          {getRegionLabel(match.region)}
+                        </a>
+                      </td>
+
+                      <td class="tabular-mono text-sm">
+                        <a
+                          href={`/matches?map=${encodeURIComponent(match.mapName.toLowerCase())}`}
+                          class="text-ink hover:text-fork no-underline hover:underline"
+                        >
+                          {match.mapName}
+                        </a>
+                      </td>
+
+                      <td class="tabular-mono text-sm whitespace-nowrap">
+                        <span class="text-muted">
+                          {formatDuration(match.durationSeconds)}
+                        </span>
+                        {match.overtimeSeconds > 0 && (
+                          <span class="text-fork ml-2 font-semibold">
+                            OT +{formatDuration(match.overtimeSeconds)}
+                          </span>
+                        )}
+                        {match.forfeit && (
+                          <span class="text-war ml-2 font-semibold">
+                            FORFEIT
+                          </span>
+                        )}
+                        {!match.isRanked && (
+                          <span
+                            class="text-dim ml-2"
+                            title={formatUnrankedReason(match.unrankedReason)}
+                          >
+                            [{formatUnrankedReason(match.unrankedReason)}]
+                          </span>
+                        )}
+                      </td>
+
+                      <td class="tabular-mono text-center text-sm">
+                        {match.demoFilename ? (
+                          <a
+                            href={`/matches/${match.id}`}
+                            class:list={[
+                              "no-underline hover:underline",
+                              match.demoR2Key ? "text-positive" : "text-muted",
+                            ]}
+                            title={
+                              match.demoR2Key
+                                ? `Downloadable demo: ${match.demoFilename}`
+                                : `Matched demo (awaiting R2): ${match.demoFilename}`
+                            }
+                          >
+                            .wfdz22
+                          </a>
+                        ) : (
+                          <span class="text-dim">—</span>
+                        )}
+                      </td>
+
+                      <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
+                        <a
+                          href={`/matches/${match.id}`}
+                          class="text-dim hover:text-fork no-underline hover:underline"
+                        >
+                          {formatUtcTimestamp(match.endedAt)}
+                        </a>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )
+      }
+    </div>
+
+    <Pagination
+      basePath="/matches"
+      currentPage={page}
+      totalItems={matchResult.total}
+      pageSize={pageSize}
+      queryParams={{
+        region: regionFilter || undefined,
+        map: mapFilter || undefined,
+        player: playerFilter || undefined,
+        rankedOnly: rankedOnly ? "1" : undefined,
+      }}
+    />
+  </div>
+</BaseLayout>

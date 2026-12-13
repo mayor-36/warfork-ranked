@@ -1,0 +1,22 @@
+---
+import type { WeaponKey } from "@warfork-ranked/shared";
+
+interface Props {
+  weaponKey: WeaponKey;
+  name: string;
+  class?: string;
+}
+
+const { weaponKey, name, class: className } = Astro.props;
+---
+
+<img
+  src={`/icons/weapons/${weaponKey}.png`}
+  alt=""
+  aria-hidden="true"
+  title={name}
+  width="24"
+  height="24"
+  decoding="async"
+  class:list={["h-6 w-6 shrink-0 object-contain select-none", className]}
+/>

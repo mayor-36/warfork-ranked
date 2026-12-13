@@ -1,0 +1,198 @@
+import { describe, expect, it } from "vitest";
+import {
+  MAX_UDP_PACKET_BYTES,
+  MAX_UDP_PLAYERS,
+  parseStatusResponse,
+} from "../src/udp/query.js";
+
+function buildOobPacket(body: string): Buffer {
+  return Buffer.concat([
+    Buffer.from([0xff, 0xff, 0xff, 0xff]),
+    Buffer.from(body, "utf8"),
+  ]);
+}
+
+describe("parseStatusResponse", () => {
+  it("parses a standard Warfork Duel server with color-coded multi-word names and team column", () => {
+    const packet = buildOobPacket(
+      [
+        "statusResponse",
+        "\\sv_hostname\\^4Warfork Ranked^7 EU Duel #1\\mapname\\wfdm12\\g_gametype\\duel\\sv_maxclients\\16\\clients\\3",
+        '14 28 "^1ESCAPE^7 twinks" 2',
+        '9 34 "^4TETO^7 Maine" 3',
+        '0 52 "^2Coach^7 With Multiple Words" 1',
+        "",
+      ].join("\n"),
+    );
+
+    const parsed = parseStatusResponse(packet);
+
+    expect(parsed.hostnameRaw).toBe("^4Warfork Ranked^7 EU Duel #1");
+    expect(parsed.hostnameClean).toBe("Warfork Ranked EU Duel #1");
+    expect(parsed.mapName).toBe("wfdm12");
+    expect(parsed.gametype).toBe("duel");
+    expect(parsed.maxPlayers).toBe(16);
+    expect(parsed.clients).toBe(3);
+    expect(parsed.info.sv_hostname).toBe("^4Warfork Ranked^7 EU Duel #1");
+    expect(parsed.players).toEqual([
+      {
+        score: 14,
+        ping: 28,
+        rawName: "^1ESCAPE^7 twinks",
+        cleanName: "ESCAPE twinks",
+        team: 2,
+      },
+      {
+        score: 9,
+        ping: 34,
+        rawName: "^4TETO^7 Maine",
+        cleanName: "TETO Maine",
+        team: 3,
+      },
+      {
+        score: 0,
+        ping: 52,
+        rawName: "^2Coach^7 With Multiple Words",
+        cleanName: "Coach With Multiple Words",
+        team: 1,
+      },
+    ]);
+  });
+
+  it("parses an empty server with 0 players", () => {
+    const packet = buildOobPacket(
+      [
+        "statusResponse",
+        "\\sv_hostname\\Empty Duel Server\\mapname\\wfdm5\\g_gametype\\duel\\sv_maxclients\\8\\clients\\0",
+        "",
+      ].join("\n"),
+    );
+
+    const parsed = parseStatusResponse(packet);
+
+    expect(parsed.hostnameRaw).toBe("Empty Duel Server");
+    expect(parsed.hostnameClean).toBe("Empty Duel Server");
+    expect(parsed.mapName).toBe("wfdm5");
+    expect(parsed.gametype).toBe("duel");
+    expect(parsed.maxPlayers).toBe(8);
+    expect(parsed.clients).toBe(0);
+    expect(parsed.players).toEqual([]);
+  });
+
+  it("handles negative scores and missing optional team field", () => {
+    const packet = buildOobPacket(
+      [
+        "statusResponse",
+        "\\sv_hostname\\Warfork Test\\mapname\\wfdm2\\g_gametype\\duel\\sv_maxclients\\12",
+        '-3 41 "^3Unlucky^7 Selfkill" 2',
+        '-1 19 "^5No Team Player"',
+      ].join("\n"),
+    );
+
+    const parsed = parseStatusResponse(packet);
+
+    expect(parsed.clients).toBe(2);
+    expect(parsed.players).toEqual([
+      {
+        score: -3,
+        ping: 41,
+        rawName: "^3Unlucky^7 Selfkill",
+        cleanName: "Unlucky Selfkill",
+        team: 2,
+      },
+      {
+        score: -1,
+        ping: 19,
+        rawName: "^5No Team Player",
+        cleanName: "No Team Player",
+        team: null,
+      },
+    ]);
+  });
+
+  it("supports both g_gametype and gametype keys (preferring g_gametype)", () => {
+    const withGametypeOnly = parseStatusResponse(
+      buildOobPacket(
+        [
+          "statusResponse",
+          "\\sv_hostname\\Server A\\mapname\\wfdm10\\gametype\\duel_ranked\\sv_maxclients\\10",
+        ].join("\n"),
+      ),
+    );
+    expect(withGametypeOnly.gametype).toBe("duel_ranked");
+
+    const withBoth = parseStatusResponse(
+      buildOobPacket(
+        [
+          "statusResponse",
+          "\\sv_hostname\\Server B\\mapname\\wfdm10\\gametype\\fallback\\g_gametype\\duel\\sv_maxclients\\10",
+        ].join("\n"),
+      ),
+    );
+    expect(withBoth.gametype).toBe("duel");
+  });
+
+  it("handles CRLF line endings and empty info values cleanly", () => {
+    const packet = buildOobPacket(
+      "statusResponse\r\n\\sv_hostname\\CRLF Server\\g_needpass\\\\mapname\\wfdm6\\gametype\\duel\\sv_maxclients\\6\r\n5 22 \"^6Alpha\" 2\r\n",
+    );
+
+    const parsed = parseStatusResponse(packet);
+    expect(parsed.info.g_needpass).toBe("");
+    expect(parsed.mapName).toBe("wfdm6");
+    expect(parsed.players).toHaveLength(1);
+    expect(parsed.players[0]?.cleanName).toBe("Alpha");
+  });
+
+  it("throws descriptive errors on invalid or truncated packets", () => {
+    // Empty buffer
+    expect(() => parseStatusResponse(Buffer.alloc(0))).toThrow(
+      /0xFFFFFFFF/i,
+    );
+
+    // Truncated OOB prefix
+    expect(() => parseStatusResponse(Buffer.from([0xff, 0xff]))).toThrow(
+      /0xFFFFFFFF/i,
+    );
+
+    // Wrong response command
+    expect(() =>
+      parseStatusResponse(buildOobPacket("infoResponse\n\\mapname\\wfdm12")),
+    ).toThrow(/unexpected header/i);
+
+    // Missing info line
+    expect(() =>
+      parseStatusResponse(buildOobPacket("statusResponse\n")),
+    ).toThrow(/info line/i);
+
+    // Truncated infostring (odd key/value count)
+    expect(() =>
+      parseStatusResponse(
+        buildOobPacket("statusResponse\n\\sv_hostname\\Warfork\\mapna"),
+      ),
+    ).toThrow(/truncated/i);
+
+    // Truncated/malformed player line
+    expect(() =>
+      parseStatusResponse(
+        buildOobPacket(
+          "statusResponse\n\\sv_hostname\\Warfork\\mapname\\wfdm12\n14 32 \"^1ESCAPE",
+        ),
+      ),
+    ).toThrow(/malformed player line/i);
+  });
+
+  it("rejects oversized UDP packets and excessive player counts", () => {
+    const oversized = Buffer.alloc(MAX_UDP_PACKET_BYTES + 1, 0xff);
+    expect(() => parseStatusResponse(oversized)).toThrow(/exceeds/i);
+
+    const manyPlayers = Array.from(
+      { length: MAX_UDP_PLAYERS + 1 },
+      (_, idx) => `0 10 "Player${idx}" 0`,
+    );
+    const packet = buildOobPacket(
+      ["statusResponse", "\\sv_hostname\\Flood\\mapname\\wfdm12", ...manyPlayers].join("\n"),
+    );
+    expect(() => parseStatusResponse(packet)).toThrow(/player count exceeds/i);
+  });
+});

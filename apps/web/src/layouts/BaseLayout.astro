@@ -1,0 +1,110 @@
+---
+import "../styles/global.css";
+
+interface Props {
+  title: string;
+  description?: string;
+}
+
+const {
+  title,
+  description = "Warfork Duel stats, OpenSkill ratings, and server demo archive.",
+} = Astro.props;
+
+const pathname = Astro.url.pathname;
+
+const navItems = [
+  { href: "/leaderboard", label: "Leaderboard" },
+  { href: "/matches", label: "Matches" },
+  { href: "/servers", label: "Servers" },
+  { href: "/maps", label: "Maps" },
+  { href: "/docs", label: "Docs" },
+];
+
+function isActiveNav(href: string, currentPath: string): boolean {
+  if (href === "/") {
+    return currentPath === "/";
+  }
+  return currentPath === href || currentPath.startsWith(`${href}/`);
+}
+
+const fullTitle =
+  title === "Warfork Ranked" ? "Warfork Ranked" : `${title} — Warfork Ranked`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="theme-color" content="#0d1015" />
+    <title>{fullTitle}</title>
+  </head>
+  <body class="bg-canvas text-ink flex min-h-screen flex-col">
+    <div class="wf-accent-rule h-[2px] w-full" aria-hidden="true"></div>
+    <header class="border-border bg-surface border-b">
+      <div
+        class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 sm:px-6"
+      >
+        <a
+          href="/leaderboard"
+          class="flex items-baseline py-3 tracking-wider no-underline hover:no-underline"
+          aria-label="Warfork Ranked leaderboard"
+        >
+          <span class="text-war text-base font-bold tracking-[0.14em]">WAR</span><span
+            class="text-fork text-base font-bold tracking-[0.14em]"
+          >FORK</span><span class="text-muted ml-1.5 text-sm font-semibold tracking-[0.12em] uppercase">Ranked</span>
+        </a>
+
+        <nav aria-label="Primary" class="flex flex-wrap items-center gap-1">
+          {
+            navItems.map((item) => {
+              const active = isActiveNav(item.href, pathname);
+              return (
+                <a
+                  href={item.href}
+                  aria-current={active ? "page" : undefined}
+                  class:list={[
+                    "border-b-2 px-3 py-3 text-[0.95rem] font-medium no-underline transition-colors hover:no-underline",
+                    active
+                      ? "border-fork text-ink"
+                      : "text-muted hover:text-ink border-transparent",
+                  ]}
+                >
+                  {item.label}
+                </a>
+              );
+            })
+          }
+        </nav>
+      </div>
+    </header>
+
+    <main class="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
+      <slot />
+    </main>
+
+    <footer class="border-border bg-surface mt-10 border-t">
+      <div
+        class="text-muted mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 text-sm sm:px-6"
+      >
+        <span class="tabular-mono text-dim">warforkranked.com</span>
+        <div class="flex flex-wrap items-center gap-4">
+          <a href="/docs/about" class="text-muted hover:text-fork">About</a>
+          <a href="/docs/ratings" class="text-muted hover:text-fork">Ratings</a>
+          <a href="/docs/demos" class="text-muted hover:text-fork">Demos</a>
+          <a
+            href="/api/v1/health"
+            class="text-muted hover:text-fork tabular-mono"
+          >
+            /api/v1/health
+          </a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

@@ -1,0 +1,40 @@
+---
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import ServerCard from "../../components/ServerCard.astro";
+import { getDb } from "../../lib/db.js";
+import { getActiveServersWithSnapshots } from "../../lib/queries/servers.js";
+
+const servers = await getActiveServersWithSnapshots(getDb());
+---
+
+<BaseLayout
+  title="Servers"
+  description="Live Warfork Duel servers, current maps, players, and Steam launch links."
+>
+  <div class="space-y-4">
+    <div
+      class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3"
+    >
+      <div class="flex flex-wrap items-baseline gap-3">
+        <h1 class="text-ink text-xl font-semibold tracking-tight">Servers</h1>
+        <span class="text-dim tabular-mono text-sm">
+          {servers.length} active
+        </span>
+      </div>
+    </div>
+
+    {
+      servers.length === 0 ? (
+        <div class="border-border bg-surface text-muted border px-4 py-6 text-center text-sm">
+          No active servers configured.
+        </div>
+      ) : (
+        <div class="space-y-2">
+          {servers.map((server) => (
+            <ServerCard server={server} />
+          ))}
+        </div>
+      )
+    }
+  </div>
+</BaseLayout>

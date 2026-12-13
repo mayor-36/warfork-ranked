@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "matchUuid": "1787852520_duel_wfdm5_c92a4f",
+  "serverSlug": "eu-duel-1",
+  "gametype": "duel",
+  "gametypeVariant": "duel_ranked",
+  "map": "wfdm5",
+  "startedAt": "2026-08-27T17:42:00Z",
+  "endedAt": "2026-08-27T17:54:00Z",
+  "durationSeconds": 720,
+  "timeLimitSeconds": 600,
+  "overtimeSeconds": 120,
+  "forfeit": false,
+  "forfeitWinnerTeam": null,
+  "demoFilename": "2026-08-27_17-42_duel_wfdm5_ESCAPE_twinks_vs_Kaze_EU_auto9428.wfdz22",
+  "clips": [
+    {
+      "timestampSeconds": 684,
+      "steamId": "76561198000000001",
+      "clientNum": 0,
+      "label": "OT air rocket frag"
+    }
+  ],
+  "teams": [
+    {
+      "teamIndex": 0,
+      "score": 13,
+      "players": [
+        {
+          "steamId": "76561198000000001",
+          "clientNum": 0,
+          "rawName": "^1ESCAPE^7 twinks",
+          "isBot": false,
+          "score": 13,
+          "frags": 13,
+          "deaths": 12,
+          "suicides": 0,
+          "damageGiven": 3480,
+          "damageTaken": 3310,
+          "healthTaken": 980,
+          "armorTaken": 1340,
+          "items": {
+            "megaHealth": 7,
+            "redArmor": 9,
+            "yellowArmor": 13,
+            "greenArmor": 8,
+            "armorShards": 24
+          },
+          "weapons": {
+            "gb": { "shots": 10, "hits": 4, "damage": 120 },
+            "mg": { "shots": 160, "hits": 60, "damage": 480 },
+            "rg": { "shots": 54, "hits": 22, "damage": 286 },
+            "gl": { "shots": 25, "hits": 6, "damage": 360 },
+            "rl": { "shots": 44, "hits": 18, "damage": 990 },
+            "pg": { "shots": 88, "hits": 26, "damage": 364 },
+            "lg": { "shots": 235, "hits": 85, "damage": 505 },
+            "eb": { "shots": 13, "hits": 5, "damage": 375 }
+          }
+        }
+      ]
+    },
+    {
+      "teamIndex": 1,
+      "score": 12,
+      "players": [
+        {
+          "steamId": "76561198000000003",
+          "clientNum": 2,
+          "rawName": "^2Kaze^7-EU",
+          "isBot": false,
+          "score": 12,
+          "frags": 12,
+          "deaths": 13,
+          "suicides": 0,
+          "damageGiven": 3310,
+          "damageTaken": 3480,
+          "healthTaken": 910,
+          "armorTaken": 1290,
+          "items": {
+            "megaHealth": 6,
+            "redArmor": 8,
+            "yellowArmor": 12,
+            "greenArmor": 9,
+            "armorShards": 21
+          },
+          "weapons": {
+            "gb": { "shots": 7, "hits": 2, "damage": 60 },
+            "mg": { "shots": 148, "hits": 55, "damage": 440 },
+            "rg": { "shots": 46, "hits": 18, "damage": 234 },
+            "gl": { "shots": 20, "hits": 5, "damage": 295 },
+            "rl": { "shots": 41, "hits": 16, "damage": 890 },
+            "pg": { "shots": 82, "hits": 24, "damage": 336 },
+            "lg": { "shots": 220, "hits": 80, "damage": 480 },
+            "eb": { "shots": 16, "hits": 8, "damage": 575 }
+          }
+        }
+      ]
+    }
+  ]
+}

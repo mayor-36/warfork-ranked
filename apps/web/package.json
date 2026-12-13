@@ -1,0 +1,27 @@
+{
+  "name": "@warfork-ranked/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "start": "node dist/server/entry.mjs",
+    "typecheck": "astro check"
+  },
+  "dependencies": {
+    "@astrojs/node": "^11.2.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@warfork-ranked/db": "workspace:*",
+    "@warfork-ranked/shared": "workspace:*",
+    "astro": "^7.5.1",
+    "dotenv": "^18.0.10",
+    "drizzle-orm": "^0.45.4",
+    "tailwindcss": "^4.3.5"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.2"
+  }
+}

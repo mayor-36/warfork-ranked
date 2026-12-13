@@ -1,0 +1,232 @@
+---
+import type { PlayerRatingPoint } from "../lib/queries/players.js";
+import { formatDelta, formatUtcDate, formatUtcTimestamp } from "../lib/format.js";
+
+interface Props {
+  points: PlayerRatingPoint[];
+}
+
+const { points } = Astro.props;
+
+const width = 760;
+const height = 220;
+const padLeft = 52;
+const padRight = 20;
+const padTop = 18;
+const padBottom = 30;
+const plotWidth = width - padLeft - padRight;
+const plotHeight = height - padTop - padBottom;
+
+const ratings = points.map((p) => p.displayAfter);
+const rawMin = ratings.length > 0 ? Math.min(...ratings) : 1450;
+const rawMax = ratings.length > 0 ? Math.max(...ratings) : 1550;
+
+const span = rawMax - rawMin;
+const padding = span === 0 ? 50 : Math.max(20, Math.ceil(span * 0.15));
+const step = span > 400 ? 100 : span > 150 ? 50 : 25;
+const yMin = Math.max(0, Math.floor((rawMin - padding) / step) * step);
+const yMax = Math.max(yMin + step * 2, Math.ceil((rawMax + padding) / step) * step);
+const yRange = yMax - yMin;
+
+const tickCount = 4;
+const yTicks = Array.from({ length: tickCount + 1 }, (_, idx) => {
+  const value = Math.round(yMin + (yRange * idx) / tickCount);
+  const y = padTop + plotHeight - ((value - yMin) / yRange) * plotHeight;
+  return { value, y: Number(y.toFixed(2)) };
+});
+
+interface PlottedPoint {
+  x: number;
+  y: number;
+  point: PlayerRatingPoint;
+  color: string;
+  tooltip: string;
+}
+
+const plotted: PlottedPoint[] = points.map((point, index) => {
+  const x =
+    points.length <= 1
+      ? padLeft + plotWidth / 2
+      : padLeft + (index / (points.length - 1)) * plotWidth;
+  const y =
+    padTop + plotHeight - ((point.displayAfter - yMin) / yRange) * plotHeight;
+
+  const color =
+    point.displayDelta > 0
+      ? "#63C29B"
+      : point.displayDelta < 0
+        ? "#EEA4A4"
+        : "#9BC0EE";
+
+  const tooltip = `Rating ${point.displayAfter} (${formatDelta(point.displayDelta)} from ${point.displayBefore}) · ${point.mapName.toLowerCase()} · ${formatUtcTimestamp(point.recordedAt)}`;
+
+  return {
+    x: Number(x.toFixed(2)),
+    y: Number(y.toFixed(2)),
+    point,
+    color,
+    tooltip,
+  };
+});
+
+const linePath =
+  plotted.length >= 2
+    ? plotted
+        .map((pt, idx) => `${idx === 0 ? "M" : "L"}${pt.x},${pt.y}`)
+        .join(" ")
+    : "";
+
+const areaPath =
+  plotted.length >= 2
+    ? `${linePath} L${plotted[plotted.length - 1]!.x},${padTop + plotHeight} L${plotted[0]!.x},${padTop + plotHeight} Z`
+    : "";
+
+const firstDateLabel =
+  points.length > 0 ? formatUtcDate(points[0]!.recordedAt) : "";
+const lastDateLabel =
+  points.length > 1 ? formatUtcDate(points[points.length - 1]!.recordedAt) : "";
+const midDateLabel =
+  points.length >= 3
+    ? formatUtcDate(points[Math.floor((points.length - 1) / 2)]!.recordedAt)
+    : "";
+---
+
+{
+  points.length === 0 ? (
+    <div class="text-muted flex h-36 items-center justify-center text-xs">
+      No ranked rating history recorded yet.
+    </div>
+  ) : (
+    <div class="w-full overflow-x-auto">
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label={`Rating progression chart across ${points.length} ranked ${points.length === 1 ? "match" : "matches"}`}
+        class="block h-auto w-full min-w-[420px]"
+      >
+        <defs>
+          <linearGradient id="wf-rating-area" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#9BC0EE" stop-opacity="0.14" />
+            <stop offset="100%" stop-color="#9BC0EE" stop-opacity="0.0" />
+          </linearGradient>
+        </defs>
+
+        {/* Horizontal gridlines and Y-axis rating labels */}
+        {yTicks.map((tick) => (
+          <g>
+            <line
+              x1={padLeft}
+              y1={tick.y}
+              x2={width - padRight}
+              y2={tick.y}
+              stroke="#252D3B"
+              stroke-width="1"
+            />
+            <text
+              x={padLeft - 8}
+              y={tick.y + 3.5}
+              text-anchor="end"
+              fill="#8893A4"
+              font-size="12"
+              font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+            >
+              {tick.value}
+            </text>
+          </g>
+        ))}
+
+        {/* Single-point guide line */}
+        {plotted.length === 1 && plotted[0] && (
+          <line
+            x1={padLeft}
+            y1={plotted[0].y}
+            x2={width - padRight}
+            y2={plotted[0].y}
+            stroke="#9BC0EE"
+            stroke-opacity="0.4"
+            stroke-width="1"
+            stroke-dasharray="3 3"
+          />
+        )}
+
+        {/* Area and line path for 2+ points */}
+        {areaPath && <path d={areaPath} fill="url(#wf-rating-area)" />}
+        {linePath && (
+          <path
+            d={linePath}
+            fill="none"
+            stroke="#9BC0EE"
+            stroke-width="1.75"
+            stroke-linejoin="miter"
+            stroke-linecap="square"
+          />
+        )}
+
+        {/* Data point markers with native SVG tooltips */}
+        {plotted.map((pt) => (
+          <g>
+            <circle
+              cx={pt.x}
+              cy={pt.y}
+              r={plotted.length <= 20 ? 3.8 : 2.8}
+              fill={pt.color}
+              stroke="#131720"
+              stroke-width="1.25"
+            >
+              <title>{pt.tooltip}</title>
+            </circle>
+          </g>
+        ))}
+
+        {/* X-axis date labels */}
+        {points.length === 1 ? (
+          <text
+            x={padLeft + plotWidth / 2}
+            y={height - 8}
+            text-anchor="middle"
+            fill="#8893A4"
+            font-size="12"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+          >
+            {firstDateLabel}
+          </text>
+        ) : (
+          <>
+            <text
+              x={padLeft}
+              y={height - 8}
+              text-anchor="start"
+              fill="#8893A4"
+              font-size="12"
+              font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+            >
+              {firstDateLabel}
+            </text>
+            {midDateLabel && (
+              <text
+                x={padLeft + plotWidth / 2}
+                y={height - 8}
+                text-anchor="middle"
+                fill="#8893A4"
+                font-size="12"
+                font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+              >
+                {midDateLabel}
+              </text>
+            )}
+            <text
+              x={width - padRight}
+              y={height - 8}
+              text-anchor="end"
+              fill="#8893A4"
+              font-size="12"
+              font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+            >
+              {lastDateLabel}
+            </text>
+          </>
+        )}
+      </svg>
+    </div>
+  )
+}

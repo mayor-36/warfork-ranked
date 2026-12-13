@@ -1,0 +1,147 @@
+import { z } from "zod";
+
+export const STEAM_ID_64_REGEX = /^7656119\d{10}$/;
+
+export const steamId64Schema = z
+  .string()
+  .regex(
+    STEAM_ID_64_REGEX,
+    "SteamID64 must be a valid 17-digit individual SteamID64 starting with 7656119",
+  );
+
+export const weaponStatsSchema = z
+  .object({
+    shots: z.number().int().nonnegative(),
+    hits: z.number().int().nonnegative(),
+    damage: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export const playerWeaponsSchema = z
+  .object({
+    gb: weaponStatsSchema.optional(),
+    mg: weaponStatsSchema.optional(),
+    rg: weaponStatsSchema.optional(),
+    gl: weaponStatsSchema.optional(),
+    rl: weaponStatsSchema.optional(),
+    pg: weaponStatsSchema.optional(),
+    lg: weaponStatsSchema.optional(),
+    eb: weaponStatsSchema.optional(),
+  })
+  .strict();
+
+export const playerItemsSchema = z
+  .object({
+    megaHealth: z.number().int().nonnegative().default(0),
+    redArmor: z.number().int().nonnegative().default(0),
+    yellowArmor: z.number().int().nonnegative().default(0),
+    greenArmor: z.number().int().nonnegative().default(0),
+    armorShards: z.number().int().nonnegative().default(0),
+  })
+  .strict();
+
+export const matchClipSchema = z
+  .object({
+    timestampSeconds: z.number().nonnegative(),
+    steamId: steamId64Schema.nullable().optional(),
+    clientNum: z.number().int().nonnegative().optional(),
+    label: z.string().max(200).optional(),
+  })
+  .strict();
+
+export const matchPlayerSchema = z
+  .object({
+    steamId: steamId64Schema.nullable(),
+    clientNum: z.number().int().nonnegative().max(255),
+    rawName: z.string().min(1).max(128),
+    isBot: z.boolean(),
+    score: z.number().int(),
+    frags: z.number().int(),
+    deaths: z.number().int().nonnegative(),
+    suicides: z.number().int().nonnegative(),
+    damageGiven: z.number().int().nonnegative(),
+    damageTaken: z.number().int().nonnegative(),
+    healthTaken: z.number().int().nonnegative(),
+    armorTaken: z.number().int().nonnegative(),
+    items: playerItemsSchema,
+    weapons: playerWeaponsSchema,
+  })
+  .strict();
+
+export const matchTeamSchema = z
+  .object({
+    teamIndex: z.number().int().nonnegative().max(16),
+    score: z.number().int(),
+    players: z.array(matchPlayerSchema).max(32),
+  })
+  .strict();
+
+export const SAFE_FILENAME_REGEX = /^[A-Za-z0-9._-]+$/;
+
+export const matchLogSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    matchUuid: z
+      .string()
+      .min(1)
+      .max(128)
+      .regex(/^[A-Za-z0-9_.-]+$/, "matchUuid contains unsafe characters"),
+    serverSlug: z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(/^[a-z0-9][a-z0-9-]{0,63}$/i, "serverSlug contains unsafe characters"),
+    gametype: z.string().min(1).max(32),
+    gametypeVariant: z.string().min(1).max(64),
+    map: z
+      .string()
+      .min(1)
+      .max(64)
+      .refine(
+        (val) => !/[\0/\\]/.test(val) && !val.includes(".."),
+        "map contains unsafe path characters",
+      ),
+    startedAt: z.string().datetime({ offset: true }),
+    endedAt: z.string().datetime({ offset: true }),
+    durationSeconds: z.number().int().nonnegative().max(86_400),
+    timeLimitSeconds: z.number().int().nonnegative().max(86_400),
+    overtimeSeconds: z.number().int().nonnegative().max(86_400),
+    forfeit: z.boolean(),
+    forfeitWinnerTeam: z.number().int().nonnegative().max(16).nullable(),
+    demoFilename: z
+      .string()
+      .min(1)
+      .max(255)
+      .refine(
+        (val) =>
+          !/[\0/\\]/.test(val) &&
+          !val.includes("..") &&
+          !val.startsWith("."),
+        "demoFilename must be a safe single filename",
+      )
+      .nullable(),
+    clips: z.array(matchClipSchema).max(100).default([]),
+    teams: z.array(matchTeamSchema).min(1).max(8),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    const startMs = Date.parse(data.startedAt);
+    const endMs = Date.parse(data.endedAt);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs < startMs) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["endedAt"],
+        message: "endedAt must be greater than or equal to startedAt",
+      });
+    }
+  });
+
+export type SteamId64 = z.infer<typeof steamId64Schema>;
+export type WeaponStats = z.infer<typeof weaponStatsSchema>;
+export type PlayerWeapons = z.infer<typeof playerWeaponsSchema>;
+export type PlayerItems = z.infer<typeof playerItemsSchema>;
+export type MatchClip = z.infer<typeof matchClipSchema>;
+export type MatchPlayer = z.infer<typeof matchPlayerSchema>;
+export type MatchTeam = z.infer<typeof matchTeamSchema>;
+export type MatchLog = z.infer<typeof matchLogSchema>;
+export type MatchLogInput = z.input<typeof matchLogSchema>;

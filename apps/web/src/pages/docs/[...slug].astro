@@ -1,0 +1,74 @@
+---
+import { getCollection, render } from "astro:content";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+
+const rawSlug = (Astro.params.slug ?? "").replace(/^\/+|\/+$/g, "");
+const docs = (await getCollection("docs")).sort(
+  (a, b) =>
+    a.data.order - b.data.order || a.data.title.localeCompare(b.data.title),
+);
+
+const entry = docs.find((doc) => doc.id === rawSlug) ?? null;
+
+if (!entry) {
+  Astro.response.status = 404;
+}
+
+const rendered = entry ? await render(entry) : null;
+const Content = rendered?.Content ?? null;
+---
+
+<BaseLayout
+  title={entry ? entry.data.title : "Document Not Found"}
+  description={entry?.data.description}
+>
+  {
+    !entry || !Content ? (
+      <section class="border-border bg-surface mx-auto max-w-lg border p-6">
+        <h1 class="text-ink text-lg font-semibold">Document not found</h1>
+        <p class="text-muted mt-2 text-sm">
+          No documentation page exists for{" "}
+          <code class="tabular-mono">/docs/{rawSlug}</code>.
+        </p>
+        <p class="mt-4 text-xs">
+          <a href="/docs">&larr; Return to documentation</a>
+        </p>
+      </section>
+    ) : (
+      <div class="grid gap-6 lg:grid-cols-12">
+        <aside class="lg:col-span-3">
+          <div class="border-border bg-surface border">
+            <div class="bg-surface-alt border-border text-muted border-b px-3 py-2 text-xs font-semibold uppercase tracking-wider">
+              Docs
+            </div>
+            <nav aria-label="Documentation" class="divide-border divide-y">
+              {docs.map((doc) => {
+                const isCurrent = doc.id === entry.id;
+                return (
+                  <a
+                    href={`/docs/${doc.id}`}
+                    aria-current={isCurrent ? "page" : undefined}
+                    class:list={[
+                      "block border-l-2 px-3 py-2.5 text-sm no-underline transition-colors hover:no-underline",
+                      isCurrent
+                        ? "border-war bg-surface-hover text-ink font-semibold"
+                        : "text-muted hover:bg-surface-hover hover:text-ink border-transparent",
+                    ]}
+                  >
+                    {doc.data.title}
+                  </a>
+                );
+              })}
+            </nav>
+          </div>
+        </aside>
+
+        <article class="border-border bg-surface border p-5 sm:p-7 lg:col-span-9">
+          <div class="wf-prose">
+            <Content />
+          </div>
+        </article>
+      </div>
+    )
+  }
+</BaseLayout>

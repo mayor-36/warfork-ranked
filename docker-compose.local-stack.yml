@@ -1,0 +1,26 @@
+# Lightweight local smoke-test override for testing the built production images
+# without Caddy/TLS or live SFTP credentials:
+#   POSTGRES_PASSWORD=smoke_pg POSTGRES_WEB_PASSWORD=smoke_web \
+#     docker compose -p warfork-ranked-smoke -f docker-compose.prod.yml -f docker-compose.local-stack.yml up -d --build
+
+services:
+  web:
+    ports:
+      - "127.0.0.1:4321:4321"
+    environment:
+      PUBLIC_SITE_URL: http://127.0.0.1:4321
+      TRUST_CLOUDFLARE_PROXY: "false"
+
+  worker:
+    command: ["--dry-run"]
+    volumes: !reset []
+    environment:
+      SFTP_HOST: ""
+      SFTP_PASSWORD: ""
+      SFTP_PRIVATE_KEY_PATH: ""
+      SFTP_STRICT_HOST_KEY: "false"
+      SFTP_ALLOW_PASSWORD_AUTH: "false"
+
+  caddy:
+    profiles:
+      - tls
