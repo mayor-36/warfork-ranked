@@ -281,12 +281,6 @@ const resetHref = buildLeaderboardHref({
                   <th class="w-14 text-left">Rank</th>
                   <th class="text-left">Player</th>
                   <th class="text-right">Rating</th>
-                  <th
-                    class="text-right"
-                    title="OpenSkill uncertainty (sigma); hover values for mu"
-                  >
-                    ±σ
-                  </th>
                   <th class="text-right">W-L-D</th>
                   <th class="text-right">Win %</th>
                   <th class="text-right">Last Played</th>
@@ -318,12 +312,6 @@ const resetHref = buildLeaderboardHref({
                       </td>
                       <td class="tabular-mono text-ink text-right font-semibold">
                         {entry.displayRating}
-                      </td>
-                      <td
-                        class="tabular-mono text-muted cursor-help text-right text-sm"
-                        title={`μ = ${entry.mu.toFixed(2)}, σ = ${entry.sigma.toFixed(2)}, ordinal = ${entry.ordinal.toFixed(2)}`}
-                      >
-                        ±{entry.sigma.toFixed(2)}
                       </td>
                       <td class="tabular-mono text-muted text-right text-sm whitespace-nowrap">
                         <span class="text-positive">{entry.wins}</span>-<span

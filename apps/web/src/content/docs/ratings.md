@@ -57,7 +57,7 @@ Typical reference points on this scale:
 | Settled average player | `25.0` | `2.50` | `1500` |
 | Strong Duel player | `38.0` | `2.40` | `2020` |
 
-Both your integer display rating and your underlying `μ ± σ` values are shown transparently on each leaderboard and your player profile.
+Both your integer display rating and your underlying `μ ± σ` values are shown transparently on your player profile.
 
 ## Win / Loss / Draw Outcome Scoring
 
