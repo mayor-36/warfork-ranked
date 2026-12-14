@@ -43,6 +43,13 @@
       "when": 1797256465948,
       "tag": "0005_update_duel_map_pool",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797342865948,
+      "tag": "0006_add_server_api_token_hash",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""
+Warfork Ranked — Game-Node Sidecar Daemon (Python 3 stdlib only).
+
+Watches `<basewf>/matchlogs/*.json` for finished matches, submits them to the
+Hub's `/api/internal/matches/ingest` endpoint, and atomically writes
+`<basewf>/ranked/ratings.dat`, `ratings.ver`, and `match_result.dat` for
+AngelScript (`duel_ranked`) to consume with zero RCON calls.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+MAX_SENT_FILES = 200
+MAX_BACKOFF_SEC = 30.0
+INITIAL_BACKOFF_SEC = 1.0
+PARTIAL_JSON_RETRY_SEC = 0.25
+MAX_PARTIAL_JSON_RETRIES = 4
+USER_AGENT = "warfork-ranked-sidecar/1.0"
+
+log = logging.getLogger("warfork_ranked_sidecar")
+
+
+def sanitize_token(value: Any, fallback: str = "-") -> str:
+    """Strips whitespace, quotes, and control chars for unquoted AngelScript tokens."""
+    text = "" if value is None else str(value)
+    cleaned = "".join(
+        ch for ch in text if ord(ch) >= 33 and ord(ch) != 127 and ch not in ('"', "'")
+    ).strip()
+    return cleaned if cleaned else fallback
+
+
+def sanitize_quoted_name(raw_name: Any, fallback: str = "Player") -> str:
+    """Sanitizes a Warfork player name for safe quoted token parsing in AngelScript."""
+    text = "" if raw_name is None else str(raw_name)
+    cleaned = "".join(
+        "'" if ch == '"' else ch
+        for ch in text
+        if ord(ch) >= 32 and ord(ch) != 127
+    ).strip()
+    if len(cleaned) > 64:
+        cleaned = cleaned[:64]
+    return cleaned if cleaned else fallback
+
+
+def atomic_write_text(target: Path, content: str) -> None:
+    """Writes `content` to a sibling temp file, fsyncs, and atomically replaces `target`."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _format_scope_line(steam_id: str, map_scope: str, scope_data: dict[str, Any]) -> str:
+    display_rating = int(scope_data.get("displayRating", 1500))
+    rank = scope_data.get("rank")
+    rank_val = int(rank) if isinstance(rank, int) and rank > 0 else 0
+    is_prov = 1 if scope_data.get("isProvisional", True) else 0
+    matches_played = int(scope_data.get("matchesPlayed", 0))
+    threshold = int(scope_data.get("provisionalThreshold", 5 if map_scope == "all" else 3))
+    return (
+        f"P {sanitize_token(steam_id)} {sanitize_token(map_scope)} "
+        f"{display_rating} {rank_val} {is_prov} {matches_played} {threshold}"
+    )
+
+
+def format_ratings_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
+    """Formats `/api/internal/ratings` JSON into `(version, ratings_dat_text)`."""
+    version = sanitize_token(snapshot.get("version"), "0")
+    region_label = sanitize_token(snapshot.get("regionLabel"), "Region")
+    lines: list[str] = [f"VERSION {version} {region_label}"]
+
+    players = snapshot.get("players") or {}
+    if isinstance(players, dict):
+        for steam_id in sorted(players.keys()):
+            entry = players.get(steam_id)
+            if not isinstance(entry, dict):
+                continue
+            overall = entry.get("overall")
+            if isinstance(overall, dict):
+                lines.append(_format_scope_line(steam_id, "all", overall))
+            maps_obj = entry.get("maps")
+            if isinstance(maps_obj, dict):
+                for map_slug in sorted(maps_obj.keys()):
+                    map_scope = maps_obj.get(map_slug)
+                    if isinstance(map_scope, dict):
+                        lines.append(_format_scope_line(steam_id, map_slug, map_scope))
+
+    return version, "\n".join(lines) + "\n"
+
+
+def _scope_fields(scope: dict[str, Any] | None) -> tuple[int, int, int, int, int, int, int, int, int]:
+    if not isinstance(scope, dict):
+        return (0, 0, 0, 0, 0, 0, 0, 0, 0)
+    before = int(scope.get("displayBefore", 0))
+    after = int(scope.get("displayAfter", 0))
+    delta = int(scope.get("displayDelta", 0))
+    rank_before = scope.get("rankBefore")
+    rank_after = scope.get("rankAfter")
+    rb = int(rank_before) if isinstance(rank_before, int) and rank_before > 0 else 0
+    ra = int(rank_after) if isinstance(rank_after, int) and rank_after > 0 else 0
+    was_prov = 1 if scope.get("wasProvisional", False) else 0
+    is_prov = 1 if scope.get("isProvisional", False) else 0
+    played_after = int(scope.get("matchesPlayedAfter", 0))
+    thresh = int(scope.get("provisionalThreshold", 5))
+    return (before, after, delta, rb, ra, was_prov, is_prov, played_after, thresh)
+
+
+def format_match_result_dat(ingest_resp: dict[str, Any], now_unix: int) -> str:
+    """Formats `/api/internal/matches/ingest` JSON into `match_result.dat` text."""
+    match_uuid = sanitize_token(ingest_resp.get("matchUuid"), "-")
+    region_label = sanitize_token(ingest_resp.get("regionLabel"), "Region")
+    map_slug = sanitize_token(ingest_resp.get("map"), "-")
+    is_ranked = 1 if ingest_resp.get("isRanked", False) else 0
+    reason = sanitize_token(ingest_resp.get("unrankedReason"), "-")
+
+    lines: list[str] = [
+        f"RESULT {match_uuid} {int(now_unix)} {region_label} {map_slug} {is_ranked} {reason}"
+    ]
+
+    players = ingest_resp.get("players") or []
+    if isinstance(players, list):
+        for player in players:
+            if not isinstance(player, dict):
+                continue
+            steam_id = sanitize_token(player.get("steamId"), "-")
+            raw_name = sanitize_quoted_name(player.get("rawName"), "Player")
+            score = int(player.get("score", 0))
+
+            reg = _scope_fields(player.get("overall"))
+            map_obj = player.get("map")
+            has_map = 1 if isinstance(map_obj, dict) else 0
+            mp = _scope_fields(map_obj)
+
+            lines.append(
+                f'PLAYER {steam_id} "{raw_name}" {score} '
+                f"{reg[0]} {reg[1]} {reg[2]} {reg[3]} {reg[4]} {reg[5]} {reg[6]} {reg[7]} {reg[8]} "
+                f"{has_map} {mp[0]} {mp[1]} {mp[2]} {mp[3]} {mp[4]} {mp[5]} {mp[6]} {mp[7]} {mp[8]}"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class RetryState:
+    attempts: int = 0
+    next_retry_ts: float = 0.0
+    partial_attempts: int = 0
+
+
+@dataclass
+class InstanceConfig:
+    slug: str
+    basewf_path: Path
+    api_token: str
+
+
+@dataclass
+class InstanceRuntime:
+    config: InstanceConfig
+    etag: str | None = None
+    last_sync_ts: float = 0.0
+    sent_files: list[str] = field(default_factory=list)
+    sent_set: set[str] = field(default_factory=set)
+    retries: dict[str, RetryState] = field(default_factory=dict)
+
+    @property
+    def matchlogs_dir(self) -> Path:
+        return self.config.basewf_path / "matchlogs"
+
+    @property
+    def ranked_dir(self) -> Path:
+        return self.config.basewf_path / "ranked"
+
+    @property
+    def state_file(self) -> Path:
+        return self.ranked_dir / "sidecar_state.json"
+
+    def load_state(self) -> None:
+        if not self.state_file.exists():
+            return
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            raw_sent = data.get("sent_files")
+            if isinstance(raw_sent, list):
+                trimmed = [str(item) for item in raw_sent if isinstance(item, str)][-MAX_SENT_FILES:]
+                self.sent_files = trimmed
+                self.sent_set = set(trimmed)
+        except Exception as exc:
+            log.warning("[%s] Failed to read sidecar_state.json: %s", self.config.slug, exc)
+
+    def mark_sent(self, filename: str) -> None:
+        if filename in self.sent_set:
+            self.retries.pop(filename, None)
+            return
+        self.sent_files.append(filename)
+        if len(self.sent_files) > MAX_SENT_FILES:
+            evicted = self.sent_files[:-MAX_SENT_FILES]
+            self.sent_files = self.sent_files[-MAX_SENT_FILES:]
+            for old in evicted:
+                self.sent_set.discard(old)
+        self.sent_set.add(filename)
+        self.retries.pop(filename, None)
+        atomic_write_text(
+            self.state_file,
+            json.dumps({"sent_files": self.sent_files}, indent=2) + "\n",
+        )
+
+
+@dataclass
+class SidecarConfig:
+    hub_url: str
+    poll_match_interval_ms: int
+    sync_ratings_interval_sec: float
+    request_timeout_sec: float
+    instances: list[InstanceConfig]
+
+
+def load_config(path: Path) -> SidecarConfig:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    hub_url = str(raw["hubUrl"]).rstrip("/")
+    poll_ms = max(50, int(raw.get("pollMatchIntervalMs", 250)))
+    sync_sec = max(5.0, float(raw.get("syncRatingsIntervalSec", 30.0)))
+    timeout_sec = max(1.0, float(raw.get("requestTimeoutSec", 5.0)))
+
+    instances: list[InstanceConfig] = []
+    for item in raw["instances"]:
+        instances.append(
+            InstanceConfig(
+                slug=str(item["slug"]).strip(),
+                basewf_path=Path(str(item["basewfPath"])),
+                api_token=str(item["apiToken"]).strip(),
+            )
+        )
+
+    if not instances:
+        raise ValueError("Config must specify at least one instance.")
+
+    return SidecarConfig(
+        hub_url=hub_url,
+        poll_match_interval_ms=poll_ms,
+        sync_ratings_interval_sec=sync_sec,
+        request_timeout_sec=timeout_sec,
+        instances=instances,
+    )
+
+
+class SidecarRunner:
+    def __init__(self, config: SidecarConfig) -> None:
+        self.config = config
+        self.runtimes = [InstanceRuntime(config=inst) for inst in config.instances]
+        for rt in self.runtimes:
+            rt.ranked_dir.mkdir(parents=True, exist_ok=True)
+            rt.load_state()
+
+    def _http_request(
+        self,
+        method: str,
+        path: str,
+        token: str,
+        body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "User-Agent": USER_AGENT,
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        if extra_headers:
+            headers.update(extra_headers)
+
+        req = urllib.request.Request(
+            url=f"{self.config.hub_url}{path}",
+            data=body,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.request_timeout_sec) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, resp_headers, resp.read()
+        except urllib.error.HTTPError as err:
+            resp_headers = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+            return err.code, resp_headers, err.read()
+
+    def sync_ratings(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
+        now_val = time.monotonic() if now_mono is None else now_mono
+        headers: dict[str, str] = {}
+        if not force and rt.etag:
+            headers["If-None-Match"] = f'"{rt.etag}"'
+
+        try:
+            status, resp_headers, raw_body = self._http_request(
+                "GET",
+                "/api/internal/ratings",
+                rt.config.api_token,
+                extra_headers=headers,
+            )
+        except Exception as exc:
+            rt.last_sync_ts = now_val
+            log.warning("[%s] Ratings sync failed: %s", rt.config.slug, exc)
+            return False
+
+        rt.last_sync_ts = now_val
+
+        if status == 304:
+            return True
+
+        if status != 200:
+            log.warning("[%s] Ratings sync returned HTTP %d", rt.config.slug, status)
+            return False
+
+        try:
+            snapshot = json.loads(raw_body.decode("utf-8"))
+            version, ratings_dat = format_ratings_dat(snapshot)
+        except Exception as exc:
+            log.error("[%s] Failed to parse ratings snapshot: %s", rt.config.slug, exc)
+            return False
+
+        # Write ratings.dat BEFORE ratings.ver so AngelScript never reads stale data.
+        atomic_write_text(rt.ranked_dir / "ratings.dat", ratings_dat)
+        atomic_write_text(rt.ranked_dir / "ratings.ver", f"{version}\n")
+
+        raw_etag = resp_headers.get("etag", "").strip()
+        if raw_etag.startswith('"') and raw_etag.endswith('"') and len(raw_etag) >= 2:
+            raw_etag = raw_etag[1:-1]
+        rt.etag = raw_etag or version
+        log.info("[%s] Synced ratings snapshot version=%s", rt.config.slug, rt.etag)
+        return True
+
+    def sync_all_ratings(self, force: bool = False) -> None:
+        now_mono = time.monotonic()
+        for rt in self.runtimes:
+            self.sync_ratings(rt, force=force, now_mono=now_mono)
+
+    def _schedule_backoff(self, rt: InstanceRuntime, filename: str, now_mono: float) -> float:
+        state = rt.retries.get(filename) or RetryState()
+        state.attempts += 1
+        delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (state.attempts - 1)))
+        state.next_retry_ts = now_mono + delay
+        rt.retries[filename] = state
+        return delay
+
+    def poll_instance_matchlogs(
+        self,
+        rt: InstanceRuntime,
+        now_mono: float | None = None,
+        now_unix: int | None = None,
+    ) -> bool:
+        """Polls `<basewf>/matchlogs/*.json` for one instance. Returns True if any new match was ingested."""
+        now_val = time.monotonic() if now_mono is None else now_mono
+        unix_val = int(time.time()) if now_unix is None else now_unix
+
+        if not rt.matchlogs_dir.is_dir():
+            return False
+
+        ingested_any = False
+        entries = sorted(
+            p for p in rt.matchlogs_dir.iterdir()
+            if p.is_file() and p.name.lower().endswith(".json") and not p.name.startswith(".")
+        )
+
+        for entry in entries:
+            filename = entry.name
+            if filename in rt.sent_set:
+                continue
+
+            retry = rt.retries.get(filename)
+            if retry is not None and now_val < retry.next_retry_ts:
+                continue
+
+            try:
+                raw_bytes = entry.read_bytes()
+                parsed_payload = json.loads(raw_bytes.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                state = retry or RetryState()
+                state.partial_attempts += 1
+                if state.partial_attempts <= MAX_PARTIAL_JSON_RETRIES:
+                    state.next_retry_ts = now_val + PARTIAL_JSON_RETRY_SEC
+                    rt.retries[filename] = state
+                else:
+                    delay = self._schedule_backoff(rt, filename, now_val)
+                    log.warning(
+                        "[%s] Unreadable matchlog %s (%s); retry in %.1fs",
+                        rt.config.slug,
+                        filename,
+                        exc,
+                        delay,
+                    )
+                continue
+
+            body_bytes = json.dumps(parsed_payload).encode("utf-8")
+            try:
+                status, _, resp_bytes = self._http_request(
+                    "POST",
+                    "/api/internal/matches/ingest",
+                    rt.config.api_token,
+                    body=body_bytes,
+                )
+            except Exception as exc:
+                delay = self._schedule_backoff(rt, filename, now_val)
+                log.warning(
+                    "[%s] Match ingest failed for %s (%s); retry in %.1fs",
+                    rt.config.slug,
+                    filename,
+                    exc,
+                    delay,
+                )
+                continue
+
+            if status == 200:
+                try:
+                    resp_json = json.loads(resp_bytes.decode("utf-8"))
+                except Exception as exc:
+                    delay = self._schedule_backoff(rt, filename, now_val)
+                    log.warning(
+                        "[%s] Invalid JSON from Hub for %s (%s); retry in %.1fs",
+                        rt.config.slug,
+                        filename,
+                        exc,
+                        delay,
+                    )
+                    continue
+
+                resp_status = resp_json.get("status")
+                if resp_status == "ingested":
+                    result_text = format_match_result_dat(resp_json, unix_val)
+                    atomic_write_text(rt.ranked_dir / "match_result.dat", result_text)
+                    rt.mark_sent(filename)
+                    ingested_any = True
+                    log.info(
+                        "[%s] Ingested match %s (ranked=%s)",
+                        rt.config.slug,
+                        resp_json.get("matchUuid", filename),
+                        resp_json.get("isRanked"),
+                    )
+                elif resp_status == "duplicate":
+                    rt.mark_sent(filename)
+                    log.info("[%s] Duplicate matchlog %s marked sent", rt.config.slug, filename)
+                else:
+                    delay = self._schedule_backoff(rt, filename, now_val)
+                    log.warning(
+                        "[%s] Unexpected ingest status %r for %s; retry in %.1fs",
+                        rt.config.slug,
+                        resp_status,
+                        filename,
+                        delay,
+                    )
+            elif status in (400, 403):
+                log.error(
+                    "[%s] Rejected matchlog %s with HTTP %d: %s",
+                    rt.config.slug,
+                    filename,
+                    status,
+                    resp_bytes.decode("utf-8", errors="replace")[:300],
+                )
+                rt.mark_sent(filename)
+            else:
+                delay = self._schedule_backoff(rt, filename, now_val)
+                log.warning(
+                    "[%s] Hub returned HTTP %d for %s; retry in %.1fs",
+                    rt.config.slug,
+                    status,
+                    filename,
+                    delay,
+                )
+
+        return ingested_any
+
+    def tick(self) -> None:
+        now_mono = time.monotonic()
+        now_unix = int(time.time())
+        ingested_any = False
+
+        for rt in self.runtimes:
+            if self.poll_instance_matchlogs(rt, now_mono=now_mono, now_unix=now_unix):
+                ingested_any = True
+
+        if ingested_any:
+            self.sync_all_ratings(force=True)
+            return
+
+        for rt in self.runtimes:
+            if now_mono - rt.last_sync_ts >= self.config.sync_ratings_interval_sec:
+                self.sync_ratings(rt, force=False, now_mono=now_mono)
+
+    def run_forever(self) -> None:
+        stop_requested = False
+
+        def handle_signal(signum: int, _frame: Any) -> None:
+            nonlocal stop_requested
+            log.info("Received signal %d; shutting down.", signum)
+            stop_requested = True
+
+        signal.signal(signal.SIGINT, handle_signal)
+        signal.signal(signal.SIGTERM, handle_signal)
+
+        self.sync_all_ratings(force=True)
+        interval_sec = self.config.poll_match_interval_ms / 1000.0
+
+        while not stop_requested:
+            try:
+                self.tick()
+            except Exception as exc:
+                log.exception("Unhandled error in sidecar tick: %s", exc)
+            time.sleep(interval_sec)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Warfork Ranked game-node sidecar daemon")
+    parser.add_argument(
+        "--config",
+        default="/etc/warfork-ranked/sidecar.json",
+        help="Path to sidecar JSON config (default: /etc/warfork-ranked/sidecar.json)",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Sync ratings and poll matchlogs once, then exit.",
+    )
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+
+    config = load_config(Path(args.config))
+    runner = SidecarRunner(config)
+
+    if args.once:
+        runner.sync_all_ratings(force=True)
+        runner.tick()
+        return 0
+
+    runner.run_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

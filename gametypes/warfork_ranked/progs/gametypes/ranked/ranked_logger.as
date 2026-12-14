@@ -837,6 +837,7 @@ void WF_Ranked_OnMatchStart()
     g_wfRankedStartLevelTime = levelTime;
     g_wfRankedLastSnapshotTime = levelTime;
     WF_Ranked_SnapshotActiveTeams();
+    WF_Ranked_AnnounceMatchStart();
 }
 
 void WF_Ranked_OnThink()
@@ -853,6 +854,11 @@ void WF_Ranked_OnThink()
 
 void WF_Ranked_OnScoreEvent( Client @client, const String &in score_event, const String &in args )
 {
+    if ( score_event == "disconnect" )
+    {
+        WF_Ranked_ClearClientAnnouncement( @client );
+    }
+
     if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
         return;
 
@@ -897,6 +903,9 @@ void WF_Ranked_OnPlayerTeamChange( Entity @ent, int old_team, int new_team )
     if ( @ent == null || old_team == new_team )
         return;
 
+    if ( ( new_team == TEAM_ALPHA || new_team == TEAM_BETA ) && @ent.client != null )
+        WF_Ranked_AnnounceClientIfNew( @ent.client );
+
     if ( ( old_team == TEAM_ALPHA || old_team == TEAM_BETA ) && new_team == TEAM_SPECTATOR )
     {
         WF_Ranked_RecordForfeitByTeam( old_team, @ent );
@@ -915,6 +924,7 @@ void WF_Ranked_OnMatchEnd()
         return;
 
     WF_Ranked_WriteMatchLog();
+    WF_Ranked_Ratings_OnMatchEnd();
 }
 
 void WF_Ranked_OnShutdown()

@@ -1,6 +1,11 @@
 import { and, eq } from "drizzle-orm";
 import { createDb, servers } from "@warfork-ranked/db";
 import { isMainModule, loadWorkspaceEnv, parseWorkerEnv } from "./env.js";
+import {
+  createInternalApiServer,
+  startInternalApiServer,
+  stopInternalApiServer,
+} from "./http/server.js";
 import { createJsonLogger, serializeError, type Logger } from "./logger.js";
 import {
   hasSftpConfig,
@@ -96,7 +101,26 @@ export async function startWorkerDaemon(
     sftpPollIntervalMs: env.sftpPollIntervalMs,
     sftpArchiveProcessed: env.sftpArchiveProcessed,
     r2Enabled: r2Uploader.enabled,
+    internalApiEnabled: !cliArgs.dryRun && env.internalApiEnabled,
+    internalApiPort: env.internalApiPort,
   });
+
+  const internalApiServer =
+    !cliArgs.dryRun && env.internalApiEnabled
+      ? createInternalApiServer({ db, logger })
+      : null;
+
+  if (internalApiServer) {
+    const boundPort = await startInternalApiServer(
+      internalApiServer,
+      env.internalApiHost,
+      env.internalApiPort,
+    );
+    logger.info("internal_api_listening", {
+      host: env.internalApiHost,
+      port: boundPort,
+    });
+  }
 
   const udpLoop = startNonOverlappingLoop(
     "udp_poller",
@@ -184,7 +208,13 @@ export async function startWorkerDaemon(
     shuttingDown = true;
 
     logger.info("worker_stopping", { signal });
-    await Promise.all([udpLoop.stop(), sftpLoop.stop()]);
+    await Promise.all([
+      udpLoop.stop(),
+      sftpLoop.stop(),
+      internalApiServer
+        ? stopInternalApiServer(internalApiServer)
+        : Promise.resolve(),
+    ]);
     await close();
     logger.info("worker_stopped", { signal });
     process.exit(0);

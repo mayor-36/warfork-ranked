@@ -29,23 +29,30 @@ export interface LiveServerPlayer {
 }
 
 // 1. servers
-export const servers = pgTable("servers", {
-  id: serial("id").primaryKey(),
-  slug: text("slug").notNull().unique(),
-  name: text("name").notNull(),
-  host: text("host").notNull(),
-  udpPort: integer("udp_port").notNull().default(44400),
-  region: text("region").notNull(),
-  sftpEnabled: boolean("sftp_enabled").notNull().default(true),
-  sftpPort: integer("sftp_port"),
-  sftpUsername: text("sftp_username"),
-  sftpBasePath: text("sftp_base_path"),
-  sftpHostKeyFingerprint: text("sftp_host_key_fingerprint"),
-  isActive: boolean("is_active").notNull().default(true),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const servers = pgTable(
+  "servers",
+  {
+    id: serial("id").primaryKey(),
+    slug: text("slug").notNull().unique(),
+    name: text("name").notNull(),
+    host: text("host").notNull(),
+    udpPort: integer("udp_port").notNull().default(44400),
+    region: text("region").notNull(),
+    sftpEnabled: boolean("sftp_enabled").notNull().default(true),
+    sftpPort: integer("sftp_port"),
+    sftpUsername: text("sftp_username"),
+    sftpBasePath: text("sftp_base_path"),
+    sftpHostKeyFingerprint: text("sftp_host_key_fingerprint"),
+    apiTokenHash: text("api_token_hash"),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("servers_api_token_hash_uidx").on(table.apiTokenHash),
+  ],
+);
 
 // 2. players
 export const players = pgTable("players", {

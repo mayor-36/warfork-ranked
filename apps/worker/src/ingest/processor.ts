@@ -1,6 +1,8 @@
 import { eq, sql } from "drizzle-orm";
 import {
+  ALL_MAPS_SCOPE,
   evaluateDuelEligibility,
+  getProvisionalMatchThreshold,
   matchLogSchema,
   normalizeMapSlug,
   normalizeRegionSlug,
@@ -19,8 +21,15 @@ import {
 import {
   applyDuelMatchRatingsForScopes,
   DEFAULT_SEASON_ID,
+  isMapRegisteredForGametype,
+  type AppliedPlayerRating,
   type ApplyDuelRatingResult,
 } from "./applyDuelRating.js";
+import {
+  queryLeaderboardRanksForScope,
+  type PlayerMatchRatingDelta,
+  type ScopeDelta,
+} from "./ranks.js";
 
 export interface IngestMatchOptions {
   demoFilename?: string | null;
@@ -28,6 +37,7 @@ export interface IngestMatchOptions {
   demoR2Key?: string | null;
   seasonId?: string;
   expectedServerSlug?: string;
+  includeRankDeltas?: boolean;
 }
 
 export type IngestMatchResult =
@@ -41,12 +51,14 @@ export type IngestMatchResult =
       matchUuid: string;
       matchId: number;
       region?: string;
+      mapName?: string;
       isRanked: boolean;
       unrankedReason: UnrankedReason | null;
       winnerTeam: number | null;
       demoFilename: string | null;
       ratingResult: ApplyDuelRatingResult | null;
       mapRatingResult?: ApplyDuelRatingResult | null;
+      rankDeltas?: PlayerMatchRatingDelta[] | null;
     };
 
 /**
@@ -75,6 +87,40 @@ export function determineWinnerTeam(match: MatchLog): number | null {
   }
 
   return top.teamIndex;
+}
+
+function toScopeDelta(
+  scope: string,
+  applied: AppliedPlayerRating,
+  ranksBefore: ReadonlyMap<string, number>,
+  ranksAfter: ReadonlyMap<string, number>,
+): ScopeDelta {
+  const provisionalThreshold = getProvisionalMatchThreshold(scope);
+  const wasProvisional = applied.before.matchesPlayed < provisionalThreshold;
+  const isProvisional = applied.after.isProvisional;
+  const rankBefore = wasProvisional
+    ? null
+    : (ranksBefore.get(applied.steamId) ?? null);
+  const rankAfter = isProvisional
+    ? null
+    : (ranksAfter.get(applied.steamId) ?? null);
+  const rankDelta =
+    rankBefore !== null && rankAfter !== null ? rankBefore - rankAfter : null;
+
+  return {
+    scope,
+    provisionalThreshold,
+    displayBefore: applied.displayBefore,
+    displayAfter: applied.after.displayRating,
+    displayDelta: applied.after.displayDelta,
+    rankBefore,
+    rankAfter,
+    rankDelta,
+    wasProvisional,
+    isProvisional,
+    matchesPlayedBefore: applied.before.matchesPlayed,
+    matchesPlayedAfter: applied.after.matchesPlayed,
+  };
 }
 
 /**
@@ -252,6 +298,8 @@ export async function ingestMatch(
     // 6. OpenSkill rating update (only when eligible ranked Duel)
     let ratingResult: ApplyDuelRatingResult | null = null;
     let mapRatingResult: ApplyDuelRatingResult | null = null;
+    let rankDeltas: PlayerMatchRatingDelta[] | null = null;
+    const normalizedMap = normalizeMapSlug(match.map);
 
     if (eligibility.isRanked) {
       const sortedTeams = [...match.teams].sort(
@@ -275,11 +323,39 @@ export async function ingestMatch(
         );
       }
 
+      const includeRankDeltas = options.includeRankDeltas === true;
+      const steamIds = [player0.steamId, player1.steamId];
+      const mapRegistered = includeRankDeltas
+        ? await isMapRegisteredForGametype(tx, normalizedMap, match.gametype)
+        : undefined;
+
+      const [ranksBeforeOverall, ranksBeforeMap] = includeRankDeltas
+        ? await Promise.all([
+            queryLeaderboardRanksForScope(tx, {
+              gametype: match.gametype,
+              seasonId,
+              region: matchRegion,
+              mapName: ALL_MAPS_SCOPE,
+              steamIds,
+            }),
+            mapRegistered
+              ? queryLeaderboardRanksForScope(tx, {
+                  gametype: match.gametype,
+                  seasonId,
+                  region: matchRegion,
+                  mapName: normalizedMap,
+                  steamIds,
+                })
+              : Promise.resolve(new Map<string, number>()),
+          ])
+        : [new Map<string, number>(), new Map<string, number>()];
+
       const dualResult = await applyDuelMatchRatingsForScopes(tx, {
         matchId: insertedMatch.id,
         gametype: match.gametype,
         region: matchRegion,
-        matchMapName: normalizeMapSlug(match.map),
+        matchMapName: normalizedMap,
+        isMapRegistered: mapRegistered,
         seasonId,
         endedAt,
         winnerTeam,
@@ -290,6 +366,72 @@ export async function ingestMatch(
       });
       ratingResult = dualResult.overall;
       mapRatingResult = dualResult.map;
+
+      if (includeRankDeltas) {
+        const [ranksAfterOverall, ranksAfterMap] = await Promise.all([
+          queryLeaderboardRanksForScope(tx, {
+            gametype: match.gametype,
+            seasonId,
+            region: matchRegion,
+            mapName: ALL_MAPS_SCOPE,
+            steamIds,
+          }),
+          dualResult.map !== null
+            ? queryLeaderboardRanksForScope(tx, {
+                gametype: match.gametype,
+                seasonId,
+                region: matchRegion,
+                mapName: normalizedMap,
+                steamIds,
+              })
+            : Promise.resolve(new Map<string, number>()),
+        ]);
+
+        rankDeltas = [
+          {
+            steamId: player0.steamId,
+            rawName: player0.rawName,
+            cleanName: stripWarforkColors(player0.rawName),
+            teamIndex: team0.teamIndex,
+            score: player0.score,
+            overall: toScopeDelta(
+              ALL_MAPS_SCOPE,
+              dualResult.overall.playerA,
+              ranksBeforeOverall,
+              ranksAfterOverall,
+            ),
+            map: dualResult.map
+              ? toScopeDelta(
+                  normalizedMap,
+                  dualResult.map.playerA,
+                  ranksBeforeMap,
+                  ranksAfterMap,
+                )
+              : null,
+          },
+          {
+            steamId: player1.steamId,
+            rawName: player1.rawName,
+            cleanName: stripWarforkColors(player1.rawName),
+            teamIndex: team1.teamIndex,
+            score: player1.score,
+            overall: toScopeDelta(
+              ALL_MAPS_SCOPE,
+              dualResult.overall.playerB,
+              ranksBeforeOverall,
+              ranksAfterOverall,
+            ),
+            map: dualResult.map
+              ? toScopeDelta(
+                  normalizedMap,
+                  dualResult.map.playerB,
+                  ranksBeforeMap,
+                  ranksAfterMap,
+                )
+              : null,
+          },
+        ];
+      }
     }
 
     return {
@@ -297,12 +439,14 @@ export async function ingestMatch(
       matchUuid: match.matchUuid,
       matchId: insertedMatch.id,
       region: matchRegion,
+      mapName: normalizedMap,
       isRanked: eligibility.isRanked,
       unrankedReason: eligibility.unrankedReason,
       winnerTeam,
       demoFilename: resolvedDemoFilename,
       ratingResult,
       mapRatingResult,
+      rankDeltas,
     };
   });
 }

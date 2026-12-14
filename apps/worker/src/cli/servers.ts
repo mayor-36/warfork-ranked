@@ -15,6 +15,7 @@ import {
   type Server,
 } from "@warfork-ranked/db";
 import { isMainModule, loadWorkspaceEnv, parseWorkerEnv } from "../env.js";
+import { generateApiToken, hashApiToken } from "../http/auth.js";
 
 export { serverEntrySchema, serversConfigSchema };
 export type { ServerEntry, ServerEntryInput, ServersConfigInput };
@@ -40,6 +41,14 @@ export type ServersCliCommand =
       command: "sync";
       file: string;
       deactivateMissing: boolean;
+    }
+  | {
+      command: "rotate-token";
+      slug: string;
+    }
+  | {
+      command: "revoke-token";
+      slug: string;
     };
 
 export interface SyncServersResult {
@@ -68,7 +77,7 @@ function parseIntFlag(raw: string, flagName: string): number {
 }
 
 /**
- * Parses CLI arguments for the server management tool (`list`, `upsert`, `enable`, `disable`/`retire`, `sync`).
+ * Parses CLI arguments for the server management tool (`list`, `upsert`, `enable`, `disable`/`retire`, `sync`, `rotate-token`, `revoke-token`).
  */
 export function parseServersCliArgs(
   argv: readonly string[],
@@ -219,8 +228,33 @@ export function parseServersCliArgs(
     return { command: "upsert", entry: parsed };
   }
 
+  if (subcommand === "rotate-token" || subcommand === "revoke-token") {
+    let slug: string | undefined;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!;
+      if (arg === "--slug" || arg.startsWith("--slug=")) {
+        const res = readOptionValue(i, "--slug");
+        slug = res.value.trim();
+        i = res.nextIndex;
+      } else if (!arg.startsWith("-") && slug === undefined) {
+        slug = arg.trim();
+      } else {
+        throw new Error(`Unexpected argument "${arg}" for "${subcommand}".`);
+      }
+    }
+    if (!slug) {
+      throw new Error(
+        `Missing server slug for "${subcommand}" (pass <slug> or --slug=<slug>).`,
+      );
+    }
+    return {
+      command: subcommand,
+      slug: slug.toLowerCase(),
+    };
+  }
+
   throw new Error(
-    `Unknown subcommand "${subcommand}". Expected one of: list, upsert, enable, disable, retire, sync.`,
+    `Unknown subcommand "${subcommand}". Expected one of: list, upsert, enable, disable, retire, sync, rotate-token, revoke-token.`,
   );
 }
 
@@ -318,6 +352,60 @@ export async function setServerActive(
 }
 
 /**
+ * Generates and stores a fresh SHA-256 hashed Bearer token for the given server slug.
+ * Returns the plaintext token once for placement in the game-node sidecar config.
+ */
+export async function rotateServerApiToken(
+  db: ServersDbClient,
+  rawSlug: string,
+): Promise<{ slug: string; token: string; tokenHash: string }> {
+  const slug = rawSlug.trim().toLowerCase();
+  if (!slug) {
+    throw new Error("Server slug must not be empty.");
+  }
+
+  const token = generateApiToken();
+  const tokenHash = hashApiToken(token);
+
+  const [updated] = await db
+    .update(servers)
+    .set({ apiTokenHash: tokenHash })
+    .where(eq(servers.slug, slug))
+    .returning({ slug: servers.slug });
+
+  if (!updated) {
+    throw new Error(`No server found with slug "${slug}".`);
+  }
+
+  return { slug: updated.slug, token, tokenHash };
+}
+
+/**
+ * Revokes the Bearer token for the given server slug by clearing `api_token_hash`.
+ */
+export async function revokeServerApiToken(
+  db: ServersDbClient,
+  rawSlug: string,
+): Promise<Server> {
+  const slug = rawSlug.trim().toLowerCase();
+  if (!slug) {
+    throw new Error("Server slug must not be empty.");
+  }
+
+  const [updated] = await db
+    .update(servers)
+    .set({ apiTokenHash: null })
+    .where(eq(servers.slug, slug))
+    .returning();
+
+  if (!updated) {
+    throw new Error(`No server found with slug "${slug}".`);
+  }
+
+  return updated;
+}
+
+/**
  * Atomically syncs a fleet config object into PostgreSQL. When `deactivateMissing` is true,
  * servers absent from `config.servers` are marked inactive (`isActive=false`, `sftpEnabled=false`)
  * instead of deleted so foreign keys from `matches` stay intact.
@@ -365,6 +453,7 @@ function formatServerTable(rows: readonly Server[]): string {
     "ACTIVE",
     "SFTP",
     "HOST_KEY",
+    "API_TOKEN",
     "USER",
     "BASE_PATH",
     "NAME",
@@ -376,6 +465,7 @@ function formatServerTable(rows: readonly Server[]): string {
     row.isActive ? "yes" : "no",
     row.sftpEnabled ? `yes(${row.sftpPort ?? "env"})` : "no",
     row.sftpHostKeyFingerprint ? "pinned" : "unpinned",
+    row.apiTokenHash ? "set" : "-",
     row.sftpUsername ?? "(env)",
     row.sftpBasePath ?? "(env)",
     row.name,
@@ -439,6 +529,22 @@ async function main(): Promise<void> {
             `Deactivated ${result.deactivated.length} missing server(s): ${result.deactivated.join(", ")}.`,
           );
         }
+        break;
+      }
+      case "rotate-token": {
+        const rotated = await rotateServerApiToken(db, parsed.slug);
+        console.log(
+          `Rotated API token for server "${rotated.slug}".`,
+        );
+        console.log(
+          `Save this plaintext token once in the game node's sidecar config (chmod 600):`,
+        );
+        console.log(rotated.token);
+        break;
+      }
+      case "revoke-token": {
+        const revoked = await revokeServerApiToken(db, parsed.slug);
+        console.log(`Revoked API token for server "${revoked.slug}".`);
         break;
       }
     }

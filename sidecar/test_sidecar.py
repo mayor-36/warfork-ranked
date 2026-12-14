@@ -1,0 +1,295 @@
+import http.server
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from sidecar.warfork_ranked_sidecar import (
+    InstanceConfig,
+    SidecarConfig,
+    SidecarRunner,
+    atomic_write_text,
+    format_match_result_dat,
+    format_ratings_dat,
+    sanitize_quoted_name,
+    sanitize_token,
+)
+
+
+class SidecarFormattingTests(unittest.TestCase):
+    def test_sanitize_helpers(self) -> None:
+        self.assertEqual(sanitize_token("  EU-West \n"), "EU-West")
+        self.assertEqual(sanitize_token("   ", "-"), "-")
+        self.assertEqual(sanitize_quoted_name('^1"Evil"\nName\t'), "^1'Evil'Name")
+        self.assertEqual(sanitize_quoted_name("   "), "Player")
+        self.assertEqual(len(sanitize_quoted_name("A" * 100)), 64)
+
+    def test_format_ratings_dat_sorted_and_complete(self) -> None:
+        snapshot = {
+            "version": "abc123def4560001",
+            "regionLabel": "EU",
+            "players": {
+                "76561198000000002": {
+                    "overall": {
+                        "displayRating": 1580,
+                        "rank": None,
+                        "isProvisional": True,
+                        "matchesPlayed": 2,
+                        "provisionalThreshold": 5,
+                    },
+                    "maps": {},
+                },
+                "76561198000000001": {
+                    "overall": {
+                        "displayRating": 1642,
+                        "rank": 4,
+                        "isProvisional": False,
+                        "matchesPlayed": 12,
+                        "provisionalThreshold": 5,
+                    },
+                    "maps": {
+                        "wfdm12": {
+                            "displayRating": 1710,
+                            "rank": 2,
+                            "isProvisional": False,
+                            "matchesPlayed": 7,
+                            "provisionalThreshold": 3,
+                        }
+                    },
+                },
+            },
+        }
+        ver, text = format_ratings_dat(snapshot)
+        self.assertEqual(ver, "abc123def4560001")
+        lines = text.strip().splitlines()
+        self.assertEqual(lines[0], "VERSION abc123def4560001 EU")
+        self.assertEqual(lines[1], "P 76561198000000001 all 1642 4 0 12 5")
+        self.assertEqual(lines[2], "P 76561198000000001 wfdm12 1710 2 0 7 3")
+        self.assertEqual(lines[3], "P 76561198000000002 all 1580 0 1 2 5")
+
+    def test_format_match_result_dat_ranked_and_unranked(self) -> None:
+        ranked_resp = {
+            "matchUuid": "1787850600_duel_wfdm12_a4f9c2",
+            "regionLabel": "EU",
+            "map": "wfdm12",
+            "isRanked": True,
+            "unrankedReason": None,
+            "players": [
+                {
+                    "steamId": "76561198000000001",
+                    "rawName": '^1"ESCAPE"^7 twinks',
+                    "score": 14,
+                    "overall": {
+                        "displayBefore": 1642,
+                        "displayAfter": 1661,
+                        "displayDelta": 19,
+                        "rankBefore": 4,
+                        "rankAfter": 3,
+                        "wasProvisional": False,
+                        "isProvisional": False,
+                        "matchesPlayedAfter": 13,
+                        "provisionalThreshold": 5,
+                    },
+                    "map": {
+                        "displayBefore": 1710,
+                        "displayAfter": 1724,
+                        "displayDelta": 14,
+                        "rankBefore": 2,
+                        "rankAfter": 2,
+                        "wasProvisional": False,
+                        "isProvisional": False,
+                        "matchesPlayedAfter": 8,
+                        "provisionalThreshold": 3,
+                    },
+                }
+            ],
+        }
+        out = format_match_result_dat(ranked_resp, 1787851200)
+        lines = out.strip().splitlines()
+        self.assertEqual(
+            lines[0],
+            "RESULT 1787850600_duel_wfdm12_a4f9c2 1787851200 EU wfdm12 1 -",
+        )
+        self.assertEqual(
+            lines[1],
+            'PLAYER 76561198000000001 "^1\'ESCAPE\'^7 twinks" 14 1642 1661 19 4 3 0 0 13 5 1 1710 1724 14 2 2 0 0 8 3',
+        )
+
+        unranked_out = format_match_result_dat(
+            {
+                "matchUuid": "1787850700_duel_wfdm12_112233",
+                "regionLabel": "EU",
+                "map": "wfdm12",
+                "isRanked": False,
+                "unrankedReason": "too_short",
+                "players": [],
+            },
+            1787851205,
+        )
+        self.assertEqual(
+            unranked_out.strip(),
+            "RESULT 1787850700_duel_wfdm12_112233 1787851205 EU wfdm12 0 too_short",
+        )
+
+
+class MockHubState:
+    def __init__(self) -> None:
+        self.ratings_requests: list[str | None] = []
+        self.ingest_requests: list[dict] = []
+        self.snapshot = {
+            "version": "ver1",
+            "region": "eu-west",
+            "regionLabel": "EU",
+            "gametype": "duel",
+            "seasonId": "all-time",
+            "registeredMaps": ["wfdm12"],
+            "players": {
+                "76561198000000001": {
+                    "overall": {
+                        "displayRating": 1500,
+                        "rank": 1,
+                        "isProvisional": False,
+                        "matchesPlayed": 5,
+                        "provisionalThreshold": 5,
+                    },
+                    "maps": {},
+                }
+            },
+        }
+        self.next_ingest_status = 200
+        self.next_ingest_response: dict = {}
+
+
+def make_handler(state: MockHubState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path != "/api/internal/ratings":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.headers.get("Authorization") != "Bearer wfr_test_token":
+                self.send_response(401)
+                self.end_headers()
+                return
+            inm = self.headers.get("If-None-Match")
+            state.ratings_requests.append(inm)
+            etag = f'"{state.snapshot["version"]}"'
+            if inm == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+            body = json.dumps(state.snapshot).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            if self.path != "/api/internal/matches/ingest":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.headers.get("Authorization") != "Bearer wfr_test_token":
+                self.send_response(401)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            state.ingest_requests.append(payload)
+            body = json.dumps(state.next_ingest_response).encode("utf-8")
+            self.send_response(state.next_ingest_status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+class SidecarIntegrationTests(unittest.TestCase):
+    def test_sync_etag_ingest_duplicate_and_backoff(self) -> None:
+        hub_state = MockHubState()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub_state))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                basewf = Path(tmpdir) / "basewf"
+                (basewf / "matchlogs").mkdir(parents=True)
+                cfg = SidecarConfig(
+                    hub_url=f"http://127.0.0.1:{port}",
+                    poll_match_interval_ms=250,
+                    sync_ratings_interval_sec=30.0,
+                    request_timeout_sec=5.0,
+                    instances=[
+                        InstanceConfig(
+                            slug="eu-duel-1",
+                            basewf_path=basewf,
+                            api_token="wfr_test_token",
+                        )
+                    ],
+                )
+                runner = SidecarRunner(cfg)
+                rt = runner.runtimes[0]
+
+                # 1. Initial sync writes ratings.dat and ratings.ver
+                self.assertTrue(runner.sync_ratings(rt, force=True))
+                self.assertEqual((rt.ranked_dir / "ratings.ver").read_text().strip(), "ver1")
+                self.assertIn("VERSION ver1 EU", (rt.ranked_dir / "ratings.dat").read_text())
+
+                # 2. Subsequent non-forced sync sends If-None-Match and receives 304
+                self.assertTrue(runner.sync_ratings(rt, force=False))
+                self.assertEqual(hub_state.ratings_requests[-1], '"ver1"')
+
+                # 3. 5xx error applies backoff and does not mark file sent
+                match_file_1 = rt.matchlogs_dir / "1787850600_duel_wfdm12_a4f9c2.json"
+                atomic_write_text(match_file_1, json.dumps({"matchUuid": "m1"}))
+                hub_state.next_ingest_status = 500
+                hub_state.next_ingest_response = {"error": "boom"}
+                self.assertFalse(runner.poll_instance_matchlogs(rt, now_mono=100.0, now_unix=1000))
+                self.assertNotIn(match_file_1.name, rt.sent_set)
+                self.assertIn(match_file_1.name, rt.retries)
+                # Still in backoff at 100.5s
+                self.assertFalse(runner.poll_instance_matchlogs(rt, now_mono=100.5, now_unix=1001))
+                self.assertEqual(len(hub_state.ingest_requests), 1)
+
+                # 4. Retry after backoff succeeds and writes match_result.dat + syncs ratings
+                hub_state.next_ingest_status = 200
+                hub_state.next_ingest_response = {
+                    "status": "ingested",
+                    "matchUuid": "m1",
+                    "regionLabel": "EU",
+                    "map": "wfdm12",
+                    "isRanked": True,
+                    "unrankedReason": None,
+                    "players": [],
+                }
+                hub_state.snapshot["version"] = "ver2"
+                self.assertTrue(runner.poll_instance_matchlogs(rt, now_mono=102.0, now_unix=1002))
+                self.assertIn(match_file_1.name, rt.sent_set)
+                self.assertTrue(match_file_1.exists())  # Never deleted
+                self.assertIn("RESULT m1 1002 EU wfdm12 1 -", (rt.ranked_dir / "match_result.dat").read_text())
+
+                # 5. Duplicate response marks sent without overwriting match_result.dat
+                match_file_2 = rt.matchlogs_dir / "1787850700_duel_wfdm12_b5e1a0.json"
+                atomic_write_text(match_file_2, json.dumps({"matchUuid": "m2"}))
+                hub_state.next_ingest_response = {"status": "duplicate", "matchUuid": "m2", "matchId": 2}
+                self.assertFalse(runner.poll_instance_matchlogs(rt, now_mono=103.0, now_unix=1003))
+                self.assertIn(match_file_2.name, rt.sent_set)
+                self.assertIn("RESULT m1", (rt.ranked_dir / "match_result.dat").read_text())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

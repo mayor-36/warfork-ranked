@@ -1,0 +1,18 @@
+{
+  "hubUrl": "https://warforkranked.com",
+  "pollMatchIntervalMs": 250,
+  "syncRatingsIntervalSec": 30,
+  "requestTimeoutSec": 5,
+  "instances": [
+    {
+      "slug": "na-east-duel-1",
+      "basewfPath": "/home/warfork/instances/duel-1/.local/share/warfork-2.1/basewf",
+      "apiToken": "wfr_replace_with_token_from_servers_rotate_token"
+    },
+    {
+      "slug": "na-east-duel-2",
+      "basewfPath": "/home/warfork/instances/duel-2/.local/share/warfork-2.1/basewf",
+      "apiToken": "wfr_replace_with_token_from_servers_rotate_token"
+    }
+  ]
+}

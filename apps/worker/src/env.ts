@@ -7,6 +7,8 @@ export const DEFAULT_SFTP_PORT = 22;
 export const DEFAULT_SFTP_BASE_PATH = "/home/warfork/.local/share/warfork-2.1/basewf";
 export const DEFAULT_SFTP_POLL_INTERVAL_MS = 45_000;
 export const DEFAULT_UDP_POLL_INTERVAL_MS = 20_000;
+export const DEFAULT_INTERNAL_API_HOST = "0.0.0.0";
+export const DEFAULT_INTERNAL_API_PORT = 4322;
 
 export interface WorkerEnv {
   databaseUrl?: string;
@@ -27,6 +29,11 @@ export interface WorkerEnv {
   // UDP / RCON
   udpPollIntervalMs: number;
   gameServerRconPassword?: string;
+
+  // Internal HTTP API for game-node sidecars
+  internalApiEnabled: boolean;
+  internalApiHost: string;
+  internalApiPort: number;
 
   // Optional Cloudflare R2
   r2AccountId?: string;
@@ -176,6 +183,17 @@ export function parseWorkerEnv(
     gameServerRconPassword: readOptionalString(
       source,
       "GAME_SERVER_RCON_PASSWORD",
+    ),
+
+    internalApiEnabled: readBoolean(source, "INTERNAL_API_ENABLED", true),
+    internalApiHost:
+      readOptionalString(source, "INTERNAL_API_HOST") ??
+      DEFAULT_INTERNAL_API_HOST,
+    internalApiPort: readPositiveInt(
+      source,
+      "INTERNAL_API_PORT",
+      DEFAULT_INTERNAL_API_PORT,
+      65_535,
     ),
 
     r2AccountId: readOptionalString(source, "R2_ACCOUNT_ID"),

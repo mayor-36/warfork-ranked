@@ -2,7 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
 import SftpClient from "ssh2-sftp-client";
-import { inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { matchLogSchema } from "@warfork-ranked/shared";
 import { matches, type Database, type Server } from "@warfork-ranked/db";
 import {
@@ -89,6 +89,18 @@ export type SftpServerOverrides =
       sftpHostKeyFingerprint?: string | null;
     };
 
+export interface ExistingMatchRecord {
+  matchUuid: string;
+  matchId: number;
+  hasDemo: boolean;
+}
+
+export interface AttachMatchDemoInput {
+  demoFilename: string;
+  demoSizeBytes: number | null;
+  demoR2Key: string | null;
+}
+
 export const DEFAULT_MISSING_DEMO_GRACE_MS = 45_000;
 
 export interface PollServerSftpOptions {
@@ -101,6 +113,13 @@ export interface PollServerSftpOptions {
   findExistingMatchUuidsFn?: (
     matchUuids: readonly string[],
   ) => Promise<Set<string>>;
+  findExistingMatchesFn?: (
+    matchUuids: readonly string[],
+  ) => Promise<Map<string, ExistingMatchRecord>>;
+  attachMatchDemoFn?: (
+    matchId: number,
+    demo: AttachMatchDemoInput,
+  ) => Promise<void>;
   logger?: Logger;
   now?: () => number;
   minDemoStableAgeMs?: number;
@@ -472,18 +491,47 @@ function extractMatchUuidFromFilename(filename: string): string {
   return filename.replace(/\.json$/i, "");
 }
 
-async function queryExistingMatchUuids(
+async function queryExistingMatches(
   db: Database,
   matchUuids: readonly string[],
-): Promise<Set<string>> {
+): Promise<Map<string, ExistingMatchRecord>> {
   if (matchUuids.length === 0) {
-    return new Set();
+    return new Map();
   }
   const rows = await db
-    .select({ matchUuid: matches.matchUuid })
+    .select({
+      id: matches.id,
+      matchUuid: matches.matchUuid,
+      demoFilename: matches.demoFilename,
+      demoR2Key: matches.demoR2Key,
+    })
     .from(matches)
     .where(inArray(matches.matchUuid, [...matchUuids]));
-  return new Set(rows.map((row) => row.matchUuid));
+
+  const result = new Map<string, ExistingMatchRecord>();
+  for (const row of rows) {
+    result.set(row.matchUuid, {
+      matchUuid: row.matchUuid,
+      matchId: row.id,
+      hasDemo: row.demoFilename !== null || row.demoR2Key !== null,
+    });
+  }
+  return result;
+}
+
+async function attachMatchDemo(
+  db: Database,
+  matchId: number,
+  demo: AttachMatchDemoInput,
+): Promise<void> {
+  await db
+    .update(matches)
+    .set({
+      demoFilename: demo.demoFilename,
+      demoSizeBytes: demo.demoSizeBytes,
+      demoR2Key: demo.demoR2Key,
+    })
+    .where(and(eq(matches.id, matchId), isNull(matches.demoFilename)));
 }
 
 /**
@@ -527,20 +575,37 @@ export async function pollServerSftp(
   const client = (options.createClient ?? createSsh2SftpClient)();
   let connected = false;
 
-  const findExistingUuids = async (
+  const findExistingMatches = async (
     uuids: readonly string[],
-  ): Promise<Set<string>> => {
+  ): Promise<Map<string, ExistingMatchRecord>> => {
     if (uuids.length === 0) {
-      return new Set();
+      return new Map();
+    }
+    if (options.findExistingMatchesFn) {
+      return options.findExistingMatchesFn(uuids);
     }
     if (options.findExistingMatchUuidsFn) {
-      return options.findExistingMatchUuidsFn(uuids);
+      const legacySet = await options.findExistingMatchUuidsFn(uuids);
+      const mapped = new Map<string, ExistingMatchRecord>();
+      for (const uuid of legacySet) {
+        mapped.set(uuid, { matchUuid: uuid, matchId: 0, hasDemo: true });
+      }
+      return mapped;
     }
     if (!db) {
-      return new Set();
+      return new Map();
     }
-    return queryExistingMatchUuids(db, uuids);
+    return queryExistingMatches(db, uuids);
   };
+
+  const attachDemoFn =
+    options.attachMatchDemoFn ??
+    (async (matchId: number, demo: AttachMatchDemoInput) => {
+      if (!db) {
+        throw new Error("Database connection is required for demo backfill.");
+      }
+      await attachMatchDemo(db, matchId, demo);
+    });
 
   try {
     await client.connect(connectConfig);
@@ -655,10 +720,11 @@ export async function pollServerSftp(
     // 3. Identify pending matchlogs/*.json
 
     const candidateUuids = jsonFiles.map(extractMatchUuidFromFilename);
-    const existingUuids = await findExistingUuids(candidateUuids);
-    const pendingJsonFiles = jsonFiles.filter(
-      (filename) => !existingUuids.has(extractMatchUuidFromFilename(filename)),
-    );
+    const existingMatches = await findExistingMatches(candidateUuids);
+    const pendingJsonFiles = jsonFiles.filter((filename) => {
+      const existing = existingMatches.get(extractMatchUuidFromFilename(filename));
+      return !existing || !existing.hasDemo;
+    });
 
     // 4. Dry-run mode: strictly read-only summary and immediate disconnect
     if (options.dryRun) {
@@ -756,11 +822,69 @@ export async function pollServerSftp(
       });
     };
 
+    const uploadMatchedDemo = async (
+      filename: string,
+      parsedMatch: { gametype: string; startedAt: string },
+      matchedDemo: DemoFileCandidate,
+    ): Promise<string | null> => {
+      if (options.r2Uploader.enabled) {
+        if (
+          matchedDemo.sizeBytes != null &&
+          matchedDemo.sizeBytes > MAX_DEMO_BYTES
+        ) {
+          logger.error("sftp_demo_oversized_skipping_upload", {
+            serverSlug: server.slug,
+            filename,
+            demoFilename: matchedDemo.filename,
+            sizeBytes: matchedDemo.sizeBytes,
+            maxBytes: MAX_DEMO_BYTES,
+          });
+          return null;
+        }
+
+        const remoteDemoPath = posix.join(demosDir, matchedDemo.filename);
+        const rawDemo = await client.get(remoteDemoPath);
+        const demoBuffer = toBuffer(rawDemo);
+
+        if (demoBuffer.byteLength > MAX_DEMO_BYTES) {
+          logger.error("sftp_demo_oversized_skipping_upload", {
+            serverSlug: server.slug,
+            filename,
+            demoFilename: matchedDemo.filename,
+            sizeBytes: demoBuffer.byteLength,
+            maxBytes: MAX_DEMO_BYTES,
+          });
+          return null;
+        }
+
+        const uploadedKey = await options.r2Uploader.uploadDemo({
+          gametype: parsedMatch.gametype,
+          startedAt: parsedMatch.startedAt,
+          demoFilename: matchedDemo.filename,
+          body: demoBuffer,
+        });
+
+        if (uploadedKey !== null) {
+          demosUploaded += 1;
+        }
+        return uploadedKey;
+      }
+
+      // Invoke no-op uploader without downloading demo bytes over SFTP
+      return options.r2Uploader.uploadDemo({
+        gametype: parsedMatch.gametype,
+        startedAt: parsedMatch.startedAt,
+        demoFilename: matchedDemo.filename,
+        body: Buffer.alloc(0),
+      });
+    };
+
     for (const filename of jsonFiles) {
       try {
         const stemUuid = extractMatchUuidFromFilename(filename);
+        let existingRecord = existingMatches.get(stemUuid);
 
-        if (existingUuids.has(stemUuid)) {
+        if (existingRecord && existingRecord.hasDemo) {
           skippedDuplicates += 1;
           logger.info("sftp_match_skipped_duplicate", {
             serverSlug: server.slug,
@@ -868,12 +992,15 @@ export async function pollServerSftp(
         }
 
         // If JSON matchUuid differs from filename stem, check DB before downloading/uploading demo
-        if (parsedMatch.matchUuid !== stemUuid) {
-          const alreadyExists = await findExistingUuids([
+        if (!existingRecord && parsedMatch.matchUuid !== stemUuid) {
+          const foundByPayload = await findExistingMatches([
             parsedMatch.matchUuid,
           ]);
-          if (alreadyExists.has(parsedMatch.matchUuid)) {
-            existingUuids.add(parsedMatch.matchUuid);
+          existingRecord = foundByPayload.get(parsedMatch.matchUuid);
+          if (existingRecord) {
+            existingMatches.set(parsedMatch.matchUuid, existingRecord);
+          }
+          if (existingRecord && existingRecord.hasDemo) {
             skippedDuplicates += 1;
             logger.info("sftp_match_skipped_duplicate", {
               serverSlug: server.slug,
@@ -934,53 +1061,39 @@ export async function pollServerSftp(
 
         let demoR2Key: string | null = null;
         if (matchedDemo !== null) {
-          if (options.r2Uploader.enabled) {
-            if (
-              matchedDemo.sizeBytes != null &&
-              matchedDemo.sizeBytes > MAX_DEMO_BYTES
-            ) {
-              logger.error("sftp_demo_oversized_skipping_upload", {
-                serverSlug: server.slug,
-                filename,
-                demoFilename: matchedDemo.filename,
-                sizeBytes: matchedDemo.sizeBytes,
-                maxBytes: MAX_DEMO_BYTES,
-              });
-            } else {
-              const remoteDemoPath = posix.join(demosDir, matchedDemo.filename);
-              const rawDemo = await client.get(remoteDemoPath);
-              const demoBuffer = toBuffer(rawDemo);
+          demoR2Key = await uploadMatchedDemo(filename, parsedMatch, matchedDemo);
+        }
 
-              if (demoBuffer.byteLength > MAX_DEMO_BYTES) {
-                logger.error("sftp_demo_oversized_skipping_upload", {
-                  serverSlug: server.slug,
-                  filename,
-                  demoFilename: matchedDemo.filename,
-                  sizeBytes: demoBuffer.byteLength,
-                  maxBytes: MAX_DEMO_BYTES,
-                });
-              } else {
-                demoR2Key = await options.r2Uploader.uploadDemo({
-                  gametype: parsedMatch.gametype,
-                  startedAt: parsedMatch.startedAt,
-                  demoFilename: matchedDemo.filename,
-                  body: demoBuffer,
-                });
-
-                if (demoR2Key !== null) {
-                  demosUploaded += 1;
-                }
-              }
-            }
-          } else {
-            // Invoke no-op uploader without downloading demo bytes over SFTP
-            demoR2Key = await options.r2Uploader.uploadDemo({
-              gametype: parsedMatch.gametype,
-              startedAt: parsedMatch.startedAt,
+        if (existingRecord && !existingRecord.hasDemo) {
+          skippedDuplicates += 1;
+          if (matchedDemo !== null) {
+            await attachDemoFn(existingRecord.matchId, {
               demoFilename: matchedDemo.filename,
-              body: Buffer.alloc(0),
+              demoSizeBytes: matchedDemo.sizeBytes ?? null,
+              demoR2Key,
+            });
+            existingRecord.hasDemo = true;
+            logger.info("sftp_match_demo_backfilled", {
+              serverSlug: server.slug,
+              filename,
+              matchUuid: parsedMatch.matchUuid,
+              matchId: existingRecord.matchId,
+              demoFilename: matchedDemo.filename,
+              demoR2Key,
+            });
+          } else {
+            logger.info("sftp_match_demo_backfill_expired", {
+              serverSlug: server.slug,
+              filename,
+              matchUuid: parsedMatch.matchUuid,
+              matchId: existingRecord.matchId,
             });
           }
+
+          if (options.archiveProcessed) {
+            await archiveJsonFile(filename);
+          }
+          continue;
         }
 
         const ingestResult = await ingestFn(db as Database, parsedMatch, {
@@ -989,7 +1102,14 @@ export async function pollServerSftp(
           demoR2Key,
         });
 
-        existingUuids.add(parsedMatch.matchUuid);
+        existingMatches.set(parsedMatch.matchUuid, {
+          matchUuid: parsedMatch.matchUuid,
+          matchId: ingestResult.matchId,
+          hasDemo:
+            (ingestResult.status === "ingested" &&
+              (ingestResult.demoFilename !== null || demoR2Key !== null)) ||
+            ingestResult.status === "skipped_duplicate",
+        });
 
         if (ingestResult.status === "ingested") {
           ingested += 1;

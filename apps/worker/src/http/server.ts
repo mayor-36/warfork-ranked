@@ -1,0 +1,349 @@
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import { getRegionLabel, matchLogSchema } from "@warfork-ranked/shared";
+import type { Database } from "@warfork-ranked/db";
+import {
+  ingestMatch,
+  type IngestMatchOptions,
+  type IngestMatchResult,
+} from "../ingest/processor.js";
+import {
+  getRegionRatingsSnapshot,
+  type RegionRatingsSnapshot,
+} from "../ingest/ranks.js";
+import { defaultLogger, serializeError, type Logger } from "../logger.js";
+import {
+  authenticateServerToken,
+  extractBearerToken,
+  findServerByTokenHash,
+  type AuthenticatedServer,
+} from "./auth.js";
+
+export const MAX_INTERNAL_BODY_BYTES = 256 * 1024;
+
+export interface InternalApiDependencies {
+  db?: Database;
+  findServerByTokenHashFn?: (
+    tokenHash: string,
+  ) => Promise<AuthenticatedServer | null>;
+  getSnapshotFn?: (params: {
+    region: string;
+    gametype?: string;
+    seasonId?: string;
+  }) => Promise<RegionRatingsSnapshot>;
+  ingestMatchFn?: (
+    rawPayload: unknown,
+    options?: IngestMatchOptions,
+  ) => Promise<IngestMatchResult>;
+  logger?: Logger;
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super(`Request body exceeds ${MAX_INTERNAL_BODY_BYTES} bytes`);
+  }
+}
+
+class InvalidJsonError extends Error {
+  constructor() {
+    super("Request body is not valid JSON");
+  }
+}
+
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const contentLengthHeader = req.headers["content-length"];
+  if (typeof contentLengthHeader === "string") {
+    const declared = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declared) && declared > MAX_INTERNAL_BODY_BYTES) {
+      req.resume();
+      throw new PayloadTooLargeError();
+    }
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.byteLength;
+    if (totalBytes > MAX_INTERNAL_BODY_BYTES) {
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
+  }
+
+  const rawText = Buffer.concat(chunks).toString("utf8");
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    throw new InvalidJsonError();
+  }
+}
+
+function matchesIfNoneMatch(
+  headerValue: string | string[] | undefined,
+  version: string,
+): boolean {
+  const raw = Array.isArray(headerValue) ? headerValue.join(",") : headerValue;
+  if (typeof raw !== "string" || !raw.trim()) {
+    return false;
+  }
+
+  const exact = `"${version}"`;
+  const weak = `W/"${version}"`;
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .some((tag) => tag === exact || tag === weak || tag === version);
+}
+
+/**
+ * Creates the worker's internal HTTP server for `/api/internal/*` sidecar endpoints.
+ */
+export function createInternalApiServer(
+  deps: InternalApiDependencies,
+): Server {
+  const logger = deps.logger ?? defaultLogger;
+
+  const lookupServer =
+    deps.findServerByTokenHashFn ??
+    ((tokenHash: string) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for token lookup.");
+      }
+      return findServerByTokenHash(deps.db, tokenHash);
+    });
+
+  const getSnapshot =
+    deps.getSnapshotFn ??
+    ((params: { region: string; gametype?: string; seasonId?: string }) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for ratings snapshot.");
+      }
+      return getRegionRatingsSnapshot(deps.db, params);
+    });
+
+  const runIngest =
+    deps.ingestMatchFn ??
+    ((rawPayload: unknown, options?: IngestMatchOptions) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for match ingest.");
+      }
+      return ingestMatch(deps.db, rawPayload, options);
+    });
+
+  return createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const pathname = url.pathname;
+      const method = (req.method ?? "GET").toUpperCase();
+
+      if (pathname === "/api/internal/health") {
+        if (method !== "GET") {
+          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
+          return;
+        }
+        sendJson(res, 200, { status: "ok" });
+        return;
+      }
+
+      if (pathname === "/api/internal/ratings") {
+        if (method !== "GET") {
+          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
+          return;
+        }
+
+        const token = extractBearerToken(req.headers.authorization);
+        const auth = await authenticateServerToken(token, lookupServer);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error });
+          return;
+        }
+
+        const gametype = url.searchParams.get("gametype")?.trim() || undefined;
+        const seasonId = url.searchParams.get("season")?.trim() || undefined;
+
+        const snapshot = await getSnapshot({
+          region: auth.server.region,
+          gametype,
+          seasonId,
+        });
+        const etag = `"${snapshot.version}"`;
+
+        if (matchesIfNoneMatch(req.headers["if-none-match"], snapshot.version)) {
+          res.writeHead(304, {
+            ETag: etag,
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+
+        sendJson(res, 200, snapshot, { ETag: etag });
+        return;
+      }
+
+      if (pathname === "/api/internal/matches/ingest") {
+        if (method !== "POST") {
+          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+          return;
+        }
+
+        const token = extractBearerToken(req.headers.authorization);
+        const auth = await authenticateServerToken(token, lookupServer);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error });
+          return;
+        }
+
+        let rawPayload: unknown;
+        try {
+          rawPayload = await readJsonBody(req);
+        } catch (err: unknown) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(res, 413, { error: err.message });
+            return;
+          }
+          if (err instanceof InvalidJsonError) {
+            sendJson(res, 400, { error: err.message });
+            return;
+          }
+          throw err;
+        }
+
+        const validation = matchLogSchema.safeParse(rawPayload);
+        if (!validation.success) {
+          sendJson(res, 400, {
+            error: "Invalid match log payload.",
+            issues: validation.error.issues.map((issue) => ({
+              path: issue.path.join("."),
+              message: issue.message,
+            })),
+          });
+          return;
+        }
+
+        const parsedMatch = validation.data;
+        if (parsedMatch.serverSlug !== auth.server.slug) {
+          logger.warn("internal_api_server_slug_mismatch", {
+            authenticatedSlug: auth.server.slug,
+            payloadServerSlug: parsedMatch.serverSlug,
+            matchUuid: parsedMatch.matchUuid,
+          });
+          sendJson(res, 403, {
+            error: `Match serverSlug "${parsedMatch.serverSlug}" is not authorized for token belonging to "${auth.server.slug}".`,
+          });
+          return;
+        }
+
+        const ingestResult = await runIngest(parsedMatch, {
+          expectedServerSlug: auth.server.slug,
+          includeRankDeltas: true,
+        });
+
+        if (ingestResult.status === "skipped_duplicate") {
+          sendJson(res, 200, {
+            status: "duplicate",
+            matchUuid: ingestResult.matchUuid,
+            matchId: ingestResult.matchId,
+          });
+          return;
+        }
+
+        const resolvedRegion = ingestResult.region ?? auth.server.region;
+        logger.info("internal_api_match_ingested", {
+          serverSlug: auth.server.slug,
+          matchUuid: ingestResult.matchUuid,
+          matchId: ingestResult.matchId,
+          isRanked: ingestResult.isRanked,
+          unrankedReason: ingestResult.unrankedReason,
+        });
+
+        sendJson(res, 200, {
+          status: "ingested",
+          matchUuid: ingestResult.matchUuid,
+          matchId: ingestResult.matchId,
+          region: resolvedRegion,
+          regionLabel: getRegionLabel(resolvedRegion),
+          map: ingestResult.mapName ?? parsedMatch.map.toLowerCase(),
+          isRanked: ingestResult.isRanked,
+          unrankedReason: ingestResult.unrankedReason,
+          winnerTeam: ingestResult.winnerTeam,
+          forfeit: parsedMatch.forfeit,
+          players: ingestResult.rankDeltas ?? [],
+        });
+        return;
+      }
+
+      sendJson(res, 404, { error: "Not Found" });
+    } catch (err: unknown) {
+      logger.error("internal_api_request_error", {
+        method: req.method,
+        url: req.url,
+        error: serializeError(err),
+      });
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: "Internal Server Error" });
+      } else {
+        res.end();
+      }
+    }
+  });
+}
+
+export async function startInternalApiServer(
+  server: Server,
+  host: string,
+  port: number,
+): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, host);
+  });
+
+  const addr = server.address();
+  if (addr && typeof addr === "object") {
+    return addr.port;
+  }
+  return port;
+}
+
+export async function stopInternalApiServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.close((err) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    });
+  });
+}

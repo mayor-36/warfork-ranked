@@ -28,6 +28,8 @@
     "servers:sync": "pnpm --filter @warfork-ranked/worker servers sync",
     "servers:enable": "pnpm --filter @warfork-ranked/worker servers enable",
     "servers:disable": "pnpm --filter @warfork-ranked/worker servers disable",
+    "servers:rotate-token": "pnpm --filter @warfork-ranked/worker servers rotate-token",
+    "servers:revoke-token": "pnpm --filter @warfork-ranked/worker servers revoke-token",
     "web:dev": "pnpm --filter @warfork-ranked/web dev",
     "web:build": "pnpm --filter @warfork-ranked/web build",
     "web:start": "node apps/web/dist/server/entry.mjs",

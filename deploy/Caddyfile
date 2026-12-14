@@ -13,16 +13,6 @@ https://{$PUBLIC_SITE_DOMAIN} {
 	tls {$CADDY_TLS_CERT:/run/secrets/cf-origin.pem} {$CADDY_TLS_KEY:/run/secrets/cf-origin.key}
 	encode zstd gzip
 
-	request_body {
-		max_size 64KB
-	}
-
-	@disallowed_methods not method GET HEAD
-	respond @disallowed_methods "Method Not Allowed" 405
-
-	@blocked_internal path /_image /_image/* /_server-islands /_server-islands/*
-	respond @blocked_internal 404
-
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
 		X-Content-Type-Options "nosniff"
@@ -34,5 +24,28 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		-X-Powered-By
 	}
 
-	reverse_proxy web:4321
+	handle /api/internal/* {
+		request_body {
+			max_size 256KB
+		}
+
+		@disallowed_internal_methods not method GET POST
+		respond @disallowed_internal_methods "Method Not Allowed" 405
+
+		reverse_proxy worker:4322
+	}
+
+	handle {
+		request_body {
+			max_size 64KB
+		}
+
+		@disallowed_methods not method GET HEAD
+		respond @disallowed_methods "Method Not Allowed" 405
+
+		@blocked_internal path /_image /_image/* /_server-islands /_server-islands/*
+		respond @blocked_internal 404
+
+		reverse_proxy web:4321
+	}
 }

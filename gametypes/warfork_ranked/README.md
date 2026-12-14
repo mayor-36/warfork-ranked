@@ -5,8 +5,9 @@ Server-side AngelScript `duel_ranked` gametype built on top of stock Warfork **1
 All custom match-tracking, item-pickup counting, `item_health_mega` restoration, forfeit handling, strict JSON escaping, and file output live in a single isolated module:
 
 - `progs/gametypes/ranked/ranked_logger.as` — All Warfork Ranked match logging and item restoration logic.
+- `progs/gametypes/ranked/ranked_ratings.as` — In-game scoreboard rating/rank column, `ratings`/`rank` console commands, connect/match-start callouts, and sub-second post-match delta display (backed by `sidecar/`).
 - `progs/gametypes/duel_ranked.as` — Stock Warfork Duel with minimal `// --- WARFORK RANKED HOOK START / END ---` calls (zero Duel gameplay changes).
-- `progs/gametypes/duel_ranked.gt` & `duel_ranked.gtd` — Gametype manifest and description loading `ranked/ranked_logger.as` and `duel_ranked.as` under `g_gametype duel_ranked`.
+- `progs/gametypes/duel_ranked.gt` & `duel_ranked.gtd` — Gametype manifest and description loading `ranked/ranked_logger.as`, `ranked/ranked_ratings.as`, and `duel_ranked.as` under `g_gametype duel_ranked`.
 
 ## Staging the Release Files
 
@@ -22,6 +23,7 @@ This stages the loose `progs/gametypes/` files into `dist/gametype/duel_ranked/p
 - `progs/gametypes/duel_ranked.gtd`
 - `progs/gametypes/duel_ranked.as`
 - `progs/gametypes/ranked/ranked_logger.as`
+- `progs/gametypes/ranked/ranked_ratings.as`
 
 Because every filename is unique and not present in `data0_21pure.pk3`, `sv_pure "1"` loads them directly on the server with zero client downloads.
 
@@ -93,6 +95,12 @@ wfdm1 288 -288 192
 wdm1_014 -144 -720 -16
 #q3dm6 -576 -256 136
 ```
+
+## In-Game Ratings, Scoreboard & Console Commands
+
+- **Scoreboard:** Replaces the `Clan` column with `Rating` showing each player's regional overall rating and leaderboard rank (`1642/#4`, `1580/P` for provisional, or `-` for unrated/bots).
+- **Console Commands:** Players and spectators can run `ratings` or `rank` in the console to view all connected players' Region overall and current Map rating & rank.
+- **Sidecar Sync:** Deploy and run `sidecar/warfork_ranked_sidecar.py` on each game node (see [`../../sidecar/README.md`](../../sidecar/README.md)) to populate `basewf/ranked/ratings.dat`, `ratings.ver`, and `match_result.dat` with sub-second post-match deltas during intermission.
 
 ## Verifying SteamID64 Extraction & Anti-Spoofing on a Live Server
 

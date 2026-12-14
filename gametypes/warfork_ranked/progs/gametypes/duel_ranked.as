@@ -157,6 +157,14 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
         return true;
     }
 
+    // --- WARFORK RANKED HOOK START ---
+    else if ( cmdString == "ratings" || cmdString == "rank" )
+    {
+        WF_Ranked_OnRatingsCommand( @client );
+        return true;
+    }
+    // --- WARFORK RANKED HOOK END ---
+
     return false;
 }
 
@@ -199,14 +207,16 @@ String @GT_ScoreboardMessage( uint maxlen )
 
             int playerID = ( ent.isGhosting() && ( match.getState() == MATCH_STATE_PLAYTIME ) ) ? -( ent.playerNum + 1 ) : ent.playerNum;
 
-            // "AVATAR Name Clan Score Frags Sui Ping R"
+            // --- WARFORK RANKED HOOK START ---
+            // "AVATAR Name Rating Score Frags Sui Ping R"
             entry = "&p " + playerID + " " + playerID + " "
-                    + ent.client.clanName + " "
+                    + WF_Ranked_FormatScoreboardCell( @ent.client ) + " "
                     + ent.client.stats.score + " "
                     + ent.client.stats.frags + " "
                     + ent.client.stats.suicides + " "
                     + ent.client.ping + " "
                     + ( ent.client.isReady() ? "1" : "0" ) + " ";
+            // --- WARFORK RANKED HOOK END ---
 
             if ( scoreboardMessage.len() + entry.len() < maxlen )
                 scoreboardMessage += entry;
@@ -322,6 +332,10 @@ void GT_ThinkRules()
     }
 
     GENERIC_Think();
+
+    // --- WARFORK RANKED HOOK START ---
+    WF_Ranked_Ratings_OnThink();
+    // --- WARFORK RANKED HOOK END ---
 
     if ( match.getState() >= MATCH_STATE_POSTMATCH )
         return;
@@ -538,9 +552,11 @@ void GT_InitGametype()
     for ( int team = TEAM_PLAYERS; team < GS_MAX_TEAMS; team++ )
         gametype.setTeamSpawnsystem( team, SPAWNSYSTEM_INSTANT, 0, 0, false );
 
+    // --- WARFORK RANKED HOOK START ---
     // define the scoreboard layout
-    G_ConfigString( CS_SCB_PLAYERTAB_LAYOUT, "%a l1 %n 112 %s 52 %i 44 %i 42 %i 38 %l 38 %r l1" );
-    G_ConfigString( CS_SCB_PLAYERTAB_TITLES, "AVATAR Name Clan Score Frags Sui Ping R" );
+    G_ConfigString( CS_SCB_PLAYERTAB_LAYOUT, "%a l1 %n 112 %s 72 %i 44 %i 42 %i 38 %l 38 %r l1" );
+    G_ConfigString( CS_SCB_PLAYERTAB_TITLES, "AVATAR Name Rating Score Frags Sui Ping R" );
+    // --- WARFORK RANKED HOOK END ---
 
     // add commands
     G_RegisterCommand( "drop" );
@@ -550,5 +566,6 @@ void GT_InitGametype()
 
     // --- WARFORK RANKED HOOK START ---
     WF_Ranked_Init();
+    WF_Ranked_Ratings_Init();
     // --- WARFORK RANKED HOOK END ---
 }

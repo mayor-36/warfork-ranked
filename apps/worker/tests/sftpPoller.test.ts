@@ -969,4 +969,155 @@ describe("pollServerSftp", () => {
     expect(uploadDemoSpy).not.toHaveBeenCalled();
     expect(entries.some((e) => e.event === "sftp_demo_oversized_skipping_upload")).toBe(true);
   });
+
+  it("backfills a demo onto an already-ingested match missing demo_filename and archives after upload", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const demoFilename =
+      "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_TETO_Maine_auto9417.wfdz22";
+    const validMatch = createValidMatchLog({ demoFilename: null });
+
+    const { client, files } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoFilename,
+            type: "-",
+            size: 4096,
+            modifyTime: nowMs - 1_000, // unstable initially
+          },
+        ],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_a4f9c2.json",
+            type: "-",
+            size: 1000,
+            modifyTime: nowMs - 5_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(validMatch),
+        [`${BASE_PATH}/demos/server/${demoFilename}`]: Buffer.from("demo-bytes"),
+      },
+    });
+
+    const ingestMatchSpy = vi.fn();
+    const attachMatchDemoSpy = vi.fn(async () => {});
+    const uploadDemoSpy = vi.fn(async () => "demos/duel/2026/08/auto9417.wfdz22");
+
+    // Poll 1: demo still unstable -> deferred without archiving
+    const poll1 = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: { enabled: true, uploadDemo: uploadDemoSpy },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchesFn: async () =>
+        new Map([
+          [
+            validMatch.matchUuid,
+            { matchUuid: validMatch.matchUuid, matchId: 42, hasDemo: false },
+          ],
+        ]),
+      attachMatchDemoFn: attachMatchDemoSpy,
+      logger,
+      now: () => nowMs,
+      minDemoStableAgeMs: 10_000,
+    });
+
+    expect(poll1.deferred).toBe(1);
+    expect(poll1.archived).toBe(0);
+    expect(attachMatchDemoSpy).not.toHaveBeenCalled();
+
+    // Poll 2: demo is now stable -> backfills onto matchId=42 and archives JSON
+    const poll2 = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: { enabled: true, uploadDemo: uploadDemoSpy },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchesFn: async () =>
+        new Map([
+          [
+            validMatch.matchUuid,
+            { matchUuid: validMatch.matchUuid, matchId: 42, hasDemo: false },
+          ],
+        ]),
+      attachMatchDemoFn: attachMatchDemoSpy,
+      logger,
+      now: () => nowMs + 15_000,
+      minDemoStableAgeMs: 10_000,
+    });
+
+    expect(poll2.ingested).toBe(0);
+    expect(poll2.skippedDuplicates).toBe(1);
+    expect(poll2.demosUploaded).toBe(1);
+    expect(poll2.archived).toBe(1);
+    expect(ingestMatchSpy).not.toHaveBeenCalled();
+    expect(attachMatchDemoSpy).toHaveBeenCalledWith(42, {
+      demoFilename,
+      demoSizeBytes: 4096,
+      demoR2Key: "demos/duel/2026/08/auto9417.wfdz22",
+    });
+    expect(entries.some((e) => e.event === "sftp_match_demo_backfilled")).toBe(true);
+    expect(files.has(`${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`)).toBe(true);
+  });
+
+  it("archives an already-ingested match missing demo after grace period expires", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const validMatch = createValidMatchLog({ demoFilename: null });
+
+    const { client, files } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_a4f9c2.json",
+            type: "-",
+            size: 1000,
+            modifyTime: nowMs - 120_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(validMatch),
+      },
+    });
+
+    const ingestMatchSpy = vi.fn();
+    const attachMatchDemoSpy = vi.fn();
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: createR2Uploader({}, { logger }),
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchesFn: async () =>
+        new Map([
+          [
+            validMatch.matchUuid,
+            { matchUuid: validMatch.matchUuid, matchId: 43, hasDemo: false },
+          ],
+        ]),
+      attachMatchDemoFn: attachMatchDemoSpy,
+      logger,
+      now: () => nowMs,
+      missingDemoGraceMs: 45_000,
+    });
+
+    expect(summary.skippedDuplicates).toBe(1);
+    expect(summary.archived).toBe(1);
+    expect(ingestMatchSpy).not.toHaveBeenCalled();
+    expect(attachMatchDemoSpy).not.toHaveBeenCalled();
+    expect(entries.some((e) => e.event === "sftp_match_demo_backfill_expired")).toBe(true);
+    expect(files.has(`${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`)).toBe(true);
+  });
 });

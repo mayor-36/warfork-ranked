@@ -10,6 +10,7 @@ generic/spawnpoints.as;
 generic/awards.as;
 
 ranked/ranked_logger.as;
+ranked/ranked_ratings.as;
 duel_ranked.as;
 
 legacy/quake1.as;

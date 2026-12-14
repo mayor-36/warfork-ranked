@@ -1,0 +1,19 @@
+[Unit]
+Description=Warfork Ranked Game-Node Sidecar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=warfork
+Group=warfork
+ExecStart=/usr/bin/python3 /opt/warfork-ranked-sidecar/warfork_ranked_sidecar.py --config /etc/warfork-ranked/sidecar.json
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/warfork
+
+[Install]
+WantedBy=multi-user.target

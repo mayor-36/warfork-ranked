@@ -212,6 +212,15 @@ describe("serversConfigSchema & parseServersCliArgs", () => {
         sftpUsername: "warfork",
       });
     }
+
+    expect(parseServersCliArgs(["rotate-token", "EU-Duel-1"])).toEqual({
+      command: "rotate-token",
+      slug: "eu-duel-1",
+    });
+    expect(parseServersCliArgs(["revoke-token", "--slug=na-east-duel-1"])).toEqual({
+      command: "revoke-token",
+      slug: "na-east-duel-1",
+    });
   });
 });
 
