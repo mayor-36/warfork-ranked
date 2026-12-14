@@ -28,8 +28,11 @@ function isActiveNav(href: string, currentPath: string): boolean {
   return currentPath === href || currentPath.startsWith(`${href}/`);
 }
 
+const trimmedTitle = title.trim();
 const fullTitle =
-  title === "Warfork Ranked" ? "Warfork Ranked" : `${title} — Warfork Ranked`;
+  trimmedTitle.length === 0 || trimmedTitle === "WarforkRanked"
+    ? "WarforkRanked"
+    : `WarforkRanked | ${trimmedTitle}`;
 ---
 
 <!doctype html>

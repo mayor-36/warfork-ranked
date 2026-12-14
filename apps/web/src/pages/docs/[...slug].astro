@@ -19,7 +19,7 @@ const Content = rendered?.Content ?? null;
 ---
 
 <BaseLayout
-  title={entry ? entry.data.title : "Document Not Found"}
+  title={entry ? (entry.data.shortTitle ?? entry.data.title) : "Document Not Found"}
   description={entry?.data.description}
 >
   {

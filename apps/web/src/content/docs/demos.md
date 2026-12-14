@@ -1,5 +1,6 @@
 ---
 title: "Playing & Downloading Demos"
+shortTitle: "Demos"
 description: "How to download .wfdz22 server demos from Warfork Ranked and play them back inside Warfork."
 order: 3
 ---

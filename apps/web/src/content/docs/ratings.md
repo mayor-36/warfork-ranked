@@ -1,5 +1,6 @@
 ---
 title: "How OpenSkill Ratings Work"
+shortTitle: "Ratings"
 description: "Explanation of Warfork Ranked's regional and per-map Plackett-Luce OpenSkill rating pools, mu and sigma parameters, display rating formula, and ranked Duel eligibility rules."
 order: 2
 ---

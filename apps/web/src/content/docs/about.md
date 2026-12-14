@@ -1,5 +1,6 @@
 ---
 title: "About Warfork Ranked"
+shortTitle: "About"
 description: "What Warfork Ranked tracks, how matches are recorded, and the open-source architecture behind warforkranked.com."
 order: 1
 ---
