@@ -235,8 +235,8 @@ void WF_Ranked_OnRatingsCommand( Client @client )
     WF_Ranked_ReloadRatingsIfChanged( false );
     String mapName = WF_Ranked_GetMapName();
 
-    String out = "\n^5[Warfork Ranked]^7 Player Ratings (^3" + g_wfRegionLabel + "^7 | Map: ^3" + mapName + "^7)\n";
-    out += "^9------------------------------------------------------------^7\n";
+    String msg = "\n^5[Warfork Ranked]^7 Player Ratings (^3" + g_wfRegionLabel + "^7 | Map: ^3" + mapName + "^7)\n";
+    msg += "^9------------------------------------------------------------^7\n";
 
     String duelists = "";
     String specs = "";
@@ -259,14 +259,14 @@ void WF_Ranked_OnRatingsCommand( Client @client )
     }
 
     if ( !duelists.empty() )
-        out += "^3Duelists:^7\n" + duelists;
+        msg += "^3Duelists:^7\n" + duelists;
     if ( !specs.empty() )
-        out += "^9Spectators / Challengers:^7\n" + specs;
+        msg += "^9Spectators / Challengers:^7\n" + specs;
     if ( duelists.empty() && specs.empty() )
-        out += "  ^9No players connected.^7\n";
+        msg += "  ^9No players connected.^7\n";
 
-    out += "^9------------------------------------------------------------^7\n";
-    G_PrintMsg( client.getEnt(), out );
+    msg += "^9------------------------------------------------------------^7\n";
+    G_PrintMsg( client.getEnt(), msg );
 }
 
 void WF_Ranked_ClearClientAnnouncement( Client @client )
@@ -337,10 +337,10 @@ void WF_Ranked_AnnounceMatchStart()
     if ( @entA == null || @entA.client == null || @entB == null || @entB.client == null )
         return;
 
-    String out = "^5[Warfork Ranked]^7 Duel Matchup (^3" + g_wfRegionLabel + "^7 - ^3" + mapName + "^7)\n";
-    out += "  " + WF_Ranked_FormatClientLine( @entA.client, mapName ) + "\n";
-    out += "  " + WF_Ranked_FormatClientLine( @entB.client, mapName ) + "\n";
-    G_PrintMsg( null, out );
+    String msg = "^5[Warfork Ranked]^7 Duel Matchup (^3" + g_wfRegionLabel + "^7 - ^3" + mapName + "^7)\n";
+    msg += "  " + WF_Ranked_FormatClientLine( @entA.client, mapName ) + "\n";
+    msg += "  " + WF_Ranked_FormatClientLine( @entB.client, mapName ) + "\n";
+    G_PrintMsg( null, msg );
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +459,7 @@ void WF_Ranked_PollMatchResult()
         return;
     }
 
-    String out = "\n^5[Warfork Ranked]^7 Match Result (^3" + regionLabel + "^7 - ^3" + mapSlug + "^7)\n";
+    String msg = "\n^5[Warfork Ranked]^7 Match Result (^3" + regionLabel + "^7 - ^3" + mapSlug + "^7)\n";
 
     int idx = 7;
     while ( true )
@@ -501,8 +501,8 @@ void WF_Ranked_PollMatchResult()
         if ( tokMapThresh.empty() )
             break;
 
-        out += "  " + rawName + "^7:\n";
-        out += WF_Ranked_FormatScopeDeltaLine(
+        msg += "  " + rawName + "^7:\n";
+        msg += WF_Ranked_FormatScopeDeltaLine(
             regionLabel,
             regBefore,
             regAfter,
@@ -517,7 +517,7 @@ void WF_Ranked_PollMatchResult()
 
         if ( hasMap )
         {
-            out += WF_Ranked_FormatScopeDeltaLine(
+            msg += WF_Ranked_FormatScopeDeltaLine(
                 mapSlug,
                 mapBefore,
                 mapAfter,
@@ -532,7 +532,7 @@ void WF_Ranked_PollMatchResult()
         }
     }
 
-    G_PrintMsg( null, out );
+    G_PrintMsg( null, msg );
 }
 
 // ---------------------------------------------------------------------------
