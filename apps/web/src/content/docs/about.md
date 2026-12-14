@@ -19,6 +19,3 @@ Phase 1 focuses on a complete, reliable **1v1 Duel** pipeline:
 - **Demo Archival:** Server-side `.wfdz22` demos are matched to each ingested match and linked directly on every match detail page.
 - **Read-Only JSON API:** Public `/api/v1/*` endpoints expose server status, leaderboards, match history, and player profiles for community tools and future Discord integrations.
 
-## Built for Expansion
-
-Although Phase 1 launches with 1v1 Duel, both the database schema and match-log contract are team- and gametype-agnostic so future phases can add Clan Arena, TDM, CTF, 2v2, and community features without rewriting the rating engine or historical archive.
