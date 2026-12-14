@@ -22,7 +22,7 @@ import {
 } from "@warfork-ranked/db";
 import {
   ALL_MAPS_SCOPE,
-  isValidRegion,
+  isEnabledRegion,
   normalizeMapSlug,
   type PlayerItems,
   type PlayerWeapons,
@@ -152,7 +152,7 @@ export async function getMatches(
 ): Promise<MatchListResult> {
   const gametype = options.gametype?.trim().toLowerCase() || "duel";
   const regionFilter = options.region?.trim().toLowerCase() ?? "";
-  if (regionFilter.length > 0 && !isValidRegion(regionFilter)) {
+  if (regionFilter.length > 0 && !isEnabledRegion(regionFilter)) {
     throw new Error(`Invalid region "${options.region}"`);
   }
   const mapFilter = sanitizeSearchQuery(options.map).toLowerCase();

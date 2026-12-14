@@ -1,9 +1,9 @@
 import type { APIRoute } from "astro";
 import {
   ALL_MAPS_SCOPE,
-  isValidRegion,
+  ENABLED_REGIONS,
+  isEnabledRegion,
   normalizeMapSlug,
-  REGIONS,
   STEAM_ID_64_REGEX,
 } from "@warfork-ranked/shared";
 import { getDb } from "../../../../lib/db.js";
@@ -23,10 +23,10 @@ export const GET: APIRoute = async ({ params, url }) => {
   }
 
   const rawRegion = url.searchParams.get("region")?.trim().toLowerCase() ?? "";
-  if (rawRegion.length > 0 && !isValidRegion(rawRegion)) {
+  if (rawRegion.length > 0 && !isEnabledRegion(rawRegion)) {
     return errorResponse(
       "BAD_REQUEST",
-      `Unknown region. Valid regions: ${REGIONS.join(", ")}.`,
+      `Unknown region. Valid regions: ${ENABLED_REGIONS.join(", ")}.`,
       400,
     );
   }

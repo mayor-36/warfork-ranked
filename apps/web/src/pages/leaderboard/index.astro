@@ -2,11 +2,11 @@
 import {
   ALL_MAPS_SCOPE,
   DEFAULT_REGION,
+  ENABLED_REGIONS,
   getRegionLabel,
-  isValidRegion,
+  isEnabledRegion,
   normalizeMapSlug,
-  REGIONS,
-  type RegionSlug,
+  type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import Pagination from "../../components/Pagination.astro";
@@ -28,7 +28,9 @@ const db = getDb();
 const params = Astro.url.searchParams;
 
 const rawRegion = params.get("region")?.trim().toLowerCase() ?? "";
-const region: RegionSlug = isValidRegion(rawRegion) ? rawRegion : DEFAULT_REGION;
+const region: EnabledRegionSlug = isEnabledRegion(rawRegion)
+  ? rawRegion
+  : DEFAULT_REGION;
 const regionLabel = getRegionLabel(region);
 
 const registeredMaps = await getRegisteredMapsForGametype(db, "duel");
@@ -58,7 +60,7 @@ const provisionalThreshold = leaderboard.provisionalThreshold;
 const scopeLabel = isMapView ? `${regionLabel} · ${activeMap}` : regionLabel;
 
 function buildLeaderboardHref(opts: {
-  targetRegion?: RegionSlug;
+  targetRegion?: EnabledRegionSlug;
   targetMap?: string;
   includeSearch?: boolean;
   provisional?: boolean;
@@ -126,7 +128,7 @@ const resetHref = buildLeaderboardHref({
         class="border-border bg-surface flex flex-wrap items-center gap-1.5 border p-2"
       >
         {
-          REGIONS.map((slug) => {
+          ENABLED_REGIONS.map((slug) => {
             const isActive = slug === region;
             return (
               <a

@@ -1,5 +1,5 @@
 import { eq, sql } from "drizzle-orm";
-import { DEFAULT_REGION, normalizeRegionSlug } from "@warfork-ranked/shared";
+import { normalizeRegionSlug } from "@warfork-ranked/shared";
 import { createDb } from "./client.js";
 import { isMainModule, loadWorkspaceEnv } from "./env.js";
 import { maps, servers, type NewGameMap, type NewServer } from "./schema.js";
@@ -41,7 +41,7 @@ function getPrimaryServerSeed(): NewServer {
       : 44400;
 
   const region =
-    normalizeRegionSlug(process.env.GAME_SERVER_REGION) ?? DEFAULT_REGION;
+    normalizeRegionSlug(process.env.GAME_SERVER_REGION) ?? "eu-west";
 
   const rawFingerprint = process.env.SFTP_HOST_KEY_FINGERPRINT?.trim();
   const sftpHostKeyFingerprint =
@@ -95,7 +95,7 @@ export async function seedDatabase(databaseUrl?: string): Promise<void> {
     // Normalize any legacy "EU" server region rows idempotently
     await db
       .update(servers)
-      .set({ region: DEFAULT_REGION })
+      .set({ region: "eu-west" })
       .where(eq(servers.region, "EU"));
 
     const primaryServer = getPrimaryServerSeed();

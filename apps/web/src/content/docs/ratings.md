@@ -12,11 +12,10 @@ Warfork Ranked rates competitive 1v1 Duel matches using the **OpenSkill (Placket
 
 Warfork is a fast-paced arena FPS where latency heavily affects outcomes. For this reason, Warfork Ranked has **no global rating**. Instead, ratings are tracked independently per server region:
 
-- **EU-West** (`eu-west`) — Default view
-- **EU-East** (`eu-east`)
-- **NA-West** (`na-west`)
-- **NA-Central** (`na-central`)
-- **NA-East** (`na-east`)
+- **NA** (`na-east`) — Default view
+- **EU** (`eu-west`)
+
+Ratings are stored under canonical sub-region slugs (`na-east`, `eu-west`) so if additional regional or community-hosted servers come online (such as `na-west`, `na-central`, or `eu-east`), those regions can be enabled and labels expand automatically back to **NA-East** / **EU-West** without resetting existing ratings.
 
 ### Overall Regional Pool + Per-Map Pools
 
@@ -26,7 +25,7 @@ Within each region, every ranked 1v1 Duel match updates **two independent OpenSk
 2. **Individual Map (`wfdm2`, `wfdm12`, ...):** When a match is played on a registered map from the [Maps](/maps) catalog, your `(region, map)` rating is also updated independently. Unregistered custom maps update only the region's **All Maps** rating.
 
 - Each `(region, map)` pool starts independently at `μ = 25.0`, `σ = 25 / 3` (`1500` display rating) — playing well on `wfdm12` does not inflate your rating on `wfdm2`.
-- Playing on an out-of-region server (e.g. **NA-East** instead of **EU-West**) updates only that region's pools and leaves your home region ratings untouched.
+- Playing on an out-of-region server (e.g. **EU** instead of **NA**) updates only that region's pools and leaves your home region ratings untouched.
 - Your player profile displays regional cards plus a per-map rating selector and progression chart for each region.
 
 ## Skill Estimate (`μ`) and Uncertainty (`σ`)

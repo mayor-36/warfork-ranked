@@ -1,9 +1,10 @@
 import { and, asc, count, eq, sql } from "drizzle-orm";
 import {
+  ENABLED_REGIONS,
+  isEnabledRegion,
   normalizeMapSlug,
   normalizeRegionSlug,
-  REGIONS,
-  type RegionSlug,
+  type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import { maps, matches, type Database } from "@warfork-ranked/db";
 
@@ -25,7 +26,7 @@ export interface MapWithStats {
   thumbnailR2Key: string | null;
   notes: string | null;
   duelMatchCount: number;
-  rankedRegions: RegionSlug[];
+  rankedRegions: EnabledRegionSlug[];
 }
 
 export async function getRegisteredMapsForGametype(
@@ -76,14 +77,14 @@ export async function getMapsWithStats(db: Database): Promise<MapWithStats[]> {
     countBySlug.set(normalizeMapSlug(row.mapName), Number(row.matchCount));
   }
 
-  const regionSetBySlug = new Map<string, Set<RegionSlug>>();
+  const regionSetBySlug = new Map<string, Set<EnabledRegionSlug>>();
   for (const row of rankedRegionRows) {
     const slug = normalizeMapSlug(row.mapName);
     const region = normalizeRegionSlug(row.region);
-    if (!slug || !region) {
+    if (!slug || !region || !isEnabledRegion(region)) {
       continue;
     }
-    const set = regionSetBySlug.get(slug) ?? new Set<RegionSlug>();
+    const set = regionSetBySlug.get(slug) ?? new Set<EnabledRegionSlug>();
     set.add(region);
     regionSetBySlug.set(slug, set);
   }
@@ -93,7 +94,7 @@ export async function getMapsWithStats(db: Database): Promise<MapWithStats[]> {
       const slug = normalizeMapSlug(m.slug);
       const regionSet = regionSetBySlug.get(slug);
       const rankedRegions = regionSet
-        ? REGIONS.filter((r) => regionSet.has(r))
+        ? ENABLED_REGIONS.filter((r) => regionSet.has(r))
         : [];
 
       return {

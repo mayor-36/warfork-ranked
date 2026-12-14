@@ -3,9 +3,9 @@ import {
   ALL_MAPS_SCOPE,
   DEFAULT_REGION,
   getProvisionalMatchThreshold,
-  isValidRegion,
+  isEnabledRegion,
   normalizeMapSlug,
-  type RegionSlug,
+  type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import {
   playerAliases,
@@ -56,7 +56,7 @@ export interface LeaderboardResult {
   total: number;
   gametype: string;
   seasonId: string;
-  region: RegionSlug;
+  region: EnabledRegionSlug;
   map: string;
   provisionalThreshold: number;
   includeProvisional: boolean;
@@ -72,11 +72,11 @@ export async function getLeaderboard(
   const gametype = options.gametype?.trim().toLowerCase() || DEFAULT_GAMETYPE;
   const seasonId = options.seasonId?.trim() || DEFAULT_SEASON_ID;
   const rawRegion = options.region?.trim().toLowerCase();
-  if (rawRegion && !isValidRegion(rawRegion)) {
+  if (rawRegion && !isEnabledRegion(rawRegion)) {
     throw new Error(`Invalid region "${options.region}"`);
   }
-  const region: RegionSlug =
-    rawRegion && isValidRegion(rawRegion) ? rawRegion : DEFAULT_REGION;
+  const region: EnabledRegionSlug =
+    rawRegion && isEnabledRegion(rawRegion) ? rawRegion : DEFAULT_REGION;
   const mapScope = normalizeMapSlug(options.map) || ALL_MAPS_SCOPE;
   const provisionalThreshold = getProvisionalMatchThreshold(mapScope);
   const includeProvisional = options.includeProvisional ?? false;

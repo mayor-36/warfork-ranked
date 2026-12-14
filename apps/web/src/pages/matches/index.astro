@@ -1,5 +1,9 @@
 ---
-import { getRegionLabel, isValidRegion, REGIONS } from "@warfork-ranked/shared";
+import {
+  ENABLED_REGIONS,
+  getRegionLabel,
+  isEnabledRegion,
+} from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import Pagination from "../../components/Pagination.astro";
 import WarforkName from "../../components/WarforkName.astro";
@@ -23,7 +27,7 @@ const db = getDb();
 const params = Astro.url.searchParams;
 
 const rawRegion = params.get("region")?.trim().toLowerCase() ?? "";
-const regionFilter = isValidRegion(rawRegion) ? rawRegion : "";
+const regionFilter = isEnabledRegion(rawRegion) ? rawRegion : "";
 const mapFilter = sanitizeSearchQuery(params.get("map")).toLowerCase();
 const playerFilter = sanitizeSearchQuery(params.get("player"));
 const rankedOnly = parseBooleanParam(params.get("rankedOnly"), false);
@@ -75,7 +79,7 @@ const [matchResult, availableMaps] = await Promise.all([
         >
           <option value="">All regions</option>
           {
-            REGIONS.map((slug) => (
+            ENABLED_REGIONS.map((slug) => (
               <option value={slug} selected={slug === regionFilter}>
                 {getRegionLabel(slug)}
               </option>

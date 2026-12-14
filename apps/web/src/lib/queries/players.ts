@@ -13,7 +13,7 @@ import {
   calculateAccuracy,
   DEFAULT_REGION,
   getProvisionalMatchThreshold,
-  isValidRegion,
+  isEnabledRegion,
   normalizeMapSlug,
   STEAM_ID_64_REGEX,
   WEAPONS_ORDERED,
@@ -266,7 +266,7 @@ export async function getPlayerProfile(
   }));
 
   const activeRegion: string =
-    requestedRegion.length > 0 && isValidRegion(requestedRegion)
+    requestedRegion.length > 0 && isEnabledRegion(requestedRegion)
       ? requestedRegion
       : (regionalRatings[0]?.region ?? DEFAULT_REGION);
 
