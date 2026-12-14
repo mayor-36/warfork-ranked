@@ -121,11 +121,11 @@ const resetHref = buildLeaderboardHref({
       </a>
     </div>
 
-    {/* Regional filter tabs (strictly per-region pools, no global ladder) */}
-    <div class="space-y-2">
+    {/* Combined regional & map filter bar (strictly per-region pools, no global ladder) */}
+    <div class="border-border bg-surface flex flex-col border sm:flex-row">
       <nav
         aria-label="Leaderboard region"
-        class="border-border bg-surface flex flex-wrap items-center gap-1.5 border p-2"
+        class="border-border flex shrink-0 flex-wrap items-center gap-1.5 border-b p-2 sm:border-r sm:border-b-0"
       >
         {
           ENABLED_REGIONS.map((slug) => {
@@ -135,7 +135,7 @@ const resetHref = buildLeaderboardHref({
                 href={buildLeaderboardHref({ targetRegion: slug })}
                 aria-current={isActive ? "page" : undefined}
                 class:list={[
-                  "tabular-mono border px-3 py-1.5 text-sm no-underline transition-colors hover:no-underline",
+                  "tabular-mono border px-2.5 py-1 text-sm whitespace-nowrap no-underline transition-colors hover:no-underline",
                   isActive
                     ? "border-fork bg-surface-alt text-fork font-semibold"
                     : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
@@ -151,13 +151,13 @@ const resetHref = buildLeaderboardHref({
       {/* Map filter tabs ("All Maps" + each registered map in lowercase) */}
       <nav
         aria-label="Leaderboard map"
-        class="border-border bg-surface flex flex-wrap items-center gap-1.5 border p-2"
+        class="flex flex-1 flex-wrap items-center gap-1.5 p-2"
       >
         <a
           href={buildLeaderboardHref({ targetMap: ALL_MAPS_SCOPE })}
           aria-current={!isMapView ? "page" : undefined}
           class:list={[
-            "tabular-mono border px-2.5 py-1 text-xs no-underline transition-colors hover:no-underline",
+            "tabular-mono border px-2.5 py-1 text-sm whitespace-nowrap no-underline transition-colors hover:no-underline",
             !isMapView
               ? "border-fork bg-surface-alt text-fork font-semibold"
               : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
@@ -173,7 +173,7 @@ const resetHref = buildLeaderboardHref({
                 href={buildLeaderboardHref({ targetMap: m.slug })}
                 aria-current={isActive ? "page" : undefined}
                 class:list={[
-                  "tabular-mono border px-2.5 py-1 text-xs no-underline transition-colors hover:no-underline",
+                  "tabular-mono border px-2.5 py-1 text-sm whitespace-nowrap no-underline transition-colors hover:no-underline",
                   isActive
                     ? "border-fork bg-surface-alt text-fork font-semibold"
                     : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
