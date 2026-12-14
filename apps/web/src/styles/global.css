@@ -91,6 +91,24 @@
   );
 }
 
+/* Diagonal "Coming Soon" banner over map thumbnails */
+.wf-coming-soon-ribbon {
+  display: block;
+  width: 150%;
+  padding: 0.35rem 0;
+  text-align: center;
+  text-transform: uppercase;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: var(--color-ink);
+  background-color: rgba(13, 16, 21, 0.88);
+  border-top: 1px solid var(--color-war);
+  border-bottom: 1px solid var(--color-fork);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+  transform: rotate(-18deg);
+}
+
 /* Dense table defaults for AFPS stats */
 @layer components {
   .wf-table {

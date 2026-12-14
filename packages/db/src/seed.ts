@@ -21,6 +21,12 @@ export const STOCK_DUEL_MAPS: readonly NewGameMap[] = [
   },
   { slug: "wfdm6", displayName: "deeemsix", isStock: true, gametypes: ["duel"] },
   { slug: "wfdm10", displayName: "deflected", isStock: true, gametypes: ["duel"] },
+  {
+    slug: "wfdm11",
+    displayName: "warehouse: c",
+    isStock: true,
+    gametypes: ["duel"],
+  },
   { slug: "wfdm12", displayName: "courtyard", isStock: true, gametypes: ["duel"] },
   { slug: "36dm22", displayName: "36dm22", isStock: false, gametypes: ["duel"] },
   { slug: "36dm23", displayName: "36dm23", isStock: false, gametypes: ["duel"] },
@@ -140,8 +146,6 @@ export async function seedDatabase(databaseUrl?: string): Promise<void> {
           gametypes: sql`excluded.gametypes`,
         },
       });
-
-    await db.delete(maps).where(eq(maps.slug, "wfdm11"));
 
     // Ensure all map display names are lowercase
     await db

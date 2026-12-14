@@ -6,6 +6,11 @@ import { resolveMapImageUrl } from "../../lib/mapImages.js";
 import { getMapsWithStats } from "../../lib/queries/maps.js";
 
 const mapsList = await getMapsWithStats(getDb());
+const COMING_SOON_MAP_SLUGS = new Set(["wfdm1", "wfdm3"]);
+const sortedMapsList = [
+  ...mapsList.filter((m) => !COMING_SOON_MAP_SLUGS.has(m.slug)),
+  ...mapsList.filter((m) => COMING_SOON_MAP_SLUGS.has(m.slug)),
+];
 ---
 
 <BaseLayout
@@ -19,19 +24,19 @@ const mapsList = await getMapsWithStats(getDb());
       <div class="flex flex-wrap items-baseline gap-3">
         <h1 class="text-ink text-xl font-semibold tracking-tight">Maps</h1>
         <span class="text-dim tabular-mono text-sm">
-          {mapsList.length} {mapsList.length === 1 ? "map" : "maps"}
+          {sortedMapsList.length} {sortedMapsList.length === 1 ? "map" : "maps"}
         </span>
       </div>
     </div>
 
     {
-      mapsList.length === 0 ? (
+      sortedMapsList.length === 0 ? (
         <div class="border-border bg-surface text-muted border px-4 py-6 text-center text-sm">
           No maps found in the database.
         </div>
       ) : (
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {mapsList.map((m) => {
+          {sortedMapsList.map((m) => {
             const targetRegion = m.rankedRegions[0] ?? DEFAULT_REGION;
             const href = `/leaderboard?region=${encodeURIComponent(targetRegion)}&map=${encodeURIComponent(m.slug)}`;
             const imageUrl = resolveMapImageUrl(m.slug);
@@ -39,24 +44,37 @@ const mapsList = await getMapsWithStats(getDb());
             const altText = hasDistinctName
               ? `${m.slug} — ${m.displayName}`
               : m.slug;
+            const isComingSoon = COMING_SOON_MAP_SLUGS.has(m.slug);
 
             return (
               <a
                 href={href}
                 class="group border-border bg-surface hover:border-fork flex flex-col overflow-hidden border no-underline transition-colors hover:no-underline"
               >
-                <div class="bg-canvas border-border aspect-video w-full overflow-hidden border-b">
+                <div class="bg-canvas border-border relative aspect-video w-full overflow-hidden border-b">
                   {imageUrl ? (
                     <img
                       src={imageUrl}
                       alt={altText}
                       loading="lazy"
                       decoding="async"
-                      class="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                      class={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]${isComingSoon ? " opacity-60" : ""}`}
                     />
                   ) : (
-                    <div class="text-dim tabular-mono flex h-full w-full items-center justify-center text-sm">
+                    <div
+                      class={`text-dim tabular-mono flex h-full w-full items-center justify-center text-sm${isComingSoon ? " opacity-60" : ""}`}
+                    >
                       {m.slug}
+                    </div>
+                  )}
+                  {isComingSoon && (
+                    <div
+                      class="bg-canvas/35 pointer-events-none absolute inset-0 flex items-center justify-center"
+                      aria-label="Coming soon"
+                    >
+                      <span class="wf-coming-soon-ribbon tabular-mono">
+                        Coming Soon
+                      </span>
                     </div>
                   )}
                 </div>
