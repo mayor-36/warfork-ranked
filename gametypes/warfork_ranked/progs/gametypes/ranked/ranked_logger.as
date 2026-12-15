@@ -1019,14 +1019,15 @@ void WF_Ranked_OnScoreEvent( Client @client, const String &in score_event, const
                 if ( attackerSlot.currentKillstreak > attackerSlot.maxKillstreak )
                     attackerSlot.maxKillstreak = attackerSlot.currentKillstreak;
 
+                int64 nowLevel = int64( levelTime );
                 int killMod = -1;
                 if ( !modToken.empty() )
                     killMod = modToken.toInt();
-                else if ( @victimSlot != null && victimSlot.lastDmgTime == levelTime )
+                else if ( @victimSlot != null && victimSlot.lastDmgTime == nowLevel )
                     killMod = victimSlot.lastDmgMod;
 
                 bool isExplosiveMod = ( killMod == MOD_ROCKET_S || killMod == MOD_ROCKET_W || killMod == MOD_GRENADE_S || killMod == MOD_GRENADE_W );
-                if ( isExplosiveMod && ( @target.groundEntity == null || attackerSlot.lastAirAwardTime == levelTime ) )
+                if ( isExplosiveMod && ( @target.groundEntity == null || attackerSlot.lastAirAwardTime == nowLevel ) )
                     attackerSlot.midairKills++;
 
                 if ( killMod == MOD_GUNBLADE_W || ( @inflictor == @attacker && attacker.client.weapon == WEAP_GUNBLADE && killMod != MOD_GUNBLADE_S ) )
@@ -1050,7 +1051,7 @@ void WF_Ranked_OnScoreEvent( Client @client, const String &in score_event, const
                     attackerSlot.lowHpKills++;
 
                 int64 matchEnd = int64( match.endTime() );
-                if ( matchEnd > 0 && matchEnd >= levelTime && ( matchEnd - levelTime ) <= 5000 )
+                if ( matchEnd > 0 && matchEnd >= nowLevel && ( matchEnd - nowLevel ) <= 5000 )
                 {
                     int newAttackerScore = attacker.client.stats.score;
                     int targetScore = target.client.stats.score;

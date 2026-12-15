@@ -331,14 +331,14 @@ void WF_Ranked_OnAchievementsCommand( Client @client )
     String msg = "\n^5[Warfork Ranked]^7 Player Achievements\n";
     msg += "^9------------------------------------------------------------^7\n";
 
-    bool any = false;
+    bool hasPlayers = false;
     for ( int i = 0; i < maxClients; i++ )
     {
         Client @c = @G_GetClient( i );
         if ( @c == null || c.state() < CS_SPAWNED || c.isBot() )
             continue;
 
-        any = true;
+        hasPlayers = true;
         String steamId = WF_Ranked_ExtractSteamId( @c );
         WfRankedAchievementSummary @sum = @WF_Ranked_LookupAchievementSummary( steamId );
         if ( @sum == null || sum.totalCount <= 0 )
@@ -352,7 +352,7 @@ void WF_Ranked_OnAchievementsCommand( Client @client )
         msg += "  " + c.name + "^7" + titleTag + " - ^2" + sum.unlockedCount + "/" + sum.totalCount + "^7" + recentTag + "\n";
     }
 
-    if ( !any )
+    if ( !hasPlayers )
         msg += "  ^9No human players connected.^7\n";
 
     msg += "^9------------------------------------------------------------^7\n";
