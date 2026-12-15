@@ -2,13 +2,18 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
+import { parseOwnerSteamIds } from "@warfork-ranked/shared";
 
 export const DEFAULT_SFTP_PORT = 22;
 export const DEFAULT_SFTP_BASE_PATH = "/home/warfork/.local/share/warfork-2.1/basewf";
 export const DEFAULT_SFTP_POLL_INTERVAL_MS = 45_000;
 export const DEFAULT_UDP_POLL_INTERVAL_MS = 20_000;
+export const DEFAULT_ADMIN_JOB_POLL_INTERVAL_MS = 2_000;
 export const DEFAULT_INTERNAL_API_HOST = "0.0.0.0";
 export const DEFAULT_INTERNAL_API_PORT = 4322;
+export const DEFAULT_ADMIN_UPLOAD_DIR = "./.tmp/admin-uploads";
+export const DEFAULT_ADMIN_RESTART_SSH_COMMAND =
+  "sudo /bin/systemctl restart warfork-duel";
 
 export interface WorkerEnv {
   databaseUrl?: string;
@@ -41,6 +46,17 @@ export interface WorkerEnv {
   r2SecretAccessKey?: string;
   r2BucketName?: string;
   r2PublicBaseUrl?: string;
+
+  // Phase 2 Admin & Fleet Operations
+  adminOwnerSteamIds: Set<string>;
+  adminRconEncKey?: string;
+  adminUploadDir: string;
+  adminJobPollIntervalMs: number;
+  allowPublicRcon: boolean;
+  adminRestartSshKeyPath?: string;
+  adminRestartSshCommand: string;
+  gametypeDistDir: string;
+  serverConfigsDir: string;
 }
 
 export function loadWorkspaceEnv(): void {
@@ -201,5 +217,35 @@ export function parseWorkerEnv(
     r2SecretAccessKey: readOptionalString(source, "R2_SECRET_ACCESS_KEY"),
     r2BucketName: readOptionalString(source, "R2_BUCKET_NAME"),
     r2PublicBaseUrl: readOptionalString(source, "R2_PUBLIC_BASE_URL"),
+
+    adminOwnerSteamIds: parseOwnerSteamIds(
+      readOptionalString(source, "ADMIN_OWNER_STEAM_IDS"),
+    ),
+    adminRconEncKey: readOptionalString(source, "ADMIN_RCON_ENC_KEY"),
+    adminUploadDir: resolve(
+      readOptionalString(source, "ADMIN_UPLOAD_DIR") ?? DEFAULT_ADMIN_UPLOAD_DIR,
+    ),
+    adminJobPollIntervalMs: readPositiveInt(
+      source,
+      "ADMIN_JOB_POLL_INTERVAL_MS",
+      DEFAULT_ADMIN_JOB_POLL_INTERVAL_MS,
+      60_000,
+    ),
+    allowPublicRcon: readBoolean(source, "ALLOW_PUBLIC_RCON", false),
+    adminRestartSshKeyPath: readOptionalString(
+      source,
+      "ADMIN_RESTART_SSH_KEY_PATH",
+    ),
+    adminRestartSshCommand:
+      readOptionalString(source, "ADMIN_RESTART_SSH_COMMAND") ??
+      DEFAULT_ADMIN_RESTART_SSH_COMMAND,
+    gametypeDistDir: resolve(
+      readOptionalString(source, "GAMETYPE_DIST_DIR") ??
+        resolve(dirname(fileURLToPath(import.meta.url)), "../../../dist/gametype"),
+    ),
+    serverConfigsDir: resolve(
+      readOptionalString(source, "SERVER_CONFIGS_DIR") ??
+        resolve(dirname(fileURLToPath(import.meta.url)), "../../../configs/server"),
+    ),
   };
 }

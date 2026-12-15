@@ -1,0 +1,315 @@
+---
+import { asc, eq } from "drizzle-orm";
+import { adminUsers } from "@warfork-ranked/db";
+import { ADMIN_ROLES, adminUserUpsertSchema } from "@warfork-ranked/shared";
+import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import {
+  assertValidFormCsrf,
+  formBoolean,
+  formString,
+  getAdminClientIp,
+  redirectWithStatus,
+} from "../../../lib/admin/pageHelpers.js";
+import {
+  requireAdminAuth,
+  revokeAllUserSessions,
+} from "../../../lib/admin/session.js";
+import { formatUtcTimestamp } from "../../../lib/format.js";
+
+const auth = await requireAdminAuth(Astro, "admin:users");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+if (Astro.request.method === "POST") {
+  if (!auth.ok) {
+    return new Response(auth.reason, { status: auth.status });
+  }
+
+  try {
+    const formData = await Astro.request.formData();
+    assertValidFormCsrf(auth.session, formData);
+    const action = formString(formData, "action");
+    const ip = getAdminClientIp(Astro, auth.env);
+
+    if (action === "upsert") {
+      const parsed = adminUserUpsertSchema.parse({
+        steamId: formString(formData, "steamId"),
+        role: formString(formData, "role"),
+        label: formString(formData, "label") || null,
+        isActive: formBoolean(formData, "isActive"),
+      });
+
+      if (auth.env.adminOwnerSteamIds.has(parsed.steamId)) {
+        if (parsed.role !== "owner" || !parsed.isActive) {
+          throw new Error(
+            `SteamID ${parsed.steamId} is in ADMIN_OWNER_STEAM_IDS and cannot be demoted or deactivated.`,
+          );
+        }
+      }
+
+      await auth.db
+        .insert(adminUsers)
+        .values({
+          steamId: parsed.steamId,
+          role: parsed.role,
+          label: parsed.label,
+          isActive: parsed.isActive,
+          addedBySteamId: auth.session.steamId,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: adminUsers.steamId,
+          set: {
+            role: parsed.role,
+            label: parsed.label,
+            isActive: parsed.isActive,
+            updatedAt: new Date(),
+          },
+        });
+
+      await revokeAllUserSessions(auth.db, parsed.steamId);
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "admin_user.upsert",
+        targetType: "admin_user",
+        targetId: parsed.steamId,
+        payload: parsed,
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/users", {
+        notice: `Updated staff user ${parsed.steamId} (${parsed.role}, active=${parsed.isActive}). Active sessions revoked.`,
+      });
+    }
+
+    if (action === "toggle_active") {
+      const steamId = formString(formData, "steamId");
+      const nextActive = formBoolean(formData, "nextActive");
+
+      if (auth.env.adminOwnerSteamIds.has(steamId) && !nextActive) {
+        throw new Error(
+          `SteamID ${steamId} is protected by ADMIN_OWNER_STEAM_IDS and cannot be deactivated.`,
+        );
+      }
+
+      const updated = await auth.db
+        .update(adminUsers)
+        .set({ isActive: nextActive, updatedAt: new Date() })
+        .where(eq(adminUsers.steamId, steamId))
+        .returning({ steamId: adminUsers.steamId });
+
+      if (!updated[0]) {
+        throw new Error(`Staff user ${steamId} not found.`);
+      }
+
+      await revokeAllUserSessions(auth.db, steamId);
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: nextActive ? "admin_user.activate" : "admin_user.deactivate",
+        targetType: "admin_user",
+        targetId: steamId,
+        payload: { isActive: nextActive },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/users", {
+        notice: `Staff user ${steamId} ${nextActive ? "activated" : "deactivated"} and sessions revoked.`,
+      });
+    }
+
+    throw new Error(`Unknown action "${action}".`);
+  } catch (err: unknown) {
+    return redirectWithStatus("/admin/users", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+const staffRows = auth.ok
+  ? await auth.db.select().from(adminUsers).orderBy(asc(adminUsers.steamId))
+  : [];
+const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
+---
+
+<AdminLayout title="Staff & Roles" session={auth.session}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : (
+      <div class="space-y-6">
+        <div class="border-border border-b pb-3">
+          <h1 class="text-ink text-xl font-semibold tracking-tight">
+            Staff &amp; RBAC Roles
+          </h1>
+          <p class="text-muted mt-0.5 text-sm">
+            Manage authorized SteamID64 staff accounts. Changing or revoking a user
+            immediately terminates their active sessions.
+          </p>
+        </div>
+
+        <section class="border-border bg-surface border p-4">
+          <h2 class="text-muted text-xs font-semibold tracking-wider uppercase">
+            Bootstrap Owners (ADMIN_OWNER_STEAM_IDS — Immutable)
+          </h2>
+          <div class="mt-2 flex flex-wrap gap-2">
+            {envOwners.map((id) => (
+              <span class="tabular-mono border-fork/50 bg-canvas text-fork border px-2.5 py-1 text-xs">
+                {id} (owner)
+              </span>
+            ))}
+          </div>
+        </section>
+
+        <section class="border-border bg-surface border p-4">
+          <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+            Add / Update Staff Member
+          </h2>
+          <form
+            method="post"
+            action="/admin/users"
+            class="mt-3 grid gap-3 sm:grid-cols-12 sm:items-end"
+          >
+            <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+            <input type="hidden" name="action" value="upsert" />
+            <div class="sm:col-span-4">
+              <label for="u-steam" class="text-muted block text-xs">
+                SteamID64
+              </label>
+              <input
+                id="u-steam"
+                name="steamId"
+                required
+                placeholder="7656119..."
+                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+              />
+            </div>
+            <div class="sm:col-span-2">
+              <label for="u-role" class="text-muted block text-xs">
+                Role
+              </label>
+              <select
+                id="u-role"
+                name="role"
+                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+              >
+                {ADMIN_ROLES.map((r) => (
+                  <option value={r}>{r}</option>
+                ))}
+              </select>
+            </div>
+            <div class="sm:col-span-3">
+              <label for="u-label" class="text-muted block text-xs">
+                Label / Nickname
+              </label>
+              <input
+                id="u-label"
+                name="label"
+                maxlength={120}
+                placeholder="Staff note"
+                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+              />
+            </div>
+            <div class="sm:col-span-1">
+              <label class="text-muted flex items-center gap-1.5 pb-1.5 text-xs">
+                <input
+                  type="checkbox"
+                  name="isActive"
+                  value="true"
+                  checked
+                  class="accent-fork"
+                />
+                <span>Active</span>
+              </label>
+            </div>
+            <div class="sm:col-span-2">
+              <button
+                type="submit"
+                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 w-full cursor-pointer border px-3 py-1.5 text-sm font-medium"
+              >
+                Save User
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section class="border-border bg-surface overflow-hidden border">
+          <table class="wf-table">
+            <thead>
+              <tr>
+                <th class="text-left">SteamID64</th>
+                <th class="text-left">Role</th>
+                <th class="text-left">Label</th>
+                <th class="text-left">Status</th>
+                <th class="text-left">Updated</th>
+                <th class="text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {staffRows.length === 0 ? (
+                <tr>
+                  <td colspan={6} class="text-muted py-6 text-center text-sm">
+                    No database-managed staff users added yet.
+                  </td>
+                </tr>
+              ) : (
+                staffRows.map((u) => {
+                  const isEnvOwner = auth.env.adminOwnerSteamIds.has(u.steamId);
+                  return (
+                    <tr>
+                      <td class="tabular-mono text-ink text-xs">{u.steamId}</td>
+                      <td class="tabular-mono text-fork text-xs uppercase">
+                        {isEnvOwner ? "owner (env)" : u.role}
+                      </td>
+                      <td class="text-muted text-sm">{u.label ?? "—"}</td>
+                      <td class="tabular-mono text-xs">
+                        {u.isActive ? (
+                          <span class="text-positive">ACTIVE</span>
+                        ) : (
+                          <span class="text-negative">REVOKED</span>
+                        )}
+                      </td>
+                      <td class="tabular-mono text-dim text-xs">
+                        {formatUtcTimestamp(u.updatedAt)}
+                      </td>
+                      <td class="text-right">
+                        {!isEnvOwner && (
+                          <form method="post" action="/admin/users" class="inline">
+                            <input
+                              type="hidden"
+                              name="_csrf"
+                              value={auth.session.csrfToken}
+                            />
+                            <input type="hidden" name="action" value="toggle_active" />
+                            <input type="hidden" name="steamId" value={u.steamId} />
+                            <input
+                              type="hidden"
+                              name="nextActive"
+                              value={u.isActive ? "false" : "true"}
+                            />
+                            <button
+                              type="submit"
+                              class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs"
+                            >
+                              {u.isActive ? "Revoke" : "Restore"}
+                            </button>
+                          </form>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </section>
+      </div>
+    )
+  }
+</AdminLayout>

@@ -23,8 +23,9 @@ dist
 **/.astro
 
 # Local-only game reference scripts, packaging scripts & test fixtures
-gametypes
-scripts
+gametypes/reference
+scripts/*
+!scripts/package-gametype.mjs
 apps/worker/fixtures
 **/tests
 **/*.test.ts

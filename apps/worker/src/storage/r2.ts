@@ -1,4 +1,8 @@
-import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import {
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
 import { defaultLogger, type Logger } from "../logger.js";
 
 export interface R2EnvInput {
@@ -21,13 +25,34 @@ export interface UploadDemoParams {
   body: Buffer | Uint8Array;
 }
 
+export interface UploadMapThumbnailParams {
+  slug: string;
+  ext: "webp" | "jpg" | "png";
+  contentType: string;
+  body: Buffer | Uint8Array;
+}
+
+export interface UploadMapPk3Params {
+  filename: string;
+  body: Buffer | Uint8Array;
+}
+
 export interface R2Uploader {
   readonly enabled: boolean;
   uploadDemo(params: UploadDemoParams): Promise<string | null>;
+  uploadMapThumbnail?(params: UploadMapThumbnailParams): Promise<string | null>;
+  uploadMapPk3?(params: UploadMapPk3Params): Promise<string | null>;
+  downloadObject?(key: string): Promise<Buffer>;
+}
+
+export interface R2FullUploader extends R2Uploader {
+  uploadMapThumbnail(params: UploadMapThumbnailParams): Promise<string | null>;
+  uploadMapPk3(params: UploadMapPk3Params): Promise<string | null>;
+  downloadObject(key: string): Promise<Buffer>;
 }
 
 export interface S3ClientLike {
-  send(command: PutObjectCommand): Promise<unknown>;
+  send(command: PutObjectCommand | GetObjectCommand): Promise<unknown>;
 }
 
 export interface CreateR2UploaderOptions {
@@ -139,7 +164,7 @@ export function buildDemoR2Key(
 export function createR2Uploader(
   env: R2EnvInput,
   options: CreateR2UploaderOptions = {},
-): R2Uploader {
+): R2FullUploader {
   const logger = options.logger ?? defaultLogger;
 
   if (!isR2Configured(env)) {
@@ -151,6 +176,25 @@ export function createR2Uploader(
           demoFilename: params.demoFilename,
         });
         return null;
+      },
+      async uploadMapThumbnail(
+        params: UploadMapThumbnailParams,
+      ): Promise<string | null> {
+        logger.info("r2_disabled_skipping_map_thumbnail", {
+          slug: params.slug,
+        });
+        return null;
+      },
+      async uploadMapPk3(params: UploadMapPk3Params): Promise<string | null> {
+        logger.info("r2_disabled_skipping_map_pk3", {
+          filename: params.filename,
+        });
+        return null;
+      },
+      async downloadObject(key: string): Promise<Buffer> {
+        throw new Error(
+          `Cannot download R2 object "${key}" while R2 storage is disabled/unconfigured.`,
+        );
       },
     };
   }
@@ -201,6 +245,86 @@ export function createR2Uploader(
       });
 
       return key;
+    },
+    async uploadMapThumbnail(
+      params: UploadMapThumbnailParams,
+    ): Promise<string | null> {
+      const safeSlug = params.slug
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "");
+      if (!safeSlug) {
+        throw new Error(`Invalid map slug for R2 thumbnail: "${params.slug}"`);
+      }
+      const key = `maps/thumbnails/${safeSlug}.${params.ext}`;
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: bucketName,
+          Key: key,
+          Body: params.body,
+          ContentType: params.contentType,
+          CacheControl: "public, max-age=86400",
+        }),
+      );
+      logger.info("r2_map_thumbnail_uploaded", {
+        bucket: bucketName,
+        key,
+        sizeBytes: params.body.byteLength,
+      });
+      return key;
+    },
+    async uploadMapPk3(params: UploadMapPk3Params): Promise<string | null> {
+      const safeFilename = (params.filename.split(/[/\\]/).pop() ?? "").trim();
+      if (
+        !safeFilename ||
+        safeFilename.startsWith(".") ||
+        !/^[A-Za-z0-9._-]+\.pk3$/i.test(safeFilename)
+      ) {
+        throw new Error(`Invalid .pk3 filename for R2 upload: "${params.filename}"`);
+      }
+      const key = `maps/pk3/${safeFilename}`;
+      const sanitized = sanitizeContentDispositionFilename(safeFilename);
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: bucketName,
+          Key: key,
+          Body: params.body,
+          ContentType: "application/octet-stream",
+          ContentDisposition: `attachment; filename="${sanitized}"`,
+        }),
+      );
+      logger.info("r2_map_pk3_uploaded", {
+        bucket: bucketName,
+        key,
+        sizeBytes: params.body.byteLength,
+      });
+      return key;
+    },
+    async downloadObject(key: string): Promise<Buffer> {
+      const normalizedKey = key.replace(/^\/+/, "");
+      const res = (await s3Client.send(
+        new GetObjectCommand({
+          Bucket: bucketName,
+          Key: normalizedKey,
+        }),
+      )) as {
+        Body?: {
+          transformToByteArray?: () => Promise<Uint8Array>;
+          [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
+        };
+      };
+
+      if (!res.Body) {
+        throw new Error(`R2 object "${normalizedKey}" returned an empty body.`);
+      }
+      if (typeof res.Body.transformToByteArray === "function") {
+        return Buffer.from(await res.Body.transformToByteArray());
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
+        chunks.push(Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks);
     },
   };
 }

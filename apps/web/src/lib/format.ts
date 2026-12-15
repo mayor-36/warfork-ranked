@@ -78,6 +78,8 @@ export function formatUnrankedReason(reason: string | null): string {
       return "Non-1v1";
     case "unsupported_gametype":
       return "Unranked gametype";
+    case "admin_voided":
+      return "Voided by admin";
     default:
       return reason ?? "Unranked";
   }

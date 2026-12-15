@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildR2PublicUrl, getWebEnv, type WebEnv } from "./env.js";
 
 const MAP_IMAGE_EXTENSIONS = [".webp", ".jpg", ".jpeg", ".png", ".svg"] as const;
 const SAFE_MAP_SLUG_REGEX = /^[a-z0-9_-]+$/;
@@ -25,10 +26,21 @@ function getMapImageDirectories(): string[] {
 }
 
 /**
- * Resolves the public `/maps/<slug>.<ext>` URL for a map thumbnail if present on disk.
- * Raster formats (`.webp`, `.jpg`, `.jpeg`, `.png`) take precedence over `.svg` placeholders.
+ * Resolves the thumbnail URL for a map, preferring `${R2_PUBLIC_BASE_URL}/${thumbnailR2Key}`
+ * when `thumbnailR2Key` is set and falling back to local `/maps/<slug>.<ext>` assets.
  */
-export function resolveMapImageUrl(slug: string): string | null {
+export function resolveMapImageUrl(
+  slug: string,
+  thumbnailR2Key?: string | null,
+  env: WebEnv = getWebEnv(),
+): string | null {
+  if (thumbnailR2Key) {
+    const r2Url = buildR2PublicUrl(thumbnailR2Key, env);
+    if (r2Url) {
+      return r2Url;
+    }
+  }
+
   const safeSlug = slug.trim().toLowerCase();
   if (!SAFE_MAP_SLUG_REGEX.test(safeSlug)) {
     return null;

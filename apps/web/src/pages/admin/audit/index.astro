@@ -1,0 +1,217 @@
+---
+import { and, desc, eq, gte, ilike, lte } from "drizzle-orm";
+import { adminAuditLogs } from "@warfork-ranked/db";
+import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { requireAdminAuth } from "../../../lib/admin/session.js";
+import {
+  escapeLikePattern,
+  formatUtcTimestamp,
+  sanitizeSearchQuery,
+} from "../../../lib/format.js";
+
+const auth = await requireAdminAuth(Astro, "admin:audit_read");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+const actorFilter = sanitizeSearchQuery(Astro.url.searchParams.get("actor"));
+const actionFilter = sanitizeSearchQuery(Astro.url.searchParams.get("action"));
+const targetTypeFilter = sanitizeSearchQuery(
+  Astro.url.searchParams.get("targetType"),
+);
+const fromRaw = Astro.url.searchParams.get("from")?.trim() ?? "";
+const toRaw = Astro.url.searchParams.get("to")?.trim() ?? "";
+
+const conditions = [];
+if (actorFilter) {
+  conditions.push(eq(adminAuditLogs.actorSteamId, actorFilter));
+}
+if (actionFilter) {
+  conditions.push(
+    ilike(adminAuditLogs.action, `%${escapeLikePattern(actionFilter)}%`),
+  );
+}
+if (targetTypeFilter) {
+  conditions.push(eq(adminAuditLogs.targetType, targetTypeFilter));
+}
+if (fromRaw) {
+  const fromDate = new Date(fromRaw);
+  if (!Number.isNaN(fromDate.getTime())) {
+    conditions.push(gte(adminAuditLogs.createdAt, fromDate));
+  }
+}
+if (toRaw) {
+  const toDate = new Date(toRaw);
+  if (!Number.isNaN(toDate.getTime())) {
+    conditions.push(lte(adminAuditLogs.createdAt, toDate));
+  }
+}
+
+const logRows = auth.ok
+  ? await auth.db
+      .select()
+      .from(adminAuditLogs)
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .orderBy(desc(adminAuditLogs.createdAt), desc(adminAuditLogs.id))
+      .limit(100)
+  : [];
+---
+
+<AdminLayout title="Audit Log" session={auth.session}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : (
+      <div class="space-y-6">
+        <div class="border-border border-b pb-3">
+          <h1 class="text-ink text-xl font-semibold tracking-tight">
+            Admin Audit Log
+          </h1>
+          <p class="text-muted mt-0.5 text-sm">
+            Immutable sanitized record of authentication, moderation, deployment, and RBAC events.
+          </p>
+        </div>
+
+        <form
+          method="get"
+          action="/admin/audit"
+          class="border-border bg-surface grid gap-3 border p-3 sm:grid-cols-12 sm:items-end"
+        >
+          <div class="sm:col-span-3">
+            <label for="a-actor" class="text-muted block text-xs">
+              Actor SteamID64
+            </label>
+            <input
+              id="a-actor"
+              name="actor"
+              value={actorFilter}
+              placeholder="7656119..."
+              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+            />
+          </div>
+          <div class="sm:col-span-2">
+            <label for="a-action" class="text-muted block text-xs">
+              Action
+            </label>
+            <input
+              id="a-action"
+              name="action"
+              value={actionFilter}
+              placeholder="server.deploy"
+              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+            />
+          </div>
+          <div class="sm:col-span-2">
+            <label for="a-target" class="text-muted block text-xs">
+              Target Type
+            </label>
+            <select
+              id="a-target"
+              name="targetType"
+              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+            >
+              <option value="">All</option>
+              {["auth", "map", "match", "server", "rating", "job", "admin_user"].map(
+                (t) => (
+                  <option value={t} selected={t === targetTypeFilter}>
+                    {t}
+                  </option>
+                ),
+              )}
+            </select>
+          </div>
+          <div class="sm:col-span-2">
+            <label for="a-from" class="text-muted block text-xs">
+              From (ISO)
+            </label>
+            <input
+              id="a-from"
+              name="from"
+              value={fromRaw}
+              placeholder="2026-12-01"
+              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+            />
+          </div>
+          <div class="sm:col-span-2">
+            <label for="a-to" class="text-muted block text-xs">
+              To (ISO)
+            </label>
+            <input
+              id="a-to"
+              name="to"
+              value={toRaw}
+              placeholder="2026-12-31"
+              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+            />
+          </div>
+          <div class="flex justify-end gap-2 sm:col-span-1">
+            <button
+              type="submit"
+              class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs"
+            >
+              Filter
+            </button>
+          </div>
+        </form>
+
+        <section class="border-border bg-surface overflow-x-auto border">
+          <table class="wf-table">
+            <thead>
+              <tr>
+                <th class="text-left">Time</th>
+                <th class="text-left">Actor</th>
+                <th class="text-left">Action</th>
+                <th class="text-left">Target</th>
+                <th class="text-left">Sanitized Payload</th>
+                <th class="text-right">IP</th>
+              </tr>
+            </thead>
+            <tbody>
+              {logRows.length === 0 ? (
+                <tr>
+                  <td colspan={6} class="text-muted py-6 text-center text-sm">
+                    No audit log entries match the current filters.
+                  </td>
+                </tr>
+              ) : (
+                logRows.map((row) => (
+                  <tr>
+                    <td class="tabular-mono text-dim text-xs whitespace-nowrap">
+                      {formatUtcTimestamp(row.createdAt)}
+                    </td>
+                    <td class="tabular-mono text-xs">
+                      <div class="text-ink">{row.actorSteamId}</div>
+                      <div
+                        class={
+                          row.actorRole === "denied"
+                            ? "text-negative uppercase"
+                            : "text-fork uppercase"
+                        }
+                      >
+                        {row.actorRole}
+                      </div>
+                    </td>
+                    <td class="tabular-mono text-ink text-xs">{row.action}</td>
+                    <td class="tabular-mono text-xs">
+                      <span class="text-muted">{row.targetType}</span>:
+                      <span class="text-ink">{row.targetId}</span>
+                    </td>
+                    <td class="max-w-md text-xs break-all">
+                      <code class="tabular-mono text-muted">
+                        {JSON.stringify(row.payloadJson)}
+                      </code>
+                    </td>
+                    <td class="tabular-mono text-dim text-right text-xs">
+                      {row.ipAddress ?? "—"}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </section>
+      </div>
+    )
+  }
+</AdminLayout>

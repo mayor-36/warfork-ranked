@@ -18,10 +18,14 @@ RUN pnpm install --frozen-lockfile
 COPY packages/shared ./packages/shared
 COPY packages/db ./packages/db
 COPY apps/worker ./apps/worker
+COPY gametypes/warfork_ranked ./gametypes/warfork_ranked
+COPY configs ./configs
+COPY scripts/package-gametype.mjs ./scripts/package-gametype.mjs
 
 RUN pnpm --filter @warfork-ranked/shared build \
   && pnpm --filter @warfork-ranked/db build \
-  && pnpm --filter @warfork-ranked/worker build
+  && pnpm --filter @warfork-ranked/worker build \
+  && node scripts/package-gametype.mjs
 
 FROM base AS prod-deps
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -54,6 +58,11 @@ COPY --chown=node:node --from=builder /app/packages/shared/dist ./packages/share
 COPY --chown=node:node --from=builder /app/packages/db/dist ./packages/db/dist
 COPY --chown=node:node --from=builder /app/packages/db/drizzle ./packages/db/drizzle
 COPY --chown=node:node --from=builder /app/apps/worker/dist ./apps/worker/dist
+COPY --chown=node:node --from=builder /app/dist/gametype ./dist/gametype
+COPY --chown=node:node --from=builder /app/configs ./configs
+
+RUN mkdir -p /var/lib/warfork-ranked/uploads \
+  && chown -R node:node /var/lib/warfork-ranked
 
 USER node
 

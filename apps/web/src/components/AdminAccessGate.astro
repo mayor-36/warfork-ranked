@@ -1,0 +1,42 @@
+---
+interface Props {
+  status: 401 | 403;
+  reason: string;
+}
+
+const { status, reason } = Astro.props;
+---
+
+<section class="border-border bg-surface mx-auto max-w-lg border p-6">
+  <div class="wf-accent-rule mb-4 h-[2px] w-full" aria-hidden="true"></div>
+  <h1 class="text-ink text-lg font-semibold">
+    {status === 401 ? "Admin Sign-In Required" : "Access Forbidden"}
+  </h1>
+  <p class="text-muted mt-2 text-sm">{reason}</p>
+
+  <div class="mt-5 flex flex-wrap items-center gap-3">
+    {
+      status === 401 ? (
+        <a
+          href="/auth/steam/login"
+          class="border-fork bg-fork/15 text-fork hover:bg-fork/25 inline-block border px-4 py-2 text-sm font-semibold no-underline hover:no-underline"
+        >
+          Sign in with Steam
+        </a>
+      ) : (
+        <a
+          href="/admin"
+          class="border-border bg-surface-alt text-ink hover:border-fork inline-block border px-4 py-2 text-sm font-medium no-underline hover:no-underline"
+        >
+          Return to Admin Dashboard
+        </a>
+      )
+    }
+    <a
+      href="/leaderboard"
+      class="text-muted hover:text-ink text-sm no-underline hover:underline"
+    >
+      Back to Leaderboard
+    </a>
+  </div>
+</section>

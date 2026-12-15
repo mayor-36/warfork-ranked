@@ -65,6 +65,7 @@ export async function ensureReadOnlyWebRole(
         v_user text := current_setting('warfork.ro_user');
         v_pass text := current_setting('warfork.ro_pass');
         v_db   text := current_database();
+        tbl    text;
       BEGIN
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_user) THEN
           EXECUTE format(
@@ -90,6 +91,13 @@ export async function ensureReadOnlyWebRole(
           'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO %I',
           v_user
         );
+
+        -- Keep admin auth/session/audit/job tables unreadable to the public web role
+        FOREACH tbl IN ARRAY ARRAY['admin_users', 'admin_sessions', 'admin_audit_logs', 'admin_jobs'] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
+          END IF;
+        END LOOP;
       END
       $$;
     `);

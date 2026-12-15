@@ -1,0 +1,200 @@
+---
+import { count, desc, eq } from "drizzle-orm";
+import { adminJobs, maps, matches, servers } from "@warfork-ranked/db";
+import { hasPermission } from "@warfork-ranked/shared";
+import AdminAccessGate from "../../components/AdminAccessGate.astro";
+import AdminLayout from "../../layouts/AdminLayout.astro";
+import { requireAdminAuth } from "../../lib/admin/session.js";
+import { formatUtcTimestamp } from "../../lib/format.js";
+
+const auth = await requireAdminAuth(Astro, "admin:read");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+const session = auth.ok ? auth.session : auth.session;
+
+const [
+  serverStats,
+  mapStats,
+  matchStats,
+  recentJobs,
+] = auth.ok
+  ? await Promise.all([
+      auth.db
+        .select({
+          total: count(),
+        })
+        .from(servers),
+      auth.db
+        .select({
+          total: count(),
+        })
+        .from(maps)
+        .where(eq(maps.isActive, true)),
+      auth.db
+        .select({
+          total: count(),
+        })
+        .from(matches)
+        .where(eq(matches.isHidden, false)),
+      auth.db
+        .select({
+          id: adminJobs.id,
+          type: adminJobs.type,
+          status: adminJobs.status,
+          requestedBySteamId: adminJobs.requestedBySteamId,
+          targetServerId: adminJobs.targetServerId,
+          resultJson: adminJobs.resultJson,
+          errorText: adminJobs.errorText,
+          createdAt: adminJobs.createdAt,
+          finishedAt: adminJobs.finishedAt,
+        })
+        .from(adminJobs)
+        .orderBy(desc(adminJobs.createdAt), desc(adminJobs.id))
+        .limit(25),
+    ])
+  : [[{ total: 0 }], [{ total: 0 }], [{ total: 0 }], []];
+
+const canViewAllJobs =
+  auth.ok && hasPermission(auth.session.role, "admin:audit_read");
+const visibleJobs = auth.ok
+  ? canViewAllJobs
+    ? recentJobs
+    : recentJobs.filter(
+        (j) => j.requestedBySteamId === auth.session.steamId,
+      )
+  : [];
+---
+
+<AdminLayout title="Overview" session={session}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : (
+      <div class="space-y-6">
+        <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
+          <div>
+            <h1 class="text-ink text-xl font-semibold tracking-tight">
+              Admin Overview
+            </h1>
+            <p class="text-muted mt-0.5 text-sm">
+              Signed in as{" "}
+              <span class="tabular-mono text-ink">{auth.session.steamId}</span>{" "}
+              ({auth.session.role})
+            </p>
+          </div>
+          <a
+            href="/admin"
+            class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+          >
+            Refresh Job Status
+          </a>
+        </div>
+
+        <div class="grid gap-4 sm:grid-cols-3">
+          <a
+            href="/admin/servers"
+            class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
+          >
+            <div class="text-muted text-xs font-semibold uppercase tracking-wider">
+              Registered Servers
+            </div>
+            <div class="tabular-mono text-ink mt-1 text-2xl font-bold">
+              {Number(serverStats[0]?.total ?? 0)}
+            </div>
+          </a>
+          <a
+            href="/admin/maps"
+            class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
+          >
+            <div class="text-muted text-xs font-semibold uppercase tracking-wider">
+              Active Duel Maps
+            </div>
+            <div class="tabular-mono text-ink mt-1 text-2xl font-bold">
+              {Number(mapStats[0]?.total ?? 0)}
+            </div>
+          </a>
+          <a
+            href="/admin/matches"
+            class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
+          >
+            <div class="text-muted text-xs font-semibold uppercase tracking-wider">
+              Visible Matches
+            </div>
+            <div class="tabular-mono text-ink mt-1 text-2xl font-bold">
+              {Number(matchStats[0]?.total ?? 0)}
+            </div>
+          </a>
+        </div>
+
+        <section class="space-y-2">
+          <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+            Recent Worker Jobs
+          </h2>
+          <div class="border-border bg-surface overflow-hidden border">
+            {visibleJobs.length === 0 ? (
+              <div class="text-muted px-4 py-6 text-center text-sm">
+                No queued or completed worker jobs yet.
+              </div>
+            ) : (
+              <div class="overflow-x-auto">
+                <table class="wf-table">
+                  <thead>
+                    <tr>
+                      <th class="text-left">ID</th>
+                      <th class="text-left">Type</th>
+                      <th class="text-left">Status</th>
+                      <th class="text-left">Requested By</th>
+                      <th class="text-left">Summary / Error</th>
+                      <th class="text-right">Created</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleJobs.map((job) => (
+                      <tr>
+                        <td class="tabular-mono text-dim">#{job.id}</td>
+                        <td class="tabular-mono text-ink">{job.type}</td>
+                        <td class="tabular-mono">
+                          <span
+                            class:list={[
+                              "border px-1.5 py-0.5 text-xs uppercase",
+                              job.status === "succeeded"
+                                ? "border-positive/60 text-positive"
+                                : job.status === "failed"
+                                  ? "border-negative/60 text-negative"
+                                  : "border-fork/60 text-fork",
+                            ]}
+                          >
+                            {job.status}
+                          </span>
+                        </td>
+                        <td class="tabular-mono text-muted text-xs">
+                          {job.requestedBySteamId}
+                        </td>
+                        <td class="max-w-md truncate text-xs">
+                          {job.errorText ? (
+                            <span class="text-negative">{job.errorText}</span>
+                          ) : job.resultJson ? (
+                            <code class="tabular-mono text-muted">
+                              {JSON.stringify(job.resultJson)}
+                            </code>
+                          ) : (
+                            <span class="text-dim">Queued for worker…</span>
+                          )}
+                        </td>
+                        <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                          {formatUtcTimestamp(job.createdAt)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    )
+  }
+</AdminLayout>

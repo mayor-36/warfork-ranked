@@ -2,11 +2,17 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
+import { parseOwnerSteamIds, STEAM_ID_64_REGEX } from "@warfork-ranked/shared";
 
 export interface WebEnv {
   publicSiteUrl: string;
   r2PublicBaseUrl: string | null;
   trustCloudflareProxy: boolean;
+  adminOwnerSteamIds: Set<string>;
+  adminUploadDir: string;
+  adminDevBypass: boolean;
+  adminDevSteamId: string | null;
+  isProduction: boolean;
 }
 
 let envLoaded = false;
@@ -83,6 +89,18 @@ export function getWebEnv(
 ): WebEnv {
   ensureWebEnvLoaded();
 
+  const isProduction =
+    (source.NODE_ENV ?? "").trim().toLowerCase() === "production";
+  const rawDevBypass = (source.ADMIN_DEV_BYPASS ?? "").trim().toLowerCase();
+  const adminDevBypass =
+    rawDevBypass === "true" || rawDevBypass === "1" || rawDevBypass === "yes";
+
+  if (isProduction && adminDevBypass) {
+    throw new Error(
+      "FATAL: ADMIN_DEV_BYPASS must never be enabled when NODE_ENV=production.",
+    );
+  }
+
   const publicSiteUrl =
     sanitizeHttpUrl(source.PUBLIC_SITE_URL, "https://warforkranked.com") ??
     "https://warforkranked.com";
@@ -91,10 +109,24 @@ export function getWebEnv(
   const trustCloudflareProxy =
     rawTrustCf === "true" || rawTrustCf === "1" || rawTrustCf === "yes";
 
+  const adminOwnerSteamIds = parseOwnerSteamIds(source.ADMIN_OWNER_STEAM_IDS);
+  const adminUploadDir = resolve(
+    source.ADMIN_UPLOAD_DIR?.trim() || "./.tmp/admin-uploads",
+  );
+  const rawDevSteamId = source.ADMIN_DEV_STEAM_ID?.trim() || "";
+  const adminDevSteamId = STEAM_ID_64_REGEX.test(rawDevSteamId)
+    ? rawDevSteamId
+    : null;
+
   return {
     publicSiteUrl,
     r2PublicBaseUrl,
     trustCloudflareProxy,
+    adminOwnerSteamIds,
+    adminUploadDir,
+    adminDevBypass,
+    adminDevSteamId,
+    isProduction,
   };
 }
 

@@ -4,12 +4,17 @@
 #     docker compose -p warfork-ranked-smoke -f docker-compose.prod.yml -f docker-compose.local-stack.yml up -d --build
 
 services:
+  migrate:
+    environment:
+      POSTGRES_ADMIN_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-smoke_admin}
+
   web:
     ports:
       - "127.0.0.1:4321:4321"
     environment:
       PUBLIC_SITE_URL: http://127.0.0.1:4321
       TRUST_CLOUDFLARE_PROXY: "false"
+      ADMIN_DATABASE_URL: postgresql://warfork_admin:${POSTGRES_ADMIN_PASSWORD:-smoke_admin}@postgres:5432/warfork_ranked
 
   worker:
     command: ["--dry-run"]

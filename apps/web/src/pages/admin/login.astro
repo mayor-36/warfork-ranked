@@ -1,0 +1,38 @@
+---
+import AdminLayout from "../../layouts/AdminLayout.astro";
+import { resolveAdminSession } from "../../lib/admin/session.js";
+import { getAdminDb } from "../../lib/db.js";
+import { getWebEnv } from "../../lib/env.js";
+
+const env = getWebEnv();
+const session = await resolveAdminSession(getAdminDb(), Astro.request, env);
+if (session) {
+  return Astro.redirect("/admin");
+}
+---
+
+<AdminLayout title="Sign In" session={null}>
+  <section class="border-border bg-surface mx-auto mt-8 max-w-md border p-6">
+    <div class="wf-accent-rule mb-4 h-[2px] w-full" aria-hidden="true"></div>
+    <h1 class="text-ink text-xl font-semibold">Staff Sign-In</h1>
+    <p class="text-muted mt-2 text-sm">
+      Authenticate with Steam OpenID 2.0 to access Warfork Ranked administration
+      and fleet operations. Only authorized staff SteamID64 accounts are
+      permitted.
+    </p>
+    <div class="mt-6 flex items-center gap-3">
+      <a
+        href="/auth/steam/login"
+        class="border-fork bg-fork/15 text-fork hover:bg-fork/25 inline-block border px-4 py-2 text-sm font-semibold no-underline hover:no-underline"
+      >
+        Sign in with Steam
+      </a>
+      <a
+        href="/leaderboard"
+        class="text-muted hover:text-ink text-sm no-underline hover:underline"
+      >
+        Return to public site
+      </a>
+    </div>
+  </section>
+</AdminLayout>

@@ -85,6 +85,7 @@ export interface MatchListQueryOptions {
   map?: string;
   player?: string;
   rankedOnly?: boolean;
+  includeHidden?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -158,10 +159,14 @@ export async function getMatches(
   const mapFilter = sanitizeSearchQuery(options.map).toLowerCase();
   const playerFilter = sanitizeSearchQuery(options.player);
   const rankedOnly = options.rankedOnly ?? false;
+  const includeHidden = options.includeHidden ?? false;
   const limit = Math.min(100, Math.max(1, options.limit ?? 25));
   const offset = Math.min(10_000, Math.max(0, options.offset ?? 0));
 
   const conditions = [eq(matches.gametype, gametype)];
+  if (!includeHidden) {
+    conditions.push(eq(matches.isHidden, false));
+  }
 
   if (regionFilter.length > 0) {
     conditions.push(eq(matches.region, regionFilter));
@@ -365,10 +370,12 @@ export async function getAvailableMatchMaps(
     db
       .select({ slug: maps.slug, displayName: maps.displayName })
       .from(maps)
+      .where(eq(maps.isActive, true))
       .orderBy(asc(maps.slug)),
     db
       .selectDistinct({ mapName: matches.mapName })
       .from(matches)
+      .where(eq(matches.isHidden, false))
       .orderBy(asc(matches.mapName)),
   ]);
 
@@ -430,7 +437,7 @@ export async function getMatchDetail(
     .from(matches)
     .innerJoin(servers, eq(matches.serverId, servers.id))
     .leftJoin(maps, eq(matches.mapName, maps.slug))
-    .where(eq(matches.id, matchId))
+    .where(and(eq(matches.id, matchId), eq(matches.isHidden, false)))
     .limit(1);
 
   const row = rows[0];

@@ -106,7 +106,7 @@ export const DEFAULT_MISSING_DEMO_GRACE_MS = 45_000;
 export interface PollServerSftpOptions {
   dryRun: boolean;
   archiveProcessed: boolean;
-  r2Uploader: R2Uploader;
+  r2Uploader: Pick<R2Uploader, "enabled" | "uploadDemo">;
   sftpConfig?: SftpAuthConfig;
   createClient?: () => SftpClientLike;
   ingestMatchFn?: typeof ingestMatch;

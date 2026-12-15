@@ -121,6 +121,9 @@ export async function recalculateRatings(
   }
 
   return db.transaction(async (tx) => {
+    // Prevent concurrent deterministic rating replays from racing
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(74291042)`);
+
     // 1. Clear existing ratings & history for (gametype, seasonId) across all regions
     await tx
       .delete(ratingHistory)
@@ -158,7 +161,11 @@ export async function recalculateRatings(
         })
         .from(matches)
         .where(
-          and(eq(matches.isRanked, true), eq(matches.gametype, gametype)),
+          and(
+            eq(matches.isRanked, true),
+            eq(matches.isHidden, false),
+            eq(matches.gametype, gametype),
+          ),
         )
         .orderBy(asc(matches.endedAt), asc(matches.id)),
     ]);

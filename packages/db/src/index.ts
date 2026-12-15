@@ -9,3 +9,9 @@ export {
   type EnsureReadOnlyRoleOptions,
   type EnsureReadOnlyRoleResult,
 } from "./ensureReadOnlyRole.js";
+export {
+  ensureAdminWebRole,
+  DEFAULT_ADMIN_DB_USER,
+  type EnsureAdminRoleOptions,
+  type EnsureAdminRoleResult,
+} from "./ensureAdminRole.js";

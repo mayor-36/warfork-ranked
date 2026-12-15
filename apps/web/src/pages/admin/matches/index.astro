@@ -1,0 +1,704 @@
+---
+import { and, asc, desc, eq, ilike, inArray, or, exists, sql } from "drizzle-orm";
+import {
+  adminJobs,
+  maps,
+  matches,
+  matchParticipants,
+  players,
+  servers,
+} from "@warfork-ranked/db";
+import {
+  ENABLED_REGIONS,
+  getRegionLabel,
+  hasPermission,
+  matchModerationSchema,
+} from "@warfork-ranked/shared";
+import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import {
+  assertValidFormCsrf,
+  formString,
+  getAdminClientIp,
+  redirectWithStatus,
+} from "../../../lib/admin/pageHelpers.js";
+import { requireAdminAuth } from "../../../lib/admin/session.js";
+import {
+  escapeLikePattern,
+  formatDuration,
+  formatUnrankedReason,
+  formatUtcTimestamp,
+  sanitizeSearchQuery,
+} from "../../../lib/format.js";
+
+const auth = await requireAdminAuth(Astro, "admin:read");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+if (Astro.request.method === "POST") {
+  if (!auth.ok) {
+    return new Response(auth.reason, { status: auth.status });
+  }
+  const formData = await Astro.request.formData();
+  const action = formString(formData, "action");
+
+  if (action === "recalculate") {
+    const recalcAuth = await requireAdminAuth(Astro, "ratings:recalculate");
+    if (!recalcAuth.ok) {
+      return new Response(recalcAuth.reason, { status: recalcAuth.status });
+    }
+    try {
+      assertValidFormCsrf(recalcAuth.session, formData);
+      const [job] = await recalcAuth.db
+        .insert(adminJobs)
+        .values({
+          type: "rating.recalculate",
+          status: "pending",
+          requestedBySteamId: recalcAuth.session.steamId,
+          paramsJson: { gametype: "duel", seasonId: "all-time" },
+        })
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(recalcAuth.db, {
+        actorSteamId: recalcAuth.session.steamId,
+        actorRole: recalcAuth.session.role,
+        action: "rating.recalculate",
+        targetType: "rating",
+        targetId: "duel:all-time",
+        payload: { jobId: job?.id },
+        ipAddress: getAdminClientIp(Astro, recalcAuth.env),
+      });
+
+      return redirectWithStatus("/admin/matches", {
+        notice: `Queued deterministic OpenSkill rating replay job #${job?.id}.`,
+      });
+    } catch (err: unknown) {
+      return redirectWithStatus("/admin/matches", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const modAuth = await requireAdminAuth(Astro, "matches:moderate");
+  if (!modAuth.ok) {
+    return new Response(modAuth.reason, { status: modAuth.status });
+  }
+
+  try {
+    assertValidFormCsrf(modAuth.session, formData);
+    const matchId = Number.parseInt(formString(formData, "matchId"), 10);
+    if (!Number.isInteger(matchId) || matchId <= 0) {
+      throw new Error("Invalid matchId.");
+    }
+
+    const parsed = matchModerationSchema.parse({
+      action,
+      adminNote: formString(formData, "adminNote") || null,
+    });
+
+    const updateValues: Partial<typeof matches.$inferInsert> = {};
+    if (parsed.action === "void") {
+      updateValues.isRanked = false;
+      updateValues.unrankedReason = "admin_voided";
+      if (parsed.adminNote !== undefined) {
+        updateValues.adminNote = parsed.adminNote;
+      }
+    } else if (parsed.action === "restore") {
+      updateValues.isRanked = true;
+      updateValues.unrankedReason = null;
+      if (parsed.adminNote !== undefined) {
+        updateValues.adminNote = parsed.adminNote;
+      }
+    } else if (parsed.action === "hide") {
+      updateValues.isHidden = true;
+      if (parsed.adminNote !== undefined) {
+        updateValues.adminNote = parsed.adminNote;
+      }
+    } else if (parsed.action === "unhide") {
+      updateValues.isHidden = false;
+      if (parsed.adminNote !== undefined) {
+        updateValues.adminNote = parsed.adminNote;
+      }
+    } else if (parsed.action === "note") {
+      updateValues.adminNote = parsed.adminNote ?? null;
+    }
+
+    const updated = await modAuth.db
+      .update(matches)
+      .set(updateValues)
+      .where(eq(matches.id, matchId))
+      .returning({ id: matches.id, matchUuid: matches.matchUuid });
+
+    if (!updated[0]) {
+      throw new Error(`Match #${matchId} not found.`);
+    }
+
+    await writeAuditLog(modAuth.db, {
+      actorSteamId: modAuth.session.steamId,
+      actorRole: modAuth.session.role,
+      action: `match.${parsed.action}`,
+      targetType: "match",
+      targetId: String(matchId),
+      payload: {
+        matchUuid: updated[0].matchUuid,
+        adminNote: parsed.adminNote ?? null,
+      },
+      ipAddress: getAdminClientIp(Astro, modAuth.env),
+    });
+
+    return redirectWithStatus("/admin/matches", {
+      notice: `Updated match #${matchId} (${parsed.action}). Run Rating Replay if ranked status changed.`,
+    });
+  } catch (err: unknown) {
+    return redirectWithStatus("/admin/matches", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+const canModerate =
+  auth.ok && hasPermission(auth.session.role, "matches:moderate");
+const canRecalculate =
+  auth.ok && hasPermission(auth.session.role, "ratings:recalculate");
+const canImport = auth.ok && hasPermission(auth.session.role, "matches:import");
+
+const q = sanitizeSearchQuery(Astro.url.searchParams.get("q"));
+const regionFilter = Astro.url.searchParams.get("region")?.trim().toLowerCase() ?? "";
+const visibilityFilter = Astro.url.searchParams.get("visibility")?.trim() ?? "";
+
+const conditions = [];
+if (regionFilter) {
+  conditions.push(eq(matches.region, regionFilter));
+}
+if (visibilityFilter === "hidden") {
+  conditions.push(eq(matches.isHidden, true));
+} else if (visibilityFilter === "unranked") {
+  conditions.push(eq(matches.isRanked, false));
+}
+if (q) {
+  const pattern = `%${escapeLikePattern(q)}%`;
+  conditions.push(
+    or(
+      ilike(matches.matchUuid, pattern),
+      ilike(matches.mapName, pattern),
+      exists(
+        auth.db
+          .select({ one: sql`1` })
+          .from(matchParticipants)
+          .leftJoin(players, eq(matchParticipants.steamId, players.steamId))
+          .where(
+            and(
+              eq(matchParticipants.matchId, matches.id),
+              or(
+                ilike(matchParticipants.nameClean, pattern),
+                ilike(matchParticipants.steamId, pattern),
+                ilike(players.latestName, pattern),
+              ),
+            ),
+          ),
+      ),
+    ),
+  );
+}
+
+const [matchRows, serverList, mapList, recentReplayJobs] = auth.ok
+  ? await Promise.all([
+      auth.db
+        .select({
+          id: matches.id,
+          matchUuid: matches.matchUuid,
+          region: matches.region,
+          mapName: matches.mapName,
+          endedAt: matches.endedAt,
+          durationSeconds: matches.durationSeconds,
+          winnerTeam: matches.winnerTeam,
+          isRanked: matches.isRanked,
+          unrankedReason: matches.unrankedReason,
+          isHidden: matches.isHidden,
+          adminNote: matches.adminNote,
+          serverSlug: servers.slug,
+        })
+        .from(matches)
+        .innerJoin(servers, eq(matches.serverId, servers.id))
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .orderBy(desc(matches.endedAt), desc(matches.id))
+        .limit(50),
+      auth.db.select({ slug: servers.slug, name: servers.name }).from(servers).orderBy(asc(servers.slug)),
+      auth.db.select({ slug: maps.slug }).from(maps).where(eq(maps.isActive, true)).orderBy(asc(maps.slug)),
+      auth.db
+        .select()
+        .from(adminJobs)
+        .where(
+          inArray(adminJobs.type, ["rating.recalculate", "match.ingest_manual"]),
+        )
+        .orderBy(desc(adminJobs.createdAt))
+        .limit(8),
+    ])
+  : [[], [], [], []];
+
+const matchIds = matchRows.map((m) => m.id);
+const participantRows =
+  auth.ok && matchIds.length > 0
+    ? await auth.db
+        .select({
+          matchId: matchParticipants.matchId,
+          steamId: matchParticipants.steamId,
+          nameClean: matchParticipants.nameClean,
+          score: matchParticipants.score,
+          teamIndex: matchParticipants.teamIndex,
+        })
+        .from(matchParticipants)
+        .where(inArray(matchParticipants.matchId, matchIds))
+        .orderBy(asc(matchParticipants.teamIndex), asc(matchParticipants.id))
+    : [];
+
+const participantsByMatch = new Map<number, typeof participantRows>();
+for (const p of participantRows) {
+  const list = participantsByMatch.get(p.matchId) ?? [];
+  list.push(p);
+  participantsByMatch.set(p.matchId, list);
+}
+---
+
+<AdminLayout title="Matches" session={auth.session}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : (
+      <div class="space-y-6">
+        <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+          <div>
+            <h1 class="text-ink text-xl font-semibold tracking-tight">
+              Match Moderation &amp; Import
+            </h1>
+            <p class="text-muted mt-0.5 text-sm">
+              Void, hide, or import matches and replay deterministic OpenSkill ratings.
+            </p>
+          </div>
+          {canRecalculate && (
+            <form method="post" action="/admin/matches">
+              <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+              <input type="hidden" name="action" value="recalculate" />
+              <button
+                type="submit"
+                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
+              >
+                Trigger OpenSkill Rating Replay
+              </button>
+            </form>
+          )}
+        </div>
+
+        <form
+          method="get"
+          action="/admin/matches"
+          class="border-border bg-surface grid gap-3 border p-3 sm:grid-cols-12 sm:items-center"
+        >
+          <div class="sm:col-span-5">
+            <input
+              name="q"
+              type="search"
+              value={q}
+              placeholder="Search match_uuid, map, player name, or SteamID64..."
+              class="border-border bg-canvas text-ink w-full border px-2.5 py-1.5 text-sm"
+            />
+          </div>
+          <div class="sm:col-span-3">
+            <select
+              name="region"
+              class="border-border bg-canvas text-ink w-full border px-2.5 py-1.5 text-sm"
+            >
+              <option value="">All regions</option>
+              {ENABLED_REGIONS.map((r) => (
+                <option value={r} selected={r === regionFilter}>
+                  {getRegionLabel(r)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div class="sm:col-span-2">
+            <select
+              name="visibility"
+              class="border-border bg-canvas text-ink w-full border px-2.5 py-1.5 text-sm"
+            >
+              <option value="">All statuses</option>
+              <option value="hidden" selected={visibilityFilter === "hidden"}>
+                Hidden only
+              </option>
+              <option value="unranked" selected={visibilityFilter === "unranked"}>
+                Unranked / Voided
+              </option>
+            </select>
+          </div>
+          <div class="flex justify-end gap-2 sm:col-span-2">
+            <button
+              type="submit"
+              class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-sm"
+            >
+              Filter
+            </button>
+            {(q || regionFilter || visibilityFilter) && (
+              <a
+                href="/admin/matches"
+                class="text-muted hover:text-ink px-2 py-1.5 text-sm"
+              >
+                Reset
+              </a>
+            )}
+          </div>
+        </form>
+
+        <section class="border-border bg-surface overflow-hidden border">
+          <div class="overflow-x-auto">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">ID / UUID</th>
+                  <th class="text-left">Matchup</th>
+                  <th class="text-left">Map / Server</th>
+                  <th class="text-left">State</th>
+                  <th class="text-left">Note &amp; Moderate</th>
+                </tr>
+              </thead>
+              <tbody>
+                {matchRows.map((m) => {
+                  const ps = participantsByMatch.get(m.id) ?? [];
+                  const p0 = ps[0];
+                  const p1 = ps[1];
+                  return (
+                    <tr>
+                      <td class="tabular-mono text-xs">
+                        <a href={`/matches/${m.id}`} class="text-fork hover:underline">
+                          #{m.id}
+                        </a>
+                        <div class="text-dim max-w-36 truncate" title={m.matchUuid}>
+                          {m.matchUuid}
+                        </div>
+                        <div class="text-dim">{formatUtcTimestamp(m.endedAt)}</div>
+                      </td>
+                      <td class="text-sm">
+                        <div>
+                          <span class="text-ink">{p0?.nameClean ?? "—"}</span>{" "}
+                          <span class="tabular-mono text-muted">
+                            ({p0?.score ?? "—"} : {p1?.score ?? "—"})
+                          </span>{" "}
+                          <span class="text-ink">{p1?.nameClean ?? "—"}</span>
+                        </div>
+                        <div class="text-dim tabular-mono text-xs">
+                          {formatDuration(m.durationSeconds)}
+                        </div>
+                      </td>
+                      <td class="tabular-mono text-xs">
+                        <div class="text-ink">{m.mapName}</div>
+                        <div class="text-dim">
+                          {m.serverSlug} ({getRegionLabel(m.region)})
+                        </div>
+                      </td>
+                      <td class="tabular-mono text-xs">
+                        <div>
+                          {m.isRanked ? (
+                            <span class="text-positive">RANKED</span>
+                          ) : (
+                            <span class="text-war">
+                              UNRANKED ({formatUnrankedReason(m.unrankedReason)})
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          {m.isHidden ? (
+                            <span class="text-negative">HIDDEN</span>
+                          ) : (
+                            <span class="text-dim">visible</span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        {canModerate && (
+                          <form method="post" action="/admin/matches" class="space-y-1.5">
+                            <input
+                              type="hidden"
+                              name="_csrf"
+                              value={auth.session.csrfToken}
+                            />
+                            <input type="hidden" name="matchId" value={m.id} />
+                            <input
+                              name="adminNote"
+                              value={m.adminNote ?? ""}
+                              maxlength={500}
+                              placeholder="Moderation note..."
+                              class="border-border bg-canvas text-ink w-full border px-2 py-1 text-xs"
+                            />
+                            <div class="flex flex-wrap gap-1.5">
+                              {m.isRanked ? (
+                                <button
+                                  type="submit"
+                                  name="action"
+                                  value="void"
+                                  class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                                >
+                                  Void
+                                </button>
+                              ) : (
+                                <button
+                                  type="submit"
+                                  name="action"
+                                  value="restore"
+                                  class="border-positive/60 text-positive hover:bg-positive/10 cursor-pointer border px-2 py-0.5 text-xs"
+                                >
+                                  Restore
+                                </button>
+                              )}
+                              {m.isHidden ? (
+                                <button
+                                  type="submit"
+                                  name="action"
+                                  value="unhide"
+                                  class="border-border text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
+                                >
+                                  Unhide
+                                </button>
+                              ) : (
+                                <button
+                                  type="submit"
+                                  name="action"
+                                  value="hide"
+                                  class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-2 py-0.5 text-xs"
+                                >
+                                  Hide
+                                </button>
+                              )}
+                              <button
+                                type="submit"
+                                name="action"
+                                value="note"
+                                class="border-border text-muted hover:text-ink cursor-pointer border px-2 py-0.5 text-xs"
+                              >
+                                Save Note
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {canImport && (
+          <div class="grid gap-6 lg:grid-cols-2">
+            <section class="border-border bg-surface border p-4">
+              <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                Import Match JSON (+ Optional .wfdz22 Demo)
+              </h2>
+              <form
+                method="post"
+                action="/admin/matches/import"
+                enctype="multipart/form-data"
+                class="mt-3 space-y-3"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="mode" value="json" />
+                <div>
+                  <label for="import-json" class="text-muted block text-xs">
+                    Match Log (.json, max 256 KB)
+                  </label>
+                  <input
+                    id="import-json"
+                    name="matchJson"
+                    type="file"
+                    accept=".json,application/json"
+                    required
+                    class="text-muted mt-1 block w-full text-xs"
+                  />
+                </div>
+                <div>
+                  <label for="import-demo" class="text-muted block text-xs">
+                    Optional Demo (.wfdz22, max 50 MB)
+                  </label>
+                  <input
+                    id="import-demo"
+                    name="demo"
+                    type="file"
+                    accept=".wfdz22"
+                    class="text-muted mt-1 block w-full text-xs"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                >
+                  Validate &amp; Import Match
+                </button>
+              </form>
+            </section>
+
+            <section class="border-border bg-surface border p-4">
+              <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                Manual Match Entry (admin_manual)
+              </h2>
+              <form
+                method="post"
+                action="/admin/matches/import"
+                class="mt-3 space-y-3"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="mode" value="manual" />
+                <div class="grid gap-2 sm:grid-cols-2">
+                  <div>
+                    <label for="m-srv" class="text-muted block text-xs">
+                      Server
+                    </label>
+                    <select
+                      id="m-srv"
+                      name="serverSlug"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    >
+                      {serverList.map((s) => (
+                        <option value={s.slug}>{s.slug}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label for="m-map" class="text-muted block text-xs">
+                      Map
+                    </label>
+                    <select
+                      id="m-map"
+                      name="map"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    >
+                      {mapList.map((mp) => (
+                        <option value={mp.slug}>{mp.slug}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div class="grid gap-2 sm:grid-cols-2">
+                  <div>
+                    <label for="m-start" class="text-muted block text-xs">
+                      Started At (ISO UTC)
+                    </label>
+                    <input
+                      id="m-start"
+                      name="startedAt"
+                      required
+                      placeholder="2026-12-15T01:00:00Z"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label for="m-end" class="text-muted block text-xs">
+                      Ended At (ISO UTC)
+                    </label>
+                    <input
+                      id="m-end"
+                      name="endedAt"
+                      required
+                      placeholder="2026-12-15T01:10:00Z"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    />
+                  </div>
+                </div>
+                <div class="grid gap-2 sm:grid-cols-2">
+                  <div class="border-border border p-2">
+                    <div class="text-fork text-xs font-semibold">Player 1 (Team 0)</div>
+                    <input
+                      name="p0SteamId"
+                      required
+                      placeholder="7656119..."
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    />
+                    <input
+                      name="p0Name"
+                      required
+                      placeholder="Player 1 name"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    />
+                    <div class="mt-1 grid grid-cols-3 gap-1">
+                      <input name="p0Score" type="number" required placeholder="Score" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
+                      <input name="p0Frags" type="number" required placeholder="Frags" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
+                      <input name="p0Deaths" type="number" required placeholder="Deaths" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
+                    </div>
+                  </div>
+                  <div class="border-border border p-2">
+                    <div class="text-war text-xs font-semibold">Player 2 (Team 1)</div>
+                    <input
+                      name="p1SteamId"
+                      required
+                      placeholder="7656119..."
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    />
+                    <input
+                      name="p1Name"
+                      required
+                      placeholder="Player 2 name"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    />
+                    <div class="mt-1 grid grid-cols-3 gap-1">
+                      <input name="p1Score" type="number" required placeholder="Score" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
+                      <input name="p1Frags" type="number" required placeholder="Frags" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
+                      <input name="p1Deaths" type="number" required placeholder="Deaths" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                >
+                  Submit Manual Match
+                </button>
+              </form>
+            </section>
+          </div>
+        )}
+
+        {recentReplayJobs.length > 0 && (
+          <section class="space-y-2">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Recent Match Import &amp; Replay Jobs
+            </h2>
+            <div class="border-border bg-surface overflow-x-auto border">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-left">ID</th>
+                    <th class="text-left">Type</th>
+                    <th class="text-left">Status</th>
+                    <th class="text-left">Result / Error</th>
+                    <th class="text-right">Created</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recentReplayJobs.map((j) => (
+                    <tr>
+                      <td class="tabular-mono text-dim">#{j.id}</td>
+                      <td class="tabular-mono text-xs">{j.type}</td>
+                      <td class="tabular-mono text-xs uppercase">{j.status}</td>
+                      <td class="text-xs">
+                        {j.errorText ? (
+                          <span class="text-negative">{j.errorText}</span>
+                        ) : (
+                          <code class="tabular-mono text-muted">
+                            {JSON.stringify(j.resultJson ?? {})}
+                          </code>
+                        )}
+                      </td>
+                      <td class="tabular-mono text-dim text-right text-xs">
+                        {formatUtcTimestamp(j.createdAt)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+      </div>
+    )
+  }
+</AdminLayout>

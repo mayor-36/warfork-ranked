@@ -39,7 +39,7 @@ const sortedMapsList = [
           {sortedMapsList.map((m) => {
             const targetRegion = m.rankedRegions[0] ?? DEFAULT_REGION;
             const href = `/leaderboard?region=${encodeURIComponent(targetRegion)}&map=${encodeURIComponent(m.slug)}`;
-            const imageUrl = resolveMapImageUrl(m.slug);
+            const imageUrl = resolveMapImageUrl(m.slug, m.thumbnailR2Key);
             const hasDistinctName = m.displayName !== m.slug;
             const altText = hasDistinctName
               ? `${m.slug} — ${m.displayName}`

@@ -35,6 +35,30 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		reverse_proxy worker:4322
 	}
 
+	@admin_uploads path /admin/maps/upload /admin/matches/import
+	handle @admin_uploads {
+		request_body {
+			max_size 128MB
+		}
+
+		@disallowed_upload_methods not method GET HEAD POST
+		respond @disallowed_upload_methods "Method Not Allowed" 405
+
+		reverse_proxy web:4321
+	}
+
+	@admin_and_auth path /auth/* /admin /admin/*
+	handle @admin_and_auth {
+		request_body {
+			max_size 64KB
+		}
+
+		@disallowed_admin_methods not method GET HEAD POST
+		respond @disallowed_admin_methods "Method Not Allowed" 405
+
+		reverse_proxy web:4321
+	}
+
 	handle {
 		request_body {
 			max_size 64KB

@@ -1,0 +1,132 @@
+export const STEAM_OPENID_ENDPOINT = "https://steamcommunity.com/openid/login";
+export const STEAM_OPENID_NS = "http://specs.openid.net/auth/2.0";
+export const STEAM_CLAIMED_ID_REGEX =
+  /^https:\/\/steamcommunity\.com\/openid\/id\/(7656\d{13})$/;
+
+export function buildSteamLoginUrl(publicSiteUrl: string): string {
+  const siteOrigin = new URL(publicSiteUrl).origin;
+  const returnTo = `${siteOrigin}/auth/steam/callback`;
+
+  const params = new URLSearchParams({
+    "openid.ns": STEAM_OPENID_NS,
+    "openid.mode": "checkid_setup",
+    "openid.return_to": returnTo,
+    "openid.realm": siteOrigin,
+    "openid.identity": `${STEAM_OPENID_NS}/identifier_select`,
+    "openid.claimed_id": `${STEAM_OPENID_NS}/identifier_select`,
+  });
+
+  return `${STEAM_OPENID_ENDPOINT}?${params.toString()}`;
+}
+
+export type SteamCallbackVerifyResult =
+  | { ok: true; steamId: string }
+  | { ok: false; reason: string };
+
+/**
+ * Verifies a Steam OpenID 2.0 callback strictly:
+ * 1. Anchors `openid.return_to` to `PUBLIC_SITE_URL` (never trusts Host header).
+ * 2. Validates `openid.op_endpoint`, `openid.claimed_id`, and `openid.identity`.
+ * 3. Performs server-to-server `openid.mode=check_authentication` against Steam.
+ */
+export async function verifySteamCallback(
+  searchParams: URLSearchParams,
+  publicSiteUrl: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<SteamCallbackVerifyResult> {
+  const mode = searchParams.get("openid.mode");
+  if (mode !== "id_res") {
+    return {
+      ok: false,
+      reason: `Unexpected openid.mode "${mode ?? ""}" (expected id_res).`,
+    };
+  }
+
+  const opEndpoint = searchParams.get("openid.op_endpoint");
+  if (opEndpoint !== STEAM_OPENID_ENDPOINT) {
+    return {
+      ok: false,
+      reason: "Invalid openid.op_endpoint.",
+    };
+  }
+
+  const expectedReturnTo = `${new URL(publicSiteUrl).origin}/auth/steam/callback`;
+  const returnTo = searchParams.get("openid.return_to") ?? "";
+  let parsedReturnTo: URL;
+  try {
+    parsedReturnTo = new URL(returnTo);
+  } catch {
+    return { ok: false, reason: "Malformed openid.return_to URL." };
+  }
+
+  if (
+    parsedReturnTo.origin + parsedReturnTo.pathname !== expectedReturnTo
+  ) {
+    return {
+      ok: false,
+      reason: "openid.return_to origin/path mismatch.",
+    };
+  }
+
+  const claimedId = searchParams.get("openid.claimed_id") ?? "";
+  const identity = searchParams.get("openid.identity") ?? "";
+  if (claimedId !== identity) {
+    return {
+      ok: false,
+      reason: "openid.claimed_id does not match openid.identity.",
+    };
+  }
+
+  const match = STEAM_CLAIMED_ID_REGEX.exec(claimedId);
+  if (!match || !match[1]) {
+    return {
+      ok: false,
+      reason: "Invalid Steam claimed_id format.",
+    };
+  }
+  const steamId = match[1];
+
+  // Build check_authentication POST payload using all openid.* params received
+  const verifyParams = new URLSearchParams();
+  for (const [key, value] of searchParams.entries()) {
+    if (key.startsWith("openid.")) {
+      verifyParams.set(key, value);
+    }
+  }
+  verifyParams.set("openid.mode", "check_authentication");
+
+  let response: Response;
+  try {
+    response = await fetchFn(STEAM_OPENID_ENDPOINT, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: verifyParams.toString(),
+    });
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      reason: `Failed to contact Steam OpenID endpoint: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!response.ok) {
+    return {
+      ok: false,
+      reason: `Steam OpenID check_authentication returned HTTP ${response.status}.`,
+    };
+  }
+
+  const bodyText = await response.text();
+  const lines = bodyText.split(/\r?\n/).map((line) => line.trim());
+  const isValid = lines.includes("is_valid:true");
+  if (!isValid) {
+    return {
+      ok: false,
+      reason: "Steam OpenID check_authentication rejected assertion (is_valid != true).",
+    };
+  }
+
+  return { ok: true, steamId };
+}

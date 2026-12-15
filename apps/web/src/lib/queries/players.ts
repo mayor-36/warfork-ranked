@@ -232,6 +232,7 @@ export async function getPlayerProfile(
           and(
             eq(matchParticipants.steamId, trimmedSteamId),
             eq(matches.gametype, gametype),
+            eq(matches.isHidden, false),
           ),
         )
         .groupBy(matches.mapName),
@@ -243,6 +244,7 @@ export async function getPlayerProfile(
           and(
             eq(matchParticipants.steamId, trimmedSteamId),
             eq(matches.gametype, gametype),
+            eq(matches.isHidden, false),
           ),
         ),
     ]);
@@ -282,10 +284,12 @@ export async function getPlayerProfile(
       ? and(
           eq(matchParticipants.steamId, trimmedSteamId),
           eq(matches.gametype, gametype),
+          eq(matches.isHidden, false),
         )
       : and(
           eq(matchParticipants.steamId, trimmedSteamId),
           eq(matches.gametype, gametype),
+          eq(matches.isHidden, false),
           eq(matches.region, activeRegion),
           eq(matches.mapName, activeMap),
         );
@@ -331,6 +335,7 @@ export async function getPlayerProfile(
             eq(ratingHistory.seasonId, seasonId),
             eq(ratingHistory.region, activeRegion),
             eq(ratingHistory.mapName, activeMap),
+            eq(matches.isHidden, false),
           ),
         )
         .orderBy(desc(ratingHistory.recordedAt), desc(ratingHistory.id))

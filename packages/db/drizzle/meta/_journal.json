@@ -50,6 +50,13 @@
       "when": 1797342865948,
       "tag": "0006_add_server_api_token_hash",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797429265948,
+      "tag": "0007_phase_2_admin",
+      "breakpoints": true
     }
   ]
 }

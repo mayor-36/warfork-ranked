@@ -1,0 +1,452 @@
+---
+import { asc, desc, eq } from "drizzle-orm";
+import {
+  adminJobs,
+  liveServerSnapshots,
+  maps,
+  servers,
+} from "@warfork-ranked/db";
+import {
+  getRegionLabel,
+  hasPermission,
+  rconCommandSchema,
+} from "@warfork-ranked/shared";
+import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import {
+  assertValidFormCsrf,
+  formString,
+  getAdminClientIp,
+  redirectWithStatus,
+} from "../../../lib/admin/pageHelpers.js";
+import { requireAdminAuth } from "../../../lib/admin/session.js";
+import { formatUtcTimestamp } from "../../../lib/format.js";
+
+const slug = Astro.params.slug?.trim().toLowerCase() ?? "";
+const auth = await requireAdminAuth(Astro, "admin:read");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+if (Astro.request.method === "POST") {
+  if (!auth.ok) {
+    return new Response(auth.reason, { status: auth.status });
+  }
+  const formData = await Astro.request.formData();
+  const command = formString(formData, "command");
+  const isRestartCommand = command === "quit" || command === "ssh_restart";
+  const perm = isRestartCommand ? "servers:rcon_restart" : "servers:rcon_basic";
+
+  const rconAuth = await requireAdminAuth(Astro, perm);
+  if (!rconAuth.ok) {
+    return new Response(rconAuth.reason, { status: rconAuth.status });
+  }
+
+  try {
+    assertValidFormCsrf(rconAuth.session, formData);
+
+    const serverRows = await rconAuth.db
+      .select({ id: servers.id, slug: servers.slug })
+      .from(servers)
+      .where(eq(servers.slug, slug))
+      .limit(1);
+    const targetServer = serverRows[0];
+    if (!targetServer) {
+      throw new Error(`Server "${slug}" not found.`);
+    }
+
+    let payloadInput: Record<string, unknown>;
+    if (command === "map") {
+      payloadInput = { command: "map", mapSlug: formString(formData, "mapSlug") };
+    } else if (command === "kick") {
+      payloadInput = {
+        command: "kick",
+        clientId: Number.parseInt(formString(formData, "clientId"), 10),
+      };
+    } else if (command === "say") {
+      payloadInput = { command: "say", message: formString(formData, "message") };
+    } else {
+      payloadInput = { command };
+    }
+
+    const validated = rconCommandSchema.parse(payloadInput);
+
+    const [job] = await rconAuth.db
+      .insert(adminJobs)
+      .values({
+        type: "server.rcon",
+        status: "pending",
+        requestedBySteamId: rconAuth.session.steamId,
+        targetServerId: targetServer.id,
+        paramsJson: validated as unknown as Record<string, unknown>,
+      })
+      .returning({ id: adminJobs.id });
+
+    await writeAuditLog(rconAuth.db, {
+      actorSteamId: rconAuth.session.steamId,
+      actorRole: rconAuth.session.role,
+      action: "server.rcon",
+      targetType: "server",
+      targetId: targetServer.slug,
+      payload: { jobId: job?.id, ...validated },
+      ipAddress: getAdminClientIp(Astro, rconAuth.env),
+    });
+
+    return redirectWithStatus(`/admin/servers/${targetServer.slug}`, {
+      notice: `Queued RCON "${validated.command}" job #${job?.id}. Refresh in a few seconds for output.`,
+    });
+  } catch (err: unknown) {
+    return redirectWithStatus(`/admin/servers/${slug}`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+const serverRow = auth.ok
+  ? (
+      await auth.db
+        .select({
+          id: servers.id,
+          slug: servers.slug,
+          name: servers.name,
+          host: servers.host,
+          rconHost: servers.rconHost,
+          udpPort: servers.udpPort,
+          region: servers.region,
+          hasRconPassword: servers.rconPasswordEnc,
+          isActive: servers.isActive,
+          isOnline: liveServerSnapshots.isOnline,
+          mapName: liveServerSnapshots.mapName,
+          gametype: liveServerSnapshots.gametype,
+          playerCount: liveServerSnapshots.playerCount,
+          maxPlayers: liveServerSnapshots.maxPlayers,
+          playersJson: liveServerSnapshots.playersJson,
+          polledAt: liveServerSnapshots.polledAt,
+        })
+        .from(servers)
+        .leftJoin(
+          liveServerSnapshots,
+          eq(servers.id, liveServerSnapshots.serverId),
+        )
+        .where(eq(servers.slug, slug))
+        .limit(1)
+    )[0] ?? null
+  : null;
+
+if (auth.ok && !serverRow) {
+  Astro.response.status = 404;
+}
+
+const [activeMaps, serverJobs] =
+  auth.ok && serverRow
+    ? await Promise.all([
+        auth.db
+          .select({ slug: maps.slug, displayName: maps.displayName })
+          .from(maps)
+          .where(eq(maps.isActive, true))
+          .orderBy(asc(maps.slug)),
+        auth.db
+          .select()
+          .from(adminJobs)
+          .where(eq(adminJobs.targetServerId, serverRow.id))
+          .orderBy(desc(adminJobs.createdAt))
+          .limit(15),
+      ])
+    : [[], []];
+
+const canRconBasic =
+  auth.ok && hasPermission(auth.session.role, "servers:rcon_basic");
+const canRconRestart =
+  auth.ok && hasPermission(auth.session.role, "servers:rcon_restart");
+---
+
+<AdminLayout title={`Server ${slug}`} session={auth.session}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : !serverRow ? (
+      <section class="border-border bg-surface border p-6">
+        <h1 class="text-ink text-lg font-semibold">Server not found</h1>
+        <p class="text-muted mt-2 text-sm">No server matches slug "{slug}".</p>
+        <a href="/admin/servers" class="mt-4 inline-block text-sm">
+          &larr; Back to Servers
+        </a>
+      </section>
+    ) : (
+      <div class="space-y-6">
+        <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
+          <div>
+            <div class="text-dim tabular-mono text-xs">
+              <a href="/admin/servers" class="text-muted hover:text-fork">
+                servers
+              </a>{" "}
+              / {serverRow.slug}
+            </div>
+            <h1 class="text-ink mt-1 text-xl font-semibold tracking-tight">
+              {serverRow.name}
+            </h1>
+            <p class="text-muted tabular-mono mt-0.5 text-xs">
+              {serverRow.host}:{serverRow.udpPort} · {getRegionLabel(serverRow.region)} ·
+              RCON target: {serverRow.rconHost || `${serverRow.host} (no WireGuard rcon_host)`}
+            </p>
+          </div>
+          <a
+            href={`/admin/servers/${serverRow.slug}`}
+            class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+          >
+            Refresh Output
+          </a>
+        </div>
+
+        <section class="border-border bg-surface grid gap-4 border p-4 sm:grid-cols-4">
+          <div>
+            <div class="text-muted text-xs uppercase">Status</div>
+            <div class="tabular-mono mt-1 text-sm font-semibold">
+              {serverRow.isOnline ? (
+                <span class="text-positive">ONLINE</span>
+              ) : (
+                <span class="text-negative">OFFLINE</span>
+              )}
+            </div>
+          </div>
+          <div>
+            <div class="text-muted text-xs uppercase">Map / Gametype</div>
+            <div class="tabular-mono text-ink mt-1 text-sm">
+              {serverRow.mapName ?? "—"} ({serverRow.gametype ?? "—"})
+            </div>
+          </div>
+          <div>
+            <div class="text-muted text-xs uppercase">Players</div>
+            <div class="tabular-mono text-ink mt-1 text-sm">
+              {serverRow.playerCount ?? 0} / {serverRow.maxPlayers ?? 0}
+            </div>
+          </div>
+          <div>
+            <div class="text-muted text-xs uppercase">RCON Credential</div>
+            <div class="tabular-mono mt-1 text-sm">
+              {serverRow.hasRconPassword ? (
+                <span class="text-positive">Configured (AES-GCM)</span>
+              ) : (
+                <span class="text-war">Not set</span>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {canRconBasic && (
+          <div class="grid gap-6 lg:grid-cols-2">
+            <section class="border-border bg-surface space-y-4 border p-4">
+              <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                Basic RCON Controls
+              </h2>
+
+              <div class="flex flex-wrap gap-2">
+                <form method="post" action={`/admin/servers/${serverRow.slug}`}>
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <input type="hidden" name="command" value="status" />
+                  <button
+                    type="submit"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                  >
+                    rcon status
+                  </button>
+                </form>
+
+                <form method="post" action={`/admin/servers/${serverRow.slug}`}>
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <input type="hidden" name="command" value="match_restart" />
+                  <button
+                    type="submit"
+                    class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs"
+                  >
+                    match restart
+                  </button>
+                </form>
+
+                <form method="post" action={`/admin/servers/${serverRow.slug}`}>
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <input type="hidden" name="command" value="fs_restart" />
+                  <button
+                    type="submit"
+                    class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs"
+                  >
+                    fs_restart
+                  </button>
+                </form>
+              </div>
+
+              <form
+                method="post"
+                action={`/admin/servers/${serverRow.slug}`}
+                class="flex flex-wrap items-end gap-2"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="command" value="map" />
+                <div class="flex-1">
+                  <label for="rcon-map" class="text-muted block text-xs">
+                    Change Map
+                  </label>
+                  <select
+                    id="rcon-map"
+                    name="mapSlug"
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                  >
+                    {activeMaps.map((m) => (
+                      <option value={m.slug}>
+                        {m.slug} — {m.displayName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="submit"
+                  class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs"
+                >
+                  Run map
+                </button>
+              </form>
+
+              <form
+                method="post"
+                action={`/admin/servers/${serverRow.slug}`}
+                class="flex flex-wrap items-end gap-2"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="command" value="say" />
+                <div class="flex-1">
+                  <label for="rcon-say" class="text-muted block text-xs">
+                    Broadcast Say (no ; $ &quot; or newlines)
+                  </label>
+                  <input
+                    id="rcon-say"
+                    name="message"
+                    required
+                    maxlength={180}
+                    placeholder="Admin announcement..."
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs"
+                >
+                  Send say
+                </button>
+              </form>
+
+              <form
+                method="post"
+                action={`/admin/servers/${serverRow.slug}`}
+                class="flex flex-wrap items-end gap-2"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="command" value="kick" />
+                <div>
+                  <label for="rcon-kick" class="text-muted block text-xs">
+                    Kick Client Slot ID (0–255)
+                  </label>
+                  <input
+                    id="rcon-kick"
+                    name="clientId"
+                    type="number"
+                    min="0"
+                    max="255"
+                    required
+                    class="border-border bg-canvas text-ink mt-1 w-32 border px-2 py-1 text-sm"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-3 py-1.5 text-xs"
+                >
+                  Kick Slot
+                </button>
+              </form>
+            </section>
+
+            {canRconRestart && (
+              <section class="border-border bg-surface space-y-3 border p-4">
+                <h2 class="text-war text-sm font-semibold tracking-wider uppercase">
+                  Disruptive Restart Controls (Owner)
+                </h2>
+                <p class="text-muted text-xs">
+                  Gracefully restarts the Warfork server process via systemd{" "}
+                  <code>Restart=always</code>, or uses the optional forced-command SSH
+                  restart key if UDP RCON is hung.
+                </p>
+                <div class="flex flex-wrap gap-3 pt-2">
+                  <form method="post" action={`/admin/servers/${serverRow.slug}`}>
+                    <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                    <input type="hidden" name="command" value="quit" />
+                    <button
+                      type="submit"
+                      class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
+                    >
+                      RCON quit (Restart Server)
+                    </button>
+                  </form>
+
+                  <form method="post" action={`/admin/servers/${serverRow.slug}`}>
+                    <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                    <input type="hidden" name="command" value="ssh_restart" />
+                    <button
+                      type="submit"
+                      class="border-war/60 bg-war/10 text-war hover:bg-war/20 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
+                    >
+                      Forced SSH systemctl Restart
+                    </button>
+                  </form>
+                </div>
+              </section>
+            )}
+          </div>
+        )}
+
+        <section class="space-y-2">
+          <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+            Recent Server Jobs &amp; RCON Responses
+          </h2>
+          <div class="border-border bg-surface overflow-x-auto border">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">ID</th>
+                  <th class="text-left">Type</th>
+                  <th class="text-left">Status</th>
+                  <th class="text-left">Command / Params</th>
+                  <th class="text-left">Response / Error</th>
+                  <th class="text-right">Created</th>
+                </tr>
+              </thead>
+              <tbody>
+                {serverJobs.map((j) => (
+                  <tr>
+                    <td class="tabular-mono text-dim">#{j.id}</td>
+                    <td class="tabular-mono text-xs">{j.type}</td>
+                    <td class="tabular-mono text-xs uppercase">{j.status}</td>
+                    <td class="tabular-mono text-xs">
+                      {JSON.stringify(j.paramsJson)}
+                    </td>
+                    <td class="max-w-lg text-xs">
+                      {j.errorText ? (
+                        <span class="text-negative">{j.errorText}</span>
+                      ) : (
+                        <pre class="text-muted whitespace-pre-wrap">
+                          {JSON.stringify(j.resultJson ?? {}, null, 2)}
+                        </pre>
+                      )}
+                    </td>
+                    <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                      {formatUtcTimestamp(j.createdAt)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    )
+  }
+</AdminLayout>

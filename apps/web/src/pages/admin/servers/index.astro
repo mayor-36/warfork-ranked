@@ -1,0 +1,949 @@
+---
+import { asc, desc, eq, inArray } from "drizzle-orm";
+import {
+  adminJobs,
+  liveServerSnapshots,
+  maps,
+  servers,
+} from "@warfork-ranked/db";
+import {
+  getRegionLabel,
+  hasPermission,
+  REGIONS,
+  serverEntrySchema,
+} from "@warfork-ranked/shared";
+import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import {
+  assertValidFormCsrf,
+  formBoolean,
+  formString,
+  getAdminClientIp,
+  redirectWithStatus,
+} from "../../../lib/admin/pageHelpers.js";
+import { requireAdminAuth } from "../../../lib/admin/session.js";
+import { stageUploadBuffer } from "../../../lib/admin/uploads.js";
+import { formatUtcTimestamp } from "../../../lib/format.js";
+
+const auth = await requireAdminAuth(Astro, "admin:read");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+if (Astro.request.method === "POST") {
+  if (!auth.ok) {
+    return new Response(auth.reason, { status: auth.status });
+  }
+  const formData = await Astro.request.formData();
+  const action = formString(formData, "action");
+  const ip = getAdminClientIp(Astro, auth.env);
+
+  if (action === "test") {
+    const testAuth = await requireAdminAuth(Astro, "servers:test");
+    if (!testAuth.ok) {
+      return new Response(testAuth.reason, { status: testAuth.status });
+    }
+    try {
+      assertValidFormCsrf(testAuth.session, formData);
+      const serverId = Number.parseInt(formString(formData, "serverId"), 10);
+      const rows = await testAuth.db
+        .select({ id: servers.id, slug: servers.slug })
+        .from(servers)
+        .where(eq(servers.id, serverId))
+        .limit(1);
+      if (!rows[0]) {
+        throw new Error("Server not found.");
+      }
+
+      const [job] = await testAuth.db
+        .insert(adminJobs)
+        .values({
+          type: "server.test",
+          status: "pending",
+          requestedBySteamId: testAuth.session.steamId,
+          targetServerId: rows[0].id,
+          paramsJson: { slug: rows[0].slug },
+        })
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(testAuth.db, {
+        actorSteamId: testAuth.session.steamId,
+        actorRole: testAuth.session.role,
+        action: "server.test",
+        targetType: "server",
+        targetId: rows[0].slug,
+        payload: { jobId: job?.id },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/servers", {
+        notice: `Queued connection test job #${job?.id} for "${rows[0].slug}".`,
+      });
+    } catch (err: unknown) {
+      return redirectWithStatus("/admin/servers", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  if (action === "deploy") {
+    const deployAuth = await requireAdminAuth(Astro, "servers:deploy");
+    if (!deployAuth.ok) {
+      return new Response(deployAuth.reason, { status: deployAuth.status });
+    }
+    try {
+      assertValidFormCsrf(deployAuth.session, formData);
+      const serverId = Number.parseInt(formString(formData, "serverId"), 10);
+      const rows = await deployAuth.db
+        .select({ id: servers.id, slug: servers.slug, sftpHostKeyFingerprint: servers.sftpHostKeyFingerprint })
+        .from(servers)
+        .where(eq(servers.id, serverId))
+        .limit(1);
+      if (!rows[0]) {
+        throw new Error("Server not found.");
+      }
+      if (!rows[0].sftpHostKeyFingerprint) {
+        throw new Error(
+          `Pin SSH host-key fingerprint for "${rows[0].slug}" before deploying.`,
+        );
+      }
+
+      const gametypeVariant = formString(formData, "gametypeVariant") || null;
+      const configFilesRaw = formString(formData, "configFiles");
+      const configFiles = configFilesRaw
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const mapSlugs = formData
+        .getAll("mapSlugs")
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+      const runFsRestart = formBoolean(formData, "runFsRestart");
+
+      const [job] = await deployAuth.db
+        .insert(adminJobs)
+        .values({
+          type: "server.deploy",
+          status: "pending",
+          requestedBySteamId: deployAuth.session.steamId,
+          targetServerId: rows[0].id,
+          paramsJson: {
+            gametypeVariant,
+            configFiles,
+            mapSlugs,
+            runFsRestart,
+          },
+        })
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(deployAuth.db, {
+        actorSteamId: deployAuth.session.steamId,
+        actorRole: deployAuth.session.role,
+        action: "server.deploy",
+        targetType: "server",
+        targetId: rows[0].slug,
+        payload: {
+          jobId: job?.id,
+          gametypeVariant,
+          configFiles,
+          mapSlugs,
+          runFsRestart,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/servers", {
+        notice: `Queued SFTP deploy job #${job?.id} for "${rows[0].slug}".`,
+      });
+    } catch (err: unknown) {
+      return redirectWithStatus("/admin/servers", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Remaining actions require servers:manage (owner only)
+  const manageAuth = await requireAdminAuth(Astro, "servers:manage");
+  if (!manageAuth.ok) {
+    return new Response(manageAuth.reason, { status: manageAuth.status });
+  }
+
+  try {
+    assertValidFormCsrf(manageAuth.session, formData);
+
+    if (action === "upsert") {
+      const sftpPortRaw = formString(formData, "sftpPort");
+      const validated = serverEntrySchema.parse({
+        slug: formString(formData, "slug"),
+        name: formString(formData, "name"),
+        host: formString(formData, "host"),
+        rconHost: formString(formData, "rconHost") || null,
+        udpPort: Number.parseInt(formString(formData, "udpPort") || "44400", 10),
+        region: formString(formData, "region"),
+        sftpEnabled: formBoolean(formData, "sftpEnabled"),
+        sftpPort: sftpPortRaw ? Number.parseInt(sftpPortRaw, 10) : null,
+        sftpUsername: formString(formData, "sftpUsername") || null,
+        sftpBasePath: formString(formData, "sftpBasePath") || null,
+        sftpHostKeyFingerprint:
+          formString(formData, "sftpHostKeyFingerprint") || null,
+        isActive: formBoolean(formData, "isActive"),
+      });
+
+      const [saved] = await manageAuth.db
+        .insert(servers)
+        .values({
+          slug: validated.slug,
+          name: validated.name,
+          host: validated.host,
+          rconHost: validated.rconHost ?? null,
+          udpPort: validated.udpPort,
+          region: validated.region,
+          sftpEnabled: validated.sftpEnabled,
+          sftpPort: validated.sftpPort,
+          sftpUsername: validated.sftpUsername,
+          sftpBasePath: validated.sftpBasePath,
+          sftpHostKeyFingerprint: validated.sftpHostKeyFingerprint,
+          isActive: validated.isActive,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: servers.slug,
+          set: {
+            name: validated.name,
+            host: validated.host,
+            rconHost: validated.rconHost ?? null,
+            udpPort: validated.udpPort,
+            region: validated.region,
+            sftpEnabled: validated.sftpEnabled,
+            sftpPort: validated.sftpPort,
+            sftpUsername: validated.sftpUsername,
+            sftpBasePath: validated.sftpBasePath,
+            sftpHostKeyFingerprint: validated.sftpHostKeyFingerprint,
+            isActive: validated.isActive,
+            updatedAt: new Date(),
+          },
+        })
+        .returning({ id: servers.id, slug: servers.slug });
+
+      await writeAuditLog(manageAuth.db, {
+        actorSteamId: manageAuth.session.steamId,
+        actorRole: manageAuth.session.role,
+        action: "server.upsert",
+        targetType: "server",
+        targetId: saved?.slug ?? validated.slug,
+        payload: validated,
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/servers", {
+        notice: `Saved server "${validated.slug}".`,
+      });
+    }
+
+    if (action === "toggle_active") {
+      const serverId = Number.parseInt(formString(formData, "serverId"), 10);
+      const nextActive = formBoolean(formData, "nextActive");
+      const [updated] = await manageAuth.db
+        .update(servers)
+        .set(
+          nextActive
+            ? { isActive: true, updatedAt: new Date() }
+            : { isActive: false, sftpEnabled: false, updatedAt: new Date() },
+        )
+        .where(eq(servers.id, serverId))
+        .returning({ slug: servers.slug });
+
+      if (!updated) {
+        throw new Error("Server not found.");
+      }
+
+      await writeAuditLog(manageAuth.db, {
+        actorSteamId: manageAuth.session.steamId,
+        actorRole: manageAuth.session.role,
+        action: nextActive ? "server.enable" : "server.retire",
+        targetType: "server",
+        targetId: updated.slug,
+        payload: { isActive: nextActive },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/servers", {
+        notice: `Server "${updated.slug}" ${nextActive ? "enabled" : "retired"}.`,
+      });
+    }
+
+    if (action === "pin_fingerprint") {
+      const serverId = Number.parseInt(formString(formData, "serverId"), 10);
+      const fingerprint = formString(formData, "fingerprint");
+      if (!/^SHA256:[A-Za-z0-9+/]{43}=?$/.test(fingerprint)) {
+        throw new Error("Invalid OpenSSH SHA256:<base64> fingerprint format.");
+      }
+      const normalized = fingerprint.replace(/=+$/, "");
+      const [updated] = await manageAuth.db
+        .update(servers)
+        .set({ sftpHostKeyFingerprint: normalized, updatedAt: new Date() })
+        .where(eq(servers.id, serverId))
+        .returning({ slug: servers.slug });
+
+      if (!updated) {
+        throw new Error("Server not found.");
+      }
+
+      await writeAuditLog(manageAuth.db, {
+        actorSteamId: manageAuth.session.steamId,
+        actorRole: manageAuth.session.role,
+        action: "server.pin_fingerprint",
+        targetType: "server",
+        targetId: updated.slug,
+        payload: { sftpHostKeyFingerprint: normalized },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/servers", {
+        notice: `Pinned SSH host-key fingerprint for "${updated.slug}".`,
+      });
+    }
+
+    if (action === "set_rcon_secret") {
+      const serverId = Number.parseInt(formString(formData, "serverId"), 10);
+      const clear = formBoolean(formData, "clear");
+      const [srv] = await manageAuth.db
+        .select({ id: servers.id, slug: servers.slug })
+        .from(servers)
+        .where(eq(servers.id, serverId))
+        .limit(1);
+      if (!srv) {
+        throw new Error("Server not found.");
+      }
+
+      if (clear) {
+        const [job] = await manageAuth.db
+          .insert(adminJobs)
+          .values({
+            type: "server.rcon_secret",
+            status: "pending",
+            requestedBySteamId: manageAuth.session.steamId,
+            targetServerId: srv.id,
+            paramsJson: { clear: true },
+          })
+          .returning({ id: adminJobs.id });
+
+        await writeAuditLog(manageAuth.db, {
+          actorSteamId: manageAuth.session.steamId,
+          actorRole: manageAuth.session.role,
+          action: "server.rcon_secret_clear",
+          targetType: "server",
+          targetId: srv.slug,
+          payload: { jobId: job?.id },
+          ipAddress: ip,
+        });
+
+        return redirectWithStatus("/admin/servers", {
+          notice: `Queued RCON credential clear job #${job?.id} for "${srv.slug}".`,
+        });
+      }
+
+      const plaintext = formString(formData, "rconPassword");
+      if (!plaintext) {
+        throw new Error("RCON password must not be empty.");
+      }
+      const secretStagedFile = await stageUploadBuffer(
+        manageAuth.env.adminUploadDir,
+        `rcon_${srv.slug}`,
+        ".secret",
+        plaintext,
+        0o600,
+      );
+
+      const [job] = await manageAuth.db
+        .insert(adminJobs)
+        .values({
+          type: "server.rcon_secret",
+          status: "pending",
+          requestedBySteamId: manageAuth.session.steamId,
+          targetServerId: srv.id,
+          paramsJson: { secretStagedFile },
+        })
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(manageAuth.db, {
+        actorSteamId: manageAuth.session.steamId,
+        actorRole: manageAuth.session.role,
+        action: "server.rcon_secret_rotate",
+        targetType: "server",
+        targetId: srv.slug,
+        payload: { jobId: job?.id, configured: true },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/servers", {
+        notice: `Queued encrypted RCON rotation job #${job?.id} for "${srv.slug}".`,
+      });
+    }
+
+    throw new Error(`Unknown server action "${action}".`);
+  } catch (err: unknown) {
+    return redirectWithStatus("/admin/servers", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+const canTest = auth.ok && hasPermission(auth.session.role, "servers:test");
+const canManage = auth.ok && hasPermission(auth.session.role, "servers:manage");
+const canDeploy = auth.ok && hasPermission(auth.session.role, "servers:deploy");
+
+const [serverRows, deployableMaps, recentServerJobs] = auth.ok
+  ? await Promise.all([
+      auth.db
+        .select({
+          id: servers.id,
+          slug: servers.slug,
+          name: servers.name,
+          host: servers.host,
+          rconHost: servers.rconHost,
+          udpPort: servers.udpPort,
+          region: servers.region,
+          sftpEnabled: servers.sftpEnabled,
+          sftpPort: servers.sftpPort,
+          sftpUsername: servers.sftpUsername,
+          sftpBasePath: servers.sftpBasePath,
+          sftpHostKeyFingerprint: servers.sftpHostKeyFingerprint,
+          hasRconPassword: servers.rconPasswordEnc,
+          isActive: servers.isActive,
+          isOnline: liveServerSnapshots.isOnline,
+          mapName: liveServerSnapshots.mapName,
+          playerCount: liveServerSnapshots.playerCount,
+          maxPlayers: liveServerSnapshots.maxPlayers,
+        })
+        .from(servers)
+        .leftJoin(
+          liveServerSnapshots,
+          eq(servers.id, liveServerSnapshots.serverId),
+        )
+        .orderBy(asc(servers.id)),
+      auth.db
+        .select({ slug: maps.slug, pk3Filename: maps.pk3Filename, pk3R2Key: maps.pk3R2Key })
+        .from(maps)
+        .where(eq(maps.isActive, true))
+        .orderBy(asc(maps.slug)),
+      auth.db
+        .select()
+        .from(adminJobs)
+        .where(
+          inArray(adminJobs.type, [
+            "server.test",
+            "server.deploy",
+            "server.rcon_secret",
+          ]),
+        )
+        .orderBy(desc(adminJobs.createdAt))
+        .limit(12),
+    ])
+  : [[], [], []];
+
+const r2Pk3Maps = deployableMaps.filter((m) => m.pk3R2Key && m.pk3Filename);
+---
+
+<AdminLayout title="Servers" session={auth.session}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : (
+      <div class="space-y-6">
+        <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
+          <div>
+            <h1 class="text-ink text-xl font-semibold tracking-tight">
+              Server Registry &amp; Fleet Deployment
+            </h1>
+            <p class="text-muted mt-0.5 text-sm">
+              Manage nodes, test UDP/SFTP fingerprints, push packaged assets, and open RCON consoles.
+            </p>
+          </div>
+        </div>
+
+        <section class="border-border bg-surface overflow-hidden border">
+          <div class="overflow-x-auto">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">Server</th>
+                  <th class="text-left">Endpoint &amp; RCON</th>
+                  <th class="text-left">SFTP &amp; Pin</th>
+                  <th class="text-left">Live State</th>
+                  <th class="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {serverRows.map((srv) => (
+                  <tr>
+                    <td>
+                      <a
+                        href={`/admin/servers/${srv.slug}`}
+                        class="text-fork tabular-mono font-semibold hover:underline"
+                      >
+                        {srv.slug}
+                      </a>
+                      <div class="text-muted text-xs">{srv.name}</div>
+                      <div class="text-dim tabular-mono text-xs">
+                        {getRegionLabel(srv.region)} ·{" "}
+                        {srv.isActive ? (
+                          <span class="text-positive">active</span>
+                        ) : (
+                          <span class="text-negative">retired</span>
+                        )}
+                      </div>
+                    </td>
+                    <td class="tabular-mono text-xs">
+                      <div class="text-ink">
+                        {srv.host}:{srv.udpPort}
+                      </div>
+                      <div class="text-dim">
+                        RCON host: {srv.rconHost || "(fallback host)"}
+                      </div>
+                      <div>
+                        RCON secret:{" "}
+                        {srv.hasRconPassword ? (
+                          <span class="text-positive">encrypted</span>
+                        ) : (
+                          <span class="text-dim">unset</span>
+                        )}
+                      </div>
+                    </td>
+                    <td class="tabular-mono text-xs">
+                      <div>
+                        {srv.sftpEnabled ? (
+                          <span class="text-positive">SFTP enabled</span>
+                        ) : (
+                          <span class="text-dim">SFTP disabled</span>
+                        )}
+                      </div>
+                      {srv.sftpHostKeyFingerprint ? (
+                        <div class="text-positive" title={srv.sftpHostKeyFingerprint}>
+                          Pinned: {srv.sftpHostKeyFingerprint.slice(0, 18)}…
+                        </div>
+                      ) : (
+                        <div class="text-war">Unpinned host key</div>
+                      )}
+                    </td>
+                    <td class="tabular-mono text-xs">
+                      {srv.isOnline === true ? (
+                        <div>
+                          <span class="text-positive">ONLINE</span>{" "}
+                          <span class="text-muted">
+                            {srv.playerCount ?? 0}/{srv.maxPlayers ?? 0}
+                          </span>
+                          <div class="text-dim">{srv.mapName ?? "—"}</div>
+                        </div>
+                      ) : (
+                        <span class="text-dim">OFFLINE / N/A</span>
+                      )}
+                    </td>
+                    <td class="text-right whitespace-nowrap">
+                      <div class="flex flex-wrap justify-end gap-1.5">
+                        <a
+                          href={`/admin/servers/${srv.slug}`}
+                          class="border-fork/60 text-fork hover:bg-fork/10 border px-2.5 py-1 text-xs no-underline hover:no-underline"
+                        >
+                          RCON Console
+                        </a>
+                        {canTest && (
+                          <form method="post" action="/admin/servers" class="inline">
+                            <input
+                              type="hidden"
+                              name="_csrf"
+                              value={auth.session.csrfToken}
+                            />
+                            <input type="hidden" name="action" value="test" />
+                            <input type="hidden" name="serverId" value={srv.id} />
+                            <button
+                              type="submit"
+                              class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2.5 py-1 text-xs"
+                            >
+                              Test
+                            </button>
+                          </form>
+                        )}
+                        {canManage && (
+                          <form method="post" action="/admin/servers" class="inline">
+                            <input
+                              type="hidden"
+                              name="_csrf"
+                              value={auth.session.csrfToken}
+                            />
+                            <input type="hidden" name="action" value="toggle_active" />
+                            <input type="hidden" name="serverId" value={srv.id} />
+                            <input
+                              type="hidden"
+                              name="nextActive"
+                              value={srv.isActive ? "false" : "true"}
+                            />
+                            <button
+                              type="submit"
+                              class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs"
+                            >
+                              {srv.isActive ? "Retire" : "Enable"}
+                            </button>
+                          </form>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {canManage && (
+          <div class="grid gap-6 lg:grid-cols-2">
+            <section class="border-border bg-surface border p-4">
+              <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                Add / Update Server
+              </h2>
+              <form method="post" action="/admin/servers" class="mt-3 space-y-3">
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="upsert" />
+                <div class="grid gap-2 sm:grid-cols-2">
+                  <div>
+                    <label for="s-slug" class="text-muted block text-xs">
+                      Slug
+                    </label>
+                    <input
+                      id="s-slug"
+                      name="slug"
+                      required
+                      placeholder="eu-duel-1"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label for="s-name" class="text-muted block text-xs">
+                      Name
+                    </label>
+                    <input
+                      id="s-name"
+                      name="name"
+                      required
+                      placeholder="Warfork Ranked EU Duel #1"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    />
+                  </div>
+                </div>
+                <div class="grid gap-2 sm:grid-cols-3">
+                  <div>
+                    <label for="s-host" class="text-muted block text-xs">
+                      Public Host / IP
+                    </label>
+                    <input
+                      id="s-host"
+                      name="host"
+                      required
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label for="s-rcon" class="text-muted block text-xs">
+                      WireGuard RCON IP
+                    </label>
+                    <input
+                      id="s-rcon"
+                      name="rconHost"
+                      placeholder="10.x.x.x"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label for="s-port" class="text-muted block text-xs">
+                      UDP Port
+                    </label>
+                    <input
+                      id="s-port"
+                      name="udpPort"
+                      type="number"
+                      value="44400"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    />
+                  </div>
+                </div>
+                <div class="grid gap-2 sm:grid-cols-3">
+                  <div>
+                    <label for="s-region" class="text-muted block text-xs">
+                      Region
+                    </label>
+                    <select
+                      id="s-region"
+                      name="region"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    >
+                      {REGIONS.map((r) => (
+                        <option value={r}>{r}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label for="s-user" class="text-muted block text-xs">
+                      SFTP Username
+                    </label>
+                    <input
+                      id="s-user"
+                      name="sftpUsername"
+                      placeholder="warfork"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label for="s-sftp-port" class="text-muted block text-xs">
+                      SFTP Port
+                    </label>
+                    <input
+                      id="s-sftp-port"
+                      name="sftpPort"
+                      type="number"
+                      placeholder="22"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label for="s-base" class="text-muted block text-xs">
+                    SFTP Base Path
+                  </label>
+                  <input
+                    id="s-base"
+                    name="sftpBasePath"
+                    placeholder="/home/warfork/.local/share/warfork-2.1/basewf"
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                  />
+                </div>
+                <div>
+                  <label for="s-fp" class="text-muted block text-xs">
+                    Pinned SSH Host-Key Fingerprint (SHA256:...)
+                  </label>
+                  <input
+                    id="s-fp"
+                    name="sftpHostKeyFingerprint"
+                    placeholder="SHA256:..."
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                  />
+                </div>
+                <div class="flex flex-wrap gap-4 text-sm">
+                  <label class="text-muted flex items-center gap-2">
+                    <input type="checkbox" name="sftpEnabled" value="true" checked class="accent-fork" />
+                    <span>SFTP Enabled</span>
+                  </label>
+                  <label class="text-muted flex items-center gap-2">
+                    <input type="checkbox" name="isActive" value="true" checked class="accent-fork" />
+                    <span>Active</span>
+                  </label>
+                </div>
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                >
+                  Save Server
+                </button>
+              </form>
+            </section>
+
+            <div class="space-y-6">
+              <section class="border-border bg-surface border p-4">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Pin Host-Key / Rotate RCON Secret
+                </h2>
+                <form method="post" action="/admin/servers" class="mt-3 space-y-2">
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <input type="hidden" name="action" value="pin_fingerprint" />
+                  <div class="grid gap-2 sm:grid-cols-2">
+                    <select
+                      name="serverId"
+                      class="border-border bg-canvas text-ink border px-2 py-1 text-sm"
+                    >
+                      {serverRows.map((s) => (
+                        <option value={s.id}>{s.slug}</option>
+                      ))}
+                    </select>
+                    <input
+                      name="fingerprint"
+                      required
+                      placeholder="SHA256:..."
+                      class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs"
+                  >
+                    Pin SSH Fingerprint
+                  </button>
+                </form>
+
+                <form method="post" action="/admin/servers" class="border-border mt-4 space-y-2 border-t pt-4">
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <input type="hidden" name="action" value="set_rcon_secret" />
+                  <div class="grid gap-2 sm:grid-cols-2">
+                    <select
+                      name="serverId"
+                      class="border-border bg-canvas text-ink border px-2 py-1 text-sm"
+                    >
+                      {serverRows.map((s) => (
+                        <option value={s.id}>{s.slug}</option>
+                      ))}
+                    </select>
+                    <input
+                      name="rconPassword"
+                      type="password"
+                      autocomplete="new-password"
+                      placeholder="New RCON password"
+                      class="border-border bg-canvas text-ink border px-2 py-1 text-sm"
+                    />
+                  </div>
+                  <div class="flex items-center gap-3">
+                    <button
+                      type="submit"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3 py-1 text-xs font-medium"
+                    >
+                      Encrypt &amp; Save RCON Secret
+                    </button>
+                    <button
+                      type="submit"
+                      name="clear"
+                      value="true"
+                      class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-3 py-1 text-xs"
+                    >
+                      Clear Secret
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              {canDeploy && (
+                <section class="border-border bg-surface border p-4">
+                  <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                    Deploy Assets Over internal-sftp
+                  </h2>
+                  <form method="post" action="/admin/servers" class="mt-3 space-y-3">
+                    <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                    <input type="hidden" name="action" value="deploy" />
+                    <div class="grid gap-2 sm:grid-cols-2">
+                      <div>
+                        <label for="d-srv" class="text-muted block text-xs">
+                          Target Server
+                        </label>
+                        <select
+                          id="d-srv"
+                          name="serverId"
+                          class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                        >
+                          {serverRows.map((s) => (
+                            <option value={s.id}>{s.slug}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label for="d-gt" class="text-muted block text-xs">
+                          Gametype Package
+                        </label>
+                        <select
+                          id="d-gt"
+                          name="gametypeVariant"
+                          class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                        >
+                          <option value="duel_ranked">duel_ranked</option>
+                          <option value="">(skip gametype)</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <label for="d-cfg" class="text-muted block text-xs">
+                        Server Config Files (comma-separated in configs/server/)
+                      </label>
+                      <input
+                        id="d-cfg"
+                        name="configFiles"
+                        placeholder="ranked_duel_items.cfg"
+                        class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                      />
+                    </div>
+                    {r2Pk3Maps.length > 0 && (
+                      <div>
+                        <div class="text-muted mb-1 text-xs">
+                          Deploy R2 .pk3 Maps
+                        </div>
+                        <div class="flex flex-wrap gap-3 text-xs">
+                          {r2Pk3Maps.map((mp) => (
+                            <label class="text-ink flex items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                name="mapSlugs"
+                                value={mp.slug}
+                                class="accent-fork"
+                              />
+                              <span class="tabular-mono">{mp.slug}</span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    <label class="text-muted flex items-center gap-2 text-xs">
+                      <input type="checkbox" name="runFsRestart" value="true" class="accent-fork" />
+                      <span>Send RCON fs_restart after upload</span>
+                    </label>
+                    <button
+                      type="submit"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                    >
+                      Queue SFTP Deployment
+                    </button>
+                  </form>
+                </section>
+              )}
+            </div>
+          </div>
+        )}
+
+        {recentServerJobs.length > 0 && (
+          <section class="space-y-2">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Recent Server Test &amp; Deploy Jobs
+            </h2>
+            <div class="border-border bg-surface overflow-x-auto border">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-left">ID</th>
+                    <th class="text-left">Type</th>
+                    <th class="text-left">Status</th>
+                    <th class="text-left">Result / Fingerprint / Error</th>
+                    <th class="text-right">Created</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recentServerJobs.map((j) => (
+                    <tr>
+                      <td class="tabular-mono text-dim">#{j.id}</td>
+                      <td class="tabular-mono text-xs">{j.type}</td>
+                      <td class="tabular-mono text-xs uppercase">{j.status}</td>
+                      <td class="max-w-xl text-xs break-all">
+                        {j.errorText ? (
+                          <span class="text-negative">{j.errorText}</span>
+                        ) : (
+                          <code class="tabular-mono text-muted">
+                            {JSON.stringify(j.resultJson ?? {})}
+                          </code>
+                        )}
+                      </td>
+                      <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                        {formatUtcTimestamp(j.createdAt)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+      </div>
+    )
+  }
+</AdminLayout>

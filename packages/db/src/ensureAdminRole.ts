@@ -1,0 +1,149 @@
+import { createPool } from "./client.js";
+import { validatePgRoleName } from "./ensureReadOnlyRole.js";
+import { isMainModule, loadWorkspaceEnv } from "./env.js";
+
+export const DEFAULT_ADMIN_DB_USER = "warfork_admin";
+
+export interface EnsureAdminRoleOptions {
+  databaseUrl?: string;
+  adminUser?: string;
+  adminPassword?: string;
+}
+
+export interface EnsureAdminRoleResult {
+  status: "skipped" | "configured";
+  role: string;
+}
+
+/**
+ * Idempotently provisions a dedicated least-privilege write role (`warfork_admin`)
+ * used exclusively by `/auth/*` and `/admin/*` handlers in `apps/web`.
+ *
+ * Grants `SELECT` on public tables plus `INSERT/UPDATE/DELETE` strictly on:
+ * `maps`, `matches`, `servers`, `admin_users`, `admin_sessions`, `admin_audit_logs`, and `admin_jobs`.
+ * Never grants write privileges on `player_ratings`, `rating_history`, `players`,
+ * `player_aliases`, `match_participants`, or `live_server_snapshots`.
+ */
+export async function ensureAdminWebRole(
+  options: EnsureAdminRoleOptions = {},
+): Promise<EnsureAdminRoleResult> {
+  loadWorkspaceEnv();
+
+  const role = validatePgRoleName(
+    options.adminUser ?? process.env.POSTGRES_ADMIN_USER ?? DEFAULT_ADMIN_DB_USER,
+  );
+  const password = (
+    options.adminPassword ?? process.env.POSTGRES_ADMIN_PASSWORD ?? ""
+  ).trim();
+
+  if (password.length === 0) {
+    console.log(
+      `[db] POSTGRES_ADMIN_PASSWORD is not set; skipping admin role "${role}" provisioning.`,
+    );
+    return { status: "skipped", role };
+  }
+
+  const pool = createPool(options.databaseUrl, { statement_timeout: 30_000 });
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      "SELECT set_config('warfork.adm_user', $1, true), set_config('warfork.adm_pass', $2, true)",
+      [role, password],
+    );
+
+    await client.query(`
+      DO $$
+      DECLARE
+        v_user text := current_setting('warfork.adm_user');
+        v_pass text := current_setting('warfork.adm_pass');
+        v_db   text := current_database();
+        tbl    text;
+        seq    text;
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_user) THEN
+          EXECUTE format(
+            'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
+            v_user,
+            v_pass
+          );
+        ELSE
+          EXECUTE format(
+            'ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
+            v_user,
+            v_pass
+          );
+        END IF;
+
+        REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', v_db, v_user);
+        EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', v_user);
+        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', v_user);
+        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
+        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA public TO %I', v_user);
+        EXECUTE format(
+          'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO %I',
+          v_user
+        );
+
+        FOREACH tbl IN ARRAY ARRAY[
+          'maps',
+          'matches',
+          'servers',
+          'admin_users',
+          'admin_sessions',
+          'admin_audit_logs',
+          'admin_jobs'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format(
+              'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I',
+              tbl,
+              v_user
+            );
+          END IF;
+        END LOOP;
+
+        FOREACH seq IN ARRAY ARRAY[
+          'matches_id_seq',
+          'servers_id_seq',
+          'admin_audit_logs_id_seq',
+          'admin_jobs_id_seq'
+        ] LOOP
+          IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
+            EXECUTE format(
+              'GRANT USAGE, SELECT ON SEQUENCE public.%I TO %I',
+              seq,
+              v_user
+            );
+          END IF;
+        END LOOP;
+      END
+      $$;
+    `);
+
+    await client.query("COMMIT");
+    console.log(
+      `[db] Admin web role "${role}" ensured with least-privilege scoped write access.`,
+    );
+    return { status: "configured", role };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+    await pool.end();
+  }
+}
+
+if (isMainModule(import.meta.url)) {
+  ensureAdminWebRole()
+    .then(() => {
+      process.exit(0);
+    })
+    .catch((err: unknown) => {
+      console.error("Failed to ensure admin web database role:", err);
+      process.exit(1);
+    });
+}

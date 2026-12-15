@@ -19,20 +19,49 @@ const pageLimiter = createRateLimiter({
   maxTrackedKeys: 10_000,
 });
 
+const authLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 20,
+  maxTrackedKeys: 10_000,
+});
+
+const adminLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 60,
+  maxTrackedKeys: 10_000,
+});
+
 const BLOCKED_INTERNAL_PREFIXES = ["/_image", "/_server-islands"];
 
-function buildCspHeader(isHttps: boolean): string {
+function isPrivilegedPath(pathname: string): boolean {
+  return (
+    pathname === "/admin" ||
+    pathname.startsWith("/admin/") ||
+    pathname.startsWith("/auth/")
+  );
+}
+
+function buildCspHeader(isHttps: boolean, r2PublicBaseUrl: string | null): string {
   const isDev = import.meta.env.DEV;
+  let r2Origin = "";
+  if (r2PublicBaseUrl) {
+    try {
+      r2Origin = ` ${new URL(r2PublicBaseUrl).origin}`;
+    } catch {
+      r2Origin = "";
+    }
+  }
+
   const directives = [
     "default-src 'self'",
     isDev ? "script-src 'self' 'unsafe-inline'" : "script-src 'self'",
     isDev ? "style-src 'self' 'unsafe-inline'" : "style-src 'self'",
-    "img-src 'self' data:",
+    `img-src 'self' data:${r2Origin}`,
     "font-src 'self'",
     isDev ? "connect-src 'self' ws: wss:" : "connect-src 'self'",
     "frame-ancestors 'none'",
     "base-uri 'self'",
-    "form-action 'self'",
+    "form-action 'self' https://steamcommunity.com",
     "object-src 'none'",
   ];
   if (isHttps && !isDev) {
@@ -44,10 +73,11 @@ function buildCspHeader(isHttps: boolean): string {
 function applySecurityHeaders(
   response: Response,
   isHttps: boolean,
-  isApiRoute: boolean,
+  r2PublicBaseUrl: string | null,
+  options: { isApiRoute: boolean; isPrivileged: boolean },
 ): Response {
   const headers = new Headers(response.headers);
-  headers.set("Content-Security-Policy", buildCspHeader(isHttps));
+  headers.set("Content-Security-Policy", buildCspHeader(isHttps, r2PublicBaseUrl));
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
@@ -58,7 +88,14 @@ function applySecurityHeaders(
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
   headers.set("Cross-Origin-Resource-Policy", "same-origin");
 
-  if (!isApiRoute && response.status === 200 && !headers.has("Cache-Control")) {
+  if (options.isPrivileged) {
+    headers.set("Cache-Control", "no-store, private");
+    headers.set("Pragma", "no-cache");
+  } else if (
+    !options.isApiRoute &&
+    response.status === 200 &&
+    !headers.has("Cache-Control")
+  ) {
     headers.set("Cache-Control", PUBLIC_CACHE_CONTROL);
   }
 
@@ -69,24 +106,75 @@ function applySecurityHeaders(
   });
 }
 
+function isSameOriginMutation(request: Request, publicSiteUrl: string): boolean {
+  let expectedOrigin: string;
+  try {
+    expectedOrigin = new URL(publicSiteUrl).origin;
+  } catch {
+    return false;
+  }
+
+  const originHeader = request.headers.get("origin");
+  if (originHeader) {
+    return originHeader === expectedOrigin;
+  }
+
+  const refererHeader = request.headers.get("referer");
+  if (refererHeader) {
+    try {
+      return new URL(refererHeader).origin === expectedOrigin;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 export const onRequest = defineMiddleware(async (context, next) => {
   const { request, url, clientAddress } = context;
   const env = getWebEnv();
   const isHttps = env.publicSiteUrl.startsWith("https://");
   const pathname = url.pathname;
   const isApiRoute = pathname.startsWith("/api/");
+  const isAuthRoute = pathname.startsWith("/auth/");
+  const isPrivileged = isPrivilegedPath(pathname);
 
-  // 1. Strict read-only HTTP method enforcement
-  if (request.method !== "GET" && request.method !== "HEAD") {
+  // 1. Strict HTTP method enforcement (POST allowed strictly on /auth/* and /admin/*)
+  const methodAllowed = isPrivileged
+    ? request.method === "GET" ||
+      request.method === "HEAD" ||
+      request.method === "POST"
+    : request.method === "GET" || request.method === "HEAD";
+
+  if (!methodAllowed) {
     const res = isApiRoute
       ? errorResponse("METHOD_NOT_ALLOWED", "Only GET and HEAD are supported.", 405)
       : new Response("Method Not Allowed", { status: 405 });
-    const secured = applySecurityHeaders(res, isHttps, isApiRoute);
-    secured.headers.set("Allow", "GET, HEAD");
+    const secured = applySecurityHeaders(res, isHttps, env.r2PublicBaseUrl, {
+      isApiRoute,
+      isPrivileged,
+    });
+    secured.headers.set("Allow", isPrivileged ? "GET, HEAD, POST" : "GET, HEAD");
     return secured;
   }
 
-  // 2. Disable unused Astro image optimization / server island internal endpoints
+  // 2. Same-origin Origin/Referer guard on mutating privileged requests
+  if (isPrivileged && request.method === "POST") {
+    if (!isSameOriginMutation(request, env.publicSiteUrl)) {
+      return applySecurityHeaders(
+        new Response("Forbidden: Origin mismatch", {
+          status: 403,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        }),
+        isHttps,
+        env.r2PublicBaseUrl,
+        { isApiRoute: false, isPrivileged: true },
+      );
+    }
+  }
+
+  // 3. Disable unused Astro image optimization / server island internal endpoints
   if (
     BLOCKED_INTERNAL_PREFIXES.some(
       (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
@@ -95,17 +183,24 @@ export const onRequest = defineMiddleware(async (context, next) => {
     return applySecurityHeaders(
       new Response("Not Found", { status: 404 }),
       isHttps,
-      false,
+      env.r2PublicBaseUrl,
+      { isApiRoute: false, isPrivileged },
     );
   }
 
-  // 3. Per-IP rate limiting (exempting local Docker container healthchecks)
+  // 4. Per-IP rate limiting (exempting local Docker container healthchecks)
   const ip = extractClientIp(request, clientAddress, env.trustCloudflareProxy);
   const isLocalHealthCheck =
     pathname === "/api/v1/health" && isLoopbackIp(ip);
 
   if (!isLocalHealthCheck) {
-    const limiter = isApiRoute ? apiLimiter : pageLimiter;
+    const limiter = isAuthRoute
+      ? authLimiter
+      : isPrivileged
+        ? adminLimiter
+        : isApiRoute
+          ? apiLimiter
+          : pageLimiter;
     const rate = limiter.check(ip);
     if (!rate.allowed) {
       const res = isApiRoute
@@ -121,12 +216,18 @@ export const onRequest = defineMiddleware(async (context, next) => {
               "Cache-Control": "no-store",
             },
           });
-      const secured = applySecurityHeaders(res, isHttps, isApiRoute);
+      const secured = applySecurityHeaders(res, isHttps, env.r2PublicBaseUrl, {
+        isApiRoute,
+        isPrivileged,
+      });
       secured.headers.set("Retry-After", String(rate.retryAfterSeconds));
       return secured;
     }
   }
 
   const response = await next();
-  return applySecurityHeaders(response, isHttps, isApiRoute);
+  return applySecurityHeaders(response, isHttps, env.r2PublicBaseUrl, {
+    isApiRoute,
+    isPrivileged,
+  });
 });

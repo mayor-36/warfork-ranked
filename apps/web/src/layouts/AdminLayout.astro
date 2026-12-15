@@ -1,0 +1,154 @@
+---
+import "../styles/global.css";
+import { hasPermission } from "@warfork-ranked/shared";
+import type { AuthenticatedAdminSession } from "../lib/admin/session.js";
+
+interface Props {
+  title: string;
+  session: AuthenticatedAdminSession | null;
+}
+
+const { title, session } = Astro.props;
+const pathname = Astro.url.pathname;
+
+const navLinks = [
+  { href: "/admin", label: "Overview", visible: true },
+  { href: "/admin/maps", label: "Maps", visible: true },
+  { href: "/admin/matches", label: "Matches", visible: true },
+  { href: "/admin/servers", label: "Servers", visible: true },
+  {
+    href: "/admin/users",
+    label: "Staff",
+    visible: hasPermission(session?.role, "admin:users"),
+  },
+  {
+    href: "/admin/audit",
+    label: "Audit Log",
+    visible: hasPermission(session?.role, "admin:audit_read"),
+  },
+].filter((item) => item.visible);
+
+function isActive(href: string, currentPath: string): boolean {
+  if (href === "/admin") {
+    return currentPath === "/admin" || currentPath === "/admin/";
+  }
+  return currentPath === href || currentPath.startsWith(`${href}/`);
+}
+
+const notice = Astro.url.searchParams.get("notice");
+const errorMsg = Astro.url.searchParams.get("error");
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <meta name="theme-color" content="#0d1015" />
+    <title>Warfork Ranked Admin | {title}</title>
+  </head>
+  <body class="bg-canvas text-ink flex min-h-screen flex-col">
+    <div class="wf-accent-rule h-[2px] w-full" aria-hidden="true"></div>
+    <header class="border-border bg-surface border-b">
+      <div
+        class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 sm:px-6"
+      >
+        <div class="flex items-center gap-4">
+          <a
+            href="/admin"
+            class="flex items-baseline py-3 tracking-wider no-underline hover:no-underline"
+          >
+            <span class="text-war text-base font-bold tracking-[0.14em]">WAR</span><span
+              class="text-fork text-base font-bold tracking-[0.14em]"
+            >FORK</span><span class="text-muted ml-1.5 text-sm font-semibold tracking-[0.12em] uppercase">Admin</span>
+          </a>
+          <a
+            href="/leaderboard"
+            class="text-dim hover:text-fork tabular-mono text-xs no-underline hover:underline"
+          >
+            &larr; Public Site
+          </a>
+        </div>
+
+        {
+          session && (
+            <nav aria-label="Admin" class="flex flex-wrap items-center gap-1">
+              {navLinks.map((item) => {
+                const active = isActive(item.href, pathname);
+                return (
+                  <a
+                    href={item.href}
+                    aria-current={active ? "page" : undefined}
+                    class:list={[
+                      "border-b-2 px-3 py-3 text-sm font-medium no-underline transition-colors hover:no-underline",
+                      active
+                        ? "border-fork text-ink"
+                        : "text-muted hover:text-ink border-transparent",
+                    ]}
+                  >
+                    {item.label}
+                  </a>
+                );
+              })}
+
+              <div class="border-border ml-2 flex items-center gap-2 border-l pl-3">
+                <span class="tabular-mono bg-canvas border-border text-fork border px-1.5 py-0.5 text-xs uppercase">
+                  {session.role}
+                </span>
+                <span
+                  class="tabular-mono text-muted text-xs"
+                  title={session.steamId}
+                >
+                  {session.label || session.steamId}
+                </span>
+                <form method="post" action="/auth/logout">
+                  <input
+                    type="hidden"
+                    name="_csrf"
+                    value={session.csrfToken}
+                  />
+                  <button
+                    type="submit"
+                    class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2 py-1 text-xs transition-colors"
+                  >
+                    Sign Out
+                  </button>
+                </form>
+              </div>
+            </nav>
+          )
+        }
+      </div>
+    </header>
+
+    <main class="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
+      {
+        notice && (
+          <div class="border-positive/60 bg-positive/10 text-positive mb-4 border px-4 py-2.5 text-sm">
+            {notice}
+          </div>
+        )
+      }
+      {
+        errorMsg && (
+          <div class="border-negative/60 bg-negative/10 text-negative mb-4 border px-4 py-2.5 text-sm">
+            {errorMsg}
+          </div>
+        )
+      }
+      <slot />
+    </main>
+
+    <footer class="border-border bg-surface mt-10 border-t">
+      <div
+        class="text-dim mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs sm:px-6"
+      >
+        <span class="tabular-mono">warforkranked.com /admin</span>
+        <span>Audited Staff Operations</span>
+      </div>
+    </footer>
+  </body>
+</html>

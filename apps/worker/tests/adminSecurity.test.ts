@@ -1,0 +1,420 @@
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import type { AdminJob, Database, Server } from "@warfork-ranked/db";
+import { executeClaimedAdminJob } from "../src/admin/jobRunner.js";
+import {
+  buildAllowlistedRconCommand,
+  executeServerRcon,
+  isPrivateRconHost,
+} from "../src/admin/rconControl.js";
+import {
+  decryptRconPassword,
+  encryptRconPassword,
+  parseRconEncKey,
+} from "../src/admin/rconCrypto.js";
+import {
+  deployServerAssets,
+  testServerConnection,
+  type SftpDeployClientLike,
+} from "../src/admin/serverDeploy.js";
+import { parseWorkerEnv } from "../src/env.js";
+import { createR2Uploader } from "../src/storage/r2.js";
+
+describe("RCON AES-256-GCM encryption", () => {
+  it("encrypts and decrypts RCON credentials and rejects tampering or wrong keys", () => {
+    const keyHex = randomBytes(32).toString("hex");
+    const key = parseRconEncKey(keyHex);
+    const enc = encryptRconPassword("wf-rcon-secret-123", key);
+    expect(enc.split(":")).toHaveLength(3);
+    expect(enc).not.toContain("wf-rcon-secret-123");
+
+    expect(decryptRconPassword(enc, key)).toBe("wf-rcon-secret-123");
+
+    // Tamper tag/ciphertext
+    const [iv, tag, ct] = enc.split(":");
+    const tampered = `${iv}:${tag}:${ct!.slice(0, -2)}00`;
+    expect(() => decryptRconPassword(tampered, key)).toThrow();
+
+    // Wrong key length
+    expect(() => parseRconEncKey("too-short")).toThrow();
+  });
+});
+
+describe("RCON command allowlist & WireGuard transport guard", () => {
+  it("builds allowlisted commands and rejects injection across all arguments", () => {
+    expect(buildAllowlistedRconCommand({ command: "status" })).toEqual({
+      wireCommand: "status",
+      permission: "servers:rcon_basic",
+    });
+    expect(
+      buildAllowlistedRconCommand(
+        { command: "map", mapSlug: "wfdm12" },
+        { registeredMapSlugs: new Set(["wfdm12"]) },
+      ),
+    ).toEqual({
+      wireCommand: "map wfdm12",
+      permission: "servers:rcon_basic",
+    });
+    expect(
+      buildAllowlistedRconCommand({ command: "match_restart" }).wireCommand,
+    ).toBe("match restart");
+    expect(
+      buildAllowlistedRconCommand({ command: "kick", clientId: 3 }).wireCommand,
+    ).toBe("kick 3");
+    expect(
+      buildAllowlistedRconCommand({ command: "say", message: "Match starting!" })
+        .wireCommand,
+    ).toBe("say Match starting!");
+    expect(buildAllowlistedRconCommand({ command: "quit" })).toEqual({
+      wireCommand: "quit",
+      permission: "servers:rcon_restart",
+    });
+
+    // Injection / invalid arguments
+    expect(() =>
+      buildAllowlistedRconCommand({ command: "say", message: "hi\nquit" }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({ command: "say", message: "hi; rcon_password" }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({ command: "say", message: "$HOME" }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({ command: "say", message: 'say "evil"' }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({ command: "map", mapSlug: "wfdm12;quit" }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand(
+        { command: "map", mapSlug: "unregistered" },
+        { registeredMapSlugs: new Set(["wfdm12"]) },
+      ),
+    ).toThrow();
+  });
+
+  it("refuses plaintext UDP RCON to public IPs when allowPublicRcon is false and uses rconHost when private", async () => {
+    expect(isPrivateRconHost("10.8.0.2")).toBe(true);
+    expect(isPrivateRconHost("192.168.1.10")).toBe(true);
+    expect(isPrivateRconHost("100.64.0.5")).toBe(true);
+    expect(isPrivateRconHost("172.237.100.92")).toBe(false);
+
+    const keyHex = randomBytes(32).toString("hex");
+    const key = parseRconEncKey(keyHex);
+    const enc = encryptRconPassword("super-rcon-pass", key);
+
+    const publicOnlyServer = {
+      slug: "eu-duel-1",
+      host: "172.237.100.92",
+      rconHost: null,
+      udpPort: 44400,
+      rconPasswordEnc: enc,
+    };
+
+    const sendSpy = vi.fn(async () => ({
+      ok: true as const,
+      response: "echo super-rcon-pass status ok",
+      latencyMs: 12,
+    }));
+
+    const blocked = await executeServerRcon(
+      publicOnlyServer,
+      { command: "status" },
+      { rconEncKey: keyHex, allowPublicRcon: false, sendRconFn: sendSpy },
+    );
+    expect(blocked.ok).toBe(false);
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    const wgServer = {
+      ...publicOnlyServer,
+      rconHost: "10.99.0.2",
+    };
+    const allowed = await executeServerRcon(
+      wgServer,
+      { command: "status" },
+      { rconEncKey: keyHex, allowPublicRcon: false, sendRconFn: sendSpy },
+    );
+    expect(allowed.ok).toBe(true);
+    if (allowed.ok) {
+      expect(allowed.targetHost).toBe("10.99.0.2");
+      expect(allowed.response).not.toContain("super-rcon-pass");
+      expect(allowed.response).toContain("[REDACTED]");
+    }
+  });
+});
+
+describe("Worker admin_jobs RBAC re-verification", () => {
+  function createMockJobDb(dbUser: { role: string; isActive: boolean } | null) {
+    const updateWhereSpy = vi.fn(async () => []);
+    const updateSetSpy = vi.fn(() => ({ where: updateWhereSpy }));
+    const updateSpy = vi.fn(() => ({ set: updateSetSpy }));
+    const insertValuesSpy = vi.fn(async () => []);
+    const insertSpy = vi.fn(() => ({ values: insertValuesSpy }));
+
+    const selectLimitSpy = vi.fn(async () => (dbUser ? [dbUser] : []));
+    const selectWhereSpy = vi.fn(() => ({ limit: selectLimitSpy }));
+    const selectFromSpy = vi.fn(() => ({ where: selectWhereSpy }));
+    const selectSpy = vi.fn(() => ({ from: selectFromSpy }));
+
+    const db = {
+      select: selectSpy,
+      update: updateSpy,
+      insert: insertSpy,
+    } as unknown as Database;
+
+    return { db, updateSetSpy, insertValuesSpy };
+  }
+
+  it("rejects unauthorized admin_jobs rows independently inside worker and logs job.denied", async () => {
+    const env = parseWorkerEnv({
+      ADMIN_OWNER_STEAM_IDS: "76561198139745024",
+    });
+    const r2Uploader = createR2Uploader({});
+
+    const moderatorCases: Array<{
+      type: string;
+      paramsJson: Record<string, unknown>;
+    }> = [
+      { type: "asset.upload_map", paramsJson: { slug: "wfdm12" } },
+      { type: "match.ingest_manual", paramsJson: {} },
+      { type: "server.rcon", paramsJson: { command: "status" } },
+    ];
+
+    for (const tc of moderatorCases) {
+      const { db, updateSetSpy, insertValuesSpy } = createMockJobDb({
+        role: "moderator",
+        isActive: true,
+      });
+      const job: AdminJob = {
+        id: 10,
+        type: tc.type,
+        status: "running",
+        requestedBySteamId: "76561198000000055",
+        targetServerId: 1,
+        paramsJson: tc.paramsJson,
+        resultJson: null,
+        errorText: null,
+        createdAt: new Date(),
+        startedAt: new Date(),
+        finishedAt: null,
+      };
+
+      await executeClaimedAdminJob(db, job, {
+        env,
+        r2Uploader,
+        sftpAuth: {},
+      });
+
+      expect(updateSetSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ status: "failed" }),
+      );
+      expect(insertValuesSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "job.denied",
+          actorSteamId: "76561198000000055",
+        }),
+      );
+    }
+
+    const operatorCases: Array<{
+      type: string;
+      paramsJson: Record<string, unknown>;
+    }> = [
+      { type: "server.deploy", paramsJson: {} },
+      { type: "server.rcon", paramsJson: { command: "quit" } },
+      { type: "server.rcon_secret", paramsJson: { clear: true } },
+    ];
+
+    for (const tc of operatorCases) {
+      const { db, updateSetSpy, insertValuesSpy } = createMockJobDb({
+        role: "operator",
+        isActive: true,
+      });
+      const job: AdminJob = {
+        id: 11,
+        type: tc.type,
+        status: "running",
+        requestedBySteamId: "76561198000000066",
+        targetServerId: 1,
+        paramsJson: tc.paramsJson,
+        resultJson: null,
+        errorText: null,
+        createdAt: new Date(),
+        startedAt: new Date(),
+        finishedAt: null,
+      };
+
+      await executeClaimedAdminJob(db, job, {
+        env,
+        r2Uploader,
+        sftpAuth: {},
+      });
+
+      expect(updateSetSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ status: "failed" }),
+      );
+      expect(insertValuesSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "job.denied" }),
+      );
+    }
+  });
+});
+
+describe("Server connection test & internal-sftp deploy", () => {
+  const sampleFingerprint = `SHA256:${Buffer.alloc(32, 0xaa).toString("base64").replace(/=+$/, "")}`;
+
+  it("surfaces presented SHA-256 fingerprint when unpinned and verifies strict match when pinned", async () => {
+    const fakeClient: SftpDeployClientLike = {
+      connect: vi.fn(async (cfg) => {
+        const digestHex = Buffer.alloc(32, 0xaa).toString("hex");
+        const ok = cfg.hostVerifier ? cfg.hostVerifier(digestHex) : false;
+        if (!ok) {
+          throw new Error("Host key verification failed");
+        }
+      }),
+      mkdir: vi.fn(async () => undefined),
+      put: vi.fn(async () => undefined),
+      stat: vi.fn(async () => ({ size: 0 })),
+      rename: vi.fn(async () => undefined),
+      delete: vi.fn(async () => undefined),
+      end: vi.fn(async () => undefined),
+    };
+
+    const unpinnedRes = await testServerConnection(
+      {
+        slug: "eu-duel-1",
+        host: "172.237.100.92",
+        udpPort: 44400,
+        sftpPort: 22,
+        sftpUsername: "warfork",
+        sftpHostKeyFingerprint: null,
+      },
+      { password: "dev", allowPasswordAuth: true },
+      {
+        queryUdpFn: async () => ({ isOnline: false, error: "timeout" }),
+        createDeployClient: () => fakeClient,
+      },
+    );
+
+    expect(unpinnedRes.sftp.ok).toBe(true);
+    expect(unpinnedRes.sftp.pinned).toBe(false);
+    expect(unpinnedRes.sftp.presentedFingerprint).toBe(sampleFingerprint);
+
+    const pinnedRes = await testServerConnection(
+      {
+        slug: "eu-duel-1",
+        host: "172.237.100.92",
+        udpPort: 44400,
+        sftpPort: 22,
+        sftpUsername: "warfork",
+        sftpHostKeyFingerprint: sampleFingerprint,
+      },
+      { password: "dev", allowPasswordAuth: true },
+      {
+        queryUdpFn: async () => ({ isOnline: false, error: "timeout" }),
+        createDeployClient: () => fakeClient,
+      },
+    );
+    expect(pinnedRes.sftp.ok).toBe(true);
+    expect(pinnedRes.sftp.pinned).toBe(true);
+    expect(pinnedRes.sftp.matched).toBe(true);
+  });
+
+  it("refuses deployment when host key is unpinned and verifies uploaded file sizes when pinned", async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "wf-deploy-test-"));
+    try {
+      const gametypeProgs = join(
+        tmpRoot,
+        "gametype",
+        "duel_ranked",
+        "progs",
+        "gametypes",
+      );
+      mkdirSync(gametypeProgs, { recursive: true });
+      writeFileSync(join(gametypeProgs, "duel_ranked.gt"), "duel ranked gt");
+
+      const baseServer: Server = {
+        id: 1,
+        slug: "eu-duel-1",
+        name: "EU Duel 1",
+        host: "172.237.100.92",
+        rconHost: null,
+        rconPasswordEnc: null,
+        udpPort: 44400,
+        region: "eu-west",
+        sftpEnabled: true,
+        sftpPort: 22,
+        sftpUsername: "warfork",
+        sftpBasePath: "/home/warfork/basewf",
+        sftpHostKeyFingerprint: null,
+        apiTokenHash: null,
+        isActive: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      const dummyDb = {} as Database;
+      const r2 = createR2Uploader({});
+
+      await expect(
+        deployServerAssets(
+          dummyDb,
+          baseServer,
+          { gametypeVariant: "duel_ranked" },
+          {
+            sftpAuth: { password: "dev", allowPasswordAuth: true },
+            r2Uploader: r2,
+            gametypeDistDir: join(tmpRoot, "gametype"),
+            serverConfigsDir: join(tmpRoot, "configs"),
+          },
+        ),
+      ).rejects.toThrow(/pinned/i);
+
+      const uploadedBuffers = new Map<string, number>();
+      const mockClient: SftpDeployClientLike = {
+        connect: vi.fn(async () => undefined),
+        mkdir: vi.fn(async () => undefined),
+        put: vi.fn(async (buf, path) => {
+          uploadedBuffers.set(path, buf.byteLength);
+        }),
+        rename: vi.fn(async (fromPath, toPath) => {
+          const size = uploadedBuffers.get(fromPath);
+          if (size !== undefined) {
+            uploadedBuffers.set(toPath, size);
+            uploadedBuffers.delete(fromPath);
+          }
+        }),
+        stat: vi.fn(async (path) => ({
+          size: uploadedBuffers.get(path) ?? 0,
+        })),
+        delete: vi.fn(async () => undefined),
+        end: vi.fn(async () => undefined),
+      };
+
+      const res = await deployServerAssets(
+        dummyDb,
+        { ...baseServer, sftpHostKeyFingerprint: sampleFingerprint },
+        { gametypeVariant: "duel_ranked" },
+        {
+          sftpAuth: { password: "dev", allowPasswordAuth: true },
+          r2Uploader: r2,
+          gametypeDistDir: join(tmpRoot, "gametype"),
+          serverConfigsDir: join(tmpRoot, "configs"),
+          createDeployClient: () => mockClient,
+        },
+      );
+
+      expect(res.uploaded).toHaveLength(1);
+      expect(res.uploaded[0]?.remotePath).toBe(
+        "/home/warfork/basewf/progs/gametypes/duel_ranked.gt",
+      );
+      expect(res.uploaded[0]?.sizeBytes).toBe("duel ranked gt".length);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

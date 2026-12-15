@@ -289,6 +289,7 @@ export async function upsertServer(
       slug: validated.slug,
       name: validated.name,
       host: validated.host,
+      rconHost: validated.rconHost ?? null,
       udpPort: validated.udpPort,
       region: validated.region,
       sftpEnabled: validated.sftpEnabled,
@@ -297,12 +298,14 @@ export async function upsertServer(
       sftpUsername: validated.sftpUsername,
       sftpHostKeyFingerprint: validated.sftpHostKeyFingerprint,
       isActive: validated.isActive,
+      updatedAt: new Date(),
     })
     .onConflictDoUpdate({
       target: servers.slug,
       set: {
         name: validated.name,
         host: validated.host,
+        rconHost: validated.rconHost ?? null,
         udpPort: validated.udpPort,
         region: validated.region,
         sftpEnabled: validated.sftpEnabled,
@@ -311,6 +314,7 @@ export async function upsertServer(
         sftpUsername: validated.sftpUsername,
         sftpHostKeyFingerprint: validated.sftpHostKeyFingerprint,
         isActive: validated.isActive,
+        updatedAt: new Date(),
       },
     })
     .returning();
@@ -336,8 +340,8 @@ export async function setServerActive(
   }
 
   const updateFields = active
-    ? { isActive: true }
-    : { isActive: false, sftpEnabled: false };
+    ? { isActive: true, updatedAt: new Date() }
+    : { isActive: false, sftpEnabled: false, updatedAt: new Date() };
 
   const [updated] = await db
     .update(servers)

@@ -1,0 +1,396 @@
+import { readFile } from "node:fs/promises";
+import net from "node:net";
+import SftpClient from "ssh2-sftp-client";
+import {
+  rconCommandSchema,
+  type AdminPermission,
+  type RconCommandInput,
+} from "@warfork-ranked/shared";
+import type { Server } from "@warfork-ranked/db";
+import { serializeError } from "../logger.js";
+import { createHostKeyVerifier } from "../sftp/poller.js";
+import {
+  DEFAULT_UDP_TIMEOUT_MS,
+  sendRconCommand,
+  type RconCommandResult,
+} from "../udp/query.js";
+import { decryptRconPassword, parseRconEncKey } from "./rconCrypto.js";
+
+const MAP_SLUG_REGEX = /^[a-z0-9_-]{1,64}$/;
+
+function hasControlOrInjectionChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (
+      code < 32 ||
+      code === 127 ||
+      code === 59 || // ';'
+      code === 36 || // '$'
+      code === 34 // '"'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface BuiltRconCommand {
+  wireCommand: string;
+  permission: Extract<
+    AdminPermission,
+    "servers:rcon_basic" | "servers:rcon_restart"
+  >;
+}
+
+/**
+ * Validates and builds an allowlisted Qfusion RCON wire command.
+ * Rejects CR/LF, `;`, `$`, `"`, and control characters before packet assembly.
+ */
+export function buildAllowlistedRconCommand(
+  rawInput: unknown,
+  options: { registeredMapSlugs?: ReadonlySet<string> } = {},
+): BuiltRconCommand {
+  const parsed = rconCommandSchema.parse(rawInput);
+  let wireCommand: string;
+  let permission: BuiltRconCommand["permission"] = "servers:rcon_basic";
+
+  switch (parsed.command) {
+    case "status":
+      wireCommand = "status";
+      break;
+    case "map": {
+      if (!MAP_SLUG_REGEX.test(parsed.mapSlug)) {
+        throw new Error(`Invalid map slug "${parsed.mapSlug}".`);
+      }
+      if (
+        options.registeredMapSlugs &&
+        options.registeredMapSlugs.size > 0 &&
+        !options.registeredMapSlugs.has(parsed.mapSlug)
+      ) {
+        throw new Error(
+          `Map "${parsed.mapSlug}" is not in the active registered map pool.`,
+        );
+      }
+      wireCommand = `map ${parsed.mapSlug}`;
+      break;
+    }
+    case "match_restart":
+      wireCommand = "match restart";
+      break;
+    case "kick":
+      wireCommand = `kick ${parsed.clientId}`;
+      break;
+    case "say":
+      wireCommand = `say ${parsed.message}`;
+      break;
+    case "fs_restart":
+      wireCommand = "fs_restart";
+      break;
+    case "quit":
+      wireCommand = "quit";
+      permission = "servers:rcon_restart";
+      break;
+    case "ssh_restart":
+      wireCommand = "ssh_restart";
+      permission = "servers:rcon_restart";
+      break;
+  }
+
+  if (hasControlOrInjectionChars(wireCommand)) {
+    throw new Error("RCON command rejected by injection guard.");
+  }
+
+  return { wireCommand, permission };
+}
+
+/**
+ * Returns true when `host` is a private/WireGuard/loopback IP address
+ * safe for plaintext Qfusion UDP RCON packets.
+ */
+export function isPrivateRconHost(host: string): boolean {
+  const trimmed = host.trim().toLowerCase();
+  if (!trimmed) {
+    return false;
+  }
+
+  if (net.isIPv4(trimmed)) {
+    const octets = trimmed.split(".").map((s) => Number.parseInt(s, 10));
+    if (octets.length !== 4 || octets.some((n) => Number.isNaN(n))) {
+      return false;
+    }
+    const [a, b] = octets as [number, number, number, number];
+    // 10.0.0.0/8 (RFC1918 / common WireGuard)
+    if (a === 10) return true;
+    // 172.16.0.0/12 (RFC1918 / Docker internal)
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    // 192.168.0.0/16 (RFC1918)
+    if (a === 192 && b === 168) return true;
+    // 100.64.0.0/10 (CGNAT / Tailscale / overlay WG)
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    // 127.0.0.0/8 (loopback)
+    if (a === 127) return true;
+    return false;
+  }
+
+  if (net.isIPv6(trimmed)) {
+    if (trimmed === "::1") return true;
+    // fc00::/7 ULA (fc.. or fd..) and fe80::/10 link-local
+    if (
+      trimmed.startsWith("fc") ||
+      trimmed.startsWith("fd") ||
+      trimmed.startsWith("fe80:")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  return trimmed === "localhost" || trimmed.endsWith(".wg") || trimmed.endsWith(".internal");
+}
+
+function scrubPassword(text: string, password: string): string {
+  if (!password) {
+    return text;
+  }
+  return text.split(password).join("[REDACTED]");
+}
+
+export interface ExecuteServerRconOptions {
+  rconEncKey?: string;
+  allowPublicRcon?: boolean;
+  registeredMapSlugs?: ReadonlySet<string>;
+  timeoutMs?: number;
+  sendRconFn?: typeof sendRconCommand;
+}
+
+export type ServerControlResult =
+  | {
+      ok: true;
+      targetHost: string;
+      udpPort: number;
+      wireCommand: string;
+      response: string;
+      latencyMs: number;
+    }
+  | {
+      ok: false;
+      targetHost: string;
+      udpPort: number;
+      wireCommand: string;
+      error: string;
+    };
+
+/**
+ * Shared server-control helper (designed for Phase 2 Admin & Phase 4 Discord pickup bot).
+ * Decrypts per-server RCON credentials, enforces WireGuard/private-network transport unless
+ * `allowPublicRcon` is explicitly true, and executes an allowlisted RCON command.
+ */
+export async function executeServerRcon(
+  server: Pick<
+    Server,
+    "slug" | "host" | "udpPort" | "rconHost" | "rconPasswordEnc"
+  >,
+  input: RconCommandInput,
+  options: ExecuteServerRconOptions = {},
+): Promise<ServerControlResult> {
+  const { wireCommand } = buildAllowlistedRconCommand(input, {
+    registeredMapSlugs: options.registeredMapSlugs,
+  });
+
+  if (wireCommand === "ssh_restart") {
+    return {
+      ok: false,
+      targetHost: server.rconHost ?? server.host,
+      udpPort: server.udpPort,
+      wireCommand,
+      error: "ssh_restart must be executed via executeSshForcedRestart().",
+    };
+  }
+
+  const targetHost = (server.rconHost?.trim() || server.host).trim();
+  const allowPublic = options.allowPublicRcon ?? false;
+  if (!allowPublic && !isPrivateRconHost(targetHost)) {
+    return {
+      ok: false,
+      targetHost,
+      udpPort: server.udpPort,
+      wireCommand,
+      error: `Refusing plaintext UDP RCON to non-private host "${targetHost}". Configure servers.rcon_host to a WireGuard tunnel IP (e.g. 10.x.x.x).`,
+    };
+  }
+
+  if (!server.rconPasswordEnc) {
+    return {
+      ok: false,
+      targetHost,
+      udpPort: server.udpPort,
+      wireCommand,
+      error: `Server "${server.slug}" does not have an encrypted RCON password configured.`,
+    };
+  }
+
+  let plaintextPassword: string;
+  try {
+    const key = parseRconEncKey(options.rconEncKey);
+    plaintextPassword = decryptRconPassword(server.rconPasswordEnc, key);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      targetHost,
+      udpPort: server.udpPort,
+      wireCommand,
+      error: `Failed to decrypt RCON credential: ${serializeError(err).message}`,
+    };
+  }
+
+  const sendFn = options.sendRconFn ?? sendRconCommand;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_UDP_TIMEOUT_MS;
+  const result: RconCommandResult = await sendFn(
+    targetHost,
+    server.udpPort,
+    plaintextPassword,
+    wireCommand,
+    timeoutMs,
+  );
+
+  if (!result.ok) {
+    return {
+      ok: false,
+      targetHost,
+      udpPort: server.udpPort,
+      wireCommand,
+      error: scrubPassword(result.error, plaintextPassword),
+    };
+  }
+
+  return {
+    ok: true,
+    targetHost,
+    udpPort: server.udpPort,
+    wireCommand,
+    response: scrubPassword(result.response, plaintextPassword),
+    latencyMs: result.latencyMs,
+  };
+}
+
+export interface ExecuteSshRestartOptions {
+  restartSshKeyPath?: string;
+  restartSshCommand?: string;
+  sftpUsernameFallback?: string;
+  timeoutMs?: number;
+}
+
+/**
+ * Optional hung-process fallback executing a forced-command restart key
+ * restricted on the game node via `authorized_keys` (`command="sudo /bin/systemctl restart warfork-duel"`).
+ */
+export async function executeSshForcedRestart(
+  server: Pick<
+    Server,
+    "slug" | "host" | "rconHost" | "sftpPort" | "sftpUsername" | "sftpHostKeyFingerprint"
+  >,
+  options: ExecuteSshRestartOptions,
+): Promise<{ ok: boolean; output?: string; error?: string }> {
+  const keyPath = options.restartSshKeyPath?.trim();
+  if (!keyPath) {
+    return {
+      ok: false,
+      error:
+        "ADMIN_RESTART_SSH_KEY_PATH is not configured; hung-process SSH restart fallback is unavailable.",
+    };
+  }
+  if (!server.sftpHostKeyFingerprint) {
+    return {
+      ok: false,
+      error: `Server "${server.slug}" has no pinned SSH host key fingerprint; refusing SSH restart.`,
+    };
+  }
+
+  const host = (server.rconHost?.trim() || server.host).trim();
+  const port = server.sftpPort ?? 22;
+  const username =
+    server.sftpUsername?.trim() || options.sftpUsernameFallback || "warfork";
+  const command =
+    options.restartSshCommand?.trim() || "sudo /bin/systemctl restart warfork-duel";
+  const timeoutMs = options.timeoutMs ?? 15_000;
+
+  let privateKey: Buffer;
+  try {
+    privateKey = await readFile(keyPath);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: `Unable to read ADMIN_RESTART_SSH_KEY_PATH: ${serializeError(err).message}`,
+    };
+  }
+
+  const hostVerifier = createHostKeyVerifier(server.sftpHostKeyFingerprint);
+  const sftpWrapper = new SftpClient("warfork-restart-ssh");
+  const sshClient = sftpWrapper.client;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        sshClient.end();
+        resolve({ ok: false, error: `SSH restart timed out after ${timeoutMs}ms` });
+      }
+    }, timeoutMs);
+
+    const finish = (outcome: { ok: boolean; output?: string; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        sshClient.end();
+      } catch {
+        // ignore close errors
+      }
+      resolve(outcome);
+    };
+
+    sshClient
+      .on("ready", () => {
+        sshClient.exec(command, (err, stream) => {
+          if (err) {
+            finish({ ok: false, error: err.message });
+            return;
+          }
+          let stdout = "";
+          let stderr = "";
+          stream.on("data", (chunk: Buffer) => {
+            stdout += chunk.toString("utf8");
+          });
+          stream.stderr.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString("utf8");
+          });
+          stream.on("close", (code: number | null) => {
+            if (code === 0 || code === null) {
+              finish({
+                ok: true,
+                output: (stdout || stderr || "Restart command completed").trim(),
+              });
+            } else {
+              finish({
+                ok: false,
+                error: `SSH command exited with code ${code}: ${(stderr || stdout).trim()}`,
+              });
+            }
+          });
+        });
+      })
+      .on("error", (err) => {
+        finish({ ok: false, error: err.message });
+      })
+      .connect({
+        host,
+        port,
+        username,
+        privateKey,
+        readyTimeout: timeoutMs,
+        hostHash: "sha256",
+        hostVerifier,
+      });
+  });
+}

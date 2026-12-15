@@ -44,8 +44,13 @@ export const servers = pgTable(
     sftpBasePath: text("sftp_base_path"),
     sftpHostKeyFingerprint: text("sftp_host_key_fingerprint"),
     apiTokenHash: text("api_token_hash"),
+    rconHost: text("rcon_host"),
+    rconPasswordEnc: text("rcon_password_enc"),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
   },
@@ -107,6 +112,8 @@ export const matches = pgTable(
     winnerTeam: integer("winner_team"),
     isRanked: boolean("is_ranked").notNull().default(true),
     unrankedReason: text("unranked_reason"),
+    isHidden: boolean("is_hidden").notNull().default(false),
+    adminNote: text("admin_note"),
     demoFilename: text("demo_filename"),
     demoR2Key: text("demo_r2_key"),
     demoSizeBytes: integer("demo_size_bytes"),
@@ -125,6 +132,7 @@ export const matches = pgTable(
     index("matches_gametype_idx").on(table.gametype),
     index("matches_map_name_idx").on(table.mapName),
     index("matches_ended_at_idx").on(table.endedAt),
+    index("matches_is_hidden_idx").on(table.isHidden),
   ],
 );
 
@@ -273,6 +281,10 @@ export const maps = pgTable("maps", {
   pk3Sha256: text("pk3_sha256"),
   thumbnailR2Key: text("thumbnail_r2_key"),
   notes: text("notes"),
+  isActive: boolean("is_active").notNull().default(true),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
 });
 
 // 9. live_server_snapshots
@@ -293,12 +305,111 @@ export const liveServerSnapshots = pgTable("live_server_snapshots", {
   polledAt: timestamp("polled_at", { withTimezone: true }).notNull(),
 });
 
+// 10. admin_users
+export const adminUsers = pgTable("admin_users", {
+  steamId: varchar("steam_id", { length: 20 }).primaryKey(),
+  role: text("role").notNull(),
+  label: text("label"),
+  isActive: boolean("is_active").notNull().default(true),
+  addedBySteamId: varchar("added_by_steam_id", { length: 20 }),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+// 11. admin_sessions
+export const adminSessions = pgTable(
+  "admin_sessions",
+  {
+    tokenHash: varchar("token_hash", { length: 64 }).primaryKey(),
+    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    csrfToken: varchar("csrf_token", { length: 64 }).notNull(),
+    ipAddress: text("ip_address"),
+    userAgent: text("user_agent"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    index("admin_sessions_steam_id_idx").on(table.steamId),
+    index("admin_sessions_expires_at_idx").on(table.expiresAt),
+  ],
+);
+
+// 12. admin_audit_logs
+export const adminAuditLogs = pgTable(
+  "admin_audit_logs",
+  {
+    id: serial("id").primaryKey(),
+    actorSteamId: varchar("actor_steam_id", { length: 20 }).notNull(),
+    actorRole: text("actor_role").notNull(),
+    action: text("action").notNull(),
+    targetType: text("target_type").notNull(),
+    targetId: text("target_id").notNull(),
+    payloadJson: jsonb("payload_json")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    ipAddress: text("ip_address"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("admin_audit_logs_actor_steam_id_idx").on(table.actorSteamId),
+    index("admin_audit_logs_created_at_idx").on(table.createdAt),
+    index("admin_audit_logs_action_idx").on(table.action),
+  ],
+);
+
+// 13. admin_jobs
+export const adminJobs = pgTable(
+  "admin_jobs",
+  {
+    id: serial("id").primaryKey(),
+    type: text("type").notNull(),
+    status: text("status").notNull().default("pending"),
+    requestedBySteamId: varchar("requested_by_steam_id", { length: 20 }).notNull(),
+    targetServerId: integer("target_server_id").references(() => servers.id),
+    paramsJson: jsonb("params_json")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    resultJson: jsonb("result_json").$type<Record<string, unknown> | null>(),
+    errorText: text("error_text"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("admin_jobs_status_created_at_idx").on(table.status, table.createdAt),
+    index("admin_jobs_requested_by_idx").on(table.requestedBySteamId),
+  ],
+);
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
+  adminJobs: many(adminJobs),
   liveSnapshot: one(liveServerSnapshots, {
     fields: [servers.id],
     references: [liveServerSnapshots.serverId],
+  }),
+}));
+
+export const adminJobsRelations = relations(adminJobs, ({ one }) => ({
+  targetServer: one(servers, {
+    fields: [adminJobs.targetServerId],
+    references: [servers.id],
   }),
 }));
 
@@ -394,3 +505,15 @@ export type NewGameMap = typeof maps.$inferInsert;
 
 export type LiveServerSnapshot = typeof liveServerSnapshots.$inferSelect;
 export type NewLiveServerSnapshot = typeof liveServerSnapshots.$inferInsert;
+
+export type AdminUser = typeof adminUsers.$inferSelect;
+export type NewAdminUser = typeof adminUsers.$inferInsert;
+
+export type AdminSession = typeof adminSessions.$inferSelect;
+export type NewAdminSession = typeof adminSessions.$inferInsert;
+
+export type AdminAuditLog = typeof adminAuditLogs.$inferSelect;
+export type NewAdminAuditLog = typeof adminAuditLogs.$inferInsert;
+
+export type AdminJob = typeof adminJobs.$inferSelect;
+export type NewAdminJob = typeof adminJobs.$inferInsert;

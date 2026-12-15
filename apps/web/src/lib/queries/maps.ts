@@ -39,7 +39,7 @@ export async function getRegisteredMapsForGametype(
       displayName: maps.displayName,
     })
     .from(maps)
-    .where(sql`${gametype} = ANY(${maps.gametypes})`)
+    .where(and(eq(maps.isActive, true), sql`${gametype} = ANY(${maps.gametypes})`))
     .orderBy(asc(maps.slug));
 
   return rows
@@ -54,14 +54,14 @@ export async function getRegisteredMapsForGametype(
 
 export async function getMapsWithStats(db: Database): Promise<MapWithStats[]> {
   const [mapRows, duelCounts, rankedRegionRows] = await Promise.all([
-    db.select().from(maps).orderBy(asc(maps.slug)),
+    db.select().from(maps).where(eq(maps.isActive, true)).orderBy(asc(maps.slug)),
     db
       .select({
         mapName: matches.mapName,
         matchCount: count(),
       })
       .from(matches)
-      .where(eq(matches.gametype, "duel"))
+      .where(and(eq(matches.gametype, "duel"), eq(matches.isHidden, false)))
       .groupBy(matches.mapName),
     db
       .selectDistinct({
@@ -69,7 +69,13 @@ export async function getMapsWithStats(db: Database): Promise<MapWithStats[]> {
         region: matches.region,
       })
       .from(matches)
-      .where(and(eq(matches.gametype, "duel"), eq(matches.isRanked, true))),
+      .where(
+        and(
+          eq(matches.gametype, "duel"),
+          eq(matches.isRanked, true),
+          eq(matches.isHidden, false),
+        ),
+      ),
   ]);
 
   const countBySlug = new Map<string, number>();

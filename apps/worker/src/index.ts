@@ -14,6 +14,7 @@ import {
 } from "./sftp/poller.js";
 import { createR2Uploader } from "./storage/r2.js";
 import { pollActiveServersUdp } from "./udp/query.js";
+import { processPendingAdminJobs } from "./admin/jobRunner.js";
 
 export interface WorkerCliArgs {
   dryRun: boolean;
@@ -200,6 +201,22 @@ export async function startWorkerDaemon(
     logger,
   );
 
+  const adminJobsLoop = !cliArgs.dryRun
+    ? startNonOverlappingLoop(
+        "admin_jobs",
+        env.adminJobPollIntervalMs,
+        async () => {
+          await processPendingAdminJobs(db, {
+            env,
+            r2Uploader,
+            sftpAuth,
+            logger,
+          });
+        },
+        logger,
+      )
+    : null;
+
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) {
@@ -211,6 +228,7 @@ export async function startWorkerDaemon(
     await Promise.all([
       udpLoop.stop(),
       sftpLoop.stop(),
+      adminJobsLoop ? adminJobsLoop.stop() : Promise.resolve(),
       internalApiServer
         ? stopInternalApiServer(internalApiServer)
         : Promise.resolve(),

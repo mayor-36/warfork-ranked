@@ -52,6 +52,9 @@ COPY --chown=node:node --from=builder /app/packages/shared/dist ./packages/share
 COPY --chown=node:node --from=builder /app/packages/db/dist ./packages/db/dist
 COPY --chown=node:node --from=builder /app/apps/web/dist ./apps/web/dist
 
+RUN mkdir -p /var/lib/warfork-ranked/uploads \
+  && chown -R node:node /var/lib/warfork-ranked
+
 USER node
 EXPOSE 4321
 

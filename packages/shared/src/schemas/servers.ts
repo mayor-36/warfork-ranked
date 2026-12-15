@@ -25,6 +25,24 @@ function isSafeServerHost(value: string): boolean {
   return !/[\s\0/\\@?#:]/.test(value) && !value.includes("://");
 }
 
+function isSafeRconHost(value: string): boolean {
+  if (isPlaceholderHostOrUser(value)) {
+    return false;
+  }
+  if (value.length > 253) {
+    return false;
+  }
+  // Allow IPv4, hostname, or bare IPv6 (contains ':'), while disallowing whitespace, control chars, URI/path/auth delimiters
+  if (/[\s\0/\\@?#]/.test(value) || value.includes("://")) {
+    return false;
+  }
+  if (value.includes(":")) {
+    // Only allow valid bare IPv6 characters (no port syntax like host:44400)
+    return /^[0-9a-fA-F:]+$/.test(value) && value.includes("::");
+  }
+  return true;
+}
+
 function isSafePosixBasePath(value: string): boolean {
   if (!value.startsWith("/") || value.length > 512) {
     return false;
@@ -66,6 +84,10 @@ export const serverEntrySchema = z
         (val) => isSafeServerHost(val),
         "Server host must be a valid hostname or IPv4 address (not a template placeholder or URL)",
       ),
+    rconHost: optionalNullableNonEmptyString.refine(
+      (val) => val === null || isSafeRconHost(val),
+      "RCON host must be a valid private IPv4/IPv6/hostname without ports or URL syntax",
+    ),
     udpPort: z
       .number()
       .int("UDP port must be an integer")
