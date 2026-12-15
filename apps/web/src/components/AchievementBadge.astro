@@ -4,9 +4,10 @@ import { formatUtcDate } from "../lib/format.js";
 
 interface Props {
   achievement: PlayerAchievementItem;
+  mode?: "player" | "catalog";
 }
 
-const { achievement } = Astro.props;
+const { achievement, mode = "player" } = Astro.props;
 
 const tierClassMap = {
   bronze: "wf-tier-bronze",
@@ -17,17 +18,25 @@ const tierClassMap = {
 } as const;
 
 const tierClass = tierClassMap[achievement.tier];
-const isHiddenSecret = achievement.isSecret && !achievement.unlocked;
+const isCatalog = mode === "catalog";
+const isUnlockedVisual = isCatalog
+  ? !achievement.isSecret || achievement.unlockedByCount > 0
+  : achievement.unlocked;
+const isHiddenSecret = isCatalog
+  ? achievement.isSecret && achievement.unlockedByCount === 0
+  : achievement.isSecret && !achievement.unlocked;
 const displayName = isHiddenSecret ? "Secret Achievement" : achievement.name;
 const displayDescription = isHiddenSecret
-  ? "Hidden badge — unlock in a ranked duel to reveal."
+  ? isCatalog
+    ? "Undiscovered secret badge — unlock in a ranked duel to reveal."
+    : "Hidden badge — unlock in a ranked duel to reveal."
   : achievement.description;
 ---
 
 <article
   class:list={[
     "flex flex-col justify-between gap-2 border p-3 transition-colors",
-    achievement.unlocked
+    isUnlockedVisual
       ? "border-border-strong bg-surface-alt"
       : "border-border bg-surface opacity-70",
   ]}
@@ -37,7 +46,7 @@ const displayDescription = isHiddenSecret
       <h3
         class:list={[
           "text-sm font-semibold leading-snug",
-          achievement.unlocked ? "text-ink" : "text-muted",
+          isUnlockedVisual ? "text-ink" : "text-muted",
         ]}
       >
         {displayName}
@@ -45,7 +54,7 @@ const displayDescription = isHiddenSecret
       <span
         class:list={[
           "tabular-mono shrink-0 border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider",
-          achievement.unlocked
+          isUnlockedVisual
             ? tierClass
             : "border-border bg-canvas text-dim",
         ]}
@@ -58,7 +67,7 @@ const displayDescription = isHiddenSecret
       {displayDescription}
     </p>
 
-    {achievement.unlocked && achievement.detail && (
+    {!isCatalog && achievement.unlocked && achievement.detail && (
       <p class="text-fork tabular-mono text-xs">
         {achievement.detail}
       </p>
@@ -71,7 +80,16 @@ const displayDescription = isHiddenSecret
         ? `${achievement.rarityPercent.toFixed(1)}% of players`
         : "0.0% of players"}
     </span>
-    {achievement.unlocked ? (
+    {isCatalog ? (
+      achievement.unlockedByCount > 0 ? (
+        <span class="text-ink">
+          {achievement.unlockedByCount}{" "}
+          {achievement.unlockedByCount === 1 ? "player" : "players"}
+        </span>
+      ) : (
+        <span>undiscovered</span>
+      )
+    ) : achievement.unlocked ? (
       achievement.matchId ? (
         <a
           href={`/matches/${achievement.matchId}`}

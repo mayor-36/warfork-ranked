@@ -315,3 +315,129 @@ export async function getMatchAchievements(
       a.name.localeCompare(b.name),
   );
 }
+
+export type GlobalAchievementItem = PlayerAchievementItem;
+
+export interface GlobalAchievementSeries {
+  key: AchievementSeriesKey;
+  label: string;
+  unit: string;
+  tiers: {
+    id: string;
+    name: string;
+    tier: AchievementTier;
+    target: number;
+    unlockedByCount: number;
+  }[];
+}
+
+export interface GlobalAchievementsCatalog {
+  totalAchievements: number;
+  discoveredCount: number;
+  totalUnlocks: number;
+  totalRankedPlayers: number;
+  series: GlobalAchievementSeries[];
+  items: GlobalAchievementItem[];
+}
+
+export async function getGlobalAchievements(
+  db: Database,
+): Promise<GlobalAchievementsCatalog> {
+  const [rarityRows, rankedPlayerCountRows] = await Promise.all([
+    db
+      .select({
+        achievementId: playerAchievements.achievementId,
+        count: sql<number>`count(*)::int`,
+      })
+      .from(playerAchievements)
+      .groupBy(playerAchievements.achievementId),
+    db
+      .select({
+        count: sql<number>`count(distinct ${playerRatings.steamId})::int`,
+      })
+      .from(playerRatings)
+      .where(
+        and(
+          eq(playerRatings.gametype, "duel"),
+          eq(playerRatings.seasonId, "all-time"),
+          eq(playerRatings.mapName, "all"),
+        ),
+      ),
+  ]);
+
+  const totalRankedPlayers = Math.max(
+    0,
+    Number(rankedPlayerCountRows[0]?.count ?? 0),
+  );
+  const countById = new Map(
+    rarityRows.map((r) => [r.achievementId, Number(r.count)] as const),
+  );
+
+  let totalUnlocks = 0;
+  let discoveredCount = 0;
+
+  const items: GlobalAchievementItem[] = ACHIEVEMENTS.map((def) => {
+    const unlockedByCount = countById.get(def.id) ?? 0;
+    totalUnlocks += unlockedByCount;
+    if (unlockedByCount > 0) {
+      discoveredCount += 1;
+    }
+    const rarityPercent =
+      totalRankedPlayers > 0
+        ? Math.min(
+            100,
+            Math.round((unlockedByCount / totalRankedPlayers) * 1000) / 10,
+          )
+        : null;
+
+    return {
+      id: def.id,
+      name: def.name,
+      description: def.description,
+      tier: def.tier,
+      category: def.category,
+      isSecret: def.isSecret,
+      series: def.series,
+      seriesTarget: def.seriesTarget,
+      unlocked: unlockedByCount > 0,
+      unlockedAt: null,
+      matchId: null,
+      detail: "",
+      unlockedByCount,
+      rarityPercent,
+    };
+  });
+
+  const itemById = new Map(items.map((item) => [item.id, item] as const));
+  const series: GlobalAchievementSeries[] = (
+    ["matches_played", "win_streak"] as const
+  ).map((seriesKey) => {
+    const meta = ACHIEVEMENT_SERIES[seriesKey];
+    const tiers = meta.tiers
+      .map((id) => itemById.get(id))
+      .filter((item): item is GlobalAchievementItem => Boolean(item))
+      .map((item) => ({
+        id: item.id,
+        name: item.name,
+        tier: item.tier,
+        target: item.seriesTarget ?? 0,
+        unlockedByCount: item.unlockedByCount,
+      }));
+
+    return {
+      key: meta.key,
+      label: meta.label,
+      unit: meta.unit,
+      tiers,
+    };
+  });
+
+  return {
+    totalAchievements: items.length,
+    discoveredCount,
+    totalUnlocks,
+    totalRankedPlayers,
+    series,
+    items,
+  };
+}

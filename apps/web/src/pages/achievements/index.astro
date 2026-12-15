@@ -1,0 +1,122 @@
+---
+import { ACHIEVEMENT_CATEGORIES } from "@warfork-ranked/shared";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import AchievementBadge from "../../components/AchievementBadge.astro";
+import { getDb } from "../../lib/db.js";
+import { getGlobalAchievements } from "../../lib/queries/achievements.js";
+
+const catalog = await getGlobalAchievements(getDb());
+
+const achievementGroups = ACHIEVEMENT_CATEGORIES.map((cat) => {
+  const catItems = catalog.items
+    .filter((item) => item.category === cat.key)
+    .sort((a, b) => b.unlockedByCount - a.unlockedByCount);
+  return {
+    ...cat,
+    items: catItems,
+    discoveredCount: catItems.filter((item) => item.unlockedByCount > 0).length,
+  };
+});
+
+const tierClassMap = {
+  bronze: "wf-tier-bronze",
+  silver: "wf-tier-silver",
+  gold: "wf-tier-gold",
+  diamond: "wf-tier-diamond",
+  secret: "wf-tier-secret",
+} as const;
+---
+
+<BaseLayout
+  title="Achievements"
+  description="Warfork Ranked Duel achievements, milestones, and global unlock rarity."
+>
+  <div class="space-y-4">
+    <div
+      class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3"
+    >
+      <div class="flex flex-wrap items-baseline gap-3">
+        <h1 class="text-ink text-xl font-semibold tracking-tight">
+          Achievements
+        </h1>
+        <span class="text-dim tabular-mono text-sm">
+          {catalog.totalAchievements} achievements
+        </span>
+      </div>
+      <span class="text-ink tabular-mono text-sm font-semibold">
+        {catalog.discoveredCount} / {catalog.totalAchievements} unlocked globally
+        <span class="text-dim font-normal">
+          · {catalog.totalUnlocks} total unlocks
+        </span>
+      </span>
+    </div>
+
+    <div class="border-border bg-surface space-y-4 border p-4">
+      <div class="space-y-1.5">
+        <progress
+          class="wf-progress"
+          value={catalog.discoveredCount}
+          max={catalog.totalAchievements}
+        />
+      </div>
+
+      <div class="space-y-2">
+        <h2 class="text-muted text-xs font-semibold tracking-wider uppercase">
+          Progressive Milestones
+        </h2>
+        <div class="grid gap-3 md:grid-cols-2">
+          {catalog.series.map((series) => (
+            <div class="border-border bg-canvas space-y-2 border p-3">
+              <div class="flex items-baseline justify-between gap-2">
+                <span class="text-ink text-sm font-semibold">
+                  {series.label}
+                </span>
+                <span class="tabular-mono text-dim text-xs">
+                  {series.tiers.length} tiers ({series.unit})
+                </span>
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                {series.tiers.map((tier) => (
+                  <span
+                    class:list={[
+                      "tabular-mono border px-1.5 py-0.5 text-[11px]",
+                      tier.unlockedByCount > 0
+                        ? tierClassMap[tier.tier]
+                        : "border-border bg-surface text-dim",
+                    ]}
+                    title={`${tier.unlockedByCount} ${tier.unlockedByCount === 1 ? "player" : "players"} unlocked`}
+                  >
+                    {tier.name} ({tier.target})
+                  </span>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div class="space-y-2">
+        {achievementGroups.map((group) => (
+          <details class="border-border bg-canvas border" open>
+            <summary class="hover:bg-surface-hover flex cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-sm select-none">
+              <span class="text-ink font-semibold">
+                {group.label}
+                <span class="text-muted ml-2 text-xs font-normal">
+                  {group.description}
+                </span>
+              </span>
+              <span class="tabular-mono text-fork shrink-0 text-xs font-semibold">
+                {group.discoveredCount} / {group.items.length}
+              </span>
+            </summary>
+            <div class="border-border grid gap-3 border-t p-3 sm:grid-cols-2 lg:grid-cols-3">
+              {group.items.map((ach) => (
+                <AchievementBadge achievement={ach} mode="catalog" />
+              ))}
+            </div>
+          </details>
+        ))}
+      </div>
+    </div>
+  </div>
+</BaseLayout>
