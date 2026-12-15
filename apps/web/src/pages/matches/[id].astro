@@ -63,6 +63,14 @@ const itemRows = [
 const pageTitle = match
   ? `${p0?.nameClean ?? "Player 1"} vs ${p1?.nameClean ?? "Player 2"}`
   : "Match Not Found";
+
+const tierClassMap = {
+  bronze: "wf-tier-bronze",
+  silver: "wf-tier-silver",
+  gold: "wf-tier-gold",
+  diamond: "wf-tier-diamond",
+  secret: "wf-tier-secret",
+} as const;
 ---
 
 <BaseLayout title={pageTitle}>
@@ -373,6 +381,45 @@ const pageTitle = match
               ) : null}
             </div>
           </div>
+
+          {match.achievementsUnlocked.length > 0 && (
+            <div class="border-border bg-surface-alt space-y-2 border-t px-4 py-3">
+              <div class="text-muted text-xs font-semibold tracking-wider uppercase">
+                Achievements Unlocked in this Match
+              </div>
+              <div class="grid gap-2 sm:grid-cols-2">
+                {match.achievementsUnlocked.map((ach) => (
+                  <div class="border-border bg-canvas flex items-start justify-between gap-3 border px-3 py-2">
+                    <div class="min-w-0 space-y-0.5">
+                      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                        <a
+                          href={`/players/${ach.steamId}?region=${encodeURIComponent(match.region)}`}
+                          class="font-semibold no-underline hover:underline"
+                        >
+                          <WarforkName raw={ach.playerNameRaw} />
+                        </a>
+                        <span class="text-dim">unlocked</span>
+                        <span class="text-ink font-semibold">{ach.name}</span>
+                      </div>
+                      {ach.detail && (
+                        <div class="text-fork tabular-mono text-xs">
+                          {ach.detail}
+                        </div>
+                      )}
+                    </div>
+                    <span
+                      class:list={[
+                        "tabular-mono shrink-0 border px-1.5 py-0.5 text-[10px] font-semibold uppercase",
+                        tierClassMap[ach.tier],
+                      ]}
+                    >
+                      {ach.tier}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Weapon Accuracy & Damage */}

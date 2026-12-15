@@ -22,6 +22,10 @@ case "${1:-}" in
     shift
     exec node apps/worker/dist/cli/recalculate.js "$@"
     ;;
+  achievements:recalculate)
+    shift
+    exec node apps/worker/dist/cli/recalculateAchievements.js "$@"
+    ;;
   worker:poll-udp)
     shift
     exec node apps/worker/dist/cli/pollUdp.js "$@"

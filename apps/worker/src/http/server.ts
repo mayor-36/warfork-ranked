@@ -290,6 +290,7 @@ export function createInternalApiServer(
           winnerTeam: ingestResult.winnerTeam,
           forfeit: parsedMatch.forfeit,
           players: ingestResult.rankDeltas ?? [],
+          achievements: ingestResult.achievements ?? [],
         });
         return;
       }

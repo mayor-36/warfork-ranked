@@ -1,3 +1,5 @@
+export * from "./achievements/catalog.js";
+export * from "./achievements/evaluator.js";
 export * from "./admin/rbac.js";
 export * from "./admin/schemas.js";
 export * from "./schemas/matchLog.js";

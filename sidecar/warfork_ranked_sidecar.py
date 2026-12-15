@@ -42,16 +42,16 @@ def sanitize_token(value: Any, fallback: str = "-") -> str:
     return cleaned if cleaned else fallback
 
 
-def sanitize_quoted_name(raw_name: Any, fallback: str = "Player") -> str:
-    """Sanitizes a Warfork player name for safe quoted token parsing in AngelScript."""
+def sanitize_quoted_name(raw_name: Any, fallback: str = "Player", max_len: int = 64) -> str:
+    """Sanitizes a Warfork string for safe quoted token parsing in AngelScript."""
     text = "" if raw_name is None else str(raw_name)
     cleaned = "".join(
         "'" if ch == '"' else ch
         for ch in text
         if ord(ch) >= 32 and ord(ch) != 127
     ).strip()
-    if len(cleaned) > 64:
-        cleaned = cleaned[:64]
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
     return cleaned if cleaned else fallback
 
 
@@ -108,6 +108,20 @@ def format_ratings_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
                     map_scope = maps_obj.get(map_slug)
                     if isinstance(map_scope, dict):
                         lines.append(_format_scope_line(steam_id, map_slug, map_scope))
+            ach_obj = entry.get("achievements")
+            if isinstance(ach_obj, dict):
+                unlocked_count = int(ach_obj.get("unlockedCount", 0))
+                total_count = int(ach_obj.get("totalCount", 0))
+                title = sanitize_quoted_name(ach_obj.get("title"), "-", max_len=64)
+                recent_list = ach_obj.get("recent")
+                if isinstance(recent_list, list) and recent_list:
+                    recent_joined = " | ".join(str(x) for x in recent_list[:3])
+                else:
+                    recent_joined = "-"
+                recent_str = sanitize_quoted_name(recent_joined, "-", max_len=160)
+                lines.append(
+                    f'A {sanitize_token(steam_id)} {unlocked_count} {total_count} "{title}" "{recent_str}"'
+                )
 
     return version, "\n".join(lines) + "\n"
 
@@ -159,6 +173,20 @@ def format_match_result_dat(ingest_resp: dict[str, Any], now_unix: int) -> str:
                 f'PLAYER {steam_id} "{raw_name}" {score} '
                 f"{reg[0]} {reg[1]} {reg[2]} {reg[3]} {reg[4]} {reg[5]} {reg[6]} {reg[7]} {reg[8]} "
                 f"{has_map} {mp[0]} {mp[1]} {mp[2]} {mp[3]} {mp[4]} {mp[5]} {mp[6]} {mp[7]} {mp[8]}"
+            )
+
+    achievements = ingest_resp.get("achievements") or []
+    if isinstance(achievements, list):
+        for ach in achievements:
+            if not isinstance(ach, dict):
+                continue
+            steam_id = sanitize_token(ach.get("steamId"), "-")
+            raw_name = sanitize_quoted_name(ach.get("rawName"), "Player")
+            tier = sanitize_token(ach.get("tier"), "bronze").lower()
+            name = sanitize_quoted_name(ach.get("name"), "Achievement", max_len=64)
+            detail = sanitize_quoted_name(ach.get("detail"), "-", max_len=128)
+            lines.append(
+                f'ACHIEVEMENT {steam_id} "{raw_name}" {tier} "{name}" "{detail}"'
             )
 
     return "\n".join(lines) + "\n"

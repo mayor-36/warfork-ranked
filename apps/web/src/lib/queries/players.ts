@@ -24,6 +24,10 @@ import {
   getRegisteredMapsForGametype,
   type RegisteredMapOption,
 } from "./maps.js";
+import {
+  getPlayerAchievements,
+  type PlayerAchievementsSummary,
+} from "./achievements.js";
 
 export interface PlayerRegionalRating {
   region: string;
@@ -129,6 +133,7 @@ export interface PlayerProfile {
   ratingHistory: PlayerRatingPoint[];
   mapStats: PlayerMapStat[];
   weaponStats: PlayerWeaponAggregate[];
+  achievements: PlayerAchievementsSummary;
   aliases: {
     name: string;
     nameRaw: string;
@@ -294,7 +299,7 @@ export async function getPlayerProfile(
           eq(matches.mapName, activeMap),
         );
 
-  const [mapRatingRows, historyRowsDesc, totalMatchRows, pageParticipations] =
+  const [mapRatingRows, historyRowsDesc, totalMatchRows, pageParticipations, achievements] =
     await Promise.all([
       db
         .select()
@@ -369,6 +374,7 @@ export async function getPlayerProfile(
         .orderBy(desc(matches.endedAt), desc(matches.id))
         .limit(matchLimit)
         .offset(matchOffset),
+      getPlayerAchievements(db, trimmedSteamId),
     ]);
 
   const historyRows = [...historyRowsDesc].reverse();
@@ -597,6 +603,7 @@ export async function getPlayerProfile(
     })),
     mapStats,
     weaponStats,
+    achievements,
     aliases: aliasRows,
     matches: {
       items: matchItems,

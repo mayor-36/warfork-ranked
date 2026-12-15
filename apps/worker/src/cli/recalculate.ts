@@ -21,6 +21,7 @@ import {
   applyDuelMatchRatingsForScopes,
   DEFAULT_SEASON_ID,
 } from "../ingest/applyDuelRating.js";
+import { recalculateAchievementsTx } from "../ingest/achievements.js";
 
 export interface RecalculateOptions {
   gametype?: string;
@@ -245,6 +246,9 @@ export async function recalculateRatings(
 
       ratingHistoryRows += isMapRegistered ? 4 : 2;
     }
+
+    // 3b. Rebuild career achievements deterministically inside the same transaction
+    await recalculateAchievementsTx(tx, { gametype, seasonId });
 
     // 4. Gather per-region overall summary stats and top 5 ratings, plus total map rating entries
     const allRatings = await tx

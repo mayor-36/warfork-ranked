@@ -23,6 +23,7 @@
     "worker:sftp-dry-run": "pnpm --filter @warfork-ranked/worker sftp:dry-run",
     "worker:ingest-local": "pnpm --filter @warfork-ranked/worker ingest:local",
     "rating:recalculate": "pnpm --filter @warfork-ranked/worker rating:recalculate",
+    "achievements:recalculate": "pnpm --filter @warfork-ranked/worker achievements:recalculate",
     "servers:list": "pnpm --filter @warfork-ranked/worker servers list",
     "servers:upsert": "pnpm --filter @warfork-ranked/worker servers upsert",
     "servers:sync": "pnpm --filter @warfork-ranked/worker servers sync",

@@ -1,0 +1,95 @@
+---
+import type { PlayerAchievementItem } from "../lib/queries/achievements.js";
+import { formatUtcDate } from "../lib/format.js";
+
+interface Props {
+  achievement: PlayerAchievementItem;
+}
+
+const { achievement } = Astro.props;
+
+const tierClassMap = {
+  bronze: "wf-tier-bronze",
+  silver: "wf-tier-silver",
+  gold: "wf-tier-gold",
+  diamond: "wf-tier-diamond",
+  secret: "wf-tier-secret",
+} as const;
+
+const tierClass = tierClassMap[achievement.tier];
+const isHiddenSecret = achievement.isSecret && !achievement.unlocked;
+const displayName = isHiddenSecret ? "Secret Achievement" : achievement.name;
+const displayDescription = isHiddenSecret
+  ? "Hidden badge — unlock in a ranked duel to reveal."
+  : achievement.description;
+---
+
+<article
+  class:list={[
+    "flex flex-col justify-between gap-2 border p-3 transition-colors",
+    achievement.unlocked
+      ? "border-border-strong bg-surface-alt"
+      : "border-border bg-surface opacity-70",
+  ]}
+>
+  <div class="space-y-1.5">
+    <div class="flex items-start justify-between gap-2">
+      <h3
+        class:list={[
+          "text-sm font-semibold leading-snug",
+          achievement.unlocked ? "text-ink" : "text-muted",
+        ]}
+      >
+        {displayName}
+      </h3>
+      <span
+        class:list={[
+          "tabular-mono shrink-0 border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider",
+          achievement.unlocked
+            ? tierClass
+            : "border-border bg-canvas text-dim",
+        ]}
+      >
+        {achievement.tier}
+      </span>
+    </div>
+
+    <p class="text-muted text-xs leading-relaxed">
+      {displayDescription}
+    </p>
+
+    {achievement.unlocked && achievement.detail && (
+      <p class="text-fork tabular-mono text-xs">
+        {achievement.detail}
+      </p>
+    )}
+  </div>
+
+  <div class="border-border/70 text-dim tabular-mono flex items-center justify-between gap-2 border-t pt-2 text-[11px]">
+    <span>
+      {achievement.rarityPercent !== null
+        ? `${achievement.rarityPercent.toFixed(1)}% of players`
+        : "0.0% of players"}
+    </span>
+    {achievement.unlocked ? (
+      achievement.matchId ? (
+        <a
+          href={`/matches/${achievement.matchId}`}
+          class="text-fork hover:underline"
+          title="View match & download demo"
+        >
+          {achievement.unlockedAt
+            ? formatUtcDate(achievement.unlockedAt)
+            : `match #${achievement.matchId}`}
+          {" "}&rarr;
+        </a>
+      ) : achievement.unlockedAt ? (
+        <span>{formatUtcDate(achievement.unlockedAt)}</span>
+      ) : (
+        <span class="text-positive">unlocked</span>
+      )
+    ) : (
+      <span>locked</span>
+    )}
+  </div>
+</article>

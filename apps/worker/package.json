@@ -12,6 +12,7 @@
     "sftp:dry-run": "tsx src/cli/sftpDryRun.ts",
     "ingest:local": "tsx src/cli/ingestLocal.ts",
     "rating:recalculate": "tsx src/cli/recalculate.ts",
+    "achievements:recalculate": "tsx src/cli/recalculateAchievements.ts",
     "servers": "tsx src/cli/servers.ts"
   },
   "dependencies": {

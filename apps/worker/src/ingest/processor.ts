@@ -30,6 +30,10 @@ import {
   type PlayerMatchRatingDelta,
   type ScopeDelta,
 } from "./ranks.js";
+import {
+  evaluateAndPersistMatchAchievements,
+  type UnlockedMatchAchievement,
+} from "./achievements.js";
 
 export interface IngestMatchOptions {
   demoFilename?: string | null;
@@ -59,6 +63,7 @@ export type IngestMatchResult =
       ratingResult: ApplyDuelRatingResult | null;
       mapRatingResult?: ApplyDuelRatingResult | null;
       rankDeltas?: PlayerMatchRatingDelta[] | null;
+      achievements?: UnlockedMatchAchievement[];
     };
 
 /**
@@ -288,6 +293,7 @@ export async function ingestMatch(
         armorTaken: player.armorTaken,
         itemsJson: player.items,
         weaponsJson: player.weapons,
+        highlightsJson: player.highlights ?? null,
       })),
     );
 
@@ -299,6 +305,7 @@ export async function ingestMatch(
     let ratingResult: ApplyDuelRatingResult | null = null;
     let mapRatingResult: ApplyDuelRatingResult | null = null;
     let rankDeltas: PlayerMatchRatingDelta[] | null = null;
+    let unlockedAchievements: UnlockedMatchAchievement[] = [];
     const normalizedMap = normalizeMapSlug(match.map);
 
     if (eligibility.isRanked) {
@@ -325,9 +332,11 @@ export async function ingestMatch(
 
       const includeRankDeltas = options.includeRankDeltas === true;
       const steamIds = [player0.steamId, player1.steamId];
-      const mapRegistered = includeRankDeltas
-        ? await isMapRegisteredForGametype(tx, normalizedMap, match.gametype)
-        : undefined;
+      const mapRegistered = await isMapRegisteredForGametype(
+        tx,
+        normalizedMap,
+        match.gametype,
+      );
 
       const [ranksBeforeOverall, ranksBeforeMap] = includeRankDeltas
         ? await Promise.all([
@@ -367,31 +376,82 @@ export async function ingestMatch(
       ratingResult = dualResult.overall;
       mapRatingResult = dualResult.map;
 
-      if (includeRankDeltas) {
-        const [ranksAfterOverall, ranksAfterMap] = await Promise.all([
-          queryLeaderboardRanksForScope(tx, {
-            gametype: match.gametype,
-            seasonId,
-            region: matchRegion,
-            mapName: ALL_MAPS_SCOPE,
-            steamIds,
-          }),
-          dualResult.map !== null
-            ? queryLeaderboardRanksForScope(tx, {
-                gametype: match.gametype,
-                seasonId,
-                region: matchRegion,
-                mapName: normalizedMap,
-                steamIds,
-              })
-            : Promise.resolve(new Map<string, number>()),
-        ]);
+      const [ranksAfterOverall, ranksAfterMap] = await Promise.all([
+        queryLeaderboardRanksForScope(tx, {
+          gametype: match.gametype,
+          seasonId,
+          region: matchRegion,
+          mapName: ALL_MAPS_SCOPE,
+          steamIds,
+        }),
+        dualResult.map !== null
+          ? queryLeaderboardRanksForScope(tx, {
+              gametype: match.gametype,
+              seasonId,
+              region: matchRegion,
+              mapName: normalizedMap,
+              steamIds,
+            })
+          : Promise.resolve(new Map<string, number>()),
+      ]);
 
+      const p0Clean = stripWarforkColors(player0.rawName);
+      const p1Clean = stripWarforkColors(player1.rawName);
+
+      unlockedAchievements = await evaluateAndPersistMatchAchievements(tx, {
+        matchId: insertedMatch.id,
+        gametype: match.gametype,
+        seasonId,
+        region: matchRegion,
+        mapName: normalizedMap,
+        isMapRegistered: mapRegistered,
+        endedAt,
+        durationSeconds: match.durationSeconds,
+        overtimeSeconds: match.overtimeSeconds,
+        forfeit: match.forfeit,
+        winnerTeam,
+        player0: {
+          steamId: player0.steamId,
+          teamIndex: team0.teamIndex,
+          rawName: player0.rawName,
+          cleanName: p0Clean,
+          score: player0.score,
+          frags: player0.frags,
+          deaths: player0.deaths,
+          suicides: player0.suicides,
+          damageGiven: player0.damageGiven,
+          damageTaken: player0.damageTaken,
+          items: player0.items,
+          weapons: player0.weapons,
+          highlights: player0.highlights ?? null,
+        },
+        player1: {
+          steamId: player1.steamId,
+          teamIndex: team1.teamIndex,
+          rawName: player1.rawName,
+          cleanName: p1Clean,
+          score: player1.score,
+          frags: player1.frags,
+          deaths: player1.deaths,
+          suicides: player1.suicides,
+          damageGiven: player1.damageGiven,
+          damageTaken: player1.damageTaken,
+          items: player1.items,
+          weapons: player1.weapons,
+          highlights: player1.highlights ?? null,
+        },
+        overallRatingResult: dualResult.overall,
+        mapRatingResult: dualResult.map,
+        ranksAfterOverall,
+        ranksAfterMap,
+      });
+
+      if (includeRankDeltas) {
         rankDeltas = [
           {
             steamId: player0.steamId,
             rawName: player0.rawName,
-            cleanName: stripWarforkColors(player0.rawName),
+            cleanName: p0Clean,
             teamIndex: team0.teamIndex,
             score: player0.score,
             overall: toScopeDelta(
@@ -412,7 +472,7 @@ export async function ingestMatch(
           {
             steamId: player1.steamId,
             rawName: player1.rawName,
-            cleanName: stripWarforkColors(player1.rawName),
+            cleanName: p1Clean,
             teamIndex: team1.teamIndex,
             score: player1.score,
             overall: toScopeDelta(
@@ -447,6 +507,7 @@ export async function ingestMatch(
       ratingResult,
       mapRatingResult,
       rankDeltas,
+      achievements: unlockedAchievements,
     };
   });
 }

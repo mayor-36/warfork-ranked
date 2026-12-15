@@ -16,6 +16,7 @@ import {
 import type {
   MatchClip,
   MatchLog,
+  PlayerHighlights,
   PlayerItems,
   PlayerWeapons,
 } from "@warfork-ranked/shared";
@@ -65,6 +66,7 @@ export const players = pgTable("players", {
   latestName: text("latest_name").notNull(),
   latestNameRaw: text("latest_name_raw").notNull(),
   countryCode: varchar("country_code", { length: 2 }),
+  featuredAchievementId: text("featured_achievement_id"),
   firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull(),
   lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull(),
 });
@@ -167,6 +169,7 @@ export const matchParticipants = pgTable(
       .$type<PlayerWeapons>()
       .notNull()
       .default(sql`'{}'::jsonb`),
+    highlightsJson: jsonb("highlights_json").$type<PlayerHighlights | null>(),
   },
   (table) => [
     index("match_participants_match_id_idx").on(table.matchId),
@@ -396,6 +399,38 @@ export const adminJobs = pgTable(
   ],
 );
 
+// 14. player_achievements
+export const playerAchievements = pgTable(
+  "player_achievements",
+  {
+    steamId: varchar("steam_id", { length: 20 })
+      .notNull()
+      .references(() => players.steamId),
+    achievementId: text("achievement_id").notNull(),
+    matchId: integer("match_id").references(() => matches.id, {
+      onDelete: "set null",
+    }),
+    unlockedAt: timestamp("unlocked_at", { withTimezone: true }).notNull(),
+    detail: text("detail").notNull().default(""),
+    contextJson: jsonb("context_json")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+  },
+  (table) => [
+    primaryKey({
+      name: "player_achievements_pk",
+      columns: [table.steamId, table.achievementId],
+    }),
+    index("player_achievements_match_id_idx").on(table.matchId),
+    index("player_achievements_achievement_id_idx").on(table.achievementId),
+    index("player_achievements_steam_unlocked_idx").on(
+      table.steamId,
+      table.unlockedAt,
+    ),
+  ],
+);
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
@@ -418,6 +453,7 @@ export const playersRelations = relations(players, ({ many }) => ({
   participations: many(matchParticipants),
   ratings: many(playerRatings),
   ratingHistory: many(ratingHistory),
+  achievements: many(playerAchievements),
 }));
 
 export const playerAliasesRelations = relations(playerAliases, ({ one }) => ({
@@ -434,7 +470,22 @@ export const matchesRelations = relations(matches, ({ one, many }) => ({
   }),
   participants: many(matchParticipants),
   ratingHistory: many(ratingHistory),
+  achievements: many(playerAchievements),
 }));
+
+export const playerAchievementsRelations = relations(
+  playerAchievements,
+  ({ one }) => ({
+    player: one(players, {
+      fields: [playerAchievements.steamId],
+      references: [players.steamId],
+    }),
+    match: one(matches, {
+      fields: [playerAchievements.matchId],
+      references: [matches.id],
+    }),
+  }),
+);
 
 export const matchParticipantsRelations = relations(
   matchParticipants,
@@ -517,3 +568,6 @@ export type NewAdminAuditLog = typeof adminAuditLogs.$inferInsert;
 
 export type AdminJob = typeof adminJobs.$inferSelect;
 export type NewAdminJob = typeof adminJobs.$inferInsert;
+
+export type PlayerAchievement = typeof playerAchievements.$inferSelect;
+export type NewPlayerAchievement = typeof playerAchievements.$inferInsert;

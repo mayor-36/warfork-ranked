@@ -28,6 +28,10 @@ import {
   type PlayerWeapons,
 } from "@warfork-ranked/shared";
 import { escapeLikePattern, sanitizeSearchQuery } from "../format.js";
+import {
+  getMatchAchievements,
+  type MatchAchievementItem,
+} from "./achievements.js";
 
 export interface MatchParticipantSummary {
   id: number;
@@ -140,6 +144,7 @@ export interface MatchDetail {
     region: string;
   };
   participants: MatchDetailParticipant[];
+  achievementsUnlocked: MatchAchievementItem[];
 }
 
 export interface AvailableMapOption {
@@ -445,7 +450,7 @@ export async function getMatchDetail(
     return null;
   }
 
-  const [participantRows, historyRows] = await Promise.all([
+  const [participantRows, historyRows, achievementsUnlocked] = await Promise.all([
     db
       .select()
       .from(matchParticipants)
@@ -460,6 +465,7 @@ export async function getMatchDetail(
           eq(ratingHistory.region, row.region),
         ),
       ),
+    getMatchAchievements(db, matchId),
   ]);
 
   const normalizedMapName = normalizeMapSlug(row.mapName);
@@ -544,5 +550,6 @@ export async function getMatchDetail(
       region: row.serverRegion,
     },
     participants,
+    achievementsUnlocked,
   };
 }

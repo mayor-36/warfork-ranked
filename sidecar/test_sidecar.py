@@ -57,6 +57,12 @@ class SidecarFormattingTests(unittest.TestCase):
                             "provisionalThreshold": 3,
                         }
                     },
+                    "achievements": {
+                        "unlockedCount": 12,
+                        "totalCount": 58,
+                        "title": "Giant Killer",
+                        "recent": ["Giant Killer", "Electrobolt Surgeon"],
+                    },
                 },
             },
         }
@@ -66,7 +72,11 @@ class SidecarFormattingTests(unittest.TestCase):
         self.assertEqual(lines[0], "VERSION abc123def4560001 EU")
         self.assertEqual(lines[1], "P 76561198000000001 all 1642 4 0 12 5")
         self.assertEqual(lines[2], "P 76561198000000001 wfdm12 1710 2 0 7 3")
-        self.assertEqual(lines[3], "P 76561198000000002 all 1580 0 1 2 5")
+        self.assertEqual(
+            lines[3],
+            'A 76561198000000001 12 58 "Giant Killer" "Giant Killer | Electrobolt Surgeon"',
+        )
+        self.assertEqual(lines[4], "P 76561198000000002 all 1580 0 1 2 5")
 
     def test_format_match_result_dat_ranked_and_unranked(self) -> None:
         ranked_resp = {
@@ -104,6 +114,15 @@ class SidecarFormattingTests(unittest.TestCase):
                     },
                 }
             ],
+            "achievements": [
+                {
+                    "steamId": "76561198000000001",
+                    "rawName": '^1"ESCAPE"^7 twinks',
+                    "tier": "gold",
+                    "name": "Giant Killer",
+                    "detail": 'Defeated a +240 "pro" opponent',
+                }
+            ],
         }
         out = format_match_result_dat(ranked_resp, 1787851200)
         lines = out.strip().splitlines()
@@ -114,6 +133,10 @@ class SidecarFormattingTests(unittest.TestCase):
         self.assertEqual(
             lines[1],
             'PLAYER 76561198000000001 "^1\'ESCAPE\'^7 twinks" 14 1642 1661 19 4 3 0 0 13 5 1 1710 1724 14 2 2 0 0 8 3',
+        )
+        self.assertEqual(
+            lines[2],
+            'ACHIEVEMENT 76561198000000001 "^1\'ESCAPE\'^7 twinks" gold "Giant Killer" "Defeated a +240 \'pro\' opponent"',
         )
 
         unranked_out = format_match_result_dat(

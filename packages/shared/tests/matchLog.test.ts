@@ -139,6 +139,30 @@ describe("matchLogSchema", () => {
     expect(result.success).toBe(true);
   });
 
+  it("accepts optional player highlights telemetry", () => {
+    const payload = createValidDuelPayload();
+    payload.teams[0]!.players[0]!.highlights = {
+      midairKills: 2,
+      gunbladeMeleeKills: 1,
+      telefrags: 0,
+      maxDeficit: 5,
+      buzzerBeater: true,
+      firstBlood: true,
+      maxKillstreak: 7,
+      speedKills: 3,
+      maxKillSpeed: 810,
+      lowHpKills: 1,
+      regulationDamageDiff: 60,
+    };
+
+    const result = matchLogSchema.safeParse(payload);
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.teams[0]?.players[0]?.highlights?.midairKills).toBe(2);
+      expect(result.data.teams[0]?.players[0]?.highlights?.buzzerBeater).toBe(true);
+    }
+  });
+
   it("rejects an invalid schemaVersion", () => {
     const payload = {
       ...createValidDuelPayload(),

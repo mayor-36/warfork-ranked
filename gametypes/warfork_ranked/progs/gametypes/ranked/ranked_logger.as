@@ -41,6 +41,23 @@ class WfRankedPlayerSlot
     int[] weapHits;
     int[] weapDamage;
 
+    int midairKills;
+    int gunbladeMeleeKills;
+    int telefrags;
+    int maxDeficit;
+    bool buzzerBeater;
+    bool firstBlood;
+    int currentKillstreak;
+    int maxKillstreak;
+    int speedKills;
+    int maxKillSpeed;
+    int lowHpKills;
+    int regulationDamageDiff;
+
+    int lastDmgMod;
+    int64 lastDmgTime;
+    int64 lastAirAwardTime;
+
     WfRankedPlayerSlot()
     {
         this.weapShots.resize( WF_RANKED_WEAP_COUNT );
@@ -79,6 +96,23 @@ class WfRankedPlayerSlot
             this.weapHits[i] = 0;
             this.weapDamage[i] = 0;
         }
+
+        this.midairKills = 0;
+        this.gunbladeMeleeKills = 0;
+        this.telefrags = 0;
+        this.maxDeficit = 0;
+        this.buzzerBeater = false;
+        this.firstBlood = false;
+        this.currentKillstreak = 0;
+        this.maxKillstreak = 0;
+        this.speedKills = 0;
+        this.maxKillSpeed = 0;
+        this.lowHpKills = 0;
+        this.regulationDamageDiff = -1;
+
+        this.lastDmgMod = -1;
+        this.lastDmgTime = -1;
+        this.lastAirAwardTime = -1;
     }
 }
 
@@ -93,6 +127,8 @@ int64 g_wfRankedLastSnapshotTime = 0;
 bool g_wfRankedForfeit = false;
 int g_wfRankedForfeitWinnerTeam = -1;
 bool g_wfRankedDuelItemsRestored = false;
+bool g_wfRankedFirstBloodAwarded = false;
+bool g_wfRankedOvertimeCaptured = false;
 
 // ---------------------------------------------------------------------------
 // Utility Helpers
@@ -525,6 +561,8 @@ void WF_Ranked_ResetState()
     g_wfRankedLastSnapshotTime = 0;
     g_wfRankedForfeit = false;
     g_wfRankedForfeitWinnerTeam = -1;
+    g_wfRankedFirstBloodAwarded = false;
+    g_wfRankedOvertimeCaptured = false;
 }
 
 void WF_Ranked_RecordForfeitByTeam( int abandoningGameTeam, Entity @ent )
@@ -604,6 +642,19 @@ String WF_Ranked_SerializePlayer( WfRankedPlayerSlot @slot )
         + ",\"armorShards\":" + slot.armorShards
         + "}";
     jsonOut += ",\"weapons\":" + WF_Ranked_SerializeWeapons( @slot );
+    jsonOut += ",\"highlights\":{"
+        + "\"midairKills\":" + slot.midairKills
+        + ",\"gunbladeMeleeKills\":" + slot.gunbladeMeleeKills
+        + ",\"telefrags\":" + slot.telefrags
+        + ",\"maxDeficit\":" + slot.maxDeficit
+        + ",\"buzzerBeater\":" + ( slot.buzzerBeater ? "true" : "false" )
+        + ",\"firstBlood\":" + ( slot.firstBlood ? "true" : "false" )
+        + ",\"maxKillstreak\":" + slot.maxKillstreak
+        + ",\"speedKills\":" + slot.speedKills
+        + ",\"maxKillSpeed\":" + slot.maxKillSpeed
+        + ",\"lowHpKills\":" + slot.lowHpKills
+        + ",\"regulationDamageDiff\":" + ( slot.regulationDamageDiff >= 0 ? ( "" + slot.regulationDamageDiff ) : "null" )
+        + "}";
     jsonOut += "}";
     return jsonOut;
 }
@@ -845,6 +896,20 @@ void WF_Ranked_OnThink()
     if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
         return;
 
+    if ( !g_wfRankedOvertimeCaptured && match.isExtended() )
+    {
+        g_wfRankedOvertimeCaptured = true;
+        WF_Ranked_SnapshotActiveTeams();
+        if ( g_wfRankedTeam0.active && g_wfRankedTeam1.active )
+        {
+            int diff = g_wfRankedTeam0.damageGiven - g_wfRankedTeam1.damageGiven;
+            if ( diff < 0 )
+                diff = -diff;
+            g_wfRankedTeam0.regulationDamageDiff = diff;
+            g_wfRankedTeam1.regulationDamageDiff = diff;
+        }
+    }
+
     if ( levelTime - g_wfRankedLastSnapshotTime >= WF_RANKED_SNAPSHOT_INTERVAL_MS )
     {
         g_wfRankedLastSnapshotTime = levelTime;
@@ -889,9 +954,124 @@ void WF_Ranked_OnScoreEvent( Client @client, const String &in score_event, const
         if ( @ent != null && ( ent.team == TEAM_ALPHA || ent.team == TEAM_BETA ) )
             WF_Ranked_RecordForfeitByTeam( ent.team, @ent );
     }
+    else if ( score_event == "dmg" )
+    {
+        int targetNum = args.getToken( 0 ).toInt();
+        int dmgMod = args.getToken( 2 ).toInt();
+        Entity @target = @G_GetEntity( targetNum );
+        if ( @target != null && @target.client != null )
+        {
+            WfRankedPlayerSlot @victimSlot = @WF_Ranked_GetSlotForClient( @target.client );
+            if ( @victimSlot != null && @client != @target.client )
+            {
+                victimSlot.lastDmgMod = dmgMod;
+                victimSlot.lastDmgTime = levelTime;
+            }
+        }
+    }
+    else if ( score_event == "award" )
+    {
+        if ( @client != null )
+        {
+            WfRankedPlayerSlot @slot = @WF_Ranked_GetSlotForClient( @client );
+            if ( @slot != null )
+            {
+                if ( args.locate( "Air Rocket", 0 ) < args.len() || args.locate( "Air Grenade", 0 ) < args.len() )
+                {
+                    slot.lastAirAwardTime = levelTime;
+                }
+                if ( !g_wfRankedFirstBloodAwarded && args.locate( "First Frag", 0 ) < args.len() )
+                {
+                    slot.firstBlood = true;
+                    g_wfRankedFirstBloodAwarded = true;
+                }
+            }
+        }
+    }
     else if ( score_event == "kill" )
     {
+        int targetNum = args.getToken( 0 ).toInt();
+        int inflictorNum = args.getToken( 1 ).toInt();
+        String modToken = args.getToken( 2 );
+        Entity @target = @G_GetEntity( targetNum );
+        Entity @inflictor = @G_GetEntity( inflictorNum );
+        Entity @attacker = ( @client != null ) ? @client.getEnt() : null;
+
+        WfRankedPlayerSlot @victimSlot = ( @target != null && @target.client != null )
+            ? @WF_Ranked_GetSlotForClient( @target.client )
+            : null;
+
+        if ( @victimSlot != null )
+            victimSlot.currentKillstreak = 0;
+
+        if ( @attacker != null && @attacker.client != null && @target != null && @target.client != null && @attacker != @target )
+        {
+            WfRankedPlayerSlot @attackerSlot = @WF_Ranked_GetSlotForClient( @attacker.client );
+            if ( @attackerSlot != null )
+            {
+                if ( !g_wfRankedFirstBloodAwarded )
+                {
+                    attackerSlot.firstBlood = true;
+                    g_wfRankedFirstBloodAwarded = true;
+                }
+
+                attackerSlot.currentKillstreak++;
+                if ( attackerSlot.currentKillstreak > attackerSlot.maxKillstreak )
+                    attackerSlot.maxKillstreak = attackerSlot.currentKillstreak;
+
+                int killMod = -1;
+                if ( !modToken.empty() )
+                    killMod = modToken.toInt();
+                else if ( @victimSlot != null && victimSlot.lastDmgTime == levelTime )
+                    killMod = victimSlot.lastDmgMod;
+
+                bool isExplosiveMod = ( killMod == MOD_ROCKET_S || killMod == MOD_ROCKET_W || killMod == MOD_GRENADE_S || killMod == MOD_GRENADE_W );
+                if ( isExplosiveMod && ( @target.groundEntity == null || attackerSlot.lastAirAwardTime == levelTime ) )
+                    attackerSlot.midairKills++;
+
+                if ( killMod == MOD_GUNBLADE_W || ( @inflictor == @attacker && attacker.client.weapon == WEAP_GUNBLADE && killMod != MOD_GUNBLADE_S ) )
+                    attackerSlot.gunbladeMeleeKills++;
+
+                if ( killMod == MOD_TELEFRAG || ( @inflictor != null && inflictor.classname == "trigger_teleport" ) )
+                    attackerSlot.telefrags++;
+
+                Vec3 avel = attacker.velocity;
+                avel.z = 0.0f;
+                int horizSpeed = int( avel.length() );
+                if ( horizSpeed >= 700 )
+                {
+                    attackerSlot.speedKills++;
+                    if ( horizSpeed > attackerSlot.maxKillSpeed )
+                        attackerSlot.maxKillSpeed = horizSpeed;
+                }
+
+                int attackerHp = int( attacker.health );
+                if ( attackerHp > 0 && attackerHp <= 10 )
+                    attackerSlot.lowHpKills++;
+
+                int64 matchEnd = int64( match.endTime() );
+                if ( matchEnd > 0 && matchEnd >= levelTime && ( matchEnd - levelTime ) <= 5000 )
+                {
+                    int newAttackerScore = attacker.client.stats.score;
+                    int targetScore = target.client.stats.score;
+                    if ( newAttackerScore == targetScore || newAttackerScore == targetScore + 1 )
+                        attackerSlot.buzzerBeater = true;
+                }
+            }
+        }
+
         WF_Ranked_SnapshotActiveTeams();
+
+        if ( g_wfRankedTeam0.active && g_wfRankedTeam1.active )
+        {
+            int deficit0 = g_wfRankedTeam1.score - g_wfRankedTeam0.score;
+            if ( deficit0 > g_wfRankedTeam0.maxDeficit )
+                g_wfRankedTeam0.maxDeficit = deficit0;
+
+            int deficit1 = g_wfRankedTeam0.score - g_wfRankedTeam1.score;
+            if ( deficit1 > g_wfRankedTeam1.maxDeficit )
+                g_wfRankedTeam1.maxDeficit = deficit1;
+        }
     }
 }
 

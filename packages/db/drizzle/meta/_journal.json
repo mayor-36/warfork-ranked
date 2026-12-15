@@ -57,6 +57,13 @@
       "when": 1797429265948,
       "tag": "0007_phase_2_admin",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797515665948,
+      "tag": "0008_phase_3_achievements",
+      "breakpoints": true
     }
   ]
 }

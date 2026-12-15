@@ -40,6 +40,22 @@ export const playerItemsSchema = z
   })
   .strict();
 
+export const playerHighlightsSchema = z
+  .object({
+    midairKills: z.number().int().nonnegative().default(0),
+    gunbladeMeleeKills: z.number().int().nonnegative().default(0),
+    telefrags: z.number().int().nonnegative().default(0),
+    maxDeficit: z.number().int().nonnegative().default(0),
+    buzzerBeater: z.boolean().default(false),
+    firstBlood: z.boolean().default(false),
+    maxKillstreak: z.number().int().nonnegative().default(0),
+    speedKills: z.number().int().nonnegative().default(0),
+    maxKillSpeed: z.number().int().nonnegative().default(0),
+    lowHpKills: z.number().int().nonnegative().default(0),
+    regulationDamageDiff: z.number().int().nonnegative().nullable().default(null),
+  })
+  .strict();
+
 export const matchClipSchema = z
   .object({
     timestampSeconds: z.number().nonnegative(),
@@ -65,6 +81,7 @@ export const matchPlayerSchema = z
     armorTaken: z.number().int().nonnegative(),
     items: playerItemsSchema,
     weapons: playerWeaponsSchema,
+    highlights: playerHighlightsSchema.optional(),
   })
   .strict();
 
@@ -140,6 +157,7 @@ export type SteamId64 = z.infer<typeof steamId64Schema>;
 export type WeaponStats = z.infer<typeof weaponStatsSchema>;
 export type PlayerWeapons = z.infer<typeof playerWeaponsSchema>;
 export type PlayerItems = z.infer<typeof playerItemsSchema>;
+export type PlayerHighlights = z.infer<typeof playerHighlightsSchema>;
 export type MatchClip = z.infer<typeof matchClipSchema>;
 export type MatchPlayer = z.infer<typeof matchPlayerSchema>;
 export type MatchTeam = z.infer<typeof matchTeamSchema>;

@@ -1,14 +1,19 @@
 import { createHash } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
+  ACHIEVEMENTS,
   ALL_MAPS_SCOPE,
+  getAchievementById,
   getProvisionalMatchThreshold,
   getRegionLabel,
   normalizeMapSlug,
+  selectBestAchievementTitle,
 } from "@warfork-ranked/shared";
 import {
   maps,
+  playerAchievements,
   playerRatings,
+  players,
   type Database,
 } from "@warfork-ranked/db";
 import { DEFAULT_SEASON_ID, type DbTransaction } from "./applyDuelRating.js";
@@ -19,6 +24,13 @@ export interface PlayerScopeRating {
   isProvisional: boolean;
   matchesPlayed: number;
   provisionalThreshold: number;
+}
+
+export interface PlayerAchievementSnapshotSummary {
+  unlockedCount: number;
+  totalCount: number;
+  title: string | null;
+  recent: string[];
 }
 
 export interface RegionRatingsSnapshot {
@@ -33,6 +45,7 @@ export interface RegionRatingsSnapshot {
     {
       overall: PlayerScopeRating | null;
       maps: Record<string, PlayerScopeRating>;
+      achievements?: PlayerAchievementSnapshotSummary;
     }
   >;
 }
@@ -114,6 +127,7 @@ export function computeSnapshotVersion(
     sortedPlayers[steamId] = {
       overall: entry.overall,
       maps: sortedMaps,
+      ...(entry.achievements ? { achievements: entry.achievements } : {}),
     };
   }
 
@@ -194,6 +208,7 @@ export function buildRegionRatingsSnapshot(
     region: string;
     gametype?: string;
     seasonId?: string;
+    achievementSummaries?: ReadonlyMap<string, PlayerAchievementSnapshotSummary>;
   },
 ): RegionRatingsSnapshot {
   const gametype = params.gametype ?? "duel";
@@ -240,6 +255,15 @@ export function buildRegionRatingsSnapshot(
         playerEntry.overall = scopeRating;
       } else {
         playerEntry.maps[scope] = scopeRating;
+      }
+    }
+  }
+
+  if (params.achievementSummaries) {
+    for (const [steamId, summary] of params.achievementSummaries.entries()) {
+      const playerEntry = players[steamId];
+      if (playerEntry) {
+        playerEntry.achievements = summary;
       }
     }
   }
@@ -298,6 +322,62 @@ export async function getRegionRatingsSnapshot(
       ),
   ]);
 
+  const steamIds = [...new Set(ratingRows.map((r) => r.steamId))];
+  const achievementSummaries = new Map<
+    string,
+    PlayerAchievementSnapshotSummary
+  >();
+
+  if (steamIds.length > 0) {
+    const [playerFeatureRows, unlockedRows] = await Promise.all([
+      db
+        .select({
+          steamId: players.steamId,
+          featuredAchievementId: players.featuredAchievementId,
+        })
+        .from(players)
+        .where(inArray(players.steamId, steamIds)),
+      db
+        .select({
+          steamId: playerAchievements.steamId,
+          achievementId: playerAchievements.achievementId,
+          unlockedAt: playerAchievements.unlockedAt,
+        })
+        .from(playerAchievements)
+        .where(inArray(playerAchievements.steamId, steamIds))
+        .orderBy(desc(playerAchievements.unlockedAt)),
+    ]);
+
+    const featuredBySteam = new Map(
+      playerFeatureRows.map((p) => [p.steamId, p.featuredAchievementId] as const),
+    );
+    const unlockedBySteam = new Map<string, string[]>();
+    for (const row of unlockedRows) {
+      const list = unlockedBySteam.get(row.steamId);
+      if (list) {
+        list.push(row.achievementId);
+      } else {
+        unlockedBySteam.set(row.steamId, [row.achievementId]);
+      }
+    }
+
+    for (const sid of steamIds) {
+      const ids = unlockedBySteam.get(sid) ?? [];
+      if (ids.length === 0) {
+        continue;
+      }
+      const recentNames = ids
+        .slice(0, 3)
+        .map((id) => getAchievementById(id)?.name ?? id);
+      achievementSummaries.set(sid, {
+        unlockedCount: ids.length,
+        totalCount: ACHIEVEMENTS.length,
+        title: selectBestAchievementTitle(ids, featuredBySteam.get(sid)),
+        recent: recentNames,
+      });
+    }
+  }
+
   return buildRegionRatingsSnapshot(
     ratingRows,
     registeredMapRows.map((row) => row.slug),
@@ -305,6 +385,7 @@ export async function getRegionRatingsSnapshot(
       region: params.region,
       gametype,
       seasonId,
+      achievementSummaries,
     },
   );
 }

@@ -163,6 +163,11 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
         WF_Ranked_OnRatingsCommand( @client );
         return true;
     }
+    else if ( cmdString == "achievements" || cmdString == "medals" )
+    {
+        WF_Ranked_OnAchievementsCommand( @client );
+        return true;
+    }
     // --- WARFORK RANKED HOOK END ---
 
     return false;
