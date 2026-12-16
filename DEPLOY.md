@@ -289,6 +289,17 @@ docker compose -f docker-compose.prod.yml build --pull
 docker compose -f docker-compose.prod.yml up -d
 ```
 
+### Optional First-Party Analytics (Bearlytics)
+
+`docker-compose.prod.yml` includes an optional `bearlytics` service under the `analytics` profile (`ghcr.io/hermanmartinus/bearlytics:latest`), proxied first-party by Caddy under `/analytics/*` (`/analytics/admin/*` blocked).
+
+To enable it without exposing Bearlytics' initial superuser registration endpoint:
+
+1. Add `COMPOSE_PROFILES=analytics`, `BEARLYTICS_SECRET_KEY=$(openssl rand -hex 32)`, and `BEARLYTICS_SALT_SECRET=$(openssl rand -hex 32)` to `.env`.
+2. Start **only** `bearlytics` before reloading Caddy (`docker compose -f docker-compose.prod.yml up -d --no-deps bearlytics`), then create the initial superuser and `Website` record via `docker compose -f docker-compose.prod.yml exec bearlytics python manage.py shell` (or `createsuperuser`).
+3. Set `ANALYTICS_SITE_ID=<website_id>` (and optionally `ANALYTICS_SCRIPT_PATH=/analytics/script.js`) in `.env`, then run `docker compose -f docker-compose.prod.yml build --pull && docker compose -f docker-compose.prod.yml up -d`.
+4. Back up the `bearlytics_data` Docker volume (`/app/data/analytics.db`) alongside your PostgreSQL backups.
+
 ---
 
 ## 8. Hardened Daily PostgreSQL Backups (`pg_dump`)

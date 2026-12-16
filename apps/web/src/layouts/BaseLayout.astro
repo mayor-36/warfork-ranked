@@ -1,5 +1,6 @@
 ---
 import "../styles/global.css";
+import { getWebEnv } from "../lib/env.js";
 
 interface Props {
   title: string;
@@ -34,6 +35,8 @@ const fullTitle =
   trimmedTitle.length === 0 || trimmedTitle === "Warfork Ranked"
     ? "Warfork Ranked"
     : `Warfork Ranked | ${trimmedTitle}`;
+
+const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
 ---
 
 <!doctype html>
@@ -47,6 +50,16 @@ const fullTitle =
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="theme-color" content="#0d1015" />
     <title>{fullTitle}</title>
+    {
+      analyticsSiteId && (
+        <script
+          is:inline
+          defer
+          src={analyticsScriptPath}
+          data-site={analyticsSiteId}
+        />
+      )
+    }
   </head>
   <body class="bg-canvas text-ink flex min-h-screen flex-col">
     <div class="wf-accent-rule h-[2px] w-full" aria-hidden="true"></div>

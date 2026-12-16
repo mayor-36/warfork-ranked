@@ -101,6 +101,8 @@ services:
       TRUST_CLOUDFLARE_PROXY: ${TRUST_CLOUDFLARE_PROXY:-true}
       ADMIN_OWNER_STEAM_IDS: ${ADMIN_OWNER_STEAM_IDS:-}
       ADMIN_UPLOAD_DIR: /var/lib/warfork-ranked/uploads
+      ANALYTICS_SITE_ID: ${ANALYTICS_SITE_ID:-}
+      ANALYTICS_SCRIPT_PATH: ${ANALYTICS_SCRIPT_PATH:-/analytics/script.js}
     volumes:
       - admin_uploads:/var/lib/warfork-ranked/uploads
     read_only: true
@@ -205,6 +207,44 @@ services:
     networks:
       - internal
 
+  bearlytics:
+    image: ghcr.io/hermanmartinus/bearlytics:latest
+    profiles:
+      - analytics
+    restart: unless-stopped
+    user: "1000:1000"
+    entrypoint:
+      - /app/docker/run.sh
+    environment:
+      DEBUG: "False"
+      DB_PATH: /app/data/analytics.db
+      SECRET_KEY: ${BEARLYTICS_SECRET_KEY:-}
+      SALT_SECRET: ${BEARLYTICS_SALT_SECRET:-}
+      ALLOWED_HOSTS: ${PUBLIC_SITE_DOMAIN:-example.com},localhost,127.0.0.1
+      CSRF_TRUSTED_ORIGINS: ${PUBLIC_SITE_URL:-https://example.com}
+      SCRIPT_NAME: /analytics
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - bearlytics_data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/analytics/script.js >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - internal
+
 networks:
   internal:
     driver: bridge
@@ -214,3 +254,4 @@ volumes:
   caddy_data:
   caddy_config:
   admin_uploads:
+  bearlytics_data:

@@ -59,6 +59,39 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		reverse_proxy web:4321
 	}
 
+	@analytics_bare path /analytics
+	redir @analytics_bare /analytics/ 308
+
+	@analytics_blocked path /analytics/admin /analytics/admin/*
+	handle @analytics_blocked {
+		respond 404
+	}
+
+	handle /analytics/* {
+		header X-Robots-Tag "noindex, nofollow"
+
+		request_body {
+			max_size 64KB
+		}
+
+		@disallowed_analytics_methods not method GET HEAD POST OPTIONS
+		respond @disallowed_analytics_methods "Method Not Allowed" 405
+
+		reverse_proxy bearlytics:8000
+	}
+
+	handle /static/* {
+		request_body {
+			max_size 16KB
+		}
+
+		@disallowed_static_methods not method GET HEAD
+		respond @disallowed_static_methods "Method Not Allowed" 405
+
+		rewrite * /analytics{uri}
+		reverse_proxy bearlytics:8000
+	}
+
 	handle {
 		request_body {
 			max_size 64KB

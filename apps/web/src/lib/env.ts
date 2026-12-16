@@ -13,6 +13,8 @@ export interface WebEnv {
   adminDevBypass: boolean;
   adminDevSteamId: string | null;
   isProduction: boolean;
+  analyticsSiteId: string | null;
+  analyticsScriptPath: string;
 }
 
 let envLoaded = false;
@@ -84,6 +86,33 @@ function sanitizeHttpUrl(
   }
 }
 
+const DEFAULT_ANALYTICS_SCRIPT_PATH = "/analytics/script.js";
+const ANALYTICS_SITE_ID_REGEX = /^[A-Za-z0-9_-]{1,20}$/;
+const ANALYTICS_SCRIPT_PATH_REGEX = /^\/[A-Za-z0-9/_.-]+$/;
+
+function sanitizeAnalyticsSiteId(raw: string | undefined): string | null {
+  if (isPlaceholderOrEmpty(raw)) {
+    return null;
+  }
+  const trimmed = raw!.trim();
+  return ANALYTICS_SITE_ID_REGEX.test(trimmed) ? trimmed : null;
+}
+
+function sanitizeAnalyticsScriptPath(raw: string | undefined): string {
+  if (isPlaceholderOrEmpty(raw)) {
+    return DEFAULT_ANALYTICS_SCRIPT_PATH;
+  }
+  const trimmed = raw!.trim();
+  if (
+    !ANALYTICS_SCRIPT_PATH_REGEX.test(trimmed) ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("..")
+  ) {
+    return DEFAULT_ANALYTICS_SCRIPT_PATH;
+  }
+  return trimmed;
+}
+
 export function getWebEnv(
   source: Readonly<Record<string, string | undefined>> = process.env,
 ): WebEnv {
@@ -117,6 +146,10 @@ export function getWebEnv(
   const adminDevSteamId = STEAM_ID_64_REGEX.test(rawDevSteamId)
     ? rawDevSteamId
     : null;
+  const analyticsSiteId = sanitizeAnalyticsSiteId(source.ANALYTICS_SITE_ID);
+  const analyticsScriptPath = sanitizeAnalyticsScriptPath(
+    source.ANALYTICS_SCRIPT_PATH,
+  );
 
   return {
     publicSiteUrl,
@@ -127,6 +160,8 @@ export function getWebEnv(
     adminDevBypass,
     adminDevSteamId,
     isProduction,
+    analyticsSiteId,
+    analyticsScriptPath,
   };
 }
 
