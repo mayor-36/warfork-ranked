@@ -332,8 +332,15 @@ void GT_ThinkRules()
 {
     if ( match.scoreLimitHit() || match.timeLimitHit() || match.suddenDeathFinished() )
     {
+        // --- WARFORK RANKED HOOK START ---
+        WF_Ranked_TrackPlayClock();
+        // --- WARFORK RANKED HOOK END ---
         if ( !match.checkExtendPlayTime() )
             match.launchState( match.getState() + 1 );
+        // --- WARFORK RANKED HOOK START ---
+        else
+            WF_Ranked_OnPlayTimeExtended();
+        // --- WARFORK RANKED HOOK END ---
     }
 
     GENERIC_Think();

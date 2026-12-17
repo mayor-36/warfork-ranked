@@ -130,6 +130,23 @@ bool g_wfRankedDuelItemsRestored = false;
 bool g_wfRankedFirstBloodAwarded = false;
 bool g_wfRankedOvertimeCaptured = false;
 
+// Authoritative match clock tracking.
+//
+// The engine ends PLAYTIME when game.serverTime >= GAMELONG_MATCHSTART +
+// GAMELONG_MATCHDURATION, but `levelTime` (level.time) is advanced by the
+// per-frame module time, and SV_RunGameFrame discards any backlog beyond one
+// frame when the server hitches. levelTime therefore drifts slightly behind the
+// server clock, so a full 10:00 match could measure 599.9s and be truncated to
+// 599. We instead measure play time with match.startTime() (GAMELONG_MATCHSTART),
+// which the engine shifts forward during timeouts and resets to the current
+// serverTime on every state launch / overtime extension.
+bool g_wfRankedClockValid = false;
+uint g_wfRankedClockSegmentStart = 0;   // pause-adjusted match.startTime() of the current play segment
+int64 g_wfRankedClockAccumMs = 0;       // play time of completed segments (regulation before overtime)
+int64 g_wfRankedSegmentLevelStart = 0;  // levelTime at the start of the current play segment
+bool g_wfRankedEndServerTimeValid = false;
+uint g_wfRankedEndServerTime = 0;       // serverTime when POSTMATCH was launched
+
 // ---------------------------------------------------------------------------
 // Utility Helpers
 // ---------------------------------------------------------------------------
@@ -563,6 +580,50 @@ void WF_Ranked_ResetState()
     g_wfRankedForfeitWinnerTeam = -1;
     g_wfRankedFirstBloodAwarded = false;
     g_wfRankedOvertimeCaptured = false;
+    g_wfRankedClockValid = false;
+    g_wfRankedClockSegmentStart = 0;
+    g_wfRankedClockAccumMs = 0;
+    g_wfRankedSegmentLevelStart = 0;
+    g_wfRankedEndServerTimeValid = false;
+    g_wfRankedEndServerTime = 0;
+}
+
+// Refreshes the pause-adjusted start of the current play segment. Called every
+// PLAYTIME think (timeouts shift GAMELONG_MATCHSTART forward each paused frame)
+// and right before the gametype evaluates an overtime extension.
+void WF_Ranked_TrackPlayClock()
+{
+    if ( !g_wfRankedMatchActive || !g_wfRankedClockValid || match.getState() != MATCH_STATE_PLAYTIME )
+        return;
+    g_wfRankedClockSegmentStart = match.startTime();
+}
+
+// Called right after match.checkExtendPlayTime() returned true. The engine has
+// just reset GAMELONG_MATCHSTART to the current serverTime, so the difference to
+// the previous (pause-adjusted) segment start is that segment's exact play time.
+void WF_Ranked_OnPlayTimeExtended()
+{
+    if ( !g_wfRankedMatchActive || !g_wfRankedClockValid )
+        return;
+    uint newStart = match.startTime();
+    uint segmentMs = newStart - g_wfRankedClockSegmentStart; // uint math is wrap-safe
+    g_wfRankedClockAccumMs += int64( segmentMs );
+    g_wfRankedClockSegmentStart = newStart;
+    g_wfRankedSegmentLevelStart = int64( levelTime );
+}
+
+// Remaining time on the current regulation/overtime clock in milliseconds, or -1
+// when unknown (e.g. sudden death without a duration).
+int64 WF_Ranked_GetRemainingPlayMs()
+{
+    if ( !g_wfRankedClockValid )
+        return -1;
+    uint segmentDuration = match.duration();
+    if ( segmentDuration == 0 )
+        return -1;
+    // levelTime is frozen during timeouts, matching the paused match clock.
+    int64 segmentElapsed = int64( levelTime ) - g_wfRankedSegmentLevelStart;
+    return int64( segmentDuration ) - segmentElapsed;
 }
 
 void WF_Ranked_RecordForfeitByTeam( int abandoningGameTeam, Entity @ent )
@@ -693,7 +754,18 @@ void WF_Ranked_WriteMatchLog()
     if ( endUnix < startUnix )
         endUnix = startUnix;
 
-    int durationSeconds = int( ( levelTime - g_wfRankedStartLevelTime ) / 1000 );
+    int64 levelElapsedMs = int64( levelTime ) - g_wfRankedStartLevelTime;
+    int64 elapsedMs = levelElapsedMs;
+    if ( g_wfRankedClockValid && g_wfRankedEndServerTimeValid )
+    {
+        uint finalSegmentMs = g_wfRankedEndServerTime - g_wfRankedClockSegmentStart;
+        int64 clockElapsedMs = g_wfRankedClockAccumMs + int64( finalSegmentMs );
+        // levelTime can only lag the server clock; reject implausible values.
+        if ( clockElapsedMs + 1000 >= levelElapsedMs && clockElapsedMs <= levelElapsedMs + 300000 )
+            elapsedMs = clockElapsedMs;
+    }
+
+    int durationSeconds = int( elapsedMs / 1000 );
     if ( durationSeconds <= 0 && endUnix > startUnix )
         durationSeconds = int( endUnix - startUnix );
     if ( durationSeconds < 0 )
@@ -887,6 +959,11 @@ void WF_Ranked_OnMatchStart()
     g_wfRankedStartUnix = localTime;
     g_wfRankedStartLevelTime = levelTime;
     g_wfRankedLastSnapshotTime = levelTime;
+    // GT_MatchStateStarted runs after the engine set GAMELONG_MATCHSTART = serverTime.
+    g_wfRankedClockValid = true;
+    g_wfRankedClockSegmentStart = match.startTime();
+    g_wfRankedClockAccumMs = 0;
+    g_wfRankedSegmentLevelStart = levelTime;
     WF_Ranked_SnapshotActiveTeams();
     WF_Ranked_AnnounceMatchStart();
 }
@@ -895,6 +972,8 @@ void WF_Ranked_OnThink()
 {
     if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
         return;
+
+    WF_Ranked_TrackPlayClock();
 
     if ( !g_wfRankedOvertimeCaptured && match.isExtended() )
     {
@@ -1050,8 +1129,10 @@ void WF_Ranked_OnScoreEvent( Client @client, const String &in score_event, const
                 if ( attackerHp > 0 && attackerHp <= 10 )
                     attackerSlot.lowHpKills++;
 
-                int64 matchEnd = int64( match.endTime() );
-                if ( matchEnd > 0 && matchEnd >= nowLevel && ( matchEnd - nowLevel ) <= 5000 )
+                // match.endTime() is on the server clock, not levelTime, so derive
+                // the remaining time from the current segment instead.
+                int64 remainingMs = WF_Ranked_GetRemainingPlayMs();
+                if ( remainingMs >= 0 && remainingMs <= 5000 )
                 {
                     int newAttackerScore = attacker.client.stats.score;
                     int targetScore = target.client.stats.score;
@@ -1103,6 +1184,11 @@ void WF_Ranked_OnMatchEnd()
 {
     if ( !g_wfRankedMatchActive )
         return;
+
+    // Called from GT_MatchStateStarted( POSTMATCH ), after the engine reset
+    // GAMELONG_MATCHSTART to the current serverTime.
+    g_wfRankedEndServerTime = match.startTime();
+    g_wfRankedEndServerTimeValid = true;
 
     WF_Ranked_WriteMatchLog();
     WF_Ranked_Ratings_OnMatchEnd();
