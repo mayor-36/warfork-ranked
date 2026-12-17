@@ -23,7 +23,6 @@ export interface LeaderboardQueryOptions {
   seasonId?: string;
   region?: string;
   map?: string;
-  includeProvisional?: boolean;
   q?: string;
   limit?: number;
   offset?: number;
@@ -59,7 +58,6 @@ export interface LeaderboardResult {
   region: EnabledRegionSlug;
   map: string;
   provisionalThreshold: number;
-  includeProvisional: boolean;
   q: string;
   limit: number;
   offset: number;
@@ -79,7 +77,6 @@ export async function getLeaderboard(
     rawRegion && isEnabledRegion(rawRegion) ? rawRegion : DEFAULT_REGION;
   const mapScope = normalizeMapSlug(options.map) || ALL_MAPS_SCOPE;
   const provisionalThreshold = getProvisionalMatchThreshold(mapScope);
-  const includeProvisional = options.includeProvisional ?? false;
   const q = sanitizeSearchQuery(options.q);
   const limit = Math.min(200, Math.max(1, options.limit ?? 50));
   const offset = Math.min(10_000, Math.max(0, options.offset ?? 0));
@@ -90,10 +87,6 @@ export async function getLeaderboard(
     eq(playerRatings.region, region),
     eq(playerRatings.mapName, mapScope),
   ];
-
-  if (!includeProvisional) {
-    baseConditions.push(eq(playerRatings.isProvisional, false));
-  }
 
   const rankedSubquery = db
     .select({
@@ -191,8 +184,7 @@ export async function getLeaderboard(
     region,
     map: mapScope,
     provisionalThreshold,
-    includeProvisional,
-    q,
+      q,
     limit,
     offset,
   };

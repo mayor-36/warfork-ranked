@@ -19,7 +19,6 @@ import {
   formatUtcDate,
   MAX_PAGE,
   MAX_SEARCH_QUERY_LENGTH,
-  parseBooleanParam,
   parseIntParam,
   sanitizeSearchQuery,
 } from "../../lib/format.js";
@@ -41,7 +40,6 @@ const activeMap =
 const isMapView = activeMap !== ALL_MAPS_SCOPE;
 
 const q = sanitizeSearchQuery(params.get("q"));
-const includeProvisional = parseBooleanParam(params.get("provisional"), false);
 const page = parseIntParam(params.get("page"), 1, 1, MAX_PAGE);
 const pageSize = 50;
 const offset = (page - 1) * pageSize;
@@ -50,7 +48,6 @@ const leaderboard = await getLeaderboard(db, {
   gametype: "duel",
   region,
   map: activeMap,
-  includeProvisional,
   q,
   limit: pageSize,
   offset,
@@ -63,7 +60,6 @@ function buildLeaderboardHref(opts: {
   targetRegion?: EnabledRegionSlug;
   targetMap?: string;
   includeSearch?: boolean;
-  provisional?: boolean;
 }): string {
   const next = new URLSearchParams();
   next.set("region", opts.targetRegion ?? region);
@@ -74,17 +70,10 @@ function buildLeaderboardHref(opts: {
   if (opts.includeSearch !== false && q) {
     next.set("q", q);
   }
-  if (opts.provisional ?? includeProvisional) {
-    next.set("provisional", "1");
-  }
   return `/leaderboard?${next.toString()}`;
 }
 
-const provisionalHref = buildLeaderboardHref({ provisional: true });
-const resetHref = buildLeaderboardHref({
-  includeSearch: false,
-  provisional: false,
-});
+const resetHref = buildLeaderboardHref({ includeSearch: false });
 ---
 
 <BaseLayout
@@ -111,9 +100,6 @@ const resetHref = buildLeaderboardHref({
         }
         <span class="text-dim tabular-mono text-sm">
           {leaderboard.total} {leaderboard.total === 1 ? "player" : "players"}
-          {includeProvisional
-            ? " · incl. provisional"
-            : ` · ${provisionalThreshold}+ ranked matches`}
         </span>
       </div>
       <a href="/docs/ratings" class="text-muted hover:text-fork text-sm">
@@ -210,19 +196,6 @@ const resetHref = buildLeaderboardHref({
         />
       </div>
 
-      <label
-        class="text-muted hover:text-ink flex cursor-pointer items-center gap-2 text-sm select-none"
-      >
-        <input
-          type="checkbox"
-          name="provisional"
-          value="1"
-          checked={includeProvisional}
-          class="accent-fork h-4 w-4"
-        />
-        <span>Show provisional (&lt; {provisionalThreshold} matches)</span>
-      </label>
-
       <div class="flex items-center gap-2">
         <button
           type="submit"
@@ -231,7 +204,7 @@ const resetHref = buildLeaderboardHref({
           Apply
         </button>
         {
-          (q || includeProvisional) && (
+          q && (
             <a
               href={resetHref}
               class="text-muted hover:text-ink px-2 py-1.5 text-sm no-underline hover:underline"
@@ -252,24 +225,10 @@ const resetHref = buildLeaderboardHref({
                 No players in <span class="text-ink font-medium">{scopeLabel}</span>{" "}
                 match <code class="tabular-mono text-fork">{q}</code>.
               </p>
-            ) : includeProvisional ? (
+            ) : (
               <p>
                 No ranked Duel players recorded in{" "}
                 <span class="text-ink font-medium">{scopeLabel}</span> yet.
-              </p>
-            ) : (
-              <p>
-                No non-provisional players in{" "}
-                <span class="text-ink font-medium">{scopeLabel}</span> yet (
-                {provisionalThreshold}+ ranked matches required).
-              </p>
-            )}
-            {!includeProvisional && (
-              <p class="text-xs">
-                <a href={provisionalHref}>
-                  Include {scopeLabel} provisional players (&lt;{" "}
-                  {provisionalThreshold} matches)
-                </a>
               </p>
             )}
           </div>
@@ -343,7 +302,6 @@ const resetHref = buildLeaderboardHref({
         region,
         map: isMapView ? activeMap : undefined,
         q: q || undefined,
-        provisional: includeProvisional ? "1" : undefined,
       }}
     />
   </div>
