@@ -97,7 +97,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "electrobolt_surgeon",
     name: "Electrobolt Surgeon",
     description:
-      "Win a ranked duel with 50% or higher Electrobolt accuracy (min. 10 shots).",
+      "Win with 50% or higher Electrobolt accuracy (min. 10 shots).",
     tier: "silver",
     category: "weapon",
     isSecret: false,
@@ -106,7 +106,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "welder",
     name: "Welder",
     description:
-      "Win a ranked duel with 40% or higher Lasergun accuracy and at least 1,000 LG damage.",
+      "Win with 40% or higher Lasergun accuracy and at least 1,000 LG damage.",
     tier: "silver",
     category: "weapon",
     isSecret: false,
@@ -115,7 +115,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "rocket_scientist",
     name: "Rocket Scientist",
     description:
-      "Deal 1,200+ Rocket Launcher damage with 45% or higher accuracy in a ranked duel.",
+      "Deal 1,200+ Rocket Launcher damage with 45% or higher accuracy in a match.",
     tier: "silver",
     category: "weapon",
     isSecret: false,
@@ -124,7 +124,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "demoman",
     name: "Demoman",
     description:
-      "Win a ranked duel where Grenade Launcher is your highest-damage weapon (min. 300 dmg).",
+      "Win while Grenade Launcher is your highest-damage weapon (min. 300 dmg).",
     tier: "gold",
     category: "weapon",
     isSecret: false,
@@ -132,7 +132,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "spam_artist",
     name: "Spam Artist",
-    description: "Deal 800+ Plasmagun damage in a single ranked duel.",
+    description: "Deal 800+ Plasmagun damage in a single match.",
     tier: "bronze",
     category: "weapon",
     isSecret: false,
@@ -141,7 +141,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "up_close_and_personal",
     name: "Up Close & Personal",
     description:
-      "Win a ranked duel where Riotgun is your #1 or #2 damage weapon (min. 300 dmg).",
+      "Win while Riotgun is your #1 or #2 damage weapon (min. 300 dmg).",
     tier: "silver",
     category: "weapon",
     isSecret: false,
@@ -149,7 +149,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "knife_to_electrobolt_fight",
     name: "Bring a Knife to an Electrobolt Fight",
-    description: "Deal 250+ Gunblade damage in a single ranked duel.",
+    description: "Deal 250+ Gunblade damage in a single match.",
     tier: "gold",
     category: "weapon",
     isSecret: false,
@@ -158,7 +158,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "swiss_army_knife",
     name: "Swiss Army Knife",
     description:
-      "Deal damage with all 8 weapons (GB, MG, RG, GL, RL, PG, LG, EB) and win a ranked duel.",
+      "Deal damage with all 8 weapons (GB, MG, RG, GL, RL, PG, LG, EB) and win.",
     tier: "gold",
     category: "weapon",
     isSecret: false,
@@ -167,7 +167,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "minimalist",
     name: "Minimalist",
     description:
-      "Win a ranked duel while dealing damage with 2 or fewer weapon types.",
+      "Win while dealing damage with 2 or fewer weapon types.",
     tier: "gold",
     category: "weapon",
     isSecret: false,
@@ -175,7 +175,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "lead_hose",
     name: "Lead Hose",
-    description: "Deal 600+ Machinegun damage in a single ranked duel.",
+    description: "Deal 600+ Machinegun damage in a single match.",
     tier: "bronze",
     category: "weapon",
     isSecret: false,
@@ -185,7 +185,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "clockwork",
     name: "Clockwork",
-    description: "Collect 12 or more Mega Healths in a single ranked duel.",
+    description: "Collect 12 or more Mega Healths in a single match.",
     tier: "silver",
     category: "control",
     isSecret: false,
@@ -193,7 +193,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "iron_curtain",
     name: "Iron Curtain",
-    description: "Collect 14 or more Red Armors in a single ranked duel.",
+    description: "Collect 14 or more Red Armors in a single match.",
     tier: "silver",
     category: "control",
     isSecret: false,
@@ -202,7 +202,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "total_lockout",
     name: "Total Lockout",
     description:
-      "Control 75% or more of all Mega Healths and Red Armors in a ranked duel (min. 15 total).",
+      "Control 75% or more of all Mega Healths and Red Armors in a match (min. 15 total).",
     tier: "gold",
     category: "control",
     isSecret: false,
@@ -211,7 +211,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "starvation_diet",
     name: "Starvation Diet",
     description:
-      "Win a ranked duel while holding your opponent to 0 Mega Healths and 0 Red Armors.",
+      "Win while holding your opponent to 0 Mega Healths and 0 Red Armors.",
     tier: "diamond",
     category: "control",
     isSecret: false,
@@ -219,7 +219,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "shard_goblin",
     name: "Shard Goblin",
-    description: "Collect 30 or more Armor Shards in a single ranked duel.",
+    description: "Collect 30 or more Armor Shards in a single match.",
     tier: "bronze",
     category: "control",
     isSecret: false,
@@ -228,7 +228,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "scrapper",
     name: "Scrapper",
     description:
-      "Win a ranked duel despite collecting fewer Mega Healths and fewer Red Armors than your opponent.",
+      "Win despite collecting fewer Mega Healths and fewer Red Armors than your opponent.",
     tier: "silver",
     category: "control",
     isSecret: false,
@@ -237,7 +237,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "brick_wall",
     name: "Brick Wall",
     description:
-      "Win a ranked duel while absorbing 3,500+ damage taken.",
+      "Win while absorbing 3,500+ damage taken.",
     tier: "silver",
     category: "control",
     isSecret: false,
@@ -248,7 +248,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "untouchable",
     name: "Untouchable",
     description:
-      "Win a ranked duel with 0 deaths and 0 suicides.",
+      "Win with 0 deaths and 0 suicides.",
     tier: "diamond",
     category: "clutch",
     isSecret: false,
@@ -257,7 +257,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "clean_sweep",
     name: "Clean Sweep",
     description:
-      "Win a ranked duel while holding your opponent to 0 or fewer frags.",
+      "Win while holding your opponent to 0 or fewer frags.",
     tier: "gold",
     category: "clutch",
     isSecret: false,
@@ -266,7 +266,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "photo_finish",
     name: "Photo Finish",
     description:
-      "Win a ranked duel by a margin of exactly 1 frag.",
+      "Win by a margin of exactly 1 frag.",
     tier: "bronze",
     category: "clutch",
     isSecret: false,
@@ -274,7 +274,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "overtime_warrior",
     name: "Overtime Warrior",
-    description: "Win a ranked duel in overtime.",
+    description: "Win in overtime.",
     tier: "silver",
     category: "clutch",
     isSecret: false,
@@ -282,7 +282,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "marathon_duel",
     name: "Marathon Duel",
-    description: "Win a ranked duel with at least 2 minutes of overtime.",
+    description: "Win with at least 2 minutes of overtime.",
     tier: "gold",
     category: "clutch",
     isSecret: false,
@@ -291,7 +291,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "glass_cannon",
     name: "Glass Cannon",
     description:
-      "Win a ranked duel while dealing less total damage than your opponent.",
+      "Win while dealing less total damage than your opponent.",
     tier: "silver",
     category: "clutch",
     isSecret: false,
@@ -299,7 +299,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "heavy_hitter",
     name: "Heavy Hitter",
-    description: "Deal 4,000+ total damage in a single ranked duel.",
+    description: "Deal 4,000+ total damage in a single match.",
     tier: "silver",
     category: "clutch",
     isSecret: false,
@@ -308,7 +308,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "the_hard_way",
     name: "The Hard Way",
     description:
-      "Win a ranked duel despite committing 2 or more suicides.",
+      "Win despite committing 2 or more suicides.",
     tier: "silver",
     category: "clutch",
     isSecret: false,
@@ -317,7 +317,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "no_mercy",
     name: "No Mercy",
     description:
-      "Win a ranked duel by a margin of 20 or more frags.",
+      "Win by a margin of 20 or more frags.",
     tier: "gold",
     category: "clutch",
     isSecret: false,
@@ -379,7 +379,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "hot_hand",
     name: "Hot Hand",
-    description: "Win 5 ranked duels in a row.",
+    description: "Win 5 matches in a row.",
     tier: "bronze",
     category: "ladder",
     isSecret: false,
@@ -389,7 +389,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "unstoppable",
     name: "Unstoppable",
-    description: "Win 10 ranked duels in a row.",
+    description: "Win 10 matches in a row.",
     tier: "gold",
     category: "ladder",
     isSecret: false,
@@ -399,7 +399,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "godlike",
     name: "Godlike",
-    description: "Win 15 ranked duels in a row.",
+    description: "Win 15 matches in a row.",
     tier: "diamond",
     category: "ladder",
     isSecret: false,
@@ -409,7 +409,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "bitter_rivals",
     name: "Bitter Rivals",
-    description: "Play 10 ranked duels against the same opponent.",
+    description: "Play 10 matches against the same opponent.",
     tier: "bronze",
     category: "ladder",
     isSecret: false,
@@ -418,7 +418,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "nemesis_slain",
     name: "Nemesis Slain",
     description:
-      "Defeat an opponent who had beaten you in 3 or more consecutive previous ranked duels.",
+      "Defeat an opponent who had beaten you in 3 or more consecutive previous matches.",
     tier: "silver",
     category: "ladder",
     isSecret: false,
@@ -426,7 +426,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "phoenix",
     name: "Phoenix",
-    description: "Win a ranked duel immediately after a losing streak of 5 or more.",
+    description: "Win immediately after a losing streak of 5 or more.",
     tier: "silver",
     category: "ladder",
     isSecret: false,
@@ -434,7 +434,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "contender_10",
     name: "Contender",
-    description: "Play 10 ranked duels.",
+    description: "Play 10 matches.",
     tier: "bronze",
     category: "ladder",
     isSecret: false,
@@ -444,7 +444,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "regular_50",
     name: "Regular",
-    description: "Play 50 ranked duels.",
+    description: "Play 50 matches.",
     tier: "silver",
     category: "ladder",
     isSecret: false,
@@ -454,7 +454,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "centurion_100",
     name: "Centurion",
-    description: "Play 100 ranked duels.",
+    description: "Play 100 matches.",
     tier: "gold",
     category: "ladder",
     isSecret: false,
@@ -464,7 +464,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "gladiator_250",
     name: "Gladiator",
-    description: "Play 250 ranked duels.",
+    description: "Play 250 matches.",
     tier: "gold",
     category: "ladder",
     isSecret: false,
@@ -474,7 +474,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "warfork_legend_500",
     name: "Warfork Legend",
-    description: "Play 500 ranked duels.",
+    description: "Play 500 matches.",
     tier: "diamond",
     category: "ladder",
     isSecret: false,
@@ -486,7 +486,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "gravitys_fault",
     name: "Gravity's Fault",
-    description: "Commit 3 or more suicides in a single ranked duel.",
+    description: "Commit 3 or more suicides in a single match.",
     tier: "secret",
     category: "secret",
     isSecret: true,
@@ -494,7 +494,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "close_but_no_cigar",
     name: "Close, But No Cigar",
-    description: "Lose 3 overtime ranked duels across your career.",
+    description: "Lose 3 overtime matches across your career.",
     tier: "secret",
     category: "secret",
     isSecret: true,
@@ -502,7 +502,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "pacifist_victory",
     name: "Pacifist Victory",
-    description: "Win a ranked duel by opponent forfeit with 0 frags.",
+    description: "Win by opponent forfeit with 0 frags.",
     tier: "secret",
     category: "secret",
     isSecret: true,
@@ -510,7 +510,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "night_owl",
     name: "Night Owl",
-    description: "Play 10 ranked duels between 02:00 and 05:00 UTC.",
+    description: "Play 10 matches between 02:00 and 05:00 UTC.",
     tier: "secret",
     category: "secret",
     isSecret: true,
@@ -518,7 +518,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "identity_crisis",
     name: "Identity Crisis",
-    description: "Play ranked duels under 5 different nicknames.",
+    description: "Play matches under 5 different nicknames.",
     tier: "secret",
     category: "secret",
     isSecret: true,
@@ -538,7 +538,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "air_mail",
     name: "Air Mail",
     description:
-      "Score 2 or more midair Rocket or Grenade kills in a single ranked duel.",
+      "Score 2 or more midair Rocket or Grenade kills in a single match.",
     tier: "gold",
     category: "highlight",
     isSecret: false,
@@ -546,7 +546,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "humiliation",
     name: "Humiliation",
-    description: "Score a Gunblade melee killing blow in a ranked duel.",
+    description: "Score a Gunblade melee killing blow in a match.",
     tier: "gold",
     category: "highlight",
     isSecret: false,
@@ -554,7 +554,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "telefrag",
     name: "Telefrag!",
-    description: "Frag an opponent via teleporter in a ranked duel.",
+    description: "Frag an opponent via teleporter in a match.",
     tier: "gold",
     category: "highlight",
     isSecret: false,
@@ -563,7 +563,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "comeback_kid",
     name: "The Comeback Kid",
     description:
-      "Win a ranked duel after trailing by 5 or more frags.",
+      "Win after trailing by 5 or more frags.",
     tier: "gold",
     category: "highlight",
     isSecret: false,
@@ -580,7 +580,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "first_blood_specialist",
     name: "First Blood Specialist",
-    description: "Score the opening frag in 10 ranked duels.",
+    description: "Score the opening frag in 10 matches.",
     tier: "silver",
     category: "highlight",
     isSecret: false,
@@ -589,7 +589,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "rampage",
     name: "Rampage",
     description:
-      "Achieve a 10-frag killstreak without dying in a ranked duel.",
+      "Achieve a 10-frag killstreak without dying in a match.",
     tier: "diamond",
     category: "highlight",
     isSecret: false,
@@ -598,7 +598,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "speed_demon",
     name: "Speed Demon",
     description:
-      "Score a frag while moving at 700+ ups in a ranked duel.",
+      "Score a frag while moving at 700+ ups in a match.",
     tier: "silver",
     category: "highlight",
     isSecret: false,
@@ -606,7 +606,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "last_stand",
     name: "Last Stand",
-    description: "Score a frag while at 10 HP or less in a ranked duel.",
+    description: "Score a frag while at 10 HP or less in a match.",
     tier: "silver",
     category: "highlight",
     isSecret: false,
