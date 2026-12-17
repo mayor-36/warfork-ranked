@@ -132,7 +132,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "spam_artist",
     name: "Spam Artist",
-    description: "Deal 800+ Plasmagun damage in a single match.",
+    description: "Deal 800+ Plasmagun damage in a match.",
     tier: "bronze",
     category: "weapon",
     isSecret: false,
@@ -149,7 +149,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "knife_to_electrobolt_fight",
     name: "Bring a Knife to an Electrobolt Fight",
-    description: "Deal 250+ Gunblade damage in a single match.",
+    description: "Deal 250+ Gunblade damage in a match.",
     tier: "gold",
     category: "weapon",
     isSecret: false,
@@ -175,7 +175,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "lead_hose",
     name: "Lead Hose",
-    description: "Deal 600+ Machinegun damage in a single match.",
+    description: "Deal 600+ Machinegun damage in a match.",
     tier: "bronze",
     category: "weapon",
     isSecret: false,
@@ -185,7 +185,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "clockwork",
     name: "Clockwork",
-    description: "Collect 12 or more Mega Healths in a single match.",
+    description: "Collect 12 or more Mega Healths in a match.",
     tier: "silver",
     category: "control",
     isSecret: false,
@@ -193,7 +193,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "iron_curtain",
     name: "Iron Curtain",
-    description: "Collect 14 or more Red Armors in a single match.",
+    description: "Collect 14 or more Red Armors in a match.",
     tier: "silver",
     category: "control",
     isSecret: false,
@@ -219,7 +219,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "shard_goblin",
     name: "Shard Goblin",
-    description: "Collect 30 or more Armor Shards in a single match.",
+    description: "Collect 30 or more Armor Shards in a match.",
     tier: "bronze",
     category: "control",
     isSecret: false,
@@ -299,7 +299,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "heavy_hitter",
     name: "Heavy Hitter",
-    description: "Deal 4,000+ total damage in a single match.",
+    description: "Deal 4,000+ total damage in a match.",
     tier: "silver",
     category: "clutch",
     isSecret: false,
@@ -486,7 +486,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
   {
     id: "gravitys_fault",
     name: "Gravity's Fault",
-    description: "Commit 3 or more suicides in a single match.",
+    description: "Commit 3 or more suicides in a match.",
     tier: "secret",
     category: "secret",
     isSecret: true,
@@ -538,7 +538,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "air_mail",
     name: "Air Mail",
     description:
-      "Score 2 or more midair Rocket or Grenade kills in a single match.",
+      "Score 2 or more midair Rocket or Grenade kills in a match.",
     tier: "gold",
     category: "highlight",
     isSecret: false,
