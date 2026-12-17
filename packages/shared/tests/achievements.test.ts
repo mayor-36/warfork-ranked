@@ -191,7 +191,7 @@ describe("Achievement catalog & evaluator", () => {
     expect(specIds.has("up_close_and_personal")).toBe(true);
     expect(specIds.has("minimalist")).toBe(true);
 
-    // Forfeit blocks weapon/shutout/zero-death cheese
+    // Forfeit matches are eligible for these achievements too
     const forfeitIds = evalIds(
       baseContext({
         forfeit: true,
@@ -204,8 +204,8 @@ describe("Achievement catalog & evaluator", () => {
         },
       }),
     );
-    expect(forfeitIds.has("electrobolt_surgeon")).toBe(false);
-    expect(forfeitIds.has("untouchable")).toBe(false);
+    expect(forfeitIds.has("electrobolt_surgeon")).toBe(true);
+    expect(forfeitIds.has("untouchable")).toBe(true);
   });
 
   it("evaluates item control and clutch achievements", () => {

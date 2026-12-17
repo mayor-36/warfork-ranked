@@ -107,7 +107,6 @@ export function evaluatePlayerMatchAchievements(
 
   const p = ctx.player;
   const opp = ctx.opponent;
-  const nonForfeit = !ctx.forfeit;
   const myMh = p.items.megaHealth ?? 0;
   const myRa = p.items.redArmor ?? 0;
   const myShards = p.items.armorShards ?? 0;
@@ -117,7 +116,6 @@ export function evaluatePlayerMatchAchievements(
   // --- Weapon Mastery ---
   const eb = weaponStats(p.weapons, "eb");
   if (
-    nonForfeit &&
     ctx.won &&
     eb.shots >= 10 &&
     calculateAccuracy(eb.hits, eb.shots) >= 0.5
@@ -131,7 +129,6 @@ export function evaluatePlayerMatchAchievements(
 
   const lg = weaponStats(p.weapons, "lg");
   if (
-    nonForfeit &&
     ctx.won &&
     lg.damage >= 1000 &&
     lg.shots > 0 &&
@@ -146,7 +143,6 @@ export function evaluatePlayerMatchAchievements(
 
   const rl = weaponStats(p.weapons, "rl");
   if (
-    nonForfeit &&
     rl.damage >= 1200 &&
     rl.shots > 0 &&
     calculateAccuracy(rl.hits, rl.shots) >= 0.45
@@ -168,7 +164,7 @@ export function evaluatePlayerMatchAchievements(
     .filter((w) => w.key !== "gl")
     .reduce((max, w) => Math.max(max, w.damage), 0);
 
-  if (nonForfeit && ctx.won && glDamage >= 300 && glDamage > maxNonGlDamage) {
+  if (ctx.won && glDamage >= 300 && glDamage > maxNonGlDamage) {
     add("demoman", `${glDamage} Grenade Launcher damage (#1 weapon)`, {
       damage: glDamage,
     });
@@ -181,7 +177,7 @@ export function evaluatePlayerMatchAchievements(
 
   const rg = weaponStats(p.weapons, "rg");
   const rgRank = sortedByDamage.findIndex((w) => w.key === "rg");
-  if (nonForfeit && ctx.won && rg.damage >= 300 && rgRank >= 0 && rgRank < 2) {
+  if (ctx.won && rg.damage >= 300 && rgRank >= 0 && rgRank < 2) {
     add(
       "up_close_and_personal",
       `${rg.damage} Riotgun damage (#${rgRank + 1} weapon)`,
@@ -197,14 +193,13 @@ export function evaluatePlayerMatchAchievements(
   }
 
   const weaponsWithDamage = weaponDamages.filter((w) => w.damage > 0);
-  if (nonForfeit && ctx.won && weaponsWithDamage.length === WEAPON_KEYS.length) {
+  if (ctx.won && weaponsWithDamage.length === WEAPON_KEYS.length) {
     add("swiss_army_knife", "Dealt damage with all 8 weapons and won", {
       weaponCount: weaponsWithDamage.length,
     });
   }
 
   if (
-    nonForfeit &&
     ctx.won &&
     p.frags >= 1 &&
     weaponsWithDamage.length >= 1 &&
@@ -233,7 +228,7 @@ export function evaluatePlayerMatchAchievements(
 
   const myMajor = myMh + myRa;
   const totalMajor = myMajor + oppMh + oppRa;
-  if (nonForfeit && totalMajor >= 15 && myMajor / totalMajor >= 0.75) {
+  if (totalMajor >= 15 && myMajor / totalMajor >= 0.75) {
     const pct = Math.round((myMajor / totalMajor) * 100);
     add(
       "total_lockout",
@@ -242,7 +237,7 @@ export function evaluatePlayerMatchAchievements(
     );
   }
 
-  if (nonForfeit && ctx.won && oppMh === 0 && oppRa === 0 && myMajor >= 1) {
+  if (ctx.won && oppMh === 0 && oppRa === 0 && myMajor >= 1) {
     add(
       "starvation_diet",
       `Won with opponent at 0 MH & 0 RA (you: ${myMh} MH, ${myRa} RA)`,
@@ -256,7 +251,7 @@ export function evaluatePlayerMatchAchievements(
     });
   }
 
-  if (nonForfeit && ctx.won && myMh < oppMh && myRa < oppRa) {
+  if (ctx.won && myMh < oppMh && myRa < oppRa) {
     add(
       "scrapper",
       `Won despite ${myMh}-${oppMh} MH and ${myRa}-${oppRa} RA`,
@@ -264,28 +259,28 @@ export function evaluatePlayerMatchAchievements(
     );
   }
 
-  if (nonForfeit && ctx.won && p.damageTaken >= 3500) {
+  if (ctx.won && p.damageTaken >= 3500) {
     add("brick_wall", `Won after taking ${p.damageTaken} damage`, {
       damageTaken: p.damageTaken,
     });
   }
 
   // --- Clutch, Dominance & Grit ---
-  if (nonForfeit && ctx.won && p.deaths === 0 && p.suicides === 0) {
+  if (ctx.won && p.deaths === 0 && p.suicides === 0) {
     add("untouchable", `Zero deaths in ${p.score}-${opp.score} win`, {
       score: p.score,
       oppScore: opp.score,
     });
   }
 
-  if (nonForfeit && ctx.won && opp.score <= 0) {
+  if (ctx.won && opp.score <= 0) {
     add("clean_sweep", `Shutout ${p.score} to ${opp.score}`, {
       score: p.score,
       oppScore: opp.score,
     });
   }
 
-  if (nonForfeit && ctx.won && p.score - opp.score === 1) {
+  if (ctx.won && p.score - opp.score === 1) {
     add("photo_finish", `Won by 1 frag (${p.score}-${opp.score})`, {
       score: p.score,
       oppScore: opp.score,
@@ -308,7 +303,7 @@ export function evaluatePlayerMatchAchievements(
     );
   }
 
-  if (nonForfeit && ctx.won && p.damageGiven < opp.damageGiven) {
+  if (ctx.won && p.damageGiven < opp.damageGiven) {
     add(
       "glass_cannon",
       `Won with ${p.damageGiven} dmg vs opponent's ${opp.damageGiven}`,
@@ -322,13 +317,13 @@ export function evaluatePlayerMatchAchievements(
     });
   }
 
-  if (nonForfeit && ctx.won && p.suicides >= 2) {
+  if (ctx.won && p.suicides >= 2) {
     add("the_hard_way", `Won despite ${p.suicides} suicides`, {
       suicides: p.suicides,
     });
   }
 
-  if (nonForfeit && ctx.won && p.score - opp.score >= 20) {
+  if (ctx.won && p.score - opp.score >= 20) {
     add(
       "no_mercy",
       `Won by ${p.score - opp.score} frags (${p.score}-${opp.score})`,
@@ -525,7 +520,7 @@ export function evaluatePlayerMatchAchievements(
       });
     }
 
-    if (nonForfeit && ctx.won && h.maxDeficit >= 5) {
+    if (ctx.won && h.maxDeficit >= 5) {
       add("comeback_kid", `Trailed by ${h.maxDeficit} frags and won`, {
         maxDeficit: h.maxDeficit,
       });
@@ -537,7 +532,7 @@ export function evaluatePlayerMatchAchievements(
       });
     }
 
-    if (h.maxKillstreak >= 10 && nonForfeit) {
+    if (h.maxKillstreak >= 10) {
       add("rampage", `${h.maxKillstreak}-frag killstreak`, {
         maxKillstreak: h.maxKillstreak,
       });

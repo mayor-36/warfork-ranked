@@ -97,7 +97,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "electrobolt_surgeon",
     name: "Electrobolt Surgeon",
     description:
-      "Win a non-forfeit ranked duel with 50% or higher Electrobolt accuracy (min. 10 shots).",
+      "Win a ranked duel with 50% or higher Electrobolt accuracy (min. 10 shots).",
     tier: "silver",
     category: "weapon",
     isSecret: false,
@@ -106,7 +106,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "welder",
     name: "Welder",
     description:
-      "Win a non-forfeit ranked duel with 40% or higher Lasergun accuracy and at least 1,000 LG damage.",
+      "Win a ranked duel with 40% or higher Lasergun accuracy and at least 1,000 LG damage.",
     tier: "silver",
     category: "weapon",
     isSecret: false,
@@ -115,7 +115,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "rocket_scientist",
     name: "Rocket Scientist",
     description:
-      "Deal 1,200+ Rocket Launcher damage with 45% or higher accuracy in a non-forfeit ranked duel.",
+      "Deal 1,200+ Rocket Launcher damage with 45% or higher accuracy in a ranked duel.",
     tier: "silver",
     category: "weapon",
     isSecret: false,
@@ -124,7 +124,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "demoman",
     name: "Demoman",
     description:
-      "Win a non-forfeit ranked duel where Grenade Launcher is your highest-damage weapon (min. 300 dmg).",
+      "Win a ranked duel where Grenade Launcher is your highest-damage weapon (min. 300 dmg).",
     tier: "gold",
     category: "weapon",
     isSecret: false,
@@ -141,7 +141,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "up_close_and_personal",
     name: "Up Close & Personal",
     description:
-      "Win a non-forfeit ranked duel where Riotgun is your #1 or #2 damage weapon (min. 300 dmg).",
+      "Win a ranked duel where Riotgun is your #1 or #2 damage weapon (min. 300 dmg).",
     tier: "silver",
     category: "weapon",
     isSecret: false,
@@ -158,7 +158,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "swiss_army_knife",
     name: "Swiss Army Knife",
     description:
-      "Deal damage with all 8 weapons (GB, MG, RG, GL, RL, PG, LG, EB) and win a non-forfeit ranked duel.",
+      "Deal damage with all 8 weapons (GB, MG, RG, GL, RL, PG, LG, EB) and win a ranked duel.",
     tier: "gold",
     category: "weapon",
     isSecret: false,
@@ -167,7 +167,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "minimalist",
     name: "Minimalist",
     description:
-      "Win a non-forfeit ranked duel while dealing damage with 2 or fewer weapon types.",
+      "Win a ranked duel while dealing damage with 2 or fewer weapon types.",
     tier: "gold",
     category: "weapon",
     isSecret: false,
@@ -202,7 +202,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "total_lockout",
     name: "Total Lockout",
     description:
-      "Control 75% or more of all Mega Healths and Red Armors in a non-forfeit ranked duel (min. 15 total).",
+      "Control 75% or more of all Mega Healths and Red Armors in a ranked duel (min. 15 total).",
     tier: "gold",
     category: "control",
     isSecret: false,
@@ -211,7 +211,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "starvation_diet",
     name: "Starvation Diet",
     description:
-      "Win a non-forfeit ranked duel while holding your opponent to 0 Mega Healths and 0 Red Armors.",
+      "Win a ranked duel while holding your opponent to 0 Mega Healths and 0 Red Armors.",
     tier: "diamond",
     category: "control",
     isSecret: false,
@@ -228,7 +228,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "scrapper",
     name: "Scrapper",
     description:
-      "Win a non-forfeit ranked duel despite collecting fewer Mega Healths and fewer Red Armors than your opponent.",
+      "Win a ranked duel despite collecting fewer Mega Healths and fewer Red Armors than your opponent.",
     tier: "silver",
     category: "control",
     isSecret: false,
@@ -237,7 +237,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "brick_wall",
     name: "Brick Wall",
     description:
-      "Win a non-forfeit ranked duel while absorbing 3,500+ damage taken.",
+      "Win a ranked duel while absorbing 3,500+ damage taken.",
     tier: "silver",
     category: "control",
     isSecret: false,
@@ -248,7 +248,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "untouchable",
     name: "Untouchable",
     description:
-      "Win a non-forfeit ranked duel with 0 deaths and 0 suicides.",
+      "Win a ranked duel with 0 deaths and 0 suicides.",
     tier: "diamond",
     category: "clutch",
     isSecret: false,
@@ -257,7 +257,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "clean_sweep",
     name: "Clean Sweep",
     description:
-      "Win a non-forfeit ranked duel while holding your opponent to 0 or fewer frags.",
+      "Win a ranked duel while holding your opponent to 0 or fewer frags.",
     tier: "gold",
     category: "clutch",
     isSecret: false,
@@ -266,7 +266,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "photo_finish",
     name: "Photo Finish",
     description:
-      "Win a non-forfeit ranked duel by a margin of exactly 1 frag.",
+      "Win a ranked duel by a margin of exactly 1 frag.",
     tier: "bronze",
     category: "clutch",
     isSecret: false,
@@ -291,7 +291,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "glass_cannon",
     name: "Glass Cannon",
     description:
-      "Win a non-forfeit ranked duel while dealing less total damage than your opponent.",
+      "Win a ranked duel while dealing less total damage than your opponent.",
     tier: "silver",
     category: "clutch",
     isSecret: false,
@@ -308,7 +308,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "the_hard_way",
     name: "The Hard Way",
     description:
-      "Win a non-forfeit ranked duel despite committing 2 or more suicides.",
+      "Win a ranked duel despite committing 2 or more suicides.",
     tier: "silver",
     category: "clutch",
     isSecret: false,
@@ -317,7 +317,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "no_mercy",
     name: "No Mercy",
     description:
-      "Win a non-forfeit ranked duel by a margin of 20 or more frags.",
+      "Win a ranked duel by a margin of 20 or more frags.",
     tier: "gold",
     category: "clutch",
     isSecret: false,
@@ -563,7 +563,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "comeback_kid",
     name: "The Comeback Kid",
     description:
-      "Win a non-forfeit ranked duel after trailing by 5 or more frags.",
+      "Win a ranked duel after trailing by 5 or more frags.",
     tier: "gold",
     category: "highlight",
     isSecret: false,
@@ -589,7 +589,7 @@ export const ACHIEVEMENTS: readonly AchievementDefinition[] = [
     id: "rampage",
     name: "Rampage",
     description:
-      "Achieve a 10-frag killstreak without dying in a non-forfeit ranked duel.",
+      "Achieve a 10-frag killstreak without dying in a ranked duel.",
     tier: "diamond",
     category: "highlight",
     isSecret: false,
