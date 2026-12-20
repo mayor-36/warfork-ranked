@@ -1,5 +1,6 @@
 import {
   GetObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
@@ -37,22 +38,31 @@ export interface UploadMapPk3Params {
   body: Buffer | Uint8Array;
 }
 
+export interface R2ObjectSummary {
+  key: string;
+  size: number;
+}
+
 export interface R2Uploader {
   readonly enabled: boolean;
   uploadDemo(params: UploadDemoParams): Promise<string | null>;
   uploadMapThumbnail?(params: UploadMapThumbnailParams): Promise<string | null>;
   uploadMapPk3?(params: UploadMapPk3Params): Promise<string | null>;
   downloadObject?(key: string): Promise<Buffer>;
+  listObjects?(prefix: string): Promise<R2ObjectSummary[]>;
 }
 
 export interface R2FullUploader extends R2Uploader {
   uploadMapThumbnail(params: UploadMapThumbnailParams): Promise<string | null>;
   uploadMapPk3(params: UploadMapPk3Params): Promise<string | null>;
   downloadObject(key: string): Promise<Buffer>;
+  listObjects(prefix: string): Promise<R2ObjectSummary[]>;
 }
 
 export interface S3ClientLike {
-  send(command: PutObjectCommand | GetObjectCommand): Promise<unknown>;
+  send(
+    command: PutObjectCommand | GetObjectCommand | ListObjectsV2Command,
+  ): Promise<unknown>;
 }
 
 export interface CreateR2UploaderOptions {
@@ -196,6 +206,9 @@ export function createR2Uploader(
           `Cannot download R2 object "${key}" while R2 storage is disabled/unconfigured.`,
         );
       },
+      async listObjects(): Promise<R2ObjectSummary[]> {
+        return [];
+      },
     };
   }
 
@@ -282,7 +295,7 @@ export function createR2Uploader(
       ) {
         throw new Error(`Invalid .pk3 filename for R2 upload: "${params.filename}"`);
       }
-      const key = `maps/pk3/${safeFilename}`;
+      const key = `basewf/${safeFilename}`;
       const sanitized = sanitizeContentDispositionFilename(safeFilename);
       await s3Client.send(
         new PutObjectCommand({
@@ -325,6 +338,39 @@ export function createR2Uploader(
         chunks.push(Buffer.from(chunk));
       }
       return Buffer.concat(chunks);
+    },
+    async listObjects(prefix: string): Promise<R2ObjectSummary[]> {
+      const normalizedPrefix = prefix.replace(/^\/+/, "");
+      const results: R2ObjectSummary[] = [];
+      let continuationToken: string | undefined;
+
+      do {
+        const res = (await s3Client.send(
+          new ListObjectsV2Command({
+            Bucket: bucketName,
+            Prefix: normalizedPrefix,
+            ContinuationToken: continuationToken,
+          }),
+        )) as {
+          Contents?: Array<{ Key?: string; Size?: number }>;
+          IsTruncated?: boolean;
+          NextContinuationToken?: string;
+        };
+
+        for (const item of res.Contents ?? []) {
+          if (typeof item.Key === "string" && item.Key.length > 0) {
+            results.push({
+              key: item.Key,
+              size: typeof item.Size === "number" ? item.Size : 0,
+            });
+          }
+        }
+        continuationToken = res.IsTruncated
+          ? res.NextContinuationToken
+          : undefined;
+      } while (continuationToken);
+
+      return results;
     },
   };
 }

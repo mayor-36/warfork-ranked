@@ -1,10 +1,11 @@
 ---
-import { asc, desc, eq } from "drizzle-orm";
+import { asc, desc, eq, inArray } from "drizzle-orm";
 import { adminJobs, maps } from "@warfork-ranked/db";
 import { hasPermission, mapUpsertSchema } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
+import { formatAdminJobSummary } from "../../../lib/admin/jobSummary.js";
 import {
   assertValidFormCsrf,
   formBoolean,
@@ -13,6 +14,7 @@ import {
   redirectWithStatus,
 } from "../../../lib/admin/pageHelpers.js";
 import { requireAdminAuth } from "../../../lib/admin/session.js";
+import { buildR2PublicUrl } from "../../../lib/env.js";
 import { formatBytes, formatUtcTimestamp } from "../../../lib/format.js";
 import { resolveMapImageUrl } from "../../../lib/mapImages.js";
 
@@ -32,6 +34,32 @@ if (Astro.request.method === "POST") {
     assertValidFormCsrf(writeAuth.session, formData);
     const action = formString(formData, "action");
     const ip = getAdminClientIp(Astro, writeAuth.env);
+
+    if (action === "sync_r2") {
+      const [job] = await writeAuth.db
+        .insert(adminJobs)
+        .values({
+          type: "asset.sync_maps_r2",
+          status: "pending",
+          requestedBySteamId: writeAuth.session.steamId,
+          paramsJson: {},
+        })
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "map.sync_r2",
+        targetType: "map",
+        targetId: "all",
+        payload: { jobId: job?.id },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/maps", {
+        notice: `Queued Cloudflare R2 map sync (job #${job?.id}). Refresh in a few seconds to see linked .pk3s and R2 thumbnails.`,
+      });
+    }
 
     if (action === "upsert") {
       const gametypesRaw = formString(formData, "gametypes") || "duel";
@@ -131,17 +159,23 @@ if (Astro.request.method === "POST") {
 }
 
 const canWrite = auth.ok && hasPermission(auth.session.role, "maps:write");
+const editSlug = Astro.url.searchParams.get("edit")?.trim().toLowerCase() ?? "";
+
 const [mapRows, uploadJobs] = auth.ok
   ? await Promise.all([
       auth.db.select().from(maps).orderBy(asc(maps.slug)),
       auth.db
         .select()
         .from(adminJobs)
-        .where(eq(adminJobs.type, "asset.upload_map"))
+        .where(inArray(adminJobs.type, ["asset.upload_map", "asset.sync_maps_r2"]))
         .orderBy(desc(adminJobs.createdAt))
         .limit(10),
     ])
   : [[], []];
+
+const editingMap = editSlug
+  ? (mapRows.find((m) => m.slug === editSlug) ?? null)
+  : null;
 ---
 
 <AdminLayout title="Maps" session={auth.session}>
@@ -150,36 +184,193 @@ const [mapRows, uploadJobs] = auth.ok
       <AdminAccessGate status={auth.status} reason={auth.reason} />
     ) : (
       <div class="space-y-6">
-        <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
+        <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
           <div>
             <h1 class="text-ink text-xl font-semibold tracking-tight">
-              Maps Management
+              Maps &amp; Cloudflare R2 Assets
             </h1>
             <p class="text-muted mt-0.5 text-sm">
-              {mapRows.length} maps registered ({mapRows.filter((m) => m.isActive).length} active)
+              {mapRows.length} maps registered ({mapRows.filter((m) => m.isActive).length} active). Stock maps ship with Warfork; custom maps are hosted on Cloudflare R2 for FastDL.
             </p>
           </div>
+          {canWrite && (
+            <div class="flex flex-wrap items-center gap-2">
+              <form method="post" action="/admin/maps">
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="sync_r2" />
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  Sync with Cloudflare R2
+                </button>
+              </form>
+              <a
+                href="/admin/maps"
+                class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+              >
+                Refresh
+              </a>
+            </div>
+          )}
         </div>
 
+        <section class="border-border bg-surface overflow-hidden border">
+          <div class="overflow-x-auto">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">Preview</th>
+                  <th class="text-left">Map</th>
+                  <th class="text-left">Status</th>
+                  <th class="text-left">Thumbnail (R2)</th>
+                  <th class="text-left">Map File (.pk3)</th>
+                  <th class="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {mapRows.map((m) => {
+                  const previewUrl = resolveMapImageUrl(m.slug, m.thumbnailR2Key);
+                  const r2ThumbUrl = buildR2PublicUrl(m.thumbnailR2Key, auth.env);
+                  const r2Pk3Url = buildR2PublicUrl(m.pk3R2Key, auth.env);
+                  return (
+                    <tr>
+                      <td>
+                        {previewUrl ? (
+                          <img
+                            src={previewUrl}
+                            alt={m.slug}
+                            class="border-border h-10 w-18 border object-cover"
+                          />
+                        ) : (
+                          <span class="text-dim text-xs">—</span>
+                        )}
+                      </td>
+                      <td>
+                        <div class="tabular-mono text-ink font-semibold">{m.slug}</div>
+                        <div class="text-muted text-xs">{m.displayName}</div>
+                      </td>
+                      <td class="tabular-mono text-xs">
+                        {m.isActive ? (
+                          <span class="text-positive">ACTIVE</span>
+                        ) : (
+                          <span class="text-negative">DISABLED</span>
+                        )}
+                        {m.isStock && (
+                          <span class="text-dim ml-1.5">[stock]</span>
+                        )}
+                      </td>
+                      <td class="text-xs">
+                        {m.thumbnailR2Key ? (
+                          r2ThumbUrl ? (
+                            <a
+                              href={r2ThumbUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="text-positive hover:underline"
+                            >
+                              Hosted on R2
+                            </a>
+                          ) : (
+                            <span class="text-positive">Hosted on R2</span>
+                          )
+                        ) : (
+                          <span class="text-dim">Local image</span>
+                        )}
+                      </td>
+                      <td class="tabular-mono text-xs">
+                        {m.pk3Filename && m.pk3R2Key ? (
+                          <div>
+                            {r2Pk3Url ? (
+                              <a
+                                href={r2Pk3Url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                class="text-fork hover:underline"
+                              >
+                                {m.pk3Filename}
+                              </a>
+                            ) : (
+                              <span class="text-ink">{m.pk3Filename}</span>
+                            )}
+                            <div class="text-dim">
+                              {formatBytes(m.pk3SizeBytes)}
+                              {m.pk3Sha256 ? ` · ${m.pk3Sha256.slice(0, 10)}…` : ""}
+                            </div>
+                          </div>
+                        ) : m.isStock ? (
+                          <span class="text-dim">Built-in (Stock)</span>
+                        ) : (
+                          <span class="text-war">Missing .pk3</span>
+                        )}
+                      </td>
+                      <td class="text-right whitespace-nowrap">
+                        {canWrite && (
+                          <div class="flex justify-end gap-1.5">
+                            <a
+                              href={`/admin/maps?edit=${encodeURIComponent(m.slug)}#map-editor`}
+                              class="border-border bg-surface-alt text-ink hover:border-fork border px-2.5 py-1 text-xs no-underline hover:no-underline"
+                            >
+                              Edit
+                            </a>
+                            <form method="post" action="/admin/maps" class="inline">
+                              <input
+                                type="hidden"
+                                name="_csrf"
+                                value={auth.session.csrfToken}
+                              />
+                              <input type="hidden" name="action" value="toggle_active" />
+                              <input type="hidden" name="slug" value={m.slug} />
+                              <input
+                                type="hidden"
+                                name="nextActive"
+                                value={m.isActive ? "false" : "true"}
+                              />
+                              <button
+                                type="submit"
+                                class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs"
+                              >
+                                {m.isActive ? "Disable" : "Enable"}
+                              </button>
+                            </form>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
         {canWrite && (
-          <div class="grid gap-6 lg:grid-cols-2">
+          <div id="map-editor" class="grid gap-6 lg:grid-cols-2">
             <section class="border-border bg-surface border p-4">
-              <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
-                Add / Update Map Metadata
-              </h2>
+              <div class="flex items-baseline justify-between gap-2">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  {editingMap ? `Edit Map: ${editingMap.slug}` : "Add New Map"}
+                </h2>
+                {editingMap && (
+                  <a href="/admin/maps" class="text-muted hover:text-fork text-xs underline">
+                    Clear selection
+                  </a>
+                )}
+              </div>
               <form method="post" action="/admin/maps" class="mt-3 space-y-3">
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                 <input type="hidden" name="action" value="upsert" />
                 <div class="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label for="map-slug" class="text-muted block text-xs">
-                      Slug (e.g. wfdm12)
+                      Map Slug (e.g. wfdm12)
                     </label>
                     <input
                       id="map-slug"
                       name="slug"
                       required
                       maxlength={64}
+                      value={editingMap?.slug ?? ""}
                       placeholder="wfdm12"
                       class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
@@ -193,6 +384,7 @@ const [mapRows, uploadJobs] = auth.ok
                       name="displayName"
                       required
                       maxlength={120}
+                      value={editingMap?.displayName ?? ""}
                       placeholder="courtyard"
                       class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
@@ -201,12 +393,13 @@ const [mapRows, uploadJobs] = auth.ok
                 <div class="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label for="map-author" class="text-muted block text-xs">
-                      Author
+                      Author (optional)
                     </label>
                     <input
                       id="map-author"
                       name="author"
                       maxlength={120}
+                      value={editingMap?.author ?? ""}
                       class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
                   </div>
@@ -217,36 +410,43 @@ const [mapRows, uploadJobs] = auth.ok
                     <input
                       id="map-gametypes"
                       name="gametypes"
-                      value="duel"
+                      value={editingMap?.gametypes?.join(", ") ?? "duel"}
                       class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
                   </div>
                 </div>
                 <div>
                   <label for="map-notes" class="text-muted block text-xs">
-                    Notes
+                    Notes (optional)
                   </label>
                   <input
                     id="map-notes"
                     name="notes"
                     maxlength={1000}
+                    value={editingMap?.notes ?? ""}
                     class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                   />
                 </div>
                 <div class="flex flex-wrap items-center gap-4 text-sm">
                   <label class="text-muted flex items-center gap-2">
-                    <input type="checkbox" name="isStock" value="true" class="accent-fork" />
-                    <span>Stock map</span>
+                    <input
+                      type="checkbox"
+                      name="isStock"
+                      value="true"
+                      checked={editingMap ? editingMap.isStock : false}
+                      class="accent-fork"
+                    />
+                    <span>Built-in stock map</span>
                   </label>
                   <label class="text-muted flex items-center gap-2">
                     <input
                       type="checkbox"
                       name="isActive"
                       value="true"
-                      checked
+                      checked={editingMap ? editingMap.isActive : true}
                       class="accent-fork"
                     />
-                    <span>Active on /maps</span>
+                    <span>Visible on /maps</span>
                   </label>
                 </div>
                 <button
@@ -260,8 +460,11 @@ const [mapRows, uploadJobs] = auth.ok
 
             <section class="border-border bg-surface border p-4">
               <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
-                Upload R2 Assets (Thumbnail / .pk3)
+                Upload Thumbnail or .pk3 to Cloudflare R2
               </h2>
+              <p class="text-muted mt-1 text-xs">
+                Custom <code>.pk3</code> uploads are stored under <code>basewf/</code> so players can auto-download them via FastDL.
+              </p>
               <form
                 method="post"
                 action="/admin/maps/upload"
@@ -280,7 +483,7 @@ const [mapRows, uploadJobs] = auth.ok
                     class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                   >
                     {mapRows.map((m) => (
-                      <option value={m.slug}>
+                      <option value={m.slug} selected={m.slug === editingMap?.slug}>
                         {m.slug} — {m.displayName}
                       </option>
                     ))}
@@ -288,7 +491,7 @@ const [mapRows, uploadJobs] = auth.ok
                 </div>
                 <div>
                   <label for="upload-thumb" class="text-muted block text-xs">
-                    Thumbnail (.webp / .jpg / .png, max 5 MB)
+                    Thumbnail Image (.webp / .jpg / .png, max 5 MB)
                   </label>
                   <input
                     id="upload-thumb"
@@ -300,7 +503,7 @@ const [mapRows, uploadJobs] = auth.ok
                 </div>
                 <div>
                   <label for="upload-pk3" class="text-muted block text-xs">
-                    Map Archive (.pk3, max 120 MB)
+                    Custom Map Package (.pk3, max 120 MB)
                   </label>
                   <input
                     id="upload-pk3"
@@ -314,145 +517,60 @@ const [mapRows, uploadJobs] = auth.ok
                   type="submit"
                   class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
                 >
-                  Queue R2 Asset Upload
+                  Upload to R2
                 </button>
               </form>
             </section>
           </div>
         )}
 
-        <section class="border-border bg-surface overflow-hidden border">
-          <div class="overflow-x-auto">
-            <table class="wf-table">
-              <thead>
-                <tr>
-                  <th class="text-left">Preview</th>
-                  <th class="text-left">Slug</th>
-                  <th class="text-left">Display Name</th>
-                  <th class="text-left">Status</th>
-                  <th class="text-left">R2 Thumbnail</th>
-                  <th class="text-left">R2 .pk3</th>
-                  <th class="text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {mapRows.map((m) => {
-                  const previewUrl = resolveMapImageUrl(m.slug, m.thumbnailR2Key);
-                  return (
-                    <tr>
-                      <td>
-                        {previewUrl ? (
-                          <img
-                            src={previewUrl}
-                            alt={m.slug}
-                            class="border-border h-10 w-18 border object-cover"
-                          />
-                        ) : (
-                          <span class="text-dim text-xs">—</span>
-                        )}
-                      </td>
-                      <td class="tabular-mono text-ink font-semibold">{m.slug}</td>
-                      <td class="text-muted">{m.displayName}</td>
-                      <td class="tabular-mono text-xs">
-                        {m.isActive ? (
-                          <span class="text-positive">ACTIVE</span>
-                        ) : (
-                          <span class="text-negative">DISABLED</span>
-                        )}
-                        {m.isStock && (
-                          <span class="text-dim ml-1.5">[stock]</span>
-                        )}
-                      </td>
-                      <td class="tabular-mono text-xs">
-                        {m.thumbnailR2Key ? (
-                          <span class="text-positive">{m.thumbnailR2Key}</span>
-                        ) : (
-                          <span class="text-dim">local fallback</span>
-                        )}
-                      </td>
-                      <td class="tabular-mono text-xs">
-                        {m.pk3Filename ? (
-                          <div>
-                            <div class="text-ink">{m.pk3Filename}</div>
-                            <div class="text-dim">
-                              {formatBytes(m.pk3SizeBytes)}
-                              {m.pk3Sha256 ? ` · ${m.pk3Sha256.slice(0, 10)}…` : ""}
-                            </div>
-                          </div>
-                        ) : (
-                          <span class="text-dim">—</span>
-                        )}
-                      </td>
-                      <td class="text-right">
-                        {canWrite && (
-                          <form method="post" action="/admin/maps" class="inline">
-                            <input
-                              type="hidden"
-                              name="_csrf"
-                              value={auth.session.csrfToken}
-                            />
-                            <input type="hidden" name="action" value="toggle_active" />
-                            <input type="hidden" name="slug" value={m.slug} />
-                            <input
-                              type="hidden"
-                              name="nextActive"
-                              value={m.isActive ? "false" : "true"}
-                            />
-                            <button
-                              type="submit"
-                              class="border-border bg-surface-alt text-muted hover:border-fork hover:text-ink cursor-pointer border px-2.5 py-1 text-xs"
-                            >
-                              {m.isActive ? "Disable" : "Enable"}
-                            </button>
-                          </form>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
-
         {uploadJobs.length > 0 && (
           <section class="space-y-2">
             <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-              Recent Asset Upload Jobs
+              Recent R2 Upload &amp; Sync Activity
             </h2>
             <div class="border-border bg-surface overflow-x-auto border">
               <table class="wf-table">
                 <thead>
                   <tr>
-                    <th class="text-left">ID</th>
+                    <th class="text-left">Action</th>
                     <th class="text-left">Status</th>
-                    <th class="text-left">Map</th>
-                    <th class="text-left">Result / Error</th>
-                    <th class="text-right">Created</th>
+                    <th class="text-left">Summary</th>
+                    <th class="text-right">Time</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {uploadJobs.map((j) => (
-                    <tr>
-                      <td class="tabular-mono text-dim">#{j.id}</td>
-                      <td class="tabular-mono text-xs uppercase">{j.status}</td>
-                      <td class="tabular-mono text-xs">
-                        {String((j.paramsJson as Record<string, unknown>)?.slug ?? "")}
-                      </td>
-                      <td class="text-xs">
-                        {j.errorText ? (
-                          <span class="text-negative">{j.errorText}</span>
-                        ) : (
-                          <code class="tabular-mono text-muted">
-                            {JSON.stringify(j.resultJson ?? {})}
-                          </code>
-                        )}
-                      </td>
-                      <td class="tabular-mono text-dim text-right text-xs">
-                        {formatUtcTimestamp(j.createdAt)}
-                      </td>
-                    </tr>
-                  ))}
+                  {uploadJobs.map((j) => {
+                    const view = formatAdminJobSummary(j);
+                    return (
+                      <tr>
+                        <td class="text-ink text-xs font-medium whitespace-nowrap">
+                          {view.label} <span class="tabular-mono text-dim">#{j.id}</span>
+                        </td>
+                        <td class="tabular-mono text-xs uppercase">
+                          <span
+                            class:list={[
+                              j.status === "succeeded"
+                                ? "text-positive"
+                                : j.status === "failed"
+                                  ? "text-negative"
+                                  : "text-fork",
+                            ]}
+                          >
+                            {j.status}
+                          </span>
+                        </td>
+                        <td class="text-xs">
+                          <span class={j.errorText ? "text-negative" : "text-muted"}>
+                            {view.summary}
+                          </span>
+                        </td>
+                        <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                          {formatUtcTimestamp(j.createdAt)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

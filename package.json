@@ -35,7 +35,9 @@
     "web:build": "pnpm --filter @warfork-ranked/web build",
     "web:start": "node apps/web/dist/server/entry.mjs",
     "gametype:package": "node scripts/package-gametype.mjs",
-    "maps:optimize": "node scripts/optimize-map-images.mjs"
+    "kit:package": "node scripts/package-community-kit.mjs",
+    "maps:optimize": "node scripts/optimize-map-images.mjs",
+    "maps:sync-r2": "pnpm --filter @warfork-ranked/worker maps:sync-r2"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -130,10 +130,14 @@ export async function seedDatabase(databaseUrl?: string): Promise<void> {
         });
     }
 
-    await db
-      .insert(servers)
-      .values(FIXTURE_NA_EAST_SERVER)
-      .onConflictDoNothing({ target: servers.slug });
+    const isProduction =
+      (process.env.NODE_ENV ?? "").trim().toLowerCase() === "production";
+    if (!isProduction && isPlaceholderHost(process.env.GAME_SERVER_HOST)) {
+      await db
+        .insert(servers)
+        .values(FIXTURE_NA_EAST_SERVER)
+        .onConflictDoNothing({ target: servers.slug });
+    }
 
     await db
       .insert(maps)

@@ -13,6 +13,9 @@ export interface WebEnv {
   adminDevBypass: boolean;
   adminDevSteamId: string | null;
   isProduction: boolean;
+  hubPublicIp: string | null;
+  hubSftpPublicKey: string | null;
+  restartSshEnabled: boolean;
   analyticsSiteId: string | null;
   analyticsScriptPath: string;
 }
@@ -146,6 +149,19 @@ export function getWebEnv(
   const adminDevSteamId = STEAM_ID_64_REGEX.test(rawDevSteamId)
     ? rawDevSteamId
     : null;
+  const hubPublicIp = isPlaceholderOrEmpty(source.HUB_PUBLIC_IP)
+    ? null
+    : source.HUB_PUBLIC_IP!.trim();
+  const hubSftpPublicKey = isPlaceholderOrEmpty(source.HUB_SFTP_PUBLIC_KEY)
+    ? null
+    : source.HUB_SFTP_PUBLIC_KEY!.trim();
+  const rawRestartEnabled = (source.ADMIN_RESTART_SSH_ENABLED ?? "")
+    .trim()
+    .toLowerCase();
+  const restartSshEnabled =
+    rawRestartEnabled === "true" ||
+    rawRestartEnabled === "1" ||
+    rawRestartEnabled === "yes";
   const analyticsSiteId = sanitizeAnalyticsSiteId(source.ANALYTICS_SITE_ID);
   const analyticsScriptPath = sanitizeAnalyticsScriptPath(
     source.ANALYTICS_SCRIPT_PATH,
@@ -160,6 +176,9 @@ export function getWebEnv(
     adminDevBypass,
     adminDevSteamId,
     isProduction,
+    hubPublicIp,
+    hubSftpPublicKey,
+    restartSshEnabled,
     analyticsSiteId,
     analyticsScriptPath,
   };

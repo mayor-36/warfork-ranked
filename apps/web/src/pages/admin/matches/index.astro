@@ -1,5 +1,5 @@
 ---
-import { and, asc, desc, eq, ilike, inArray, or, exists, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNull, or, exists, sql } from "drizzle-orm";
 import {
   adminJobs,
   maps,
@@ -225,7 +225,11 @@ const [matchRows, serverList, mapList, recentReplayJobs] = auth.ok
         .where(conditions.length > 0 ? and(...conditions) : undefined)
         .orderBy(desc(matches.endedAt), desc(matches.id))
         .limit(50),
-      auth.db.select({ slug: servers.slug, name: servers.name }).from(servers).orderBy(asc(servers.slug)),
+      auth.db
+        .select({ slug: servers.slug, name: servers.name })
+        .from(servers)
+        .where(isNull(servers.archivedAt))
+        .orderBy(asc(servers.slug)),
       auth.db.select({ slug: maps.slug }).from(maps).where(eq(maps.isActive, true)).orderBy(asc(maps.slug)),
       auth.db
         .select()

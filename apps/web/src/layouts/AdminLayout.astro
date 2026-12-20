@@ -13,9 +13,10 @@ const pathname = Astro.url.pathname;
 
 const navLinks = [
   { href: "/admin", label: "Overview", visible: true },
+  { href: "/admin/servers", label: "Servers", visible: true },
+  { href: "/admin/servers/connect", label: "Add Server", visible: true },
   { href: "/admin/maps", label: "Maps", visible: true },
   { href: "/admin/matches", label: "Matches", visible: true },
-  { href: "/admin/servers", label: "Servers", visible: true },
   {
     href: "/admin/users",
     label: "Staff",
@@ -31,6 +32,14 @@ const navLinks = [
 function isActive(href: string, currentPath: string): boolean {
   if (href === "/admin") {
     return currentPath === "/admin" || currentPath === "/admin/";
+  }
+  if (href === "/admin/servers") {
+    return (
+      currentPath === "/admin/servers" ||
+      currentPath === "/admin/servers/" ||
+      (currentPath.startsWith("/admin/servers/") &&
+        !currentPath.startsWith("/admin/servers/connect"))
+    );
   }
   return currentPath === href || currentPath.startsWith(`${href}/`);
 }
@@ -49,6 +58,7 @@ const errorMsg = Astro.url.searchParams.get("error");
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <meta name="theme-color" content="#0d1015" />
     <title>Warfork Ranked Admin | {title}</title>
+    <script src="/js/admin-ui.js" defer></script>
   </head>
   <body class="bg-canvas text-ink flex min-h-screen flex-col">
     <div class="wf-accent-rule h-[2px] w-full" aria-hidden="true"></div>

@@ -17,6 +17,7 @@ import {
 import { decryptRconPassword, parseRconEncKey } from "./rconCrypto.js";
 
 const MAP_SLUG_REGEX = /^[a-z0-9_-]{1,64}$/;
+const SAFE_SERVER_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{1,63}$/;
 
 function hasControlOrInjectionChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -275,14 +276,34 @@ export async function executeServerRcon(
 
 export interface ExecuteSshRestartOptions {
   restartSshKeyPath?: string;
+  restartSshUsername?: string;
   restartSshCommand?: string;
   sftpUsernameFallback?: string;
   timeoutMs?: number;
 }
 
 /**
- * Optional hung-process fallback executing a forced-command restart key
- * restricted on the game node via `authorized_keys` (`command="sudo /bin/systemctl restart warfork-duel"`).
+ * Resolves the SSH exec string for forced-command restarts, validating `slug`
+ * strictly before interpolating `{slug}`.
+ */
+export function buildSshRestartCommand(
+  serverSlug: string,
+  commandTemplate?: string,
+): string {
+  const cleanSlug = serverSlug.trim().toLowerCase();
+  if (!SAFE_SERVER_SLUG_REGEX.test(cleanSlug)) {
+    throw new Error(`Invalid server slug "${serverSlug}" for SSH restart.`);
+  }
+  const template = (commandTemplate ?? "{slug}").trim() || "{slug}";
+  return template.includes("{slug}")
+    ? template.replaceAll("{slug}", cleanSlug)
+    : template;
+}
+
+/**
+ * Executes a forced-command SSH restart key restricted on the game node via
+ * `authorized_keys` (`command="/usr/local/sbin/warfork-ranked-restart",...`).
+ * OpenSSH passes the exec string (validated `server.slug`) in `$SSH_ORIGINAL_COMMAND`.
  */
 export async function executeSshForcedRestart(
   server: Pick<
@@ -296,7 +317,7 @@ export async function executeSshForcedRestart(
     return {
       ok: false,
       error:
-        "ADMIN_RESTART_SSH_KEY_PATH is not configured; hung-process SSH restart fallback is unavailable.",
+        "ADMIN_RESTART_SSH_KEY_PATH is not configured; SSH server restart is unavailable.",
     };
   }
   if (!server.sftpHostKeyFingerprint) {
@@ -306,12 +327,23 @@ export async function executeSshForcedRestart(
     };
   }
 
+  let command: string;
+  try {
+    command = buildSshRestartCommand(server.slug, options.restartSshCommand);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: serializeError(err).message,
+    };
+  }
+
   const host = (server.rconHost?.trim() || server.host).trim();
   const port = server.sftpPort ?? 22;
   const username =
-    server.sftpUsername?.trim() || options.sftpUsernameFallback || "warfork";
-  const command =
-    options.restartSshCommand?.trim() || "sudo /bin/systemctl restart warfork-duel";
+    options.restartSshUsername?.trim() ||
+    server.sftpUsername?.trim() ||
+    options.sftpUsernameFallback ||
+    "warfork";
   const timeoutMs = options.timeoutMs ?? 15_000;
 
   let privateKey: Buffer;

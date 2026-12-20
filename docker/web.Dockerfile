@@ -18,10 +18,14 @@ RUN pnpm install --frozen-lockfile
 COPY packages/shared ./packages/shared
 COPY packages/db ./packages/db
 COPY apps/web ./apps/web
+COPY gametypes/warfork_ranked ./gametypes/warfork_ranked
+COPY sidecar ./sidecar
+COPY scripts/package-community-kit.mjs ./scripts/package-community-kit.mjs
 
 RUN pnpm --filter @warfork-ranked/shared build \
   && pnpm --filter @warfork-ranked/db build \
-  && pnpm --filter @warfork-ranked/web build
+  && pnpm --filter @warfork-ranked/web build \
+  && node scripts/package-community-kit.mjs
 
 FROM base AS prod-deps
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -51,6 +55,7 @@ COPY --chown=node:node --from=prod-deps /app/apps/web/node_modules ./apps/web/no
 COPY --chown=node:node --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --chown=node:node --from=builder /app/packages/db/dist ./packages/db/dist
 COPY --chown=node:node --from=builder /app/apps/web/dist ./apps/web/dist
+COPY --chown=node:node --from=builder /app/dist/community-kit ./dist/community-kit
 
 RUN mkdir -p /var/lib/warfork-ranked/uploads \
   && chown -R node:node /var/lib/warfork-ranked

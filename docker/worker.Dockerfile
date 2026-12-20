@@ -20,6 +20,7 @@ COPY packages/db ./packages/db
 COPY apps/worker ./apps/worker
 COPY gametypes/warfork_ranked ./gametypes/warfork_ranked
 COPY configs ./configs
+COPY apps/web/public/maps ./apps/web/public/maps
 COPY scripts/package-gametype.mjs ./scripts/package-gametype.mjs
 
 RUN pnpm --filter @warfork-ranked/shared build \
@@ -60,6 +61,7 @@ COPY --chown=node:node --from=builder /app/packages/db/drizzle ./packages/db/dri
 COPY --chown=node:node --from=builder /app/apps/worker/dist ./apps/worker/dist
 COPY --chown=node:node --from=builder /app/dist/gametype ./dist/gametype
 COPY --chown=node:node --from=builder /app/configs ./configs
+COPY --chown=node:node --from=builder /app/apps/web/public/maps ./assets/maps
 
 RUN mkdir -p /var/lib/warfork-ranked/uploads \
   && chown -R node:node /var/lib/warfork-ranked

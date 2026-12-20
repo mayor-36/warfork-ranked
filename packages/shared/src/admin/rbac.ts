@@ -122,6 +122,7 @@ export function hasPermission(
 
 export const ADMIN_JOB_TYPES = [
   "asset.upload_map",
+  "asset.sync_maps_r2",
   "rating.recalculate",
   "match.ingest_manual",
   "server.test",
@@ -153,6 +154,7 @@ export function getRequiredPermissionForJob(
 ): AdminPermission | null {
   switch (type) {
     case "asset.upload_map":
+    case "asset.sync_maps_r2":
       return "maps:write";
     case "rating.recalculate":
       return "ratings:recalculate";

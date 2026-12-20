@@ -38,6 +38,10 @@ case "${1:-}" in
     shift
     exec node apps/worker/dist/cli/servers.js "$@"
     ;;
+  maps:sync-r2)
+    shift
+    exec node apps/worker/dist/cli/syncMapsR2.js "$@"
+    ;;
   "")
     exec node apps/worker/dist/index.js
     ;;

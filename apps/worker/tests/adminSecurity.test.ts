@@ -7,9 +7,11 @@ import type { AdminJob, Database, Server } from "@warfork-ranked/db";
 import { executeClaimedAdminJob } from "../src/admin/jobRunner.js";
 import {
   buildAllowlistedRconCommand,
+  buildSshRestartCommand,
   executeServerRcon,
   isPrivateRconHost,
 } from "../src/admin/rconControl.js";
+import { findMatchingPk3Object, syncMapsWithR2 } from "../src/admin/syncMapsR2.js";
 import {
   decryptRconPassword,
   encryptRconPassword,
@@ -180,6 +182,7 @@ describe("Worker admin_jobs RBAC re-verification", () => {
       paramsJson: Record<string, unknown>;
     }> = [
       { type: "asset.upload_map", paramsJson: { slug: "wfdm12" } },
+      { type: "asset.sync_maps_r2", paramsJson: {} },
       { type: "match.ingest_manual", paramsJson: {} },
       { type: "server.rcon", paramsJson: { command: "status" } },
     ];
@@ -353,6 +356,7 @@ describe("Server connection test & internal-sftp deploy", () => {
         sftpHostKeyFingerprint: null,
         apiTokenHash: null,
         isActive: true,
+        archivedAt: null,
         createdAt: new Date(),
         updatedAt: new Date(),
       };
@@ -415,6 +419,103 @@ describe("Server connection test & internal-sftp deploy", () => {
       expect(res.uploaded[0]?.sizeBytes).toBe("duel ranked gt".length);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("SSH restart slug validation & R2 map sync", () => {
+  it("validates server slugs and interpolates {slug} safely for forced-command SSH restart", () => {
+    expect(buildSshRestartCommand("eu-lon-duel-1", "{slug}")).toBe("eu-lon-duel-1");
+    expect(
+      buildSshRestartCommand("na-east-duel-3", "warfork-ranked-restart {slug}"),
+    ).toBe("warfork-ranked-restart na-east-duel-3");
+    expect(() => buildSshRestartCommand("eu-duel-1; rm -rf /", "{slug}")).toThrow();
+    expect(() => buildSshRestartCommand("../bad", "{slug}")).toThrow();
+  });
+
+  it("matches basewf/*.pk3 keys and syncs R2 pk3s + local webp thumbnails", async () => {
+    const pk3Objects = [
+      { key: "basewf/map_36dm22_023.pk3", size: 12 },
+      { key: "basewf/map_acidwdm2.pk3", size: 15 },
+    ];
+    expect(findMatchingPk3Object("36dm22", pk3Objects)?.key).toBe(
+      "basewf/map_36dm22_023.pk3",
+    );
+    expect(findMatchingPk3Object("acidwdm2", pk3Objects)?.key).toBe(
+      "basewf/map_acidwdm2.pk3",
+    );
+    expect(findMatchingPk3Object("wfdm2", pk3Objects)).toBeNull();
+
+    const tmpThumbs = mkdtempSync(join(tmpdir(), "wf-thumbs-test-"));
+    try {
+      writeFileSync(join(tmpThumbs, "36dm22.webp"), Buffer.from("RIFF1234WEBP"));
+      const mapRows = [
+        {
+          slug: "36dm22",
+          displayName: "36dm22",
+          isStock: false,
+          pk3Filename: null,
+          pk3R2Key: null,
+          pk3SizeBytes: null,
+          pk3Sha256: null,
+          thumbnailR2Key: null,
+        },
+        {
+          slug: "wfdm2",
+          displayName: "dream on",
+          isStock: true,
+          pk3Filename: null,
+          pk3R2Key: null,
+          pk3SizeBytes: null,
+          pk3Sha256: null,
+          thumbnailR2Key: null,
+        },
+      ];
+
+      const updates: Array<Record<string, unknown>> = [];
+      const mockDb = {
+        select: () => ({ from: async () => mapRows }),
+        update: () => ({
+          set: (vals: Record<string, unknown>) => ({
+            where: async () => {
+              updates.push(vals);
+            },
+          }),
+        }),
+      } as unknown as Database;
+
+      const mockR2 = {
+        enabled: true,
+        uploadDemo: vi.fn(async () => null),
+        uploadMapPk3: vi.fn(async () => null),
+        uploadMapThumbnail: vi.fn(async ({ slug, ext }) => `maps/thumbnails/${slug}.${ext}`),
+        downloadObject: vi.fn(async () => Buffer.from("PK\x03\x04pk3bytes")),
+        listObjects: vi.fn(async (prefix: string) =>
+          prefix === "basewf/"
+            ? pk3Objects
+            : [{ key: "maps/thumbnails/wfdm2.webp", size: 100 }],
+        ),
+      };
+
+      const res = await syncMapsWithR2(mockDb, {
+        r2Uploader: mockR2,
+        localThumbnailsDir: tmpThumbs,
+      });
+
+      expect(res.linkedPk3s).toEqual(["36dm22 (map_36dm22_023.pk3)"]);
+      expect(res.uploadedThumbnails).toEqual(["36dm22"]);
+      expect(res.linkedThumbnails).toEqual(["wfdm2"]);
+      expect(updates).toHaveLength(2);
+      expect(updates[0]).toMatchObject({
+        pk3Filename: "map_36dm22_023.pk3",
+        pk3R2Key: "basewf/map_36dm22_023.pk3",
+        thumbnailR2Key: "maps/thumbnails/36dm22.webp",
+      });
+      expect(updates[1]).toMatchObject({
+        thumbnailR2Key: "maps/thumbnails/wfdm2.webp",
+      });
+    } finally {
+      rmSync(tmpThumbs, { recursive: true, force: true });
     }
   });
 });

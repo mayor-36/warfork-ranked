@@ -12,8 +12,7 @@ export const DEFAULT_ADMIN_JOB_POLL_INTERVAL_MS = 2_000;
 export const DEFAULT_INTERNAL_API_HOST = "0.0.0.0";
 export const DEFAULT_INTERNAL_API_PORT = 4322;
 export const DEFAULT_ADMIN_UPLOAD_DIR = "./.tmp/admin-uploads";
-export const DEFAULT_ADMIN_RESTART_SSH_COMMAND =
-  "sudo /bin/systemctl restart warfork-duel";
+export const DEFAULT_ADMIN_RESTART_SSH_COMMAND = "{slug}";
 
 export interface WorkerEnv {
   databaseUrl?: string;
@@ -54,9 +53,11 @@ export interface WorkerEnv {
   adminJobPollIntervalMs: number;
   allowPublicRcon: boolean;
   adminRestartSshKeyPath?: string;
+  adminRestartSshUsername?: string;
   adminRestartSshCommand: string;
   gametypeDistDir: string;
   serverConfigsDir: string;
+  localMapThumbnailsDir: string;
 }
 
 export function loadWorkspaceEnv(): void {
@@ -236,6 +237,10 @@ export function parseWorkerEnv(
       source,
       "ADMIN_RESTART_SSH_KEY_PATH",
     ),
+    adminRestartSshUsername: readOptionalString(
+      source,
+      "ADMIN_RESTART_SSH_USERNAME",
+    ),
     adminRestartSshCommand:
       readOptionalString(source, "ADMIN_RESTART_SSH_COMMAND") ??
       DEFAULT_ADMIN_RESTART_SSH_COMMAND,
@@ -246,6 +251,15 @@ export function parseWorkerEnv(
     serverConfigsDir: resolve(
       readOptionalString(source, "SERVER_CONFIGS_DIR") ??
         resolve(dirname(fileURLToPath(import.meta.url)), "../../../configs/server"),
+    ),
+    localMapThumbnailsDir: resolve(
+      readOptionalString(source, "LOCAL_MAP_THUMBNAILS_DIR") ??
+        (existsSync("/app/assets/maps")
+          ? "/app/assets/maps"
+          : resolve(
+              dirname(fileURLToPath(import.meta.url)),
+              "../../../apps/web/public/maps",
+            )),
     ),
   };
 }

@@ -225,4 +225,48 @@ describe("createR2Uploader", () => {
       `attachment; filename="${sanitizeContentDispositionFilename(filename)}"`,
     );
   });
+
+  it("uploads .pk3 files under basewf/ for Warfork FastDL and lists R2 objects", async () => {
+    const { logger } = createTestLogger();
+    const sentCommands: unknown[] = [];
+    const mockS3: S3ClientLike = {
+      send: vi.fn(async (cmd: unknown) => {
+        sentCommands.push(cmd);
+        const ctorName = (cmd as { constructor?: { name?: string } })?.constructor
+          ?.name;
+        if (ctorName === "ListObjectsV2Command") {
+          return {
+            Contents: [
+              { Key: "basewf/map_36dm22_023.pk3", Size: 550337 },
+              { Key: "basewf/map_acidwdm2.pk3", Size: 2373596 },
+            ],
+            IsTruncated: false,
+          };
+        }
+        return {};
+      }),
+    };
+
+    const uploader = createR2Uploader(
+      {
+        r2AccountId: "acct999",
+        r2AccessKeyId: "ak_live_999",
+        r2SecretAccessKey: "sk_live_999",
+        r2BucketName: "warfork-ranked-files",
+      },
+      { logger, s3Client: mockS3 },
+    );
+
+    const pk3Key = await uploader.uploadMapPk3({
+      filename: "map_36dm22_023.pk3",
+      body: Buffer.from("PK\x03\x04test"),
+    });
+    expect(pk3Key).toBe("basewf/map_36dm22_023.pk3");
+
+    const listed = await uploader.listObjects("basewf/");
+    expect(listed).toEqual([
+      { key: "basewf/map_36dm22_023.pk3", size: 550337 },
+      { key: "basewf/map_acidwdm2.pk3", size: 2373596 },
+    ]);
+  });
 });

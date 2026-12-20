@@ -48,6 +48,7 @@ export const servers = pgTable(
     rconHost: text("rcon_host"),
     rconPasswordEnc: text("rcon_password_enc"),
     isActive: boolean("is_active").notNull().default(true),
+    archivedAt: timestamp("archived_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -57,6 +58,7 @@ export const servers = pgTable(
   },
   (table) => [
     uniqueIndex("servers_api_token_hash_uidx").on(table.apiTokenHash),
+    index("servers_archived_at_idx").on(table.archivedAt),
   ],
 );
 
@@ -294,7 +296,7 @@ export const maps = pgTable("maps", {
 export const liveServerSnapshots = pgTable("live_server_snapshots", {
   serverId: integer("server_id")
     .primaryKey()
-    .references(() => servers.id),
+    .references(() => servers.id, { onDelete: "cascade" }),
   isOnline: boolean("is_online").notNull(),
   hostnameRaw: text("hostname_raw"),
   gametype: text("gametype"),
@@ -380,7 +382,9 @@ export const adminJobs = pgTable(
     type: text("type").notNull(),
     status: text("status").notNull().default("pending"),
     requestedBySteamId: varchar("requested_by_steam_id", { length: 20 }).notNull(),
-    targetServerId: integer("target_server_id").references(() => servers.id),
+    targetServerId: integer("target_server_id").references(() => servers.id, {
+      onDelete: "set null",
+    }),
     paramsJson: jsonb("params_json")
       .$type<Record<string, unknown>>()
       .notNull()

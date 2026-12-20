@@ -50,6 +50,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      NODE_ENV: production
       DATABASE_URL: postgresql://${POSTGRES_USER:-warfork}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
       POSTGRES_WEB_USER: ${POSTGRES_WEB_USER:-warfork_web}
       POSTGRES_WEB_PASSWORD: ${POSTGRES_WEB_PASSWORD:?POSTGRES_WEB_PASSWORD must be set in .env}
@@ -101,6 +102,9 @@ services:
       TRUST_CLOUDFLARE_PROXY: ${TRUST_CLOUDFLARE_PROXY:-true}
       ADMIN_OWNER_STEAM_IDS: ${ADMIN_OWNER_STEAM_IDS:-}
       ADMIN_UPLOAD_DIR: /var/lib/warfork-ranked/uploads
+      HUB_PUBLIC_IP: ${HUB_PUBLIC_IP:-}
+      HUB_SFTP_PUBLIC_KEY: ${HUB_SFTP_PUBLIC_KEY:-}
+      ADMIN_RESTART_SSH_ENABLED: ${ADMIN_RESTART_SSH_ENABLED:-false}
       ANALYTICS_SITE_ID: ${ANALYTICS_SITE_ID:-}
       ANALYTICS_SCRIPT_PATH: ${ANALYTICS_SCRIPT_PATH:-/analytics/script.js}
     volumes:
@@ -157,9 +161,11 @@ services:
       ADMIN_JOB_POLL_INTERVAL_MS: ${ADMIN_JOB_POLL_INTERVAL_MS:-2000}
       ALLOW_PUBLIC_RCON: ${ALLOW_PUBLIC_RCON:-false}
       ADMIN_RESTART_SSH_KEY_PATH: ${ADMIN_RESTART_SSH_KEY_PATH:-}
-      ADMIN_RESTART_SSH_COMMAND: ${ADMIN_RESTART_SSH_COMMAND:-sudo /bin/systemctl restart warfork-duel}
+      ADMIN_RESTART_SSH_USERNAME: ${ADMIN_RESTART_SSH_USERNAME:-}
+      ADMIN_RESTART_SSH_COMMAND: ${ADMIN_RESTART_SSH_COMMAND:-{slug}}
     volumes:
       - ./secrets/sftp_id_ed25519:/run/secrets/sftp_id_ed25519:ro
+      - ./secrets/restart_id_ed25519:/run/secrets/restart_id_ed25519:ro
       - admin_uploads:/var/lib/warfork-ranked/uploads
     read_only: true
     tmpfs:

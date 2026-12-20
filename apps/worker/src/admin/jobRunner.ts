@@ -37,6 +37,7 @@ import {
   type DeployServerAssetsDeps,
   type TestServerConnectionOptions,
 } from "./serverDeploy.js";
+import { syncMapsWithR2 } from "./syncMapsR2.js";
 
 const SAFE_STAGED_FILENAME_REGEX = /^[A-Za-z0-9._-]+$/;
 
@@ -157,6 +158,7 @@ export interface ProcessAdminJobDeps {
   deployServerAssetsFn?: typeof deployServerAssets;
   executeServerRconFn?: typeof executeServerRcon;
   executeSshForcedRestartFn?: typeof executeSshForcedRestart;
+  syncMapsWithR2Fn?: typeof syncMapsWithR2;
   testServerConnectionOptions?: TestServerConnectionOptions;
   deployServerAssetsOverrides?: Partial<DeployServerAssetsDeps>;
 }
@@ -299,6 +301,17 @@ export async function executeClaimedAdminJob(
 
         await db.update(maps).set(updates).where(eq(maps.slug, slug));
         result.slug = slug;
+        break;
+      }
+
+      case "asset.sync_maps_r2": {
+        const syncFn = deps.syncMapsWithR2Fn ?? syncMapsWithR2;
+        const syncRes = await syncFn(db, {
+          r2Uploader: deps.r2Uploader,
+          localThumbnailsDir: deps.env.localMapThumbnailsDir,
+          logger,
+        });
+        result = syncRes as unknown as Record<string, unknown>;
         break;
       }
 
@@ -496,6 +509,7 @@ export async function executeClaimedAdminJob(
             deps.executeSshForcedRestartFn ?? executeSshForcedRestart;
           const sshRes = await sshFn(server, {
             restartSshKeyPath: deps.env.adminRestartSshKeyPath,
+            restartSshUsername: deps.env.adminRestartSshUsername,
             restartSshCommand: deps.env.adminRestartSshCommand,
             sftpUsernameFallback: deps.env.sftpUsername,
           });

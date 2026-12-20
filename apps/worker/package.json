@@ -13,6 +13,7 @@
     "ingest:local": "tsx src/cli/ingestLocal.ts",
     "rating:recalculate": "tsx src/cli/recalculate.ts",
     "achievements:recalculate": "tsx src/cli/recalculateAchievements.ts",
+    "maps:sync-r2": "tsx src/cli/syncMapsR2.ts",
     "servers": "tsx src/cli/servers.ts"
   },
   "dependencies": {

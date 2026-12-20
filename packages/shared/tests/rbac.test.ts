@@ -75,6 +75,7 @@ describe("Admin RBAC & permissions", () => {
 
   it("maps admin_jobs types and RCON subcommands to required permissions", () => {
     expect(getRequiredPermissionForJob("asset.upload_map")).toBe("maps:write");
+    expect(getRequiredPermissionForJob("asset.sync_maps_r2")).toBe("maps:write");
     expect(getRequiredPermissionForJob("rating.recalculate")).toBe(
       "ratings:recalculate",
     );

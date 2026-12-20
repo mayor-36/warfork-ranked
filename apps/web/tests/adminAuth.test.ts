@@ -20,6 +20,12 @@ import {
   validatePk3Upload,
   validateThumbnailUpload,
 } from "../src/lib/admin/uploads.js";
+import {
+  buildServerCfgSnippet,
+  buildSidecarConfigJson,
+  generateServerApiToken,
+  hashServerApiToken,
+} from "../src/lib/admin/serverTokens.js";
 import { getWebEnv } from "../src/lib/env.js";
 import { resolveMapImageUrl } from "../src/lib/mapImages.js";
 
@@ -249,5 +255,30 @@ describe("Audit sanitization, upload validation & map image R2 preference", () =
 
     const localFallback = resolveMapImageUrl("wfdm12", null, env);
     expect(localFallback).toBe("/maps/wfdm12.webp");
+  });
+
+  it("generates wfr_ sidecar tokens, hashes to SHA-256 hex, and builds host config snippets", () => {
+    const token = generateServerApiToken();
+    expect(token.startsWith("wfr_")).toBe(true);
+    expect(token.length).toBeGreaterThan(40);
+
+    const hash = hashServerApiToken(token);
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(hash).not.toBe(token);
+
+    const sidecarJson = JSON.parse(
+      buildSidecarConfigJson({
+        hubUrl: "https://warforkranked.com/",
+        slug: "eu-de-1",
+        apiToken: token,
+      }),
+    );
+    expect(sidecarJson.hubUrl).toBe("https://warforkranked.com");
+    expect(sidecarJson.instances[0].slug).toBe("eu-de-1");
+    expect(sidecarJson.instances[0].apiToken).toBe(token);
+
+    const cfg = buildServerCfgSnippet("eu-de-1");
+    expect(cfg).toContain('set wf_ranked_server_slug "eu-de-1"');
+    expect(cfg).toContain('set sv_useSteamAuth "1"');
   });
 });
