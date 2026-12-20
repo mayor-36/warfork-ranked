@@ -26,6 +26,7 @@ dist
 gametypes/reference
 scripts/*
 !scripts/package-gametype.mjs
+!scripts/package-community-kit.mjs
 apps/worker/fixtures
 **/tests
 **/*.test.ts
