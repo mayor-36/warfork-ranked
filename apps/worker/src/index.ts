@@ -183,6 +183,7 @@ export async function startWorkerDaemon(
             totalJsonFiles: summary.totalJsonFiles,
             ingested: summary.ingested,
             skippedDuplicates: summary.skippedDuplicates,
+            skippedBots: summary.skippedBots,
             invalid: summary.invalid,
             deferred: summary.deferred,
             archived: summary.archived,

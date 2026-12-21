@@ -370,5 +370,43 @@ describe("Worker internal HTTP API", () => {
       matchUuid: "1787850600_duel_wfdm12_a4f9c2",
       matchId: 101,
     });
+
+    nextIngestResult = {
+      status: "skipped_bot",
+      matchUuid: "1787850600_duel_wfdm12_bot001",
+      matchId: null,
+      mapName: "wfdm12",
+      unrankedReason: "bot_present",
+    };
+    const botMatch = createSampleMatchLog({
+      matchUuid: "1787850600_duel_wfdm12_bot001",
+    });
+    botMatch.teams[1]!.players[0]!.isBot = true;
+    botMatch.teams[1]!.players[0]!.steamId = null;
+
+    const botRes = await fetch(`${baseUrl}/api/internal/matches/ingest`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(botMatch),
+    });
+    expect(botRes.status).toBe(200);
+    expect(await botRes.json()).toEqual({
+      status: "ingested",
+      skipped: true,
+      matchUuid: "1787850600_duel_wfdm12_bot001",
+      matchId: null,
+      region: "eu-west",
+      regionLabel: "EU",
+      map: "wfdm12",
+      isRanked: false,
+      unrankedReason: "bot_present",
+      winnerTeam: 0,
+      forfeit: false,
+      players: [],
+      achievements: [],
+    });
   });
 });

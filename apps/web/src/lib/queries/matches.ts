@@ -9,6 +9,7 @@ import {
   inArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import {
   maps,
@@ -152,6 +153,10 @@ export interface AvailableMapOption {
   displayName: string;
 }
 
+export function notBotMatchCondition(): SQL {
+  return sql`(${matches.unrankedReason} IS DISTINCT FROM 'bot_present' AND NOT EXISTS (SELECT 1 FROM match_participants bot_mp WHERE bot_mp.match_id = ${matches.id} AND bot_mp.is_bot = true))`;
+}
+
 export async function getMatches(
   db: Database,
   options: MatchListQueryOptions = {},
@@ -168,7 +173,7 @@ export async function getMatches(
   const limit = Math.min(100, Math.max(1, options.limit ?? 25));
   const offset = Math.min(10_000, Math.max(0, options.offset ?? 0));
 
-  const conditions = [eq(matches.gametype, gametype)];
+  const conditions = [eq(matches.gametype, gametype), notBotMatchCondition()];
   if (!includeHidden) {
     conditions.push(eq(matches.isHidden, false));
   }
@@ -380,7 +385,7 @@ export async function getAvailableMatchMaps(
     db
       .selectDistinct({ mapName: matches.mapName })
       .from(matches)
-      .where(eq(matches.isHidden, false))
+      .where(and(eq(matches.isHidden, false), notBotMatchCondition()))
       .orderBy(asc(matches.mapName)),
   ]);
 
@@ -442,7 +447,13 @@ export async function getMatchDetail(
     .from(matches)
     .innerJoin(servers, eq(matches.serverId, servers.id))
     .leftJoin(maps, eq(matches.mapName, maps.slug))
-    .where(and(eq(matches.id, matchId), eq(matches.isHidden, false)))
+    .where(
+      and(
+        eq(matches.id, matchId),
+        eq(matches.isHidden, false),
+        notBotMatchCondition(),
+      ),
+    )
     .limit(1);
 
   const row = rows[0];

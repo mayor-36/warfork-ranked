@@ -71,6 +71,13 @@
       "when": 1797602065948,
       "tag": "0009_admin_streamline",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797688465948,
+      "tag": "0010_remove_bot_matches",
+      "breakpoints": true
     }
   ]
 }

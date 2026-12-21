@@ -133,6 +133,15 @@ export function toDisplayRating(mu: number, _sigma?: number): number {
 }
 
 /**
+ * Returns true if any participant on any team in the match log is a bot.
+ */
+export function hasBotParticipant(match: Pick<MatchLog, "teams">): boolean {
+  return match.teams.some((team) =>
+    team.players.some((player) => player.isBot),
+  );
+}
+
+/**
  * Evaluates whether a match log satisfies ranked 1v1 Duel criteria.
  */
 export function evaluateDuelEligibility(match: MatchLog): DuelEligibilityResult {

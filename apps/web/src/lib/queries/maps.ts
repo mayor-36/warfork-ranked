@@ -7,6 +7,7 @@ import {
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import { maps, matches, type Database } from "@warfork-ranked/db";
+import { notBotMatchCondition } from "./matches.js";
 
 export interface RegisteredMapOption {
   slug: string;
@@ -61,7 +62,13 @@ export async function getMapsWithStats(db: Database): Promise<MapWithStats[]> {
         matchCount: count(),
       })
       .from(matches)
-      .where(and(eq(matches.gametype, "duel"), eq(matches.isHidden, false)))
+      .where(
+        and(
+          eq(matches.gametype, "duel"),
+          eq(matches.isHidden, false),
+          notBotMatchCondition(),
+        ),
+      )
       .groupBy(matches.mapName),
     db
       .selectDistinct({
@@ -74,6 +81,7 @@ export async function getMapsWithStats(db: Database): Promise<MapWithStats[]> {
           eq(matches.gametype, "duel"),
           eq(matches.isRanked, true),
           eq(matches.isHidden, false),
+          notBotMatchCondition(),
         ),
       ),
   ]);

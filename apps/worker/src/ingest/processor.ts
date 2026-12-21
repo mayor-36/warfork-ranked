@@ -3,6 +3,7 @@ import {
   ALL_MAPS_SCOPE,
   evaluateDuelEligibility,
   getProvisionalMatchThreshold,
+  hasBotParticipant,
   matchLogSchema,
   normalizeMapSlug,
   normalizeRegionSlug,
@@ -49,6 +50,14 @@ export type IngestMatchResult =
       status: "skipped_duplicate";
       matchUuid: string;
       matchId: number;
+    }
+  | {
+      status: "skipped_bot";
+      matchUuid: string;
+      matchId: null;
+      region?: string;
+      mapName?: string;
+      unrankedReason: "bot_present";
     }
   | {
       status: "ingested";
@@ -146,6 +155,16 @@ export async function ingestMatch(
     throw new Error(
       `Match "${match.matchUuid}" serverSlug "${match.serverSlug}" does not match expected server "${options.expectedServerSlug}".`,
     );
+  }
+
+  if (hasBotParticipant(match)) {
+    return {
+      status: "skipped_bot",
+      matchUuid: match.matchUuid,
+      matchId: null,
+      mapName: normalizeMapSlug(match.map),
+      unrankedReason: "bot_present",
+    };
   }
   const seasonId = options.seasonId ?? DEFAULT_SEASON_ID;
 

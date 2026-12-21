@@ -24,6 +24,7 @@ import {
   getRegisteredMapsForGametype,
   type RegisteredMapOption,
 } from "./maps.js";
+import { notBotMatchCondition } from "./matches.js";
 import {
   getPlayerAchievements,
   type PlayerAchievementsSummary,
@@ -238,6 +239,7 @@ export async function getPlayerProfile(
             eq(matchParticipants.steamId, trimmedSteamId),
             eq(matches.gametype, gametype),
             eq(matches.isHidden, false),
+            notBotMatchCondition(),
           ),
         )
         .groupBy(matches.mapName),
@@ -250,6 +252,7 @@ export async function getPlayerProfile(
             eq(matchParticipants.steamId, trimmedSteamId),
             eq(matches.gametype, gametype),
             eq(matches.isHidden, false),
+            notBotMatchCondition(),
           ),
         ),
     ]);
@@ -290,11 +293,13 @@ export async function getPlayerProfile(
           eq(matchParticipants.steamId, trimmedSteamId),
           eq(matches.gametype, gametype),
           eq(matches.isHidden, false),
+          notBotMatchCondition(),
         )
       : and(
           eq(matchParticipants.steamId, trimmedSteamId),
           eq(matches.gametype, gametype),
           eq(matches.isHidden, false),
+          notBotMatchCondition(),
           eq(matches.region, activeRegion),
           eq(matches.mapName, activeMap),
         );

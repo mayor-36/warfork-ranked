@@ -7,6 +7,7 @@ import {
 import { getRegionLabel, matchLogSchema } from "@warfork-ranked/shared";
 import type { Database } from "@warfork-ranked/db";
 import {
+  determineWinnerTeam,
   ingestMatch,
   type IngestMatchOptions,
   type IngestMatchResult,
@@ -265,6 +266,30 @@ export function createInternalApiServer(
             status: "duplicate",
             matchUuid: ingestResult.matchUuid,
             matchId: ingestResult.matchId,
+          });
+          return;
+        }
+
+        if (ingestResult.status === "skipped_bot") {
+          const resolvedRegion = ingestResult.region ?? auth.server.region;
+          logger.info("internal_api_match_skipped_bot", {
+            serverSlug: auth.server.slug,
+            matchUuid: ingestResult.matchUuid,
+          });
+          sendJson(res, 200, {
+            status: "ingested",
+            skipped: true,
+            matchUuid: ingestResult.matchUuid,
+            matchId: null,
+            region: resolvedRegion,
+            regionLabel: getRegionLabel(resolvedRegion),
+            map: ingestResult.mapName ?? parsedMatch.map.toLowerCase(),
+            isRanked: false,
+            unrankedReason: "bot_present",
+            winnerTeam: determineWinnerTeam(parsedMatch),
+            forfeit: parsedMatch.forfeit,
+            players: [],
+            achievements: [],
           });
           return;
         }

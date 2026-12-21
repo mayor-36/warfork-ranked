@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
 import SftpClient from "ssh2-sftp-client";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { matchLogSchema } from "@warfork-ranked/shared";
+import { hasBotParticipant, matchLogSchema } from "@warfork-ranked/shared";
 import { matches, type Database, type Server } from "@warfork-ranked/db";
 import {
   DEFAULT_SFTP_BASE_PATH,
@@ -138,6 +138,7 @@ export interface PollServerSftpSummary {
   pendingJsonFiles: string[];
   ingested: number;
   skippedDuplicates: number;
+  skippedBots: number;
   invalid: number;
   deferred: number;
   archived: number;
@@ -709,6 +710,7 @@ export async function pollServerSftp(
         pendingJsonFiles: [],
         ingested: 0,
         skippedDuplicates: 0,
+        skippedBots: 0,
         invalid: 0,
         deferred: 0,
         archived: 0,
@@ -751,6 +753,7 @@ export async function pollServerSftp(
         pendingJsonFiles,
         ingested: 0,
         skippedDuplicates: jsonFiles.length - pendingJsonFiles.length,
+        skippedBots: 0,
         invalid: 0,
         deferred: 0,
         archived: 0,
@@ -766,6 +769,7 @@ export async function pollServerSftp(
     // 5. Live ingestion loop
     let ingested = 0;
     let skippedDuplicates = 0;
+    let skippedBots = 0;
     let invalid = 0;
     let deferred = 0;
     let archived = 0;
@@ -991,6 +995,20 @@ export async function pollServerSftp(
           continue;
         }
 
+        if (hasBotParticipant(parsedMatch)) {
+          skippedBots += 1;
+          logger.info("sftp_match_skipped_bot", {
+            serverSlug: server.slug,
+            filename,
+            matchUuid: parsedMatch.matchUuid,
+          });
+
+          if (options.archiveProcessed) {
+            await archiveJsonFile(filename);
+          }
+          continue;
+        }
+
         // If JSON matchUuid differs from filename stem, check DB before downloading/uploading demo
         if (!existingRecord && parsedMatch.matchUuid !== stemUuid) {
           const foundByPayload = await findExistingMatches([
@@ -1102,36 +1120,46 @@ export async function pollServerSftp(
           demoR2Key,
         });
 
-        existingMatches.set(parsedMatch.matchUuid, {
-          matchUuid: parsedMatch.matchUuid,
-          matchId: ingestResult.matchId,
-          hasDemo:
-            (ingestResult.status === "ingested" &&
-              (ingestResult.demoFilename !== null || demoR2Key !== null)) ||
-            ingestResult.status === "skipped_duplicate",
-        });
-
-        if (ingestResult.status === "ingested") {
-          ingested += 1;
-          logger.info("sftp_match_ingested", {
+        if (ingestResult.status === "skipped_bot") {
+          skippedBots += 1;
+          logger.info("sftp_match_skipped_bot", {
             serverSlug: server.slug,
             filename,
             matchUuid: ingestResult.matchUuid,
-            matchId: ingestResult.matchId,
-            isRanked: ingestResult.isRanked,
-            unrankedReason: ingestResult.unrankedReason,
-            demoFilename: ingestResult.demoFilename,
-            demoR2Key,
-          });
-        } else {
-          skippedDuplicates += 1;
-          logger.info("sftp_match_skipped_duplicate", {
-            serverSlug: server.slug,
-            filename,
-            matchUuid: ingestResult.matchUuid,
-            matchId: ingestResult.matchId,
             source: "ingest",
           });
+        } else {
+          existingMatches.set(parsedMatch.matchUuid, {
+            matchUuid: parsedMatch.matchUuid,
+            matchId: ingestResult.matchId,
+            hasDemo:
+              (ingestResult.status === "ingested" &&
+                (ingestResult.demoFilename !== null || demoR2Key !== null)) ||
+              ingestResult.status === "skipped_duplicate",
+          });
+
+          if (ingestResult.status === "ingested") {
+            ingested += 1;
+            logger.info("sftp_match_ingested", {
+              serverSlug: server.slug,
+              filename,
+              matchUuid: ingestResult.matchUuid,
+              matchId: ingestResult.matchId,
+              isRanked: ingestResult.isRanked,
+              unrankedReason: ingestResult.unrankedReason,
+              demoFilename: ingestResult.demoFilename,
+              demoR2Key,
+            });
+          } else {
+            skippedDuplicates += 1;
+            logger.info("sftp_match_skipped_duplicate", {
+              serverSlug: server.slug,
+              filename,
+              matchUuid: ingestResult.matchUuid,
+              matchId: ingestResult.matchId,
+              source: "ingest",
+            });
+          }
         }
 
         if (options.archiveProcessed) {
@@ -1159,6 +1187,7 @@ export async function pollServerSftp(
       pendingJsonFiles,
       ingested,
       skippedDuplicates,
+      skippedBots,
       invalid,
       deferred,
       archived,

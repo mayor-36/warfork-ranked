@@ -4,6 +4,7 @@ import { basename, resolve } from "node:path";
 import { and, eq, gt, sql } from "drizzle-orm";
 import {
   getRequiredPermissionForJob,
+  hasBotParticipant,
   matchLogSchema,
   normalizeMapSlug,
   resolveEffectiveRole,
@@ -350,6 +351,25 @@ export async function executeClaimedAdminJob(
         }
 
         const validated = matchLogSchema.parse(rawPayload);
+
+        if (hasBotParticipant(validated)) {
+          if (typeof params.demoStagedFile === "string") {
+            stagedFilesToClean.push(
+              resolveStagedUploadPath(
+                deps.env.adminUploadDir,
+                params.demoStagedFile,
+              ),
+            );
+          }
+          result = {
+            status: "skipped_bot",
+            matchId: null,
+            matchUuid: validated.matchUuid,
+            demoR2Key: null,
+            replayed: false,
+          };
+          break;
+        }
 
         let demoFilename: string | null = validated.demoFilename;
         let demoSizeBytes: number | null = null;

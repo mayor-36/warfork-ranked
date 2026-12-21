@@ -1,7 +1,11 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { matchLogSchema, type MatchLog } from "@warfork-ranked/shared";
+import {
+  hasBotParticipant,
+  matchLogSchema,
+  type MatchLog,
+} from "@warfork-ranked/shared";
 import { createDb, type Database } from "@warfork-ranked/db";
 import { isMainModule, loadWorkspaceEnv } from "../env.js";
 import {
@@ -24,6 +28,7 @@ export interface IngestLocalSummary {
   totalFiles: number;
   ingested: number;
   skippedDuplicates: number;
+  skippedBots: number;
   ranked: number;
   unranked: number;
   demosMatched: number;
@@ -123,6 +128,7 @@ export async function ingestLocalFixtures(
 
   let ingested = 0;
   let skippedDuplicates = 0;
+  let skippedBots = 0;
   let ranked = 0;
   let unranked = 0;
   let demosMatched = 0;
@@ -130,7 +136,10 @@ export async function ingestLocalFixtures(
   const results: IngestLocalSummary["results"] = [];
 
   for (const fixture of fixtures) {
-    const matchedDemo = matchDemoFile(fixture.match, demoCandidates);
+    const isBotMatch = hasBotParticipant(fixture.match);
+    const matchedDemo = isBotMatch
+      ? null
+      : matchDemoFile(fixture.match, demoCandidates);
     if (matchedDemo) {
       demosMatched += 1;
     }
@@ -144,6 +153,8 @@ export async function ingestLocalFixtures(
 
     if (result.status === "skipped_duplicate") {
       skippedDuplicates += 1;
+    } else if (result.status === "skipped_bot") {
+      skippedBots += 1;
     } else {
       ingested += 1;
       if (result.isRanked) {
@@ -164,6 +175,7 @@ export async function ingestLocalFixtures(
     totalFiles: fixtures.length,
     ingested,
     skippedDuplicates,
+    skippedBots,
     ranked,
     unranked,
     demosMatched,
@@ -184,6 +196,10 @@ async function main(): Promise<void> {
         console.log(
           `[skip] ${item.filename} (uuid=${item.result.matchUuid}, duplicate, demo=${demoLabel})`,
         );
+      } else if (item.result.status === "skipped_bot") {
+        console.log(
+          `[skip] ${item.filename} (uuid=${item.result.matchUuid}, bot_present)`,
+        );
       } else {
         const rankLabel = item.result.isRanked
           ? "ranked"
@@ -196,7 +212,7 @@ async function main(): Promise<void> {
     }
 
     console.log(
-      `\nSummary: totalFiles=${summary.totalFiles}, ingested=${summary.ingested}, skippedDuplicates=${summary.skippedDuplicates}, ranked=${summary.ranked}, unranked=${summary.unranked}, demosMatched=${summary.demosMatched}`,
+      `\nSummary: totalFiles=${summary.totalFiles}, ingested=${summary.ingested}, skippedDuplicates=${summary.skippedDuplicates}, skippedBots=${summary.skippedBots}, ranked=${summary.ranked}, unranked=${summary.unranked}, demosMatched=${summary.demosMatched}`,
     );
   } finally {
     await close();

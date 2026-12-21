@@ -1120,4 +1120,67 @@ describe("pollServerSftp", () => {
     expect(entries.some((e) => e.event === "sftp_match_demo_backfill_expired")).toBe(true);
     expect(files.has(`${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`)).toBe(true);
   });
+
+  it("skips bot matches without uploading demos or ingesting and archives JSON to processed/", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const demoFilename =
+      "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_BOT_Fraggle_auto9417.wfdz22";
+    const botMatch = createValidMatchLog({ demoFilename });
+    botMatch.teams[1]!.players[0]!.isBot = true;
+    botMatch.teams[1]!.players[0]!.steamId = null;
+
+    const { client, files } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoFilename,
+            type: "-",
+            size: 184320,
+            modifyTime: nowMs - 30_000,
+          },
+        ],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_a4f9c2.json",
+            type: "-",
+            size: 1200,
+            modifyTime: nowMs - 2_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_a4f9c2.json`]:
+          JSON.stringify(botMatch),
+        [`${BASE_PATH}/demos/server/${demoFilename}`]: Buffer.from("bot-demo"),
+      },
+    });
+
+    const uploadDemoSpy = vi.fn(async () => "demos/duel/2026/08/should-not-upload.wfdz22");
+    const ingestMatchSpy = vi.fn();
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: { enabled: true, uploadDemo: uploadDemoSpy },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestMatchSpy,
+      findExistingMatchUuidsFn: async () => new Set(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.skippedBots).toBe(1);
+    expect(summary.ingested).toBe(0);
+    expect(summary.demosUploaded).toBe(0);
+    expect(summary.archived).toBe(1);
+    expect(summary.deferred).toBe(0);
+    expect(uploadDemoSpy).not.toHaveBeenCalled();
+    expect(ingestMatchSpy).not.toHaveBeenCalled();
+    expect(entries.some((e) => e.event === "sftp_match_skipped_bot")).toBe(true);
+    expect(
+      files.has(`${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`),
+    ).toBe(true);
+  });
 });

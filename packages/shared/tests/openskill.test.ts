@@ -10,6 +10,7 @@ import {
   createInitialPlayerRating,
   evaluateDuelEligibility,
   getProvisionalMatchThreshold,
+  hasBotParticipant,
   inflateSigmaForInactivity,
   matchLogSchema,
   normalizeMapSlug,
@@ -346,9 +347,12 @@ describe("evaluateDuelEligibility", () => {
 
   it("rejects matches with a bot present", () => {
     const match = createDuelMatch();
+    expect(hasBotParticipant(match)).toBe(false);
+
     match.teams[1]!.players[0]!.isBot = true;
     match.teams[1]!.players[0]!.steamId = null;
 
+    expect(hasBotParticipant(match)).toBe(true);
     expect(evaluateDuelEligibility(match)).toEqual({
       isRanked: false,
       unrankedReason: "bot_present",

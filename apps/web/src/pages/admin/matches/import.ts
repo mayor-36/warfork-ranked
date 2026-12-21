@@ -1,6 +1,7 @@
 import type { APIRoute } from "astro";
 import { adminJobs } from "@warfork-ranked/db";
 import {
+  hasBotParticipant,
   manualMatchEntrySchema,
   matchLogSchema,
   synthesizeManualMatchLog,
@@ -46,6 +47,9 @@ export const POST: APIRoute = async (context) => {
       const parsedPayload = matchLogSchema.parse(
         JSON.parse(jsonBuf.toString("utf8")),
       );
+      if (hasBotParticipant(parsedPayload)) {
+        throw new Error("Bot matches are not imported.");
+      }
 
       const jsonStagedFile = await stageUploadBuffer(
         auth.env.adminUploadDir,
