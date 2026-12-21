@@ -429,10 +429,7 @@ class SidecarRunner:
         atomic_write_text(rt.ranked_dir / "ratings.dat", ratings_dat)
         atomic_write_text(rt.ranked_dir / "ratings.ver", f"{version}\n")
 
-        raw_etag = resp_headers.get("etag", "").strip()
-        if raw_etag.startswith('"') and raw_etag.endswith('"') and len(raw_etag) >= 2:
-            raw_etag = raw_etag[1:-1]
-        rt.etag = raw_etag or version
+        rt.etag = version
         log.info("[%s] Synced ratings snapshot version=%s", rt.config.slug, rt.etag)
         return True
 
@@ -479,10 +476,7 @@ class SidecarRunner:
         atomic_write_text(rt.ranked_dir / "moderation.dat", mod_dat)
         atomic_write_text(rt.ranked_dir / "moderation.ver", f"{version}\n")
 
-        raw_etag = resp_headers.get("etag", "").strip()
-        if raw_etag.startswith('"') and raw_etag.endswith('"') and len(raw_etag) >= 2:
-            raw_etag = raw_etag[1:-1]
-        rt.mod_etag = raw_etag or version
+        rt.mod_etag = version
         log.info("[%s] Synced moderation snapshot version=%s", rt.config.slug, rt.mod_etag)
         return True
 

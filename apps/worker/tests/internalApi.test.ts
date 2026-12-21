@@ -447,6 +447,14 @@ describe("Worker internal HTTP API", () => {
     });
     expect(mod304.status).toBe(304);
 
+    const mod304WeakGzip = await fetch(`${baseUrl}/api/internal/moderation`, {
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "If-None-Match": `W/"${sampleModerationSnapshot.version}-gzip"`,
+      },
+    });
+    expect(mod304WeakGzip.status).toBe(304);
+
     const badEvents = await fetch(`${baseUrl}/api/internal/moderation/events`, {
       method: "POST",
       headers: {

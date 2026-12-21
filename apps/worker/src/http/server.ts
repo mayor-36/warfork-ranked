@@ -134,12 +134,17 @@ function matchesIfNoneMatch(
     return false;
   }
 
-  const exact = `"${version}"`;
-  const weak = `W/"${version}"`;
-  return raw
-    .split(",")
-    .map((part) => part.trim())
-    .some((tag) => tag === exact || tag === weak || tag === version);
+  return raw.split(",").some((part) => {
+    let tag = part.trim();
+    if (tag.startsWith("W/") || tag.startsWith("w/")) {
+      tag = tag.slice(2).trim();
+    }
+    if (tag.startsWith('"') && tag.endsWith('"') && tag.length >= 2) {
+      tag = tag.slice(1, -1);
+    }
+    tag = tag.replace(/-(?:gzip|zstd|br)$/i, "");
+    return tag === version;
+  });
 }
 
 /**

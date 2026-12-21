@@ -614,7 +614,7 @@ bool WF_Mod_IsSteamIdBanned( const String &in steamId )
         if ( g_wfModBans[i].steamId == steamId )
         {
             int64 exp = g_wfModBans[i].expiresAt;
-            if ( exp == 0 || localTime < exp )
+            if ( exp == 0 || int64( localTime ) < exp )
                 return true;
         }
     }
