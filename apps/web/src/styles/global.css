@@ -180,27 +180,40 @@
 
   .wf-table-compact {
     font-size: 0.8125rem;
+    background-color: transparent;
   }
 
   .wf-table-compact thead tr {
-    background-color: rgba(24, 29, 40, 0.82);
+    background-color: transparent;
+    border-bottom: 1px solid rgba(220, 226, 234, 0.22);
   }
 
   .wf-table-compact th {
-    padding: 0.35rem 0.65rem;
+    padding: 0.35rem 0.5rem;
     font-size: 0.6875rem;
   }
 
   .wf-table-compact td {
-    padding: 0.35rem 0.65rem;
+    padding: 0.35rem 0.5rem;
+  }
+
+  .wf-table-compact th:first-child,
+  .wf-table-compact td:first-child {
+    padding-left: 0;
+  }
+
+  .wf-table-compact th:last-child,
+  .wf-table-compact td:last-child {
+    padding-right: 0;
   }
 
   .wf-table-compact tbody tr {
-    border-bottom: 1px solid rgba(37, 45, 59, 0.7);
+    background-color: transparent;
+    border-bottom: 1px solid rgba(220, 226, 234, 0.14);
   }
 
   .wf-table-compact tbody tr:hover {
-    background-color: rgba(29, 36, 50, 0.75);
+    background-color: transparent;
   }
 }
 

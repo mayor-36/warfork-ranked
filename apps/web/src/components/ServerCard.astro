@@ -21,7 +21,7 @@ const steamUrl = isSafeConnectAddress
 ---
 
 <article
-  class="group border-border bg-surface hover:border-fork relative flex min-h-[280px] flex-col overflow-hidden border transition-colors"
+  class="group border-border bg-surface hover:border-fork relative flex aspect-video min-h-[280px] flex-col overflow-hidden border transition-colors"
 >
   {
     mapImageUrl ? (
@@ -109,35 +109,29 @@ const steamUrl = isSafeConnectAddress
   <div class="relative z-10 flex flex-1 flex-col px-4 pb-4">
     {
       snap && snap.players.length > 0 ? (
-        <div class="border-border/85 bg-canvas/75 flex flex-col overflow-hidden border backdrop-blur-[2px]">
-          <div class="border-border/70 bg-surface-alt/80 text-muted flex items-center justify-between border-b px-2.5 py-1.5 text-xs font-semibold tracking-wider uppercase">
-            <span>Live roster</span>
-            <span class="tabular-mono text-ink">{snap.players.length}</span>
-          </div>
-          <div class="max-h-52 overflow-y-auto">
-            <table class="wf-table wf-table-compact">
-              <thead>
+        <div class="max-h-52 overflow-y-auto">
+          <table class="wf-table wf-table-compact">
+            <thead>
+              <tr>
+                <th class="text-left">Player</th>
+                <th class="text-right">Score</th>
+                <th class="text-right">Ping</th>
+              </tr>
+            </thead>
+            <tbody>
+              {snap.players.map((p) => (
                 <tr>
-                  <th class="text-left">Player</th>
-                  <th class="text-right">Score</th>
-                  <th class="text-right">Ping</th>
+                  <td class="font-medium">
+                    <WarforkName raw={p.nameRaw} />
+                  </td>
+                  <td class="tabular-mono text-ink text-right">{p.score}</td>
+                  <td class="tabular-mono text-muted text-right text-xs">
+                    {p.ping} ms
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {snap.players.map((p) => (
-                  <tr>
-                    <td class="font-medium">
-                      <WarforkName raw={p.nameRaw} />
-                    </td>
-                    <td class="tabular-mono text-ink text-right">{p.score}</td>
-                    <td class="tabular-mono text-muted text-right text-xs">
-                      {p.ping} ms
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+              ))}
+            </tbody>
+          </table>
         </div>
       ) : (
         <div class="mt-auto pt-4">

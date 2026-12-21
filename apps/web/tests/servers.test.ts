@@ -1,6 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { getWebEnv } from "../src/lib/env.js";
-import { resolveServerMapImageUrl } from "../src/lib/queries/servers.js";
+import {
+  resolveServerMapImageUrl,
+  sortLiveServers,
+  type LiveServerView,
+} from "../src/lib/queries/servers.js";
+
+function makeServer(
+  overrides: Partial<LiveServerView> & { id: number; slug: string; name: string },
+): LiveServerView {
+  return {
+    host: "127.0.0.1",
+    udpPort: 44400,
+    region: "eu-west",
+    connectAddress: "127.0.0.1:44400",
+    snapshot: null,
+    ...overrides,
+  };
+}
 
 describe("resolveServerMapImageUrl", () => {
   const envWithR2 = getWebEnv({
@@ -30,5 +47,97 @@ describe("resolveServerMapImageUrl", () => {
     expect(
       resolveServerMapImageUrl("nonexistent_map_xyz", null, envWithR2),
     ).toBeNull();
+  });
+});
+
+describe("sortLiveServers", () => {
+  const now = new Date("2026-12-21T00:00:00Z");
+
+  it("places populated online servers first alphabetically, followed by empty/offline servers alphabetically", () => {
+    const input: LiveServerView[] = [
+      makeServer({
+        id: 1,
+        slug: "empty-z",
+        name: "Zebra Duel",
+        snapshot: {
+          isOnline: true,
+          hostnameRaw: "Zebra Duel",
+          gametype: "duel_ranked",
+          mapName: "wfdm12",
+          mapImageUrl: null,
+          playerCount: 0,
+          maxPlayers: 16,
+          players: [],
+          polledAt: now,
+        },
+      }),
+      makeServer({
+        id: 2,
+        slug: "pop-10",
+        name: "Warfork #10",
+        snapshot: {
+          isOnline: true,
+          hostnameRaw: "^1Warfork #10",
+          gametype: "duel_ranked",
+          mapName: "wfdm2",
+          mapImageUrl: null,
+          playerCount: 2,
+          maxPlayers: 16,
+          players: [],
+          polledAt: now,
+        },
+      }),
+      makeServer({
+        id: 3,
+        slug: "empty-a",
+        name: "Alpha Duel",
+        snapshot: null,
+      }),
+      makeServer({
+        id: 4,
+        slug: "pop-2",
+        name: "Warfork #2",
+        snapshot: {
+          isOnline: true,
+          hostnameRaw: "^4Warfork #2",
+          gametype: "duel_ranked",
+          mapName: "wfdm5",
+          mapImageUrl: null,
+          playerCount: 1,
+          maxPlayers: 16,
+          players: [],
+          polledAt: now,
+        },
+      }),
+      makeServer({
+        id: 5,
+        slug: "offline-stale",
+        name: "Bravo Offline",
+        snapshot: {
+          isOnline: false,
+          hostnameRaw: "Bravo Offline",
+          gametype: "duel_ranked",
+          mapName: "wfdm2",
+          mapImageUrl: null,
+          playerCount: 4,
+          maxPlayers: 16,
+          players: [],
+          polledAt: now,
+        },
+      }),
+    ];
+
+    const originalOrder = input.map((s) => s.slug);
+    const sorted = sortLiveServers(input);
+
+    expect(sorted.map((s) => s.slug)).toEqual([
+      "pop-2",
+      "pop-10",
+      "empty-a",
+      "offline-stale",
+      "empty-z",
+    ]);
+    // Does not mutate input
+    expect(input.map((s) => s.slug)).toEqual(originalOrder);
   });
 });
