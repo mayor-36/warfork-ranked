@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { getWebEnv } from "../src/lib/env.js";
 import {
+  isLiveServerSpectator,
   resolveServerMapImageUrl,
+  sortLiveServerPlayers,
   sortLiveServers,
+  SPECTATOR_SCORE,
   type LiveServerView,
 } from "../src/lib/queries/servers.js";
 
@@ -139,5 +142,42 @@ describe("sortLiveServers", () => {
     ]);
     // Does not mutate input
     expect(input.map((s) => s.slug)).toEqual(originalOrder);
+  });
+});
+
+describe("sortLiveServerPlayers & isLiveServerSpectator", () => {
+  it("identifies spectators by -9999 score or team 0 while keeping negative real scores as players", () => {
+    expect(isLiveServerSpectator({ score: SPECTATOR_SCORE, team: 0 })).toBe(true);
+    expect(isLiveServerSpectator({ score: SPECTATOR_SCORE, team: null })).toBe(true);
+    expect(isLiveServerSpectator({ score: 0, team: 0 })).toBe(true);
+    expect(isLiveServerSpectator({ score: -1, team: 2 })).toBe(false);
+    expect(isLiveServerSpectator({ score: 25, team: 3 })).toBe(false);
+  });
+
+  it("sorts active players by score descending and spectators after them alphabetically", () => {
+    const input = [
+      { score: -9999, ping: 30, nameRaw: "^1zeta", nameClean: "zeta", team: 0 },
+      { score: 5, ping: 20, nameRaw: "Beta", nameClean: "Beta", team: 2 },
+      { score: -9999, ping: 15, nameRaw: "^4Alpha", nameClean: "Alpha", team: 0 },
+      { score: 25, ping: 40, nameRaw: "Kenner", nameClean: "Kenner", team: 2 },
+      { score: 5, ping: 12, nameRaw: "^2Aaron", nameClean: "Aaron", team: 3 },
+      { score: -1, ping: 50, nameRaw: "Suicider", nameClean: "Suicider", team: 3 },
+      { score: -9999, ping: 31, nameRaw: "himejoshi#iwbd", nameClean: "himejoshi#iwbd", team: 0 },
+    ];
+
+    const originalNames = input.map((p) => p.nameClean);
+    const sorted = sortLiveServerPlayers(input);
+
+    expect(sorted.map((p) => p.nameClean)).toEqual([
+      "Kenner",
+      "Aaron",
+      "Beta",
+      "Suicider",
+      "Alpha",
+      "himejoshi#iwbd",
+      "zeta",
+    ]);
+    // Does not mutate input
+    expect(input.map((p) => p.nameClean)).toEqual(originalNames);
   });
 });

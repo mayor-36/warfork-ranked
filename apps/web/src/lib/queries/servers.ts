@@ -43,6 +43,41 @@ export function resolveServerMapImageUrl(
   return resolveMapImageUrl(slug, thumbnailR2Key, env);
 }
 
+export const SPECTATOR_SCORE = -9999;
+
+export function isLiveServerSpectator(
+  player: Pick<LiveServerPlayer, "score" | "team">,
+): boolean {
+  return player.score === SPECTATOR_SCORE || player.team === 0;
+}
+
+function getPlayerSortName(
+  player: Pick<LiveServerPlayer, "nameRaw" | "nameClean">,
+): string {
+  const cleaned = stripWarforkColors(player.nameRaw).trim();
+  return cleaned.length > 0 ? cleaned : player.nameClean.trim();
+}
+
+export function sortLiveServerPlayers(
+  playersList: readonly LiveServerPlayer[],
+): LiveServerPlayer[] {
+  return [...playersList].sort((a, b) => {
+    const aSpec = isLiveServerSpectator(a);
+    const bSpec = isLiveServerSpectator(b);
+    if (aSpec !== bSpec) {
+      return aSpec ? 1 : -1;
+    }
+    if (!aSpec && a.score !== b.score) {
+      return b.score - a.score;
+    }
+    return getPlayerSortName(a).localeCompare(
+      getPlayerSortName(b),
+      undefined,
+      { numeric: true, sensitivity: "base" },
+    );
+  });
+}
+
 function isServerPopulated(server: LiveServerView): boolean {
   const snap = server.snapshot;
   if (!snap || !snap.isOnline) {
@@ -129,7 +164,9 @@ export async function getActiveServersWithSnapshots(
               ),
               playerCount: row.playerCount ?? 0,
               maxPlayers: row.maxPlayers ?? 0,
-              players: Array.isArray(row.playersJson) ? row.playersJson : [],
+              players: sortLiveServerPlayers(
+                Array.isArray(row.playersJson) ? row.playersJson : [],
+              ),
               polledAt: row.polledAt,
             }
           : null,

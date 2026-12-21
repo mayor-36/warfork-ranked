@@ -121,10 +121,17 @@
 .wf-server-card-scrim {
   background: linear-gradient(
     180deg,
-    rgba(13, 16, 21, 0.84) 0%,
-    rgba(13, 16, 21, 0.58) 38%,
-    rgba(13, 16, 21, 0.84) 76%,
-    rgba(13, 16, 21, 0.94) 100%
+    rgba(13, 16, 21, 0.8) 0%,
+    rgba(13, 16, 21, 0.56) 45%,
+    rgba(13, 16, 21, 0.64) 100%
+  );
+}
+
+.wf-server-card-bottom-fade {
+  background: linear-gradient(
+    180deg,
+    rgba(13, 16, 21, 0) 0%,
+    var(--color-canvas) 100%
   );
 }
 
@@ -185,7 +192,7 @@
 
   .wf-table-compact thead tr {
     background-color: transparent;
-    border-bottom: 1px solid rgba(220, 226, 234, 0.22);
+    border-bottom: 0;
   }
 
   .wf-table-compact th {
@@ -194,7 +201,7 @@
   }
 
   .wf-table-compact td {
-    padding: 0.35rem 0.5rem;
+    padding: 0.3rem 0.5rem;
   }
 
   .wf-table-compact th:first-child,
@@ -209,7 +216,7 @@
 
   .wf-table-compact tbody tr {
     background-color: transparent;
-    border-bottom: 1px solid rgba(220, 226, 234, 0.14);
+    border-bottom: 0;
   }
 
   .wf-table-compact tbody tr:hover {
