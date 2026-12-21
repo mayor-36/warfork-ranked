@@ -1,11 +1,15 @@
 ---
-import { getRegionLabel } from "@warfork-ranked/shared";
+import {
+  getRegionLabel,
+  isEnabledRegion,
+  normalizeRegionSlug,
+  STEAM_ID_64_REGEX,
+} from "@warfork-ranked/shared";
 import {
   isLiveServerSpectator,
   sortLiveServerPlayers,
   type LiveServerView,
 } from "../lib/queries/servers.js";
-import { formatUtcTimestamp } from "../lib/format.js";
 import WarforkName from "./WarforkName.astro";
 
 interface Props {
@@ -14,15 +18,34 @@ interface Props {
 
 const { server } = Astro.props;
 const snap = server.snapshot;
-const isOnline = snap?.isOnline ?? false;
 const displayHostname = snap?.hostnameRaw?.trim() || server.name;
 const mapSlug = snap?.mapName?.trim().toLowerCase() || null;
 const mapImageUrl = snap?.mapImageUrl ?? null;
 const players = snap ? sortLiveServerPlayers(snap.players) : [];
+const canonicalRegion = normalizeRegionSlug(server.region);
+const enabledRegion =
+  canonicalRegion && isEnabledRegion(canonicalRegion) ? canonicalRegion : null;
+const regionLabel = getRegionLabel(server.region);
+const regionHref = enabledRegion
+  ? `/leaderboard?region=${encodeURIComponent(enabledRegion)}`
+  : null;
+const mapHref =
+  enabledRegion && mapSlug
+    ? `/leaderboard?region=${encodeURIComponent(enabledRegion)}&map=${encodeURIComponent(mapSlug)}`
+    : null;
 const isSafeConnectAddress = /^[A-Za-z0-9._-]+:\d{1,5}$/.test(server.connectAddress);
 const steamUrl = isSafeConnectAddress
   ? `steam://connect/${server.connectAddress}`
   : null;
+
+function buildPlayerHref(steamId: string | null): string | null {
+  if (!steamId || !STEAM_ID_64_REGEX.test(steamId)) {
+    return null;
+  }
+  return enabledRegion
+    ? `/players/${encodeURIComponent(steamId)}?region=${encodeURIComponent(enabledRegion)}`
+    : `/players/${encodeURIComponent(steamId)}`;
+}
 ---
 
 <article
@@ -39,10 +62,7 @@ const steamUrl = isSafeConnectAddress
           aria-hidden="true"
           loading="lazy"
           decoding="async"
-          class:list={[
-            "pointer-events-none absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]",
-            !isOnline && "opacity-45 grayscale",
-          ]}
+          class="pointer-events-none absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
         />
       ) : (
         <div
@@ -61,105 +81,102 @@ const steamUrl = isSafeConnectAddress
     />
 
     <div class="relative z-10 p-4 pb-3">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <span
-            class="inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide whitespace-nowrap"
-            title={
-              snap
-                ? `Last polled ${formatUtcTimestamp(snap.polledAt)}`
-                : "Not yet polled"
-            }
-          >
-            <span
-              class:list={[
-                "inline-block h-2 w-2",
-                isOnline ? "bg-positive" : "bg-war-dim",
-              ]}
-              aria-hidden="true"
-            />
-            <span class={isOnline ? "text-positive" : "text-muted"}>
-              {isOnline ? "ONLINE" : snap ? "OFFLINE" : "IDLE"}
-            </span>
-          </span>
-
-          <span
-            class="border-border bg-canvas/85 text-fork tabular-mono border px-1.5 py-0.5 text-xs font-medium"
-          >
-            {getRegionLabel(server.region)}
-          </span>
-        </div>
-
-        <span
-          class="border-border/80 bg-canvas/75 text-ink tabular-mono border px-2 py-0.5 text-xs"
+      <div class="flex items-start justify-between gap-3">
+        <h2
+          class="text-ink min-w-0 flex-1 text-base leading-snug font-semibold sm:text-lg"
         >
-          {mapSlug ?? "—"}
-        </span>
-      </div>
+          <WarforkName raw={displayHostname} />
+        </h2>
 
-      <h2 class="text-ink mt-2.5 text-base leading-snug font-semibold sm:text-lg">
-        <WarforkName raw={displayHostname} />
-      </h2>
+        <div class="flex shrink-0 items-center gap-1.5">
+          {
+            regionHref ? (
+              <a
+                href={regionHref}
+                class="border-border bg-canvas/85 text-fork hover:border-fork hover:bg-canvas tabular-mono border px-1.5 py-0.5 text-xs font-medium no-underline transition-colors hover:no-underline"
+              >
+                {regionLabel}
+              </a>
+            ) : (
+              <span class="border-border bg-canvas/85 text-fork tabular-mono border px-1.5 py-0.5 text-xs font-medium">
+                {regionLabel}
+              </span>
+            )
+          }
 
-      <div
-        class="tabular-mono mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm"
-      >
-        <span>
-          <span class="text-muted">gametype</span>{" "}
-          <span class="text-ink font-medium">{snap?.gametype ?? "duel"}</span>
-        </span>
-
-        <span>
-          <span class="text-muted">players</span>{" "}
-          <span class="text-ink font-medium">
-            {snap ? `${snap.playerCount}/${snap.maxPlayers}` : "—"}
-          </span>
-        </span>
+          {
+            mapHref && mapSlug ? (
+              <a
+                href={mapHref}
+                class="border-border/80 bg-canvas/75 text-ink hover:border-fork hover:text-fork hover:bg-canvas tabular-mono border px-2 py-0.5 text-xs no-underline transition-colors hover:no-underline"
+              >
+                {mapSlug}
+              </a>
+            ) : (
+              <span class="border-border/80 bg-canvas/75 text-ink tabular-mono border px-2 py-0.5 text-xs">
+                {mapSlug ?? "—"}
+              </span>
+            )
+          }
+        </div>
       </div>
     </div>
 
     <div class="relative z-10 flex flex-1 flex-col px-4 pb-4">
       {
-        players.length > 0 ? (
+        players.length > 0 && snap ? (
           <div class="overflow-x-auto">
             <table class="wf-table wf-table-compact">
               <thead>
                 <tr>
-                  <th class="text-left">Player</th>
+                  <th class="text-left">
+                    Players{" "}
+                    <span class="tabular-mono">
+                      ({snap.playerCount}/{snap.maxPlayers})
+                    </span>
+                  </th>
                   <th class="text-right">Score</th>
                   <th class="text-right">Ping</th>
                 </tr>
               </thead>
               <tbody>
-                {players.map((p) => (
-                  <tr>
-                    <td class="font-medium">
-                      <WarforkName raw={p.nameRaw} />
-                    </td>
-                    <td
-                      class:list={[
-                        "tabular-mono text-right",
-                        isLiveServerSpectator(p) ? "text-muted" : "text-ink",
-                      ]}
-                    >
-                      {isLiveServerSpectator(p) ? "SPEC" : p.score}
-                    </td>
-                    <td class="tabular-mono text-muted text-right">
-                      {p.ping} ms
-                    </td>
-                  </tr>
-                ))}
+                {players.map((p) => {
+                  const playerHref = buildPlayerHref(p.steamId);
+                  return (
+                    <tr>
+                      <td class="font-medium">
+                        {playerHref ? (
+                          <a
+                            href={playerHref}
+                            class="text-ink hover:text-fork font-medium no-underline hover:underline"
+                          >
+                            <WarforkName raw={p.nameRaw} />
+                          </a>
+                        ) : (
+                          <WarforkName raw={p.nameRaw} />
+                        )}
+                      </td>
+                      <td
+                        class:list={[
+                          "tabular-mono text-right",
+                          isLiveServerSpectator(p) ? "text-muted" : "text-ink",
+                        ]}
+                      >
+                        {isLiveServerSpectator(p) ? "SPEC" : p.score}
+                      </td>
+                      <td class="tabular-mono text-muted text-right">
+                        {p.ping} ms
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         ) : (
           <div class="mt-auto pt-4">
-            <p class="text-muted/90 tabular-mono text-xs">
-              {isOnline
-                ? "No players connected"
-                : snap
-                  ? "Server offline"
-                  : "Awaiting status poll"}
+            <p class="text-muted/90 tabular-mono text-xs sm:text-sm">
+              {snap ? `0/${snap.maxPlayers} players` : "No players connected"}
             </p>
           </div>
         )

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { getWebEnv } from "../src/lib/env.js";
 import {
+  buildLivePlayerLookup,
   isLiveServerSpectator,
+  resolveLivePlayerSteamId,
   resolveServerMapImageUrl,
   sortLiveServerPlayers,
   sortLiveServers,
@@ -179,5 +181,78 @@ describe("sortLiveServerPlayers & isLiveServerSpectator", () => {
     ]);
     // Does not mutate input
     expect(input.map((p) => p.nameClean)).toEqual(originalNames);
+  });
+});
+
+describe("buildLivePlayerLookup & resolveLivePlayerSteamId", () => {
+  const lookup = buildLivePlayerLookup(
+    [
+      {
+        steamId: "76561198000000001",
+        latestName: "Kenner",
+        latestNameRaw: "^1Kenner",
+      },
+      {
+        steamId: "76561198000000002",
+        latestName: "Player",
+        latestNameRaw: "Player",
+      },
+      {
+        steamId: "76561198000000003",
+        latestName: "Player",
+        latestNameRaw: "^4Player",
+      },
+    ],
+    [
+      {
+        steamId: "76561198000000004",
+        name: "OldAlias",
+        nameRaw: "^2OldAlias",
+      },
+      {
+        steamId: "76561198000000004",
+        name: "OldAlias",
+        nameRaw: "^3OldAlias",
+      },
+    ],
+  );
+
+  it("matches exact latestNameRaw and case-insensitive latestName", () => {
+    expect(
+      resolveLivePlayerSteamId(
+        { nameRaw: "^1Kenner", nameClean: "Kenner" },
+        lookup,
+      ),
+    ).toBe("76561198000000001");
+    expect(
+      resolveLivePlayerSteamId(
+        { nameRaw: "^7kenner", nameClean: "kenner" },
+        lookup,
+      ),
+    ).toBe("76561198000000001");
+  });
+
+  it("falls back to unique alias matches even across multiple color variants for the same player", () => {
+    expect(
+      resolveLivePlayerSteamId(
+        { nameRaw: "oldalias", nameClean: "oldalias" },
+        lookup,
+      ),
+    ).toBe("76561198000000004");
+  });
+
+  it("uses exact raw match when clean name is ambiguous, and returns null when still ambiguous", () => {
+    expect(
+      resolveLivePlayerSteamId(
+        { nameRaw: "^4Player", nameClean: "Player" },
+        lookup,
+      ),
+    ).toBe("76561198000000003");
+    expect(
+      resolveLivePlayerSteamId(
+        { nameRaw: "^2Player", nameClean: "Player" },
+        lookup,
+      ),
+    ).toBeNull();
   });
 });

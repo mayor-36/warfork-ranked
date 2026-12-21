@@ -1,14 +1,20 @@
-import { asc, eq, sql } from "drizzle-orm";
+import { asc, eq, inArray, or, sql } from "drizzle-orm";
 import { normalizeMapSlug, stripWarforkColors } from "@warfork-ranked/shared";
 import {
   liveServerSnapshots,
   maps,
+  playerAliases,
+  players,
   servers,
   type Database,
   type LiveServerPlayer,
 } from "@warfork-ranked/db";
 import type { WebEnv } from "../env.js";
 import { resolveMapImageUrl } from "../mapImages.js";
+
+export interface LiveServerPlayerView extends LiveServerPlayer {
+  steamId: string | null;
+}
 
 export interface LiveServerView {
   id: number;
@@ -26,7 +32,7 @@ export interface LiveServerView {
     mapImageUrl: string | null;
     playerCount: number;
     maxPlayers: number;
-    players: LiveServerPlayer[];
+    players: LiveServerPlayerView[];
     polledAt: Date;
   } | null;
 }
@@ -58,9 +64,9 @@ function getPlayerSortName(
   return cleaned.length > 0 ? cleaned : player.nameClean.trim();
 }
 
-export function sortLiveServerPlayers(
-  playersList: readonly LiveServerPlayer[],
-): LiveServerPlayer[] {
+export function sortLiveServerPlayers<T extends LiveServerPlayer>(
+  playersList: readonly T[],
+): T[] {
   return [...playersList].sort((a, b) => {
     const aSpec = isLiveServerSpectator(a);
     const bSpec = isLiveServerSpectator(b);
@@ -76,6 +82,96 @@ export function sortLiveServerPlayers(
       { numeric: true, sensitivity: "base" },
     );
   });
+}
+
+export interface LivePlayerLookupRow {
+  steamId: string;
+  latestName: string;
+  latestNameRaw: string;
+}
+
+export interface LivePlayerAliasLookupRow {
+  steamId: string;
+  name: string;
+  nameRaw: string;
+}
+
+export interface LivePlayerLookup {
+  latestRawMap: Map<string, Set<string>>;
+  latestCleanMap: Map<string, Set<string>>;
+  aliasRawMap: Map<string, Set<string>>;
+  aliasCleanMap: Map<string, Set<string>>;
+}
+
+function addLookupEntry(
+  map: Map<string, Set<string>>,
+  key: string,
+  steamId: string,
+): void {
+  if (!key) {
+    return;
+  }
+  const existing = map.get(key);
+  if (existing) {
+    existing.add(steamId);
+  } else {
+    map.set(key, new Set([steamId]));
+  }
+}
+
+function getUniqueMatch(
+  map: Map<string, Set<string>>,
+  key: string,
+): string | null {
+  if (!key) {
+    return null;
+  }
+  const matches = map.get(key);
+  if (!matches || matches.size !== 1) {
+    return null;
+  }
+  return matches.values().next().value ?? null;
+}
+
+export function buildLivePlayerLookup(
+  playerRows: readonly LivePlayerLookupRow[],
+  aliasRows: readonly LivePlayerAliasLookupRow[],
+): LivePlayerLookup {
+  const latestRawMap = new Map<string, Set<string>>();
+  const latestCleanMap = new Map<string, Set<string>>();
+  const aliasRawMap = new Map<string, Set<string>>();
+  const aliasCleanMap = new Map<string, Set<string>>();
+
+  for (const row of playerRows) {
+    addLookupEntry(latestRawMap, row.latestNameRaw.trim(), row.steamId);
+    addLookupEntry(
+      latestCleanMap,
+      row.latestName.trim().toLowerCase(),
+      row.steamId,
+    );
+  }
+
+  for (const row of aliasRows) {
+    addLookupEntry(aliasRawMap, row.nameRaw.trim(), row.steamId);
+    addLookupEntry(aliasCleanMap, row.name.trim().toLowerCase(), row.steamId);
+  }
+
+  return { latestRawMap, latestCleanMap, aliasRawMap, aliasCleanMap };
+}
+
+export function resolveLivePlayerSteamId(
+  player: Pick<LiveServerPlayer, "nameRaw" | "nameClean">,
+  lookup: LivePlayerLookup,
+): string | null {
+  const rawKey = player.nameRaw.trim();
+  const cleanKey = getPlayerSortName(player).toLowerCase();
+
+  return (
+    getUniqueMatch(lookup.latestRawMap, rawKey) ??
+    getUniqueMatch(lookup.latestCleanMap, cleanKey) ??
+    getUniqueMatch(lookup.aliasRawMap, rawKey) ??
+    getUniqueMatch(lookup.aliasCleanMap, cleanKey)
+  );
 }
 
 function isServerPopulated(server: LiveServerView): boolean {
@@ -111,6 +207,73 @@ export function sortLiveServers(
   });
 }
 
+async function fetchLivePlayerLookup(
+  db: Database,
+  allPlayers: readonly LiveServerPlayer[],
+): Promise<LivePlayerLookup> {
+  const rawSet = new Set<string>();
+  const cleanSet = new Set<string>();
+
+  for (const p of allPlayers) {
+    const rawKey = p.nameRaw.trim();
+    if (rawKey.length > 0) {
+      rawSet.add(rawKey);
+    }
+    const cleanKey = getPlayerSortName(p).toLowerCase();
+    if (cleanKey.length > 0) {
+      cleanSet.add(cleanKey);
+    }
+  }
+
+  const rawNames = Array.from(rawSet);
+  const cleanNames = Array.from(cleanSet);
+
+  if (rawNames.length === 0 && cleanNames.length === 0) {
+    return buildLivePlayerLookup([], []);
+  }
+
+  const playerConds = [];
+  if (rawNames.length > 0) {
+    playerConds.push(inArray(players.latestNameRaw, rawNames));
+  }
+  if (cleanNames.length > 0) {
+    playerConds.push(
+      inArray(sql`lower(btrim(${players.latestName}))`, cleanNames),
+    );
+  }
+
+  const aliasConds = [];
+  if (rawNames.length > 0) {
+    aliasConds.push(inArray(playerAliases.nameRaw, rawNames));
+  }
+  if (cleanNames.length > 0) {
+    aliasConds.push(
+      inArray(sql`lower(btrim(${playerAliases.name}))`, cleanNames),
+    );
+  }
+
+  const [playerRows, aliasRows] = await Promise.all([
+    db
+      .select({
+        steamId: players.steamId,
+        latestName: players.latestName,
+        latestNameRaw: players.latestNameRaw,
+      })
+      .from(players)
+      .where(playerConds.length === 1 ? playerConds[0] : or(...playerConds)),
+    db
+      .select({
+        steamId: playerAliases.steamId,
+        name: playerAliases.name,
+        nameRaw: playerAliases.nameRaw,
+      })
+      .from(playerAliases)
+      .where(aliasConds.length === 1 ? aliasConds[0] : or(...aliasConds)),
+  ]);
+
+  return buildLivePlayerLookup(playerRows, aliasRows);
+}
+
 export async function getActiveServersWithSnapshots(
   db: Database,
 ): Promise<LiveServerView[]> {
@@ -142,6 +305,15 @@ export async function getActiveServersWithSnapshots(
     .where(eq(servers.isActive, true))
     .orderBy(asc(servers.id));
 
+  const allSnapshotPlayers: LiveServerPlayer[] = [];
+  for (const row of rows) {
+    if (Array.isArray(row.playersJson)) {
+      allSnapshotPlayers.push(...row.playersJson);
+    }
+  }
+
+  const playerLookup = await fetchLivePlayerLookup(db, allSnapshotPlayers);
+
   return sortLiveServers(
     rows.map((row) => ({
       id: row.id,
@@ -165,7 +337,12 @@ export async function getActiveServersWithSnapshots(
               playerCount: row.playerCount ?? 0,
               maxPlayers: row.maxPlayers ?? 0,
               players: sortLiveServerPlayers(
-                Array.isArray(row.playersJson) ? row.playersJson : [],
+                (Array.isArray(row.playersJson) ? row.playersJson : []).map(
+                  (p) => ({
+                    ...p,
+                    steamId: resolveLivePlayerSteamId(p, playerLookup),
+                  }),
+                ),
               ),
               polledAt: row.polledAt,
             }

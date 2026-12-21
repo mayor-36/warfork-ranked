@@ -4,7 +4,9 @@ import ServerCard from "../../components/ServerCard.astro";
 import { getDb } from "../../lib/db.js";
 import { getActiveServersWithSnapshots } from "../../lib/queries/servers.js";
 
-const servers = await getActiveServersWithSnapshots(getDb());
+const servers = (await getActiveServersWithSnapshots(getDb())).filter(
+  (server) => server.snapshot?.isOnline === true,
+);
 ---
 
 <BaseLayout
@@ -18,7 +20,7 @@ const servers = await getActiveServersWithSnapshots(getDb());
       <div class="flex flex-wrap items-baseline gap-3">
         <h1 class="text-ink text-xl font-semibold tracking-tight">Servers</h1>
         <span class="text-dim tabular-mono text-sm">
-          {servers.length} active
+          {servers.length} online
         </span>
       </div>
     </div>
@@ -26,7 +28,7 @@ const servers = await getActiveServersWithSnapshots(getDb());
     {
       servers.length === 0 ? (
         <div class="border-border bg-surface text-muted border px-4 py-6 text-center text-sm">
-          No active servers configured.
+          No online servers available.
         </div>
       ) : (
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
