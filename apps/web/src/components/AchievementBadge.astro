@@ -38,7 +38,7 @@ const displayDescription = isHiddenSecret
     "flex flex-col justify-between gap-2 border p-3 transition-colors",
     isUnlockedVisual
       ? "border-border-strong bg-surface-alt"
-      : "border-border bg-surface opacity-70",
+      : "border-border bg-canvas/70 opacity-75",
   ]}
 >
   <div class="space-y-1.5">
@@ -56,7 +56,7 @@ const displayDescription = isHiddenSecret
           "tabular-mono shrink-0 border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider",
           isUnlockedVisual
             ? tierClass
-            : "border-border bg-canvas text-dim",
+            : "border-border bg-surface text-dim",
         ]}
       >
         {achievement.tier}
