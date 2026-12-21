@@ -186,8 +186,14 @@
   }
 
   .wf-table-compact {
-    font-size: 0.8125rem;
+    font-size: 0.75rem;
     background-color: transparent;
+  }
+
+  @media (min-width: 640px) {
+    .wf-table-compact {
+      font-size: 0.875rem;
+    }
   }
 
   .wf-table-compact thead tr {
@@ -197,7 +203,7 @@
 
   .wf-table-compact th {
     padding: 0.35rem 0.5rem;
-    font-size: 0.6875rem;
+    font-size: inherit;
   }
 
   .wf-table-compact td {

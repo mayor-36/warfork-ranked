@@ -56,7 +56,7 @@ const steamUrl = isSafeConnectAddress
       aria-hidden="true"
     />
     <div
-      class="wf-server-card-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 h-12"
+      class="wf-server-card-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 h-8"
       aria-hidden="true"
     />
 
@@ -105,7 +105,7 @@ const steamUrl = isSafeConnectAddress
         class="tabular-mono mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm"
       >
         <span>
-          <span class="text-muted">mode</span>{" "}
+          <span class="text-muted">gametype</span>{" "}
           <span class="text-ink font-medium">{snap?.gametype ?? "duel"}</span>
         </span>
 
@@ -136,10 +136,15 @@ const steamUrl = isSafeConnectAddress
                     <td class="font-medium">
                       <WarforkName raw={p.nameRaw} />
                     </td>
-                    <td class="tabular-mono text-ink text-right">
-                      {isLiveServerSpectator(p) ? "" : p.score}
+                    <td
+                      class:list={[
+                        "tabular-mono text-right",
+                        isLiveServerSpectator(p) ? "text-muted" : "text-ink",
+                      ]}
+                    >
+                      {isLiveServerSpectator(p) ? "SPEC" : p.score}
                     </td>
-                    <td class="tabular-mono text-muted text-right text-xs">
+                    <td class="tabular-mono text-muted text-right">
                       {p.ping} ms
                     </td>
                   </tr>
@@ -163,7 +168,7 @@ const steamUrl = isSafeConnectAddress
   </div>
 
   <div
-    class="bg-canvas relative z-10 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+    class="border-border bg-canvas relative z-10 flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2.5"
   >
     <div class="flex min-w-0 items-center gap-2">
       <code class="tabular-mono text-ink/95 truncate select-all text-xs sm:text-sm">
