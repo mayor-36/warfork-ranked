@@ -18,6 +18,16 @@ const navLinks = [
   { href: "/admin/maps", label: "Maps", visible: true },
   { href: "/admin/matches", label: "Matches", visible: true },
   {
+    href: "/admin/moderation",
+    label: "Moderation",
+    visible: hasPermission(session?.role, "players:moderate"),
+  },
+  {
+    href: "/admin/slurs",
+    label: "Slur Filter",
+    visible: hasPermission(session?.role, "admin:read"),
+  },
+  {
     href: "/admin/users",
     label: "Staff",
     visible: hasPermission(session?.role, "admin:users"),

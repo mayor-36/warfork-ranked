@@ -1,6 +1,6 @@
 ---
-import { count, desc, eq, isNull } from "drizzle-orm";
-import { adminJobs, maps, matches, servers } from "@warfork-ranked/db";
+import { and, count, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { adminJobs, maps, matches, playerBans, servers } from "@warfork-ranked/db";
 import { hasPermission } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../components/AdminAccessGate.astro";
 import AdminLayout from "../../layouts/AdminLayout.astro";
@@ -15,7 +15,7 @@ if (!auth.ok) {
 
 const session = auth.ok ? auth.session : auth.session;
 
-const [serverStats, mapStats, matchStats, recentJobs] = auth.ok
+const [serverStats, mapStats, matchStats, activeBanStats, recentJobs] = auth.ok
   ? await Promise.all([
       auth.db
         .select({
@@ -37,6 +37,17 @@ const [serverStats, mapStats, matchStats, recentJobs] = auth.ok
         .where(eq(matches.isHidden, false)),
       auth.db
         .select({
+          total: count(),
+        })
+        .from(playerBans)
+        .where(
+          and(
+            isNull(playerBans.revokedAt),
+            or(isNull(playerBans.expiresAt), sql`${playerBans.expiresAt} > NOW()`),
+          ),
+        ),
+      auth.db
+        .select({
           id: adminJobs.id,
           type: adminJobs.type,
           status: adminJobs.status,
@@ -52,7 +63,7 @@ const [serverStats, mapStats, matchStats, recentJobs] = auth.ok
         .orderBy(desc(adminJobs.createdAt), desc(adminJobs.id))
         .limit(20),
     ])
-  : [[{ total: 0 }], [{ total: 0 }], [{ total: 0 }], []];
+  : [[{ total: 0 }], [{ total: 0 }], [{ total: 0 }], [{ total: 0 }], []];
 
 const canViewAllJobs =
   auth.ok && hasPermission(auth.session.role, "admin:audit_read");
@@ -100,7 +111,7 @@ const visibleJobs = auth.ok
           </div>
         </div>
 
-        <div class="grid gap-4 sm:grid-cols-3">
+        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <a
             href="/admin/servers"
             class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
@@ -141,6 +152,20 @@ const visibleJobs = auth.ok
             </div>
             <div class="text-dim mt-1 text-xs">
               Void, hide, import, or replay ratings &rarr;
+            </div>
+          </a>
+          <a
+            href="/admin/moderation"
+            class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
+          >
+            <div class="text-muted text-xs font-semibold uppercase tracking-wider">
+              Active Bans
+            </div>
+            <div class="tabular-mono text-ink mt-1 text-2xl font-bold">
+              {Number(activeBanStats[0]?.total ?? 0)}
+            </div>
+            <div class="text-dim mt-1 text-xs">
+              Bans, name obscuring &amp; auto-kick log &rarr;
             </div>
           </a>
         </div>

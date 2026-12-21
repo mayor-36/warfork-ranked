@@ -3,6 +3,12 @@ export * from "./client.js";
 export { runMigrations } from "./migrate.js";
 export { seedDatabase, STOCK_DUEL_MAPS } from "./seed.js";
 export {
+  decodeDefaultSlurAllowlist,
+  decodeDefaultSlurRules,
+  type SlurAllowlistSeedEntry,
+  type SlurRuleSeedEntry,
+} from "./slurSeed.js";
+export {
   ensureReadOnlyWebRole,
   DEFAULT_WEB_DB_USER,
   validatePgRoleName,

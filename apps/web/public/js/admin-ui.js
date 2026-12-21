@@ -77,4 +77,162 @@
       // ignore history errors
     }
   });
+
+  // 4. Ban duration preset selector on /admin/moderation
+  const syncCustomDurationVisibility = (selectEl) => {
+    const customWrap = document.querySelector("[data-ban-custom-expires]");
+    if (!customWrap) return;
+    const isCustom = selectEl.value === "custom";
+    customWrap.classList.toggle("hidden", !isCustom);
+    const input = customWrap.querySelector("input");
+    if (input instanceof HTMLInputElement) {
+      input.required = isCustom;
+    }
+  };
+
+  document.querySelectorAll("[data-ban-duration-select]").forEach((el) => {
+    if (el instanceof HTMLSelectElement) {
+      syncCustomDurationVisibility(el);
+      el.addEventListener("change", () => syncCustomDurationVisibility(el));
+    }
+  });
+
+  // 5. 1-Click Ban prefill from Auto-Moderation Event Log on /admin/moderation
+  document.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const btn = target.closest("[data-prefill-ban-steamid]");
+    if (!(btn instanceof HTMLElement)) return;
+
+    const steamId = btn.getAttribute("data-prefill-ban-steamid") ?? "";
+    const obscure = btn.getAttribute("data-prefill-ban-obscure") === "true";
+    const reason = btn.getAttribute("data-prefill-ban-reason") ?? "";
+
+    const steamInput = document.getElementById("ban-steam-id");
+    if (steamInput instanceof HTMLInputElement && steamId) {
+      event.preventDefault();
+      steamInput.value = steamId;
+      const obscureInput = document.getElementById("ban-obscure-name");
+      if (obscureInput instanceof HTMLInputElement) {
+        obscureInput.checked = obscure;
+      }
+      const reasonInput = document.getElementById("ban-reason");
+      if (reasonInput instanceof HTMLInputElement && reason && !reasonInput.value) {
+        reasonInput.value = reason;
+      }
+      const formSection = document.getElementById("ban-player-section");
+      if (formSection) {
+        formSection.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      steamInput.focus();
+    }
+  });
+
+  // 6. Player search autocomplete on /admin/moderation
+  const searchInput = document.querySelector("[data-player-search-input]");
+  const resultsBox = document.querySelector("[data-player-search-results]");
+  if (searchInput instanceof HTMLInputElement && resultsBox instanceof HTMLElement) {
+    let timerId = 0;
+    searchInput.addEventListener("input", () => {
+      window.clearTimeout(timerId);
+      const q = searchInput.value.trim();
+      if (q.length < 2) {
+        resultsBox.innerHTML = "";
+        resultsBox.classList.add("hidden");
+        return;
+      }
+      timerId = window.setTimeout(async () => {
+        try {
+          const resp = await fetch(`/admin/moderation/players?q=${encodeURIComponent(q)}`, {
+            credentials: "same-origin",
+          });
+          if (!resp.ok) return;
+          const data = await resp.json();
+          const items = Array.isArray(data.items) ? data.items : [];
+          resultsBox.innerHTML = "";
+          if (items.length === 0) {
+            resultsBox.classList.add("hidden");
+            return;
+          }
+          for (const item of items) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className =
+              "hover:bg-surface-alt flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs";
+            const left = document.createElement("span");
+            left.className = "text-ink font-medium truncate";
+            left.textContent = item.latestName;
+            const right = document.createElement("span");
+            right.className = "tabular-mono text-dim shrink-0";
+            const tags = [item.steamId];
+            if (item.isBanned) tags.push("[BANNED]");
+            if (item.obscureName) tags.push("[OBSCURED]");
+            right.textContent = tags.join(" ");
+            btn.appendChild(left);
+            btn.appendChild(right);
+            btn.addEventListener("click", () => {
+              const steamInput = document.getElementById("ban-steam-id");
+              if (steamInput instanceof HTMLInputElement) {
+                steamInput.value = item.steamId;
+                steamInput.focus();
+              }
+              searchInput.value = `${item.latestName} (${item.steamId})`;
+              resultsBox.classList.add("hidden");
+            });
+            resultsBox.appendChild(btn);
+          }
+          resultsBox.classList.remove("hidden");
+        } catch {
+          // ignore transient network errors
+        }
+      }, 220);
+    });
+  }
+
+  // 7. Live "Test Text" checker on /admin/slurs
+  const slurTestForm = document.querySelector("[data-slur-test-form]");
+  const slurTestOutput = document.querySelector("[data-slur-test-output]");
+  if (slurTestForm instanceof HTMLFormElement && slurTestOutput instanceof HTMLElement) {
+    slurTestForm.addEventListener("submit", async (event) => {
+      const input = slurTestForm.querySelector('input[name="testText"]');
+      if (!(input instanceof HTMLInputElement)) return;
+      event.preventDefault();
+      const text = input.value;
+      try {
+        const resp = await fetch(`/admin/slurs/test?text=${encodeURIComponent(text)}`, {
+          credentials: "same-origin",
+        });
+        if (!resp.ok) {
+          slurTestForm.submit();
+          return;
+        }
+        const data = await resp.json();
+        slurTestOutput.innerHTML = "";
+        slurTestOutput.classList.remove("hidden");
+
+        const statusLine = document.createElement("div");
+        statusLine.className = data.matched
+          ? "text-negative font-semibold text-sm"
+          : "text-positive font-semibold text-sm";
+        statusLine.textContent = data.matched && data.matchedRule
+          ? `MATCHED Rule #${data.matchedRule.id}: "${data.matchedRule.term}" (${data.matchedRule.category} · ${data.matchedRule.matchMode})`
+          : "CLEAN — No active slur rules matched.";
+        slurTestOutput.appendChild(statusLine);
+
+        const normLine = document.createElement("div");
+        normLine.className = "tabular-mono text-muted mt-1 text-xs";
+        normLine.textContent = `Normalized (i-variant): ${data.normalizedTextI || "—"} | (l-variant): ${data.normalizedTextL || "—"}`;
+        slurTestOutput.appendChild(normLine);
+
+        if (Array.isArray(data.allowlistHits) && data.allowlistHits.length > 0) {
+          const allowLine = document.createElement("div");
+          allowLine.className = "tabular-mono text-fork mt-1 text-xs";
+          allowLine.textContent = `Allowlist masked: ${data.allowlistHits.join(", ")}`;
+          slurTestOutput.appendChild(allowLine);
+        }
+      } catch {
+        slurTestForm.submit();
+      }
+    });
+  }
 })();

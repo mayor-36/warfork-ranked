@@ -4,6 +4,10 @@ import {
   steamId64Schema,
   type MatchLog,
 } from "../schemas/matchLog.js";
+import {
+  SLUR_CATEGORIES,
+  SLUR_MATCH_MODES,
+} from "../moderation/slurs.js";
 import { ADMIN_ROLES } from "./rbac.js";
 
 const SAFE_MAP_SLUG_REGEX = /^[a-z0-9_-]{1,64}$/;
@@ -323,3 +327,220 @@ export const rconCommandSchema = z.discriminatedUnion("command", [
 ]);
 
 export type RconCommandInput = z.infer<typeof rconCommandSchema>;
+
+export const BAN_DURATION_PRESETS = [
+  "permanent",
+  "24h",
+  "3d",
+  "7d",
+  "30d",
+  "custom",
+] as const;
+export type BanDurationPreset = (typeof BAN_DURATION_PRESETS)[number];
+
+export const MODERATION_EVENT_TYPES = [
+  "slur_name_kick",
+  "slur_chat_kick",
+  "ban_kick",
+] as const;
+export type ModerationEventType = (typeof MODERATION_EVENT_TYPES)[number];
+
+export const MODERATION_EVENT_CHANNELS = [
+  "name",
+  "say",
+  "say_team",
+  "connect",
+] as const;
+export type ModerationEventChannel = (typeof MODERATION_EVENT_CHANNELS)[number];
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const optionalDisplayNameOverrideSchema = z
+  .string()
+  .trim()
+  .max(32, "Custom replacement name must be at most 32 characters")
+  .refine(
+    (v) => !hasControlChars(v),
+    "Custom replacement name contains disallowed control characters",
+  )
+  .nullable()
+  .optional()
+  .transform((v) => (!v || v.length === 0 ? null : v));
+
+const optionalModerationNoteSchema = z
+  .string()
+  .trim()
+  .max(500, "Text must be at most 500 characters")
+  .nullable()
+  .optional()
+  .transform((v) => (!v || v.length === 0 ? null : v));
+
+export const playerBanCreateSchema = z
+  .object({
+    steamId: steamId64Schema,
+    durationPreset: z.enum(BAN_DURATION_PRESETS).default("permanent"),
+    expiresAt: z
+      .string()
+      .trim()
+      .nullable()
+      .optional()
+      .transform((v) => (!v || v.length === 0 ? null : v)),
+    hideProfile: z.boolean().default(false),
+    obscureName: z.boolean().default(false),
+    displayNameOverride: optionalDisplayNameOverrideSchema,
+    reason: optionalModerationNoteSchema,
+    adminNote: optionalModerationNoteSchema,
+  })
+  .strict();
+
+export type PlayerBanCreateInput = z.input<typeof playerBanCreateSchema>;
+export type PlayerBanCreate = z.output<typeof playerBanCreateSchema>;
+
+export const playerBanUpdateSchema = z
+  .object({
+    banId: z.number().int().positive(),
+    expiresAt: z
+      .string()
+      .trim()
+      .nullable()
+      .optional()
+      .transform((v) => (!v || v.length === 0 ? null : v)),
+    hideProfile: z.boolean().default(false),
+    reason: optionalModerationNoteSchema,
+    adminNote: optionalModerationNoteSchema,
+  })
+  .strict();
+
+export type PlayerBanUpdateInput = z.input<typeof playerBanUpdateSchema>;
+export type PlayerBanUpdate = z.output<typeof playerBanUpdateSchema>;
+
+export const playerBanRevokeSchema = z
+  .object({
+    banId: z.number().int().positive(),
+    revokeReason: optionalModerationNoteSchema,
+  })
+  .strict();
+
+export type PlayerBanRevokeInput = z.input<typeof playerBanRevokeSchema>;
+export type PlayerBanRevoke = z.output<typeof playerBanRevokeSchema>;
+
+export const playerModerationUpsertSchema = z
+  .object({
+    steamId: steamId64Schema,
+    obscureName: z.boolean().default(false),
+    displayNameOverride: optionalDisplayNameOverrideSchema,
+    note: optionalModerationNoteSchema,
+  })
+  .strict();
+
+export type PlayerModerationUpsertInput = z.input<
+  typeof playerModerationUpsertSchema
+>;
+export type PlayerModerationUpsert = z.output<
+  typeof playerModerationUpsertSchema
+>;
+
+export const slurRuleUpsertSchema = z
+  .object({
+    id: z.number().int().positive().optional(),
+    term: z
+      .string()
+      .trim()
+      .min(2, "Term must be at least 2 characters")
+      .max(80, "Term must be at most 80 characters")
+      .refine(
+        (v) => !hasControlChars(v),
+        "Term contains disallowed control characters",
+      ),
+    category: z.enum(SLUR_CATEGORIES).default("custom"),
+    matchMode: z.enum(SLUR_MATCH_MODES).default("substring"),
+    isActive: z.boolean().default(true),
+  })
+  .strict();
+
+export type SlurRuleUpsertInput = z.input<typeof slurRuleUpsertSchema>;
+export type SlurRuleUpsert = z.output<typeof slurRuleUpsertSchema>;
+
+export const slurAllowlistUpsertSchema = z
+  .object({
+    term: z
+      .string()
+      .trim()
+      .min(2, "Allowlist term must be at least 2 characters")
+      .max(80, "Allowlist term must be at most 80 characters")
+      .refine(
+        (v) => !hasControlChars(v),
+        "Allowlist term contains disallowed control characters",
+      ),
+    note: z
+      .string()
+      .trim()
+      .max(300, "Note must be at most 300 characters")
+      .nullable()
+      .optional()
+      .transform((v) => (!v || v.length === 0 ? null : v)),
+  })
+  .strict();
+
+export type SlurAllowlistUpsertInput = z.input<
+  typeof slurAllowlistUpsertSchema
+>;
+export type SlurAllowlistUpsert = z.output<typeof slurAllowlistUpsertSchema>;
+
+export const internalModerationEventSchema = z
+  .object({
+    eventType: z.enum(MODERATION_EVENT_TYPES),
+    steamId: z
+      .string()
+      .trim()
+      .nullable()
+      .optional()
+      .transform((v) => (!v || v.length === 0 ? null : v))
+      .refine(
+        (v) => v === null || steamId64Schema.safeParse(v).success,
+        "Invalid SteamID64",
+      ),
+    playerNameRaw: z.string().min(1).max(128),
+    playerNameClean: z.string().min(1).max(128),
+    channel: z.enum(MODERATION_EVENT_CHANNELS),
+    offendingText: z
+      .string()
+      .max(512)
+      .nullable()
+      .optional()
+      .transform((v) => (!v || v.length === 0 ? null : v)),
+    matchedRuleId: z.number().int().positive().nullable().optional().default(null),
+    matchedTerm: z
+      .string()
+      .max(80)
+      .nullable()
+      .optional()
+      .transform((v) => (!v || v.length === 0 ? null : v)),
+    occurredAt: z.union([
+      z.string().datetime({ offset: true }),
+      z.number().int().positive(),
+    ]),
+  })
+  .strict();
+
+export type InternalModerationEvent = z.output<
+  typeof internalModerationEventSchema
+>;
+
+export const internalModerationEventsBatchSchema = z
+  .object({
+    events: z.array(internalModerationEventSchema).min(1).max(50),
+  })
+  .strict();
+
+export type InternalModerationEventsBatch = z.output<
+  typeof internalModerationEventsBatchSchema
+>;

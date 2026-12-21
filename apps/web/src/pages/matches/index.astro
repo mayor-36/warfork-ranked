@@ -193,7 +193,7 @@ const [matchResult, availableMaps] = await Promise.all([
                       <td>
                         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           {p0 ? (
-                            p0.steamId ? (
+                            p0.steamId && !p0.profileHidden ? (
                               <a
                                 href={`/players/${p0.steamId}`}
                                 class:list={[
@@ -204,7 +204,7 @@ const [matchResult, availableMaps] = await Promise.all([
                                 <WarforkName raw={p0.nameRaw} />
                               </a>
                             ) : (
-                              <span class="opacity-80">
+                              <span class:list={[p0Won ? "font-semibold" : "opacity-80"]}>
                                 <WarforkName raw={p0.nameRaw} />
                                 {p0.isBot && (
                                   <span class="text-dim tabular-mono ml-1 text-xs">
@@ -245,7 +245,7 @@ const [matchResult, availableMaps] = await Promise.all([
                           </a>
 
                           {p1 ? (
-                            p1.steamId ? (
+                            p1.steamId && !p1.profileHidden ? (
                               <a
                                 href={`/players/${p1.steamId}`}
                                 class:list={[
@@ -256,7 +256,7 @@ const [matchResult, availableMaps] = await Promise.all([
                                 <WarforkName raw={p1.nameRaw} />
                               </a>
                             ) : (
-                              <span class="opacity-80">
+                              <span class:list={[p1Won ? "font-semibold" : "opacity-80"]}>
                                 <WarforkName raw={p1.nameRaw} />
                                 {p1.isBot && (
                                   <span class="text-dim tabular-mono ml-1 text-xs">

@@ -150,7 +150,7 @@ const tierClassMap = {
               {p0 ? (
                 <>
                   <div class="text-xl font-semibold">
-                    {p0.steamId ? (
+                    {p0.steamId && !p0.profileHidden ? (
                       <a
                         href={`/players/${p0.steamId}?region=${encodeURIComponent(match.region)}`}
                         class="no-underline hover:underline"
@@ -265,7 +265,7 @@ const tierClassMap = {
               {p1 ? (
                 <>
                   <div class="text-xl font-semibold">
-                    {p1.steamId ? (
+                    {p1.steamId && !p1.profileHidden ? (
                       <a
                         href={`/players/${p1.steamId}?region=${encodeURIComponent(match.region)}`}
                         class="no-underline hover:underline"
@@ -392,12 +392,18 @@ const tierClassMap = {
                   <div class="border-border bg-canvas flex items-start justify-between gap-3 border px-3 py-2">
                     <div class="min-w-0 space-y-0.5">
                       <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                        <a
-                          href={`/players/${ach.steamId}?region=${encodeURIComponent(match.region)}`}
-                          class="font-semibold no-underline hover:underline"
-                        >
-                          <WarforkName raw={ach.playerNameRaw} />
-                        </a>
+                        {ach.profileHidden ? (
+                          <span class="font-semibold">
+                            <WarforkName raw={ach.playerNameRaw} />
+                          </span>
+                        ) : (
+                          <a
+                            href={`/players/${ach.steamId}?region=${encodeURIComponent(match.region)}`}
+                            class="font-semibold no-underline hover:underline"
+                          >
+                            <WarforkName raw={ach.playerNameRaw} />
+                          </a>
+                        )}
                         <span class="text-dim">unlocked</span>
                         <span class="text-ink font-semibold">{ach.name}</span>
                       </div>

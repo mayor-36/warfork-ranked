@@ -1,0 +1,821 @@
+---
+import { and, asc, eq, ilike, or } from "drizzle-orm";
+import { slurAllowlist, slurRules } from "@warfork-ranked/db";
+import {
+  hasPermission,
+  matchSlurText,
+  normalizeAllowlistTerm,
+  normalizeSlurTerm,
+  SLUR_CATEGORIES,
+  SLUR_MATCH_MODES,
+  slurAllowlistUpsertSchema,
+  slurRuleUpsertSchema,
+  type SlurMatchMode,
+  type SlurRuleLike,
+} from "@warfork-ranked/shared";
+import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import {
+  assertValidFormCsrf,
+  formBoolean,
+  formString,
+  getAdminClientIp,
+  redirectWithStatus,
+} from "../../../lib/admin/pageHelpers.js";
+import { requireAdminAuth } from "../../../lib/admin/session.js";
+import {
+  escapeLikePattern,
+  formatUtcTimestamp,
+  sanitizeSearchQuery,
+} from "../../../lib/format.js";
+
+const auth = await requireAdminAuth(Astro, "admin:read");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+if (Astro.request.method === "POST") {
+  const mutAuth = await requireAdminAuth(Astro, "moderation:slurs");
+  if (!mutAuth.ok) {
+    return new Response(mutAuth.reason, { status: mutAuth.status });
+  }
+
+  try {
+    const formData = await Astro.request.formData();
+    assertValidFormCsrf(mutAuth.session, formData);
+    const action = formString(formData, "action");
+    const ip = getAdminClientIp(Astro, mutAuth.env);
+
+    if (action === "rule_upsert") {
+      const rawId = formString(formData, "id");
+      const parsed = slurRuleUpsertSchema.parse({
+        id: rawId ? Number.parseInt(rawId, 10) : undefined,
+        term: formString(formData, "term"),
+        category: formString(formData, "category") || "custom",
+        matchMode: formString(formData, "matchMode") || "substring",
+        isActive: formBoolean(formData, "isActive"),
+      });
+
+      const normalizedTerm = normalizeSlurTerm(parsed.term, parsed.matchMode);
+      if (normalizedTerm.length < 2) {
+        throw new Error(
+          "Normalized term must be at least 2 alphanumeric characters.",
+        );
+      }
+
+      const now = new Date();
+      let targetId: number;
+
+      if (parsed.id) {
+        const updated = await mutAuth.db
+          .update(slurRules)
+          .set({
+            term: parsed.term,
+            normalizedTerm,
+            category: parsed.category,
+            matchMode: parsed.matchMode,
+            isActive: parsed.isActive,
+            updatedAt: now,
+          })
+          .where(eq(slurRules.id, parsed.id))
+          .returning({ id: slurRules.id });
+        if (!updated[0]) {
+          throw new Error(`Slur rule #${parsed.id} not found.`);
+        }
+        targetId = updated[0].id;
+      } else {
+        const [inserted] = await mutAuth.db
+          .insert(slurRules)
+          .values({
+            term: parsed.term,
+            normalizedTerm,
+            category: parsed.category,
+            matchMode: parsed.matchMode,
+            isActive: parsed.isActive,
+            isSeeded: false,
+            createdBySteamId: mutAuth.session.steamId,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: [slurRules.normalizedTerm, slurRules.matchMode],
+            set: {
+              term: parsed.term,
+              category: parsed.category,
+              isActive: parsed.isActive,
+              updatedAt: now,
+            },
+          })
+          .returning({ id: slurRules.id });
+        targetId = inserted!.id;
+      }
+
+      await writeAuditLog(mutAuth.db, {
+        actorSteamId: mutAuth.session.steamId,
+        actorRole: mutAuth.session.role,
+        action: "slur_rule.upsert",
+        targetType: "slur_rule",
+        targetId: String(targetId),
+        payload: {
+          normalizedTerm,
+          category: parsed.category,
+          matchMode: parsed.matchMode,
+          isActive: parsed.isActive,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/slurs", {
+        notice: `Saved slur rule #${targetId} (${parsed.category} · ${parsed.matchMode}).`,
+      });
+    }
+
+    if (action === "rule_toggle") {
+      const id = Number.parseInt(formString(formData, "id"), 10);
+      const nextActive = formBoolean(formData, "nextActive");
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new Error("Invalid slur rule ID.");
+      }
+
+      const updated = await mutAuth.db
+        .update(slurRules)
+        .set({ isActive: nextActive, updatedAt: new Date() })
+        .where(eq(slurRules.id, id))
+        .returning({ id: slurRules.id, normalizedTerm: slurRules.normalizedTerm });
+
+      if (!updated[0]) {
+        throw new Error(`Slur rule #${id} not found.`);
+      }
+
+      await writeAuditLog(mutAuth.db, {
+        actorSteamId: mutAuth.session.steamId,
+        actorRole: mutAuth.session.role,
+        action: "slur_rule.toggle",
+        targetType: "slur_rule",
+        targetId: String(id),
+        payload: {
+          normalizedTerm: updated[0].normalizedTerm,
+          isActive: nextActive,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/slurs", {
+        notice: `Slur rule #${id} ${nextActive ? "enabled" : "disabled"}.`,
+      });
+    }
+
+    if (action === "rule_delete") {
+      const id = Number.parseInt(formString(formData, "id"), 10);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new Error("Invalid slur rule ID.");
+      }
+
+      const deleted = await mutAuth.db
+        .delete(slurRules)
+        .where(eq(slurRules.id, id))
+        .returning({ id: slurRules.id, normalizedTerm: slurRules.normalizedTerm });
+
+      if (!deleted[0]) {
+        throw new Error(`Slur rule #${id} not found.`);
+      }
+
+      await writeAuditLog(mutAuth.db, {
+        actorSteamId: mutAuth.session.steamId,
+        actorRole: mutAuth.session.role,
+        action: "slur_rule.delete",
+        targetType: "slur_rule",
+        targetId: String(id),
+        payload: { normalizedTerm: deleted[0].normalizedTerm },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/slurs", {
+        notice: `Deleted slur rule #${id}.`,
+      });
+    }
+
+    if (action === "allowlist_upsert") {
+      const parsed = slurAllowlistUpsertSchema.parse({
+        term: formString(formData, "term"),
+        note: formString(formData, "note") || null,
+      });
+
+      const normalizedTerm = normalizeAllowlistTerm(parsed.term);
+      if (normalizedTerm.length < 2) {
+        throw new Error(
+          "Normalized allowlist term must be at least 2 alphanumeric characters.",
+        );
+      }
+
+      const [inserted] = await mutAuth.db
+        .insert(slurAllowlist)
+        .values({
+          term: parsed.term,
+          normalizedTerm,
+          note: parsed.note,
+          createdBySteamId: mutAuth.session.steamId,
+          createdAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: slurAllowlist.normalizedTerm,
+          set: {
+            term: parsed.term,
+            note: parsed.note,
+          },
+        })
+        .returning({ id: slurAllowlist.id });
+
+      await writeAuditLog(mutAuth.db, {
+        actorSteamId: mutAuth.session.steamId,
+        actorRole: mutAuth.session.role,
+        action: "slur_allowlist.upsert",
+        targetType: "slur_allowlist",
+        targetId: String(inserted!.id),
+        payload: { term: parsed.term, normalizedTerm, note: parsed.note },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/slurs", {
+        notice: `Saved allowlist exception "${parsed.term}".`,
+      });
+    }
+
+    if (action === "allowlist_delete") {
+      const id = Number.parseInt(formString(formData, "id"), 10);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new Error("Invalid allowlist ID.");
+      }
+
+      const deleted = await mutAuth.db
+        .delete(slurAllowlist)
+        .where(eq(slurAllowlist.id, id))
+        .returning({ id: slurAllowlist.id, normalizedTerm: slurAllowlist.normalizedTerm });
+
+      if (!deleted[0]) {
+        throw new Error(`Allowlist entry #${id} not found.`);
+      }
+
+      await writeAuditLog(mutAuth.db, {
+        actorSteamId: mutAuth.session.steamId,
+        actorRole: mutAuth.session.role,
+        action: "slur_allowlist.delete",
+        targetType: "slur_allowlist",
+        targetId: String(id),
+        payload: { normalizedTerm: deleted[0].normalizedTerm },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/slurs", {
+        notice: `Removed allowlist exception #${id}.`,
+      });
+    }
+
+    throw new Error(`Unknown action "${action}".`);
+  } catch (err: unknown) {
+    return redirectWithStatus("/admin/slurs", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+const canMutateSlurs =
+  auth.ok && hasPermission(auth.session.role, "moderation:slurs");
+
+const params = Astro.url.searchParams;
+const catFilter = params.get("category")?.trim() || "";
+const modeFilter = params.get("matchMode")?.trim() || "";
+const statusFilter = params.get("status")?.trim() || "all";
+const q = sanitizeSearchQuery(params.get("q"));
+const testText = (params.get("testText") ?? "").slice(0, 512);
+
+const ruleConditions = [];
+if (catFilter && (SLUR_CATEGORIES as readonly string[]).includes(catFilter)) {
+  ruleConditions.push(eq(slurRules.category, catFilter));
+}
+if (modeFilter && (SLUR_MATCH_MODES as readonly string[]).includes(modeFilter)) {
+  ruleConditions.push(eq(slurRules.matchMode, modeFilter));
+}
+if (statusFilter === "active") {
+  ruleConditions.push(eq(slurRules.isActive, true));
+} else if (statusFilter === "inactive") {
+  ruleConditions.push(eq(slurRules.isActive, false));
+}
+if (q) {
+  const pat = `%${escapeLikePattern(q)}%`;
+  ruleConditions.push(
+    or(ilike(slurRules.term, pat), ilike(slurRules.normalizedTerm, pat)),
+  );
+}
+
+const [filteredRules, allActiveRules, allowlistRows] = auth.ok
+  ? await Promise.all([
+      auth.db
+        .select()
+        .from(slurRules)
+        .where(ruleConditions.length > 0 ? and(...ruleConditions) : undefined)
+        .orderBy(asc(slurRules.category), asc(slurRules.normalizedTerm)),
+      auth.db
+        .select({
+          id: slurRules.id,
+          term: slurRules.term,
+          normalizedTerm: slurRules.normalizedTerm,
+          category: slurRules.category,
+          matchMode: slurRules.matchMode,
+        })
+        .from(slurRules)
+        .where(eq(slurRules.isActive, true)),
+      auth.db
+        .select()
+        .from(slurAllowlist)
+        .orderBy(asc(slurAllowlist.normalizedTerm)),
+    ])
+  : [[], [], []];
+
+const ssrTestResult =
+  auth.ok && testText.length > 0
+    ? (() => {
+        const ruleById = new Map(allActiveRules.map((r) => [r.id, r]));
+        const matcherRules: SlurRuleLike[] = allActiveRules.map((r) => ({
+          id: r.id,
+          normalizedTerm: r.normalizedTerm,
+          matchMode:
+            r.matchMode === "word" ? ("word" as SlurMatchMode) : "substring",
+        }));
+        const res = matchSlurText(
+          testText,
+          matcherRules,
+          allowlistRows.map((a) => a.normalizedTerm),
+        );
+        return {
+          ...res,
+          matchedFull: res.rule ? ruleById.get(res.rule.id) ?? null : null,
+        };
+      })()
+    : null;
+---
+
+<AdminLayout title="Slur Filter" session={auth.session}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : (
+      <div class="space-y-8">
+        <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+          <div>
+            <h1 class="text-ink text-xl font-semibold tracking-tight">
+              Slur Filter &amp; Allowlist
+            </h1>
+            <p class="text-muted mt-0.5 text-sm">
+              Active rules automatically redact matching names on the website and kick
+              offending players on all game servers (~15s sidecar sync).
+              {!canMutateSlurs && " (Read-only view for moderator role.)"}
+            </p>
+          </div>
+          <a
+            href="/admin/moderation"
+            class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+          >
+            &larr; Player Moderation
+          </a>
+        </div>
+
+        {/* 1. Live "Test Text" Checker (all staff) */}
+        <section class="border-border bg-surface border p-4">
+          <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+            Live &ldquo;Test Text&rdquo; Checker
+          </h2>
+          <p class="text-dim mt-0.5 text-xs">
+            Test any Warfork player name (including <code>^0</code>&ndash;<code>^9</code> color codes)
+            or chat message against the live database rules and allowlist.
+          </p>
+          <form
+            method="get"
+            action="/admin/slurs"
+            data-slur-test-form
+            class="mt-3 flex flex-col gap-2 sm:flex-row"
+          >
+            <input
+              name="testText"
+              value={testText}
+              maxlength={512}
+              placeholder="e.g. ^1Player^7 name or sample chat message..."
+              class="border-border bg-canvas text-ink flex-1 border px-2.5 py-1.5 text-sm"
+            />
+            <button
+              type="submit"
+              class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+            >
+              Test Text
+            </button>
+          </form>
+
+          <div
+            data-slur-test-output
+            class:list={[
+              "border-border bg-canvas mt-3 border p-3",
+              !ssrTestResult && "hidden",
+            ]}
+          >
+            {ssrTestResult && (
+              <>
+                <div
+                  class:list={[
+                    "text-sm font-semibold",
+                    ssrTestResult.matched ? "text-negative" : "text-positive",
+                  ]}
+                >
+                  {ssrTestResult.matched && ssrTestResult.matchedFull
+                    ? `MATCHED Rule #${ssrTestResult.matchedFull.id}: "${ssrTestResult.matchedFull.term}" (${ssrTestResult.matchedFull.category} · ${ssrTestResult.matchedFull.matchMode})`
+                    : "CLEAN — No active slur rules matched."}
+                </div>
+                <div class="tabular-mono text-muted mt-1 text-xs">
+                  Normalized (i-variant): {ssrTestResult.normalizedTextI || "—"} |
+                  (l-variant): {ssrTestResult.normalizedTextL || "—"}
+                </div>
+                {ssrTestResult.allowlistHits.length > 0 && (
+                  <div class="tabular-mono text-fork mt-1 text-xs">
+                    Allowlist masked: {ssrTestResult.allowlistHits.join(", ")}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+
+        {/* 2. Add Slur Rule Form (operator/owner only) */}
+        {canMutateSlurs && (
+          <section class="border-border bg-surface border p-4">
+            <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+              Add Slur Rule
+            </h2>
+            <form
+              method="post"
+              action="/admin/slurs"
+              class="mt-3 grid gap-3 sm:grid-cols-12 sm:items-end"
+            >
+              <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+              <input type="hidden" name="action" value="rule_upsert" />
+
+              <div class="sm:col-span-4">
+                <label for="sr-term" class="text-muted block text-xs">Term / Phrase</label>
+                <input
+                  id="sr-term"
+                  name="term"
+                  required
+                  minlength={2}
+                  maxlength={80}
+                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                />
+              </div>
+              <div class="sm:col-span-3">
+                <label for="sr-cat" class="text-muted block text-xs">Category</label>
+                <select
+                  id="sr-cat"
+                  name="category"
+                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                >
+                  {SLUR_CATEGORIES.map((c) => (
+                    <option value={c}>{c}</option>
+                  ))}
+                </select>
+              </div>
+              <div class="sm:col-span-2">
+                <label for="sr-mode" class="text-muted block text-xs">Match Mode</label>
+                <select
+                  id="sr-mode"
+                  name="matchMode"
+                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                >
+                  {SLUR_MATCH_MODES.map((m) => (
+                    <option value={m}>{m}</option>
+                  ))}
+                </select>
+              </div>
+              <div class="sm:col-span-1">
+                <label class="text-ink flex items-center gap-1.5 pb-1.5 text-xs">
+                  <input
+                    type="checkbox"
+                    name="isActive"
+                    value="true"
+                    checked
+                    class="accent-fork"
+                  />
+                  <span>Active</span>
+                </label>
+              </div>
+              <div class="sm:col-span-2">
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 w-full cursor-pointer border px-3 py-1.5 text-sm font-medium"
+                >
+                  Add Rule
+                </button>
+              </div>
+            </form>
+          </section>
+        )}
+
+        {/* 3. Slur Rules Table */}
+        <section class="space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Slur Rules ({filteredRules.length})
+            </h2>
+            <form method="get" action="/admin/slurs" class="flex flex-wrap items-center gap-2">
+              <select
+                name="category"
+                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+              >
+                <option value="">All categories</option>
+                {SLUR_CATEGORIES.map((c) => (
+                  <option value={c} selected={c === catFilter}>{c}</option>
+                ))}
+              </select>
+              <select
+                name="matchMode"
+                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+              >
+                <option value="">All modes</option>
+                {SLUR_MATCH_MODES.map((m) => (
+                  <option value={m} selected={m === modeFilter}>{m}</option>
+                ))}
+              </select>
+              <select
+                name="status"
+                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+              >
+                <option value="all" selected={statusFilter === "all"}>All statuses</option>
+                <option value="active" selected={statusFilter === "active"}>Active only</option>
+                <option value="inactive" selected={statusFilter === "inactive"}>Disabled only</option>
+              </select>
+              <input
+                name="q"
+                type="search"
+                value={q}
+                placeholder="Search term..."
+                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+              />
+              <button
+                type="submit"
+                class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs"
+              >
+                Filter
+              </button>
+            </form>
+          </div>
+
+          <div class="border-border bg-surface overflow-x-auto border">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">ID</th>
+                  <th class="text-left">Term / Normalized</th>
+                  <th class="text-left">Category</th>
+                  <th class="text-left">Mode</th>
+                  <th class="text-left">Status</th>
+                  {canMutateSlurs && <th class="text-right">Actions</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {filteredRules.length === 0 ? (
+                  <tr>
+                    <td colspan={canMutateSlurs ? 6 : 5} class="text-muted py-6 text-center text-sm">
+                      No slur rules match the selected filter.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredRules.map((r) => (
+                    <tr>
+                      <td class="tabular-mono text-dim text-xs">#{r.id}</td>
+                      <td class="text-xs">
+                        <div class="text-ink font-medium">{r.term}</div>
+                        <div class="tabular-mono text-dim">
+                          {r.normalizedTerm}
+                          {r.isSeeded && " · seeded"}
+                        </div>
+                      </td>
+                      <td class="tabular-mono text-muted text-xs">{r.category}</td>
+                      <td class="tabular-mono text-fork text-xs">{r.matchMode}</td>
+                      <td class="tabular-mono text-xs">
+                        {r.isActive ? (
+                          <span class="text-positive">ACTIVE</span>
+                        ) : (
+                          <span class="text-dim">DISABLED</span>
+                        )}
+                      </td>
+                      {canMutateSlurs && (
+                        <td class="text-right text-xs">
+                          <div class="flex flex-col items-end gap-1.5">
+                            <div class="flex flex-wrap justify-end gap-1.5">
+                              <form method="post" action="/admin/slurs" class="inline">
+                                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                <input type="hidden" name="action" value="rule_toggle" />
+                                <input type="hidden" name="id" value={r.id} />
+                                <input
+                                  type="hidden"
+                                  name="nextActive"
+                                  value={r.isActive ? "false" : "true"}
+                                />
+                                <button
+                                  type="submit"
+                                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork cursor-pointer border px-2 py-0.5"
+                                >
+                                  {r.isActive ? "Disable" : "Enable"}
+                                </button>
+                              </form>
+                              <form
+                                method="post"
+                                action="/admin/slurs"
+                                class="inline"
+                                data-confirm={`Delete slur rule #${r.id}?`}
+                              >
+                                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                <input type="hidden" name="action" value="rule_delete" />
+                                <input type="hidden" name="id" value={r.id} />
+                                <button
+                                  type="submit"
+                                  class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-2 py-0.5"
+                                >
+                                  Delete
+                                </button>
+                              </form>
+                            </div>
+                            <details class="w-full max-w-xs text-left">
+                              <summary class="text-fork cursor-pointer text-right text-xs">
+                                Edit
+                              </summary>
+                              <form
+                                method="post"
+                                action="/admin/slurs"
+                                class="border-border bg-canvas mt-1 space-y-1.5 border p-2"
+                              >
+                                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                <input type="hidden" name="action" value="rule_upsert" />
+                                <input type="hidden" name="id" value={r.id} />
+                                <input
+                                  name="term"
+                                  required
+                                  value={r.term}
+                                  minlength={2}
+                                  maxlength={80}
+                                  class="border-border bg-surface text-ink w-full border px-1.5 py-1 text-xs"
+                                />
+                                <div class="grid grid-cols-2 gap-1.5">
+                                  <select
+                                    name="category"
+                                    class="border-border bg-surface text-ink border px-1.5 py-1 text-xs"
+                                  >
+                                    {SLUR_CATEGORIES.map((c) => (
+                                      <option value={c} selected={c === r.category}>{c}</option>
+                                    ))}
+                                  </select>
+                                  <select
+                                    name="matchMode"
+                                    class="border-border bg-surface text-ink border px-1.5 py-1 text-xs"
+                                  >
+                                    {SLUR_MATCH_MODES.map((m) => (
+                                      <option value={m} selected={m === r.matchMode}>{m}</option>
+                                    ))}
+                                  </select>
+                                </div>
+                                <label class="text-ink flex items-center gap-1.5 text-[11px]">
+                                  <input
+                                    type="checkbox"
+                                    name="isActive"
+                                    value="true"
+                                    checked={r.isActive}
+                                    class="accent-fork"
+                                  />
+                                  <span>Active</span>
+                                </label>
+                                <button
+                                  type="submit"
+                                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-2.5 py-1 text-xs font-medium"
+                                >
+                                  Save Rule
+                                </button>
+                              </form>
+                            </details>
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* 4. Allowlist Exceptions */}
+        <section class="space-y-3">
+          {canMutateSlurs && (
+            <div class="border-border bg-surface border p-4">
+              <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                Add Allowlist Exception
+              </h2>
+              <p class="text-dim mt-0.5 text-xs">
+                Exempt safe words or legitimate player names from triggering slur rules
+                without disabling the underlying rule.
+              </p>
+              <form
+                method="post"
+                action="/admin/slurs"
+                class="mt-3 grid gap-3 sm:grid-cols-12 sm:items-end"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="allowlist_upsert" />
+                <div class="sm:col-span-4">
+                  <label for="al-term" class="text-muted block text-xs">Safe Term</label>
+                  <input
+                    id="al-term"
+                    name="term"
+                    required
+                    minlength={2}
+                    maxlength={80}
+                    placeholder="e.g. retardant"
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+                <div class="sm:col-span-6">
+                  <label for="al-note" class="text-muted block text-xs">Note</label>
+                  <input
+                    id="al-note"
+                    name="note"
+                    maxlength={300}
+                    placeholder="False positive being prevented..."
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+                <div class="sm:col-span-2">
+                  <button
+                    type="submit"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 w-full cursor-pointer border px-3 py-1.5 text-sm font-medium"
+                  >
+                    Add Exception
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          <div class="border-border bg-surface overflow-x-auto border">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">Allowlist Term</th>
+                  <th class="text-left">Normalized</th>
+                  <th class="text-left">Note</th>
+                  <th class="text-left">Added</th>
+                  {canMutateSlurs && <th class="text-right">Action</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {allowlistRows.length === 0 ? (
+                  <tr>
+                    <td colspan={canMutateSlurs ? 5 : 4} class="text-muted py-6 text-center text-sm">
+                      No allowlist exceptions configured.
+                    </td>
+                  </tr>
+                ) : (
+                  allowlistRows.map((a) => (
+                    <tr>
+                      <td class="text-ink text-xs font-medium">{a.term}</td>
+                      <td class="tabular-mono text-fork text-xs">{a.normalizedTerm}</td>
+                      <td class="text-muted text-xs">{a.note ?? "—"}</td>
+                      <td class="tabular-mono text-dim text-xs">
+                        {formatUtcTimestamp(a.createdAt)}
+                      </td>
+                      {canMutateSlurs && (
+                        <td class="text-right">
+                          <form
+                            method="post"
+                            action="/admin/slurs"
+                            class="inline"
+                            data-confirm={`Remove allowlist exception "${a.term}"?`}
+                          >
+                            <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                            <input type="hidden" name="action" value="allowlist_delete" />
+                            <input type="hidden" name="id" value={a.id} />
+                            <button
+                              type="submit"
+                              class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-2 py-0.5 text-xs"
+                            >
+                              Delete
+                            </button>
+                          </form>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    )
+  }
+</AdminLayout>

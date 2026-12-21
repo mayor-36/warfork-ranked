@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 MAX_SENT_FILES = 200
+MAX_MOD_EVENTS_PER_BATCH = 50
 MAX_BACKOFF_SEC = 30.0
 INITIAL_BACKOFF_SEC = 1.0
 PARTIAL_JSON_RETRY_SEC = 0.25
@@ -192,6 +193,50 @@ def format_match_result_dat(ingest_resp: dict[str, Any], now_unix: int) -> str:
     return "\n".join(lines) + "\n"
 
 
+def format_moderation_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
+    """Formats `/api/internal/moderation` JSON into `(version, moderation_dat_text)`."""
+    version = sanitize_token(snapshot.get("version"), "0")
+    lines: list[str] = [f"VERSION {version}"]
+
+    bans = snapshot.get("bans") or []
+    if isinstance(bans, list):
+        sorted_bans = sorted(
+            (b for b in bans if isinstance(b, dict) and b.get("steamId")),
+            key=lambda b: str(b.get("steamId")),
+        )
+        for ban in sorted_bans:
+            steam_id = sanitize_token(ban.get("steamId"), "")
+            if not steam_id:
+                continue
+            raw_exp = ban.get("expiresAt")
+            exp_val = int(raw_exp) if isinstance(raw_exp, (int, float)) and int(raw_exp) > 0 else 0
+            lines.append(f"BAN {steam_id} {exp_val}")
+
+    allowlist = snapshot.get("allowlist") or []
+    if isinstance(allowlist, list):
+        for term in sorted(str(t) for t in allowlist if isinstance(t, str) and t.strip()):
+            safe_term = sanitize_quoted_name(term, "", max_len=80)
+            if safe_term:
+                lines.append(f'ALLOW "{safe_term}"')
+
+    slur_rules = snapshot.get("slurRules") or []
+    if isinstance(slur_rules, list):
+        sorted_rules = sorted(
+            (r for r in slur_rules if isinstance(r, dict)),
+            key=lambda r: int(r.get("id", 0)),
+        )
+        for rule in sorted_rules:
+            rule_id = int(rule.get("id", 0))
+            mode = sanitize_token(rule.get("matchMode"), "substring").lower()
+            if mode not in ("substring", "word"):
+                mode = "substring"
+            norm_term = sanitize_quoted_name(rule.get("normalizedTerm"), "", max_len=80)
+            if rule_id > 0 and norm_term:
+                lines.append(f'SLUR {rule_id} {mode} "{norm_term}"')
+
+    return version, "\n".join(lines) + "\n"
+
+
 @dataclass
 class RetryState:
     attempts: int = 0
@@ -211,6 +256,9 @@ class InstanceRuntime:
     config: InstanceConfig
     etag: str | None = None
     last_sync_ts: float = 0.0
+    mod_etag: str | None = None
+    last_mod_sync_ts: float = 0.0
+    mod_event_retry: RetryState = field(default_factory=RetryState)
     sent_files: list[str] = field(default_factory=list)
     sent_set: set[str] = field(default_factory=set)
     retries: dict[str, RetryState] = field(default_factory=dict)
@@ -222,6 +270,10 @@ class InstanceRuntime:
     @property
     def ranked_dir(self) -> Path:
         return self.config.basewf_path / "ranked"
+
+    @property
+    def mod_events_dir(self) -> Path:
+        return self.ranked_dir / "mod_events"
 
     @property
     def state_file(self) -> Path:
@@ -265,6 +317,7 @@ class SidecarConfig:
     sync_ratings_interval_sec: float
     request_timeout_sec: float
     instances: list[InstanceConfig]
+    sync_moderation_interval_sec: float = 15.0
 
 
 def load_config(path: Path) -> SidecarConfig:
@@ -272,6 +325,7 @@ def load_config(path: Path) -> SidecarConfig:
     hub_url = str(raw["hubUrl"]).rstrip("/")
     poll_ms = max(50, int(raw.get("pollMatchIntervalMs", 250)))
     sync_sec = max(5.0, float(raw.get("syncRatingsIntervalSec", 30.0)))
+    sync_mod_sec = max(5.0, float(raw.get("syncModerationIntervalSec", 15.0)))
     timeout_sec = max(1.0, float(raw.get("requestTimeoutSec", 5.0)))
 
     instances: list[InstanceConfig] = []
@@ -291,6 +345,7 @@ def load_config(path: Path) -> SidecarConfig:
         hub_url=hub_url,
         poll_match_interval_ms=poll_ms,
         sync_ratings_interval_sec=sync_sec,
+        sync_moderation_interval_sec=sync_mod_sec,
         request_timeout_sec=timeout_sec,
         instances=instances,
     )
@@ -302,6 +357,7 @@ class SidecarRunner:
         self.runtimes = [InstanceRuntime(config=inst) for inst in config.instances]
         for rt in self.runtimes:
             rt.ranked_dir.mkdir(parents=True, exist_ok=True)
+            rt.mod_events_dir.mkdir(parents=True, exist_ok=True)
             rt.load_state()
 
     def _http_request(
@@ -384,6 +440,153 @@ class SidecarRunner:
         now_mono = time.monotonic()
         for rt in self.runtimes:
             self.sync_ratings(rt, force=force, now_mono=now_mono)
+
+    def sync_moderation(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
+        now_val = time.monotonic() if now_mono is None else now_mono
+        headers: dict[str, str] = {}
+        if not force and rt.mod_etag:
+            headers["If-None-Match"] = f'"{rt.mod_etag}"'
+
+        try:
+            status, resp_headers, raw_body = self._http_request(
+                "GET",
+                "/api/internal/moderation",
+                rt.config.api_token,
+                extra_headers=headers,
+            )
+        except Exception as exc:
+            rt.last_mod_sync_ts = now_val
+            log.warning("[%s] Moderation sync failed: %s", rt.config.slug, exc)
+            return False
+
+        rt.last_mod_sync_ts = now_val
+
+        if status == 304:
+            return True
+
+        if status != 200:
+            log.warning("[%s] Moderation sync returned HTTP %d", rt.config.slug, status)
+            return False
+
+        try:
+            snapshot = json.loads(raw_body.decode("utf-8"))
+            version, mod_dat = format_moderation_dat(snapshot)
+        except Exception as exc:
+            log.error("[%s] Failed to parse moderation snapshot: %s", rt.config.slug, exc)
+            return False
+
+        # Write moderation.dat BEFORE moderation.ver so AngelScript never reads stale data.
+        atomic_write_text(rt.ranked_dir / "moderation.dat", mod_dat)
+        atomic_write_text(rt.ranked_dir / "moderation.ver", f"{version}\n")
+
+        raw_etag = resp_headers.get("etag", "").strip()
+        if raw_etag.startswith('"') and raw_etag.endswith('"') and len(raw_etag) >= 2:
+            raw_etag = raw_etag[1:-1]
+        rt.mod_etag = raw_etag or version
+        log.info("[%s] Synced moderation snapshot version=%s", rt.config.slug, rt.mod_etag)
+        return True
+
+    def sync_all_moderation(self, force: bool = False) -> None:
+        now_mono = time.monotonic()
+        for rt in self.runtimes:
+            self.sync_moderation(rt, force=force, now_mono=now_mono)
+
+    def flush_moderation_events(
+        self,
+        rt: InstanceRuntime,
+        now_mono: float | None = None,
+    ) -> int:
+        """Flushes pending moderation event JSON files from `<basewf>/ranked/mod_events/`."""
+        now_val = time.monotonic() if now_mono is None else now_mono
+        if now_val < rt.mod_event_retry.next_retry_ts:
+            return 0
+
+        if not rt.mod_events_dir.is_dir():
+            return 0
+
+        files = sorted(
+            p for p in rt.mod_events_dir.iterdir()
+            if p.is_file() and p.name.lower().endswith(".json") and not p.name.startswith(".")
+        )[:MAX_MOD_EVENTS_PER_BATCH]
+
+        if not files:
+            return 0
+
+        batch_events: list[dict[str, Any]] = []
+        valid_files: list[Path] = []
+        corrupt_files: list[Path] = []
+
+        for fpath in files:
+            try:
+                parsed = json.loads(fpath.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    batch_events.append(parsed)
+                    valid_files.append(fpath)
+                else:
+                    corrupt_files.append(fpath)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                corrupt_files.append(fpath)
+
+        for bad in corrupt_files:
+            try:
+                bad.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if not batch_events:
+            return 0
+
+        body_bytes = json.dumps({"events": batch_events}).encode("utf-8")
+        try:
+            status, _, resp_bytes = self._http_request(
+                "POST",
+                "/api/internal/moderation/events",
+                rt.config.api_token,
+                body=body_bytes,
+            )
+        except Exception as exc:
+            rt.mod_event_retry.attempts += 1
+            delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (rt.mod_event_retry.attempts - 1)))
+            rt.mod_event_retry.next_retry_ts = now_val + delay
+            log.warning("[%s] Moderation event flush failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
+            return 0
+
+        if status == 200:
+            for fpath in valid_files:
+                try:
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            rt.mod_event_retry = RetryState()
+            log.info("[%s] Flushed %d moderation event(s)", rt.config.slug, len(valid_files))
+            return len(valid_files)
+
+        if status in (400, 403):
+            log.error(
+                "[%s] Hub rejected %d moderation event(s) with HTTP %d: %s",
+                rt.config.slug,
+                len(valid_files),
+                status,
+                resp_bytes.decode("utf-8", errors="replace")[:300],
+            )
+            for fpath in valid_files:
+                try:
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            rt.mod_event_retry = RetryState()
+            return 0
+
+        rt.mod_event_retry.attempts += 1
+        delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (rt.mod_event_retry.attempts - 1)))
+        rt.mod_event_retry.next_retry_ts = now_val + delay
+        log.warning(
+            "[%s] Hub returned HTTP %d for moderation events; retry in %.1fs",
+            rt.config.slug,
+            status,
+            delay,
+        )
+        return 0
 
     def _schedule_backoff(self, rt: InstanceRuntime, filename: str, now_mono: float) -> float:
         state = rt.retries.get(filename) or RetryState()
@@ -525,6 +728,7 @@ class SidecarRunner:
         ingested_any = False
 
         for rt in self.runtimes:
+            self.flush_moderation_events(rt, now_mono=now_mono)
             if self.poll_instance_matchlogs(rt, now_mono=now_mono, now_unix=now_unix):
                 ingested_any = True
 
@@ -535,6 +739,8 @@ class SidecarRunner:
         for rt in self.runtimes:
             if now_mono - rt.last_sync_ts >= self.config.sync_ratings_interval_sec:
                 self.sync_ratings(rt, force=False, now_mono=now_mono)
+            if now_mono - rt.last_mod_sync_ts >= self.config.sync_moderation_interval_sec:
+                self.sync_moderation(rt, force=False, now_mono=now_mono)
 
     def run_forever(self) -> None:
         stop_requested = False
@@ -548,6 +754,7 @@ class SidecarRunner:
         signal.signal(signal.SIGTERM, handle_signal)
 
         self.sync_all_ratings(force=True)
+        self.sync_all_moderation(force=True)
         interval_sec = self.config.poll_match_interval_ms / 1000.0
 
         while not stop_requested:
@@ -568,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Sync ratings and poll matchlogs once, then exit.",
+        help="Sync ratings, moderation, and poll matchlogs once, then exit.",
     )
     args = parser.parse_args(argv)
 
@@ -582,6 +789,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.once:
         runner.sync_all_ratings(force=True)
+        runner.sync_all_moderation(force=True)
         runner.tick()
         return 0
 

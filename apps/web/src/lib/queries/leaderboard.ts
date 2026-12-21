@@ -1,4 +1,4 @@
-import { and, asc, count, eq, exists, ilike, or, sql } from "drizzle-orm";
+import { and, asc, count, eq, inArray, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
   DEFAULT_REGION,
@@ -13,7 +13,11 @@ import {
   players,
   type Database,
 } from "@warfork-ranked/db";
-import { escapeLikePattern, sanitizeSearchQuery } from "../format.js";
+import { sanitizeSearchQuery } from "../format.js";
+import {
+  loadPublicModerationContext,
+  notActivelyBannedSql,
+} from "./moderation.js";
 
 export const DEFAULT_GAMETYPE = "duel";
 export const DEFAULT_SEASON_ID = "all-time";
@@ -86,6 +90,7 @@ export async function getLeaderboard(
     eq(playerRatings.seasonId, seasonId),
     eq(playerRatings.region, region),
     eq(playerRatings.mapName, mapScope),
+    notActivelyBannedSql(playerRatings.steamId),
   ];
 
   const rankedSubquery = db
@@ -116,65 +121,143 @@ export async function getLeaderboard(
     .where(and(...baseConditions))
     .as("ranked_leaderboard");
 
-  const searchCondition =
-    q.length > 0
-      ? (() => {
-          const pattern = `%${escapeLikePattern(q)}%`;
-          return or(
-            ilike(rankedSubquery.latestName, pattern),
-            ilike(rankedSubquery.steamId, pattern),
-            exists(
-              db
-                .select({ one: sql`1` })
-                .from(playerAliases)
-                .where(
-                  and(
-                    eq(playerAliases.steamId, rankedSubquery.steamId),
-                    ilike(playerAliases.name, pattern),
-                  ),
-                ),
-            ),
-          );
-        })()
-      : undefined;
+  if (q.length > 0) {
+    // Search privacy: never match against obscured original names/aliases or slur-redacted names/aliases.
+    const allRows = await db
+      .select()
+      .from(rankedSubquery)
+      .orderBy(asc(rankedSubquery.rank));
+
+    const steamIds = allRows.map((r) => r.steamId);
+    const [modCtx, aliasRows] = await Promise.all([
+      loadPublicModerationContext(db, steamIds),
+      steamIds.length > 0
+        ? db
+            .select({
+              steamId: playerAliases.steamId,
+              name: playerAliases.name,
+              nameRaw: playerAliases.nameRaw,
+            })
+            .from(playerAliases)
+            .where(inArray(playerAliases.steamId, steamIds))
+        : Promise.resolve([]),
+    ]);
+
+    const aliasesBySteam = new Map<string, Array<{ name: string; nameRaw: string }>>();
+    for (const a of aliasRows) {
+      const list = aliasesBySteam.get(a.steamId) ?? [];
+      list.push(a);
+      aliasesBySteam.set(a.steamId, list);
+    }
+
+    const qLower = q.toLowerCase();
+    const filtered: LeaderboardEntry[] = [];
+    for (const row of allRows) {
+      const resolved = modCtx.resolveName(
+        row.steamId,
+        row.latestNameRaw,
+        row.latestName,
+      );
+      const matchesSteamId = row.steamId.toLowerCase().includes(qLower);
+      const matchesDisplayName = resolved.nameClean.toLowerCase().includes(qLower);
+
+      let matchesVisibleAlias = false;
+      if (!matchesSteamId && !matchesDisplayName && !resolved.isObscured) {
+        const playerAliasList = aliasesBySteam.get(row.steamId) ?? [];
+        for (const a of playerAliasList) {
+          if (modCtx.isTextSlur(a.nameRaw) || modCtx.isTextSlur(a.name)) {
+            continue;
+          }
+          if (a.name.toLowerCase().includes(qLower)) {
+            matchesVisibleAlias = true;
+            break;
+          }
+        }
+      }
+
+      if (matchesSteamId || matchesDisplayName || matchesVisibleAlias) {
+        filtered.push({
+          rank: Number(row.rank),
+          steamId: row.steamId,
+          latestName: resolved.nameClean,
+          latestNameRaw: resolved.nameRaw,
+          countryCode: row.countryCode,
+          region: row.region,
+          map: row.map,
+          displayRating: row.displayRating,
+          peakDisplayRating: row.peakDisplayRating,
+          mu: row.mu,
+          sigma: row.sigma,
+          ordinal: row.ordinal,
+          matchesPlayed: row.matchesPlayed,
+          wins: row.wins,
+          losses: row.losses,
+          draws: row.draws,
+          winRate: row.matchesPlayed > 0 ? row.wins / row.matchesPlayed : 0,
+          isProvisional: row.isProvisional,
+          lastMatchAt: row.lastMatchAt,
+        });
+      }
+    }
+
+    return {
+      items: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+      gametype,
+      seasonId,
+      region,
+      map: mapScope,
+      provisionalThreshold,
+      q,
+      limit,
+      offset,
+    };
+  }
 
   const [countRows, rows] = await Promise.all([
-    db
-      .select({ total: count() })
-      .from(rankedSubquery)
-      .where(searchCondition),
+    db.select({ total: count() }).from(rankedSubquery),
     db
       .select()
       .from(rankedSubquery)
-      .where(searchCondition)
       .orderBy(asc(rankedSubquery.rank))
       .limit(limit)
       .offset(offset),
   ]);
 
   const total = Number(countRows[0]?.total ?? 0);
+  const modCtx = await loadPublicModerationContext(
+    db,
+    rows.map((r) => r.steamId),
+  );
 
-  const items: LeaderboardEntry[] = rows.map((row) => ({
-    rank: Number(row.rank),
-    steamId: row.steamId,
-    latestName: row.latestName,
-    latestNameRaw: row.latestNameRaw,
-    countryCode: row.countryCode,
-    region: row.region,
-    map: row.map,
-    displayRating: row.displayRating,
-    peakDisplayRating: row.peakDisplayRating,
-    mu: row.mu,
-    sigma: row.sigma,
-    ordinal: row.ordinal,
-    matchesPlayed: row.matchesPlayed,
-    wins: row.wins,
-    losses: row.losses,
-    draws: row.draws,
-    winRate: row.matchesPlayed > 0 ? row.wins / row.matchesPlayed : 0,
-    isProvisional: row.isProvisional,
-    lastMatchAt: row.lastMatchAt,
-  }));
+  const items: LeaderboardEntry[] = rows.map((row) => {
+    const resolved = modCtx.resolveName(
+      row.steamId,
+      row.latestNameRaw,
+      row.latestName,
+    );
+    return {
+      rank: Number(row.rank),
+      steamId: row.steamId,
+      latestName: resolved.nameClean,
+      latestNameRaw: resolved.nameRaw,
+      countryCode: row.countryCode,
+      region: row.region,
+      map: row.map,
+      displayRating: row.displayRating,
+      peakDisplayRating: row.peakDisplayRating,
+      mu: row.mu,
+      sigma: row.sigma,
+      ordinal: row.ordinal,
+      matchesPlayed: row.matchesPlayed,
+      wins: row.wins,
+      losses: row.losses,
+      draws: row.draws,
+      winRate: row.matchesPlayed > 0 ? row.wins / row.matchesPlayed : 0,
+      isProvisional: row.isProvisional,
+      lastMatchAt: row.lastMatchAt,
+    };
+  });
 
   return {
     items,
@@ -184,7 +267,7 @@ export async function getLeaderboard(
     region,
     map: mapScope,
     provisionalThreshold,
-      q,
+    q,
     limit,
     offset,
   };

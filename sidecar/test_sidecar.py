@@ -11,6 +11,7 @@ from sidecar.warfork_ranked_sidecar import (
     SidecarRunner,
     atomic_write_text,
     format_match_result_dat,
+    format_moderation_dat,
     format_ratings_dat,
     sanitize_quoted_name,
     sanitize_token,
@@ -155,11 +156,45 @@ class SidecarFormattingTests(unittest.TestCase):
             "RESULT 1787850700_duel_wfdm12_112233 1787851205 EU wfdm12 0 too_short",
         )
 
+    def test_format_moderation_dat_sorted_and_complete(self) -> None:
+        snapshot = {
+            "version": "a1b2c3d4e5f60718",
+            "bans": [
+                {"steamId": "76561198000000002", "expiresAt": 1798000000},
+                {"steamId": "76561198000000001", "expiresAt": None},
+            ],
+            "slurRules": [
+                {"id": 5, "normalizedTerm": "kys", "matchMode": "word"},
+                {"id": 1, "normalizedTerm": "badwordtest", "matchMode": "substring"},
+            ],
+            "allowlist": ["snigger", "retardant"],
+        }
+        ver, text = format_moderation_dat(snapshot)
+        self.assertEqual(ver, "a1b2c3d4e5f60718")
+        lines = text.strip().splitlines()
+        self.assertEqual(lines[0], "VERSION a1b2c3d4e5f60718")
+        self.assertEqual(lines[1], "BAN 76561198000000001 0")
+        self.assertEqual(lines[2], "BAN 76561198000000002 1798000000")
+        self.assertEqual(lines[3], 'ALLOW "retardant"')
+        self.assertEqual(lines[4], 'ALLOW "snigger"')
+        self.assertEqual(lines[5], 'SLUR 1 substring "badwordtest"')
+        self.assertEqual(lines[6], 'SLUR 5 word "kys"')
+
 
 class MockHubState:
     def __init__(self) -> None:
         self.ratings_requests: list[str | None] = []
+        self.moderation_requests: list[str | None] = []
+        self.moderation_events: list[dict] = []
         self.ingest_requests: list[dict] = []
+        self.mod_snapshot = {
+            "version": "modver1",
+            "generatedAt": "2026-12-21T19:00:00Z",
+            "bans": [{"steamId": "76561198000000099", "expiresAt": None}],
+            "slurRules": [{"id": 1, "normalizedTerm": "badwordtest", "matchMode": "substring"}],
+            "allowlist": ["retardant"],
+        }
+        self.next_mod_events_status = 200
         self.snapshot = {
             "version": "ver1",
             "region": "eu-west",
@@ -190,7 +225,7 @@ def make_handler(state: MockHubState):
             return
 
         def do_GET(self) -> None:
-            if self.path != "/api/internal/ratings":
+            if self.path not in ("/api/internal/ratings", "/api/internal/moderation"):
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -199,14 +234,24 @@ def make_handler(state: MockHubState):
                 self.end_headers()
                 return
             inm = self.headers.get("If-None-Match")
-            state.ratings_requests.append(inm)
-            etag = f'"{state.snapshot["version"]}"'
-            if inm == etag:
-                self.send_response(304)
-                self.send_header("ETag", etag)
-                self.end_headers()
-                return
-            body = json.dumps(state.snapshot).encode("utf-8")
+            if self.path == "/api/internal/moderation":
+                state.moderation_requests.append(inm)
+                etag = f'"{state.mod_snapshot["version"]}"'
+                if inm == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                body = json.dumps(state.mod_snapshot).encode("utf-8")
+            else:
+                state.ratings_requests.append(inm)
+                etag = f'"{state.snapshot["version"]}"'
+                if inm == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                body = json.dumps(state.snapshot).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("ETag", etag)
@@ -215,7 +260,7 @@ def make_handler(state: MockHubState):
             self.wfile.write(body)
 
         def do_POST(self) -> None:
-            if self.path != "/api/internal/matches/ingest":
+            if self.path not in ("/api/internal/matches/ingest", "/api/internal/moderation/events"):
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -225,9 +270,14 @@ def make_handler(state: MockHubState):
                 return
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            state.ingest_requests.append(payload)
-            body = json.dumps(state.next_ingest_response).encode("utf-8")
-            self.send_response(state.next_ingest_status)
+            if self.path == "/api/internal/moderation/events":
+                state.moderation_events.append(payload)
+                body = json.dumps({"status": "recorded", "count": len(payload.get("events", []))}).encode("utf-8")
+                self.send_response(state.next_mod_events_status)
+            else:
+                state.ingest_requests.append(payload)
+                body = json.dumps(state.next_ingest_response).encode("utf-8")
+                self.send_response(state.next_ingest_status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -309,6 +359,40 @@ class SidecarIntegrationTests(unittest.TestCase):
                 self.assertFalse(runner.poll_instance_matchlogs(rt, now_mono=103.0, now_unix=1003))
                 self.assertIn(match_file_2.name, rt.sent_set)
                 self.assertIn("RESULT m1", (rt.ranked_dir / "match_result.dat").read_text())
+
+                # 6. Moderation sync writes moderation.dat/moderation.ver and respects 304 ETag
+                self.assertTrue(runner.sync_moderation(rt, force=True, now_mono=110.0))
+                self.assertEqual((rt.ranked_dir / "moderation.ver").read_text().strip(), "modver1")
+                self.assertIn("BAN 76561198000000099 0", (rt.ranked_dir / "moderation.dat").read_text())
+                self.assertTrue(runner.sync_moderation(rt, force=False, now_mono=125.0))
+                self.assertEqual(hub_state.moderation_requests[-1], '"modver1"')
+
+                # 7. Moderation event flush posts batch and deletes acknowledged event files
+                evt_file = rt.mod_events_dir / "1798000001_1_abcdef.json"
+                atomic_write_text(
+                    evt_file,
+                    json.dumps(
+                        {
+                            "eventType": "slur_chat_kick",
+                            "steamId": "76561198000000099",
+                            "playerNameRaw": "^1Toxic",
+                            "playerNameClean": "Toxic",
+                            "channel": "say",
+                            "offendingText": "badwordtest",
+                            "matchedRuleId": 1,
+                            "matchedTerm": "badwordtest",
+                            "occurredAt": "2026-12-21T19:00:01Z",
+                        }
+                    ),
+                )
+                hub_state.next_mod_events_status = 500
+                self.assertEqual(runner.flush_moderation_events(rt, now_mono=130.0), 0)
+                self.assertTrue(evt_file.exists())
+
+                hub_state.next_mod_events_status = 200
+                self.assertEqual(runner.flush_moderation_events(rt, now_mono=135.0), 1)
+                self.assertFalse(evt_file.exists())
+                self.assertEqual(len(hub_state.moderation_events), 2)
         finally:
             server.shutdown()
             server.server_close()

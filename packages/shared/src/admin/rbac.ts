@@ -6,9 +6,11 @@ export type AdminRole = (typeof ADMIN_ROLES)[number];
 export const ADMIN_PERMISSIONS = [
   "admin:read",
   "matches:moderate",
+  "players:moderate",
   "ratings:recalculate",
   "maps:write",
   "matches:import",
+  "moderation:slurs",
   "servers:test",
   "servers:rcon_basic",
   "servers:manage",
@@ -23,6 +25,7 @@ export type AdminPermission = (typeof ADMIN_PERMISSIONS)[number];
 const MODERATOR_PERMISSIONS: readonly AdminPermission[] = [
   "admin:read",
   "matches:moderate",
+  "players:moderate",
   "ratings:recalculate",
 ];
 
@@ -30,6 +33,7 @@ const OPERATOR_PERMISSIONS: readonly AdminPermission[] = [
   ...MODERATOR_PERMISSIONS,
   "maps:write",
   "matches:import",
+  "moderation:slurs",
   "servers:test",
   "servers:rcon_basic",
 ];

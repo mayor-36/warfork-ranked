@@ -4,8 +4,20 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import { getRegionLabel, matchLogSchema } from "@warfork-ranked/shared";
+import {
+  getRegionLabel,
+  internalModerationEventsBatchSchema,
+  matchLogSchema,
+  type InternalModerationEvent,
+} from "@warfork-ranked/shared";
 import type { Database } from "@warfork-ranked/db";
+import type { UnlockedMatchAchievement } from "../ingest/achievements.js";
+import {
+  getModerationSnapshot,
+  recordModerationEvents,
+  redactMatchIngestNames,
+  type ModerationSnapshot,
+} from "../ingest/moderation.js";
 import {
   determineWinnerTeam,
   ingestMatch,
@@ -14,6 +26,7 @@ import {
 } from "../ingest/processor.js";
 import {
   getRegionRatingsSnapshot,
+  type PlayerMatchRatingDelta,
   type RegionRatingsSnapshot,
 } from "../ingest/ranks.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
@@ -40,6 +53,18 @@ export interface InternalApiDependencies {
     rawPayload: unknown,
     options?: IngestMatchOptions,
   ) => Promise<IngestMatchResult>;
+  getModerationSnapshotFn?: () => Promise<ModerationSnapshot>;
+  recordModerationEventsFn?: (
+    serverId: number,
+    events: readonly InternalModerationEvent[],
+  ) => Promise<number>;
+  redactMatchIngestNamesFn?: (
+    players: readonly PlayerMatchRatingDelta[],
+    achievements: readonly UnlockedMatchAchievement[],
+  ) => Promise<{
+    players: PlayerMatchRatingDelta[];
+    achievements: UnlockedMatchAchievement[];
+  }>;
   logger?: Logger;
 }
 
@@ -152,6 +177,39 @@ export function createInternalApiServer(
       return ingestMatch(deps.db, rawPayload, options);
     });
 
+  const getModSnapshot =
+    deps.getModerationSnapshotFn ??
+    (() => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for moderation snapshot.");
+      }
+      return getModerationSnapshot(deps.db);
+    });
+
+  const saveModEvents =
+    deps.recordModerationEventsFn ??
+    ((serverId: number, events: readonly InternalModerationEvent[]) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for moderation events.");
+      }
+      return recordModerationEvents(deps.db, serverId, events);
+    });
+
+  const redactIngest =
+    deps.redactMatchIngestNamesFn ??
+    (async (
+      players: readonly PlayerMatchRatingDelta[],
+      achievements: readonly UnlockedMatchAchievement[],
+    ) => {
+      if (!deps.db) {
+        return {
+          players: [...players],
+          achievements: [...achievements],
+        };
+      }
+      return redactMatchIngestNames(deps.db, players, achievements);
+    });
+
   return createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
@@ -200,6 +258,92 @@ export function createInternalApiServer(
         }
 
         sendJson(res, 200, snapshot, { ETag: etag });
+        return;
+      }
+
+      if (pathname === "/api/internal/moderation") {
+        if (method !== "GET") {
+          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
+          return;
+        }
+
+        const token = extractBearerToken(req.headers.authorization);
+        const auth = await authenticateServerToken(token, lookupServer);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error });
+          return;
+        }
+
+        const snapshot = await getModSnapshot();
+        const etag = `"${snapshot.version}"`;
+
+        if (matchesIfNoneMatch(req.headers["if-none-match"], snapshot.version)) {
+          res.writeHead(304, {
+            ETag: etag,
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+
+        sendJson(res, 200, snapshot, { ETag: etag });
+        return;
+      }
+
+      if (pathname === "/api/internal/moderation/events") {
+        if (method !== "POST") {
+          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+          return;
+        }
+
+        const token = extractBearerToken(req.headers.authorization);
+        const auth = await authenticateServerToken(token, lookupServer);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error });
+          return;
+        }
+
+        let rawPayload: unknown;
+        try {
+          rawPayload = await readJsonBody(req);
+        } catch (err: unknown) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(res, 413, { error: err.message });
+            return;
+          }
+          if (err instanceof InvalidJsonError) {
+            sendJson(res, 400, { error: err.message });
+            return;
+          }
+          throw err;
+        }
+
+        const validation = internalModerationEventsBatchSchema.safeParse(rawPayload);
+        if (!validation.success) {
+          sendJson(res, 400, {
+            error: "Invalid moderation events payload.",
+            issues: validation.error.issues.map((issue) => ({
+              path: issue.path.join("."),
+              message: issue.message,
+            })),
+          });
+          return;
+        }
+
+        const recordedCount = await saveModEvents(
+          auth.server.id,
+          validation.data.events,
+        );
+        logger.info("internal_api_moderation_events_recorded", {
+          serverSlug: auth.server.slug,
+          serverId: auth.server.id,
+          count: recordedCount,
+        });
+
+        sendJson(res, 200, {
+          status: "recorded",
+          count: recordedCount,
+        });
         return;
       }
 
@@ -303,6 +447,11 @@ export function createInternalApiServer(
           unrankedReason: ingestResult.unrankedReason,
         });
 
+        const redacted = await redactIngest(
+          ingestResult.rankDeltas ?? [],
+          ingestResult.achievements ?? [],
+        );
+
         sendJson(res, 200, {
           status: "ingested",
           matchUuid: ingestResult.matchUuid,
@@ -314,8 +463,8 @@ export function createInternalApiServer(
           unrankedReason: ingestResult.unrankedReason,
           winnerTeam: ingestResult.winnerTeam,
           forfeit: parsedMatch.forfeit,
-          players: ingestResult.rankDeltas ?? [],
-          achievements: ingestResult.achievements ?? [],
+          players: redacted.players,
+          achievements: redacted.achievements,
         });
         return;
       }

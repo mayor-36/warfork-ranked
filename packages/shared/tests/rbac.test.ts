@@ -16,13 +16,17 @@ describe("Admin RBAC & permissions", () => {
   it("enforces strict role hierarchy across moderator, operator, and owner", () => {
     expect(hasPermission("moderator", "admin:read")).toBe(true);
     expect(hasPermission("moderator", "matches:moderate")).toBe(true);
+    expect(hasPermission("moderator", "players:moderate")).toBe(true);
     expect(hasPermission("moderator", "ratings:recalculate")).toBe(true);
+    expect(hasPermission("moderator", "moderation:slurs")).toBe(false);
     expect(hasPermission("moderator", "maps:write")).toBe(false);
     expect(hasPermission("moderator", "matches:import")).toBe(false);
     expect(hasPermission("moderator", "servers:test")).toBe(false);
     expect(hasPermission("moderator", "servers:rcon_basic")).toBe(false);
     expect(hasPermission("moderator", "servers:manage")).toBe(false);
 
+    expect(hasPermission("operator", "players:moderate")).toBe(true);
+    expect(hasPermission("operator", "moderation:slurs")).toBe(true);
     expect(hasPermission("operator", "maps:write")).toBe(true);
     expect(hasPermission("operator", "matches:import")).toBe(true);
     expect(hasPermission("operator", "servers:test")).toBe(true);

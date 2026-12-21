@@ -2,7 +2,18 @@ import { eq, sql } from "drizzle-orm";
 import { normalizeRegionSlug } from "@warfork-ranked/shared";
 import { createDb } from "./client.js";
 import { isMainModule, loadWorkspaceEnv } from "./env.js";
-import { maps, servers, type NewGameMap, type NewServer } from "./schema.js";
+import {
+  maps,
+  servers,
+  slurAllowlist,
+  slurRules,
+  type NewGameMap,
+  type NewServer,
+} from "./schema.js";
+import {
+  decodeDefaultSlurAllowlist,
+  decodeDefaultSlurRules,
+} from "./slurSeed.js";
 
 export const STOCK_DUEL_MAPS: readonly NewGameMap[] = [
   { slug: "wfdm1", displayName: "flew over", isStock: true, gametypes: ["duel"] },
@@ -156,6 +167,42 @@ export async function seedDatabase(databaseUrl?: string): Promise<void> {
       .update(maps)
       .set({ displayName: sql`lower(${maps.displayName})` })
       .where(sql`${maps.displayName} <> lower(${maps.displayName})`);
+
+    // Idempotently seed default slur rules & allowlist (never overwriting admin edits)
+    const defaultRules = decodeDefaultSlurRules();
+    if (defaultRules.length > 0) {
+      await db
+        .insert(slurRules)
+        .values(
+          defaultRules.map((rule) => ({
+            term: rule.term,
+            normalizedTerm: rule.normalizedTerm,
+            category: rule.category,
+            matchMode: rule.matchMode,
+            isActive: true,
+            isSeeded: true,
+          })),
+        )
+        .onConflictDoNothing({
+          target: [slurRules.normalizedTerm, slurRules.matchMode],
+        });
+    }
+
+    const defaultAllowlist = decodeDefaultSlurAllowlist();
+    if (defaultAllowlist.length > 0) {
+      await db
+        .insert(slurAllowlist)
+        .values(
+          defaultAllowlist.map((entry) => ({
+            term: entry.term,
+            normalizedTerm: entry.normalizedTerm,
+            note: entry.note,
+          })),
+        )
+        .onConflictDoNothing({
+          target: slurAllowlist.normalizedTerm,
+        });
+    }
   } finally {
     await close();
   }

@@ -30,6 +30,7 @@ export function buildSidecarConfigJson(params: {
     hubUrl: params.hubUrl.replace(/\/+$/, ""),
     pollMatchIntervalMs: 250,
     syncRatingsIntervalSec: 30,
+    syncModerationIntervalSec: 15,
     requestTimeoutSec: 5,
     instances: [
       {

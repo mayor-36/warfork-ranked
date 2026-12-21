@@ -15,6 +15,7 @@ import {
   stopInternalApiServer,
 } from "../src/http/server.js";
 import type { IngestMatchResult } from "../src/ingest/processor.js";
+import type { ModerationSnapshot } from "../src/ingest/moderation.js";
 import type { RegionRatingsSnapshot } from "../src/ingest/ranks.js";
 
 function createSampleMatchLog(overrides: Partial<MatchLog> = {}): MatchLog {
@@ -211,8 +212,21 @@ describe("Worker internal HTTP API", () => {
     ],
   };
 
+  const sampleModerationSnapshot: ModerationSnapshot = {
+    version: "fedcba9876543210",
+    generatedAt: "2026-12-21T19:00:00.000Z",
+    bans: [
+      { steamId: "76561198000000099", expiresAt: null },
+      { steamId: "76561198000000098", expiresAt: 1798000000 },
+    ],
+    slurRules: [{ id: 1, normalizedTerm: "badwordtest", matchMode: "substring" }],
+    allowlist: ["safeword"],
+  };
+
   const ingestSpy = vi.fn(async () => nextIngestResult);
   const getSnapshotSpy = vi.fn(async () => sampleSnapshot);
+  const getModSnapshotSpy = vi.fn(async () => sampleModerationSnapshot);
+  const recordModEventsSpy = vi.fn(async (_serverId: number, events: readonly unknown[]) => events.length);
 
   let server: Server;
   let baseUrl: string;
@@ -226,6 +240,8 @@ describe("Worker internal HTTP API", () => {
       },
       getSnapshotFn: getSnapshotSpy,
       ingestMatchFn: ingestSpy,
+      getModerationSnapshotFn: getModSnapshotSpy,
+      recordModerationEventsFn: recordModEventsSpy,
     });
     const port = await startInternalApiServer(server, "127.0.0.1", 0);
     baseUrl = `http://127.0.0.1:${port}`;
@@ -408,5 +424,71 @@ describe("Worker internal HTTP API", () => {
       players: [],
       achievements: [],
     });
+  });
+
+  it("serves /api/internal/moderation with ETag/304 and accepts /api/internal/moderation/events", async () => {
+    const unauth = await fetch(`${baseUrl}/api/internal/moderation`);
+    expect(unauth.status).toBe(401);
+
+    const modRes = await fetch(`${baseUrl}/api/internal/moderation`, {
+      headers: { Authorization: `Bearer ${activeToken}` },
+    });
+    expect(modRes.status).toBe(200);
+    expect(modRes.headers.get("etag")).toBe(`"${sampleModerationSnapshot.version}"`);
+    const modJson = await modRes.json();
+    expect(modJson).toEqual(sampleModerationSnapshot);
+    expect(JSON.stringify(modJson)).not.toContain("reason");
+
+    const mod304 = await fetch(`${baseUrl}/api/internal/moderation`, {
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "If-None-Match": `"${sampleModerationSnapshot.version}"`,
+      },
+    });
+    expect(mod304.status).toBe(304);
+
+    const badEvents = await fetch(`${baseUrl}/api/internal/moderation/events`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ events: [] }),
+    });
+    expect(badEvents.status).toBe(400);
+
+    const okEvents = await fetch(`${baseUrl}/api/internal/moderation/events`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            eventType: "slur_chat_kick",
+            steamId: "76561198000000099",
+            playerNameRaw: "^1Toxic",
+            playerNameClean: "Toxic",
+            channel: "say",
+            offendingText: "badwordtest",
+            matchedRuleId: 1,
+            matchedTerm: "badwordtest",
+            occurredAt: "2026-12-21T19:05:00Z",
+          },
+        ],
+      }),
+    });
+    expect(okEvents.status).toBe(200);
+    expect(await okEvents.json()).toEqual({ status: "recorded", count: 1 });
+    expect(recordModEventsSpy).toHaveBeenCalledWith(
+      activeServer.id,
+      expect.arrayContaining([
+        expect.objectContaining({
+          eventType: "slur_chat_kick",
+          steamId: "76561198000000099",
+        }),
+      ]),
+    );
   });
 });

@@ -143,9 +143,18 @@ export function computeSnapshotVersion(
   return createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 16);
 }
 
+const NOT_ACTIVELY_BANNED_SQL = sql`NOT EXISTS (
+  SELECT 1
+  FROM player_bans pb
+  WHERE pb.steam_id = ${playerRatings.steamId}
+    AND pb.revoked_at IS NULL
+    AND (pb.expires_at IS NULL OR pb.expires_at > NOW())
+)`;
+
 /**
  * Queries exact 1-based leaderboard ranks for specific SteamIDs within a single
  * `(gametype, seasonId, region, mapName)` scope inside an active DB transaction.
+ * Excludes actively banned SteamIDs for 1:1 parity with web leaderboards.
  */
 export async function queryLeaderboardRanksForScope(
   tx: DbTransaction,
@@ -178,6 +187,7 @@ export async function queryLeaderboardRanksForScope(
         eq(playerRatings.region, params.region),
         eq(playerRatings.mapName, mapScope),
         eq(playerRatings.isProvisional, false),
+        NOT_ACTIVELY_BANNED_SQL,
       ),
     )
     .as("ranked_scope");
@@ -318,6 +328,7 @@ export async function getRegionRatingsSnapshot(
           eq(playerRatings.gametype, gametype),
           eq(playerRatings.seasonId, seasonId),
           eq(playerRatings.region, params.region),
+          NOT_ACTIVELY_BANNED_SQL,
         ),
       ),
   ]);

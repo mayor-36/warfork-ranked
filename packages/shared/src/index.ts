@@ -2,6 +2,7 @@ export * from "./achievements/catalog.js";
 export * from "./achievements/evaluator.js";
 export * from "./admin/rbac.js";
 export * from "./admin/schemas.js";
+export * from "./moderation/slurs.js";
 export * from "./schemas/matchLog.js";
 export * from "./schemas/servers.js";
 export * from "./warfork/colors.js";

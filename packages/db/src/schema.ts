@@ -435,15 +435,159 @@ export const playerAchievements = pgTable(
   ],
 );
 
+// 15. player_bans
+export const playerBans = pgTable(
+  "player_bans",
+  {
+    id: serial("id").primaryKey(),
+    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    hideProfile: boolean("hide_profile").notNull().default(false),
+    reason: text("reason"),
+    adminNote: text("admin_note"),
+    createdBySteamId: varchar("created_by_steam_id", { length: 20 }).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    revokedBySteamId: varchar("revoked_by_steam_id", { length: 20 }),
+    revokeReason: text("revoke_reason"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("player_bans_steam_id_idx").on(table.steamId),
+    index("player_bans_expires_at_idx").on(table.expiresAt),
+    index("player_bans_active_lookup_idx").on(
+      table.steamId,
+      table.revokedAt,
+      table.expiresAt,
+    ),
+    uniqueIndex("player_bans_unrevoked_steam_uidx")
+      .on(table.steamId)
+      .where(sql`${table.revokedAt} IS NULL`),
+  ],
+);
+
+// 16. player_moderation
+export const playerModeration = pgTable("player_moderation", {
+  steamId: varchar("steam_id", { length: 20 }).primaryKey(),
+  obscureName: boolean("obscure_name").notNull().default(false),
+  displayNameOverride: text("display_name_override"),
+  note: text("note"),
+  updatedBySteamId: varchar("updated_by_steam_id", { length: 20 }).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+// 17. slur_rules
+export const slurRules = pgTable(
+  "slur_rules",
+  {
+    id: serial("id").primaryKey(),
+    term: text("term").notNull(),
+    normalizedTerm: text("normalized_term").notNull(),
+    category: text("category").notNull().default("custom"),
+    matchMode: text("match_mode").notNull().default("substring"),
+    isActive: boolean("is_active").notNull().default(true),
+    isSeeded: boolean("is_seeded").notNull().default(false),
+    createdBySteamId: varchar("created_by_steam_id", { length: 20 }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("slur_rules_normalized_mode_uidx").on(
+      table.normalizedTerm,
+      table.matchMode,
+    ),
+    index("slur_rules_is_active_idx").on(table.isActive),
+  ],
+);
+
+// 18. slur_allowlist
+export const slurAllowlist = pgTable(
+  "slur_allowlist",
+  {
+    id: serial("id").primaryKey(),
+    term: text("term").notNull(),
+    normalizedTerm: text("normalized_term").notNull(),
+    note: text("note"),
+    createdBySteamId: varchar("created_by_steam_id", { length: 20 }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("slur_allowlist_normalized_term_uidx").on(table.normalizedTerm),
+  ],
+);
+
+// 19. moderation_events
+export const moderationEvents = pgTable(
+  "moderation_events",
+  {
+    id: serial("id").primaryKey(),
+    serverId: integer("server_id")
+      .notNull()
+      .references(() => servers.id, { onDelete: "cascade" }),
+    eventType: text("event_type").notNull(),
+    steamId: varchar("steam_id", { length: 20 }),
+    playerNameRaw: text("player_name_raw").notNull(),
+    playerNameClean: text("player_name_clean").notNull(),
+    channel: text("channel").notNull(),
+    offendingText: text("offending_text"),
+    matchedRuleId: integer("matched_rule_id").references(() => slurRules.id, {
+      onDelete: "set null",
+    }),
+    matchedTerm: text("matched_term"),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("moderation_events_occurred_at_idx").on(table.occurredAt.desc()),
+    index("moderation_events_steam_occurred_idx").on(
+      table.steamId,
+      table.occurredAt.desc(),
+    ),
+    index("moderation_events_server_occurred_idx").on(
+      table.serverId,
+      table.occurredAt.desc(),
+    ),
+  ],
+);
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
   adminJobs: many(adminJobs),
+  moderationEvents: many(moderationEvents),
   liveSnapshot: one(liveServerSnapshots, {
     fields: [servers.id],
     references: [liveServerSnapshots.serverId],
   }),
 }));
+
+export const moderationEventsRelations = relations(
+  moderationEvents,
+  ({ one }) => ({
+    server: one(servers, {
+      fields: [moderationEvents.serverId],
+      references: [servers.id],
+    }),
+    matchedRule: one(slurRules, {
+      fields: [moderationEvents.matchedRuleId],
+      references: [slurRules.id],
+    }),
+  }),
+);
 
 export const adminJobsRelations = relations(adminJobs, ({ one }) => ({
   targetServer: one(servers, {
@@ -575,3 +719,18 @@ export type NewAdminJob = typeof adminJobs.$inferInsert;
 
 export type PlayerAchievement = typeof playerAchievements.$inferSelect;
 export type NewPlayerAchievement = typeof playerAchievements.$inferInsert;
+
+export type PlayerBan = typeof playerBans.$inferSelect;
+export type NewPlayerBan = typeof playerBans.$inferInsert;
+
+export type PlayerModeration = typeof playerModeration.$inferSelect;
+export type NewPlayerModeration = typeof playerModeration.$inferInsert;
+
+export type SlurRule = typeof slurRules.$inferSelect;
+export type NewSlurRule = typeof slurRules.$inferInsert;
+
+export type SlurAllowlistEntry = typeof slurAllowlist.$inferSelect;
+export type NewSlurAllowlistEntry = typeof slurAllowlist.$inferInsert;
+
+export type ModerationEvent = typeof moderationEvents.$inferSelect;
+export type NewModerationEvent = typeof moderationEvents.$inferInsert;

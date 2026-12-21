@@ -1,0 +1,1192 @@
+---
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  ilike,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  or,
+  sql,
+} from "drizzle-orm";
+import {
+  moderationEvents,
+  playerBans,
+  playerModeration,
+  players,
+  servers,
+  slurAllowlist,
+  slurRules,
+} from "@warfork-ranked/db";
+import {
+  BAN_DURATION_PRESETS,
+  containsSlur,
+  MODERATION_EVENT_TYPES,
+  playerBanCreateSchema,
+  playerBanRevokeSchema,
+  playerBanUpdateSchema,
+  playerModerationUpsertSchema,
+  REDACTED_NAME,
+  type SlurMatchMode,
+  type SlurRuleLike,
+} from "@warfork-ranked/shared";
+import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import {
+  assertValidFormCsrf,
+  formBoolean,
+  formString,
+  getAdminClientIp,
+  redirectWithStatus,
+} from "../../../lib/admin/pageHelpers.js";
+import { requireAdminAuth } from "../../../lib/admin/session.js";
+import {
+  formatUtcTimestamp,
+  sanitizeSearchQuery,
+} from "../../../lib/format.js";
+
+const auth = await requireAdminAuth(Astro, "players:moderate");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+function parseUtcDateInput(raw: string | null): Date | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Treat YYYY-MM-DDTHH:MM from datetime-local as UTC if no offset is provided
+  const normalized = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(trimmed)
+    ? `${trimmed}Z`
+    : trimmed;
+  const ms = Date.parse(normalized);
+  if (!Number.isFinite(ms)) {
+    throw new Error(`Invalid UTC date/time: "${raw}". Use ISO UTC format (e.g. 2027-01-15T00:00:00Z).`);
+  }
+  return new Date(ms);
+}
+
+function resolveBanExpiresAt(
+  preset: (typeof BAN_DURATION_PRESETS)[number],
+  rawCustom: string | null,
+): Date | null {
+  const now = Date.now();
+  switch (preset) {
+    case "permanent":
+      return null;
+    case "24h":
+      return new Date(now + 24 * 60 * 60 * 1000);
+    case "3d":
+      return new Date(now + 3 * 24 * 60 * 60 * 1000);
+    case "7d":
+      return new Date(now + 7 * 24 * 60 * 60 * 1000);
+    case "30d":
+      return new Date(now + 30 * 24 * 60 * 60 * 1000);
+    case "custom": {
+      const dt = parseUtcDateInput(rawCustom);
+      if (!dt || dt.getTime() <= now) {
+        throw new Error("Custom ban expiration must be a valid future UTC date/time.");
+      }
+      return dt;
+    }
+  }
+}
+
+function formatExpiryCountdown(expiresAt: Date | null, nowMs: number): string {
+  if (!expiresAt) return "Permanent";
+  const diffMs = expiresAt.getTime() - nowMs;
+  if (diffMs <= 0) return `Expired (${formatUtcTimestamp(expiresAt)})`;
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const mins = totalMinutes % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (days === 0 && mins > 0) parts.push(`${mins}m`);
+  return `in ${parts.join(" ") || "<1m"} (${formatUtcTimestamp(expiresAt)})`;
+}
+
+if (Astro.request.method === "POST") {
+  if (!auth.ok) {
+    return new Response(auth.reason, { status: auth.status });
+  }
+
+  try {
+    const formData = await Astro.request.formData();
+    assertValidFormCsrf(auth.session, formData);
+    const action = formString(formData, "action");
+    const ip = getAdminClientIp(Astro, auth.env);
+
+    if (action === "ban") {
+      const parsed = playerBanCreateSchema.parse({
+        steamId: formString(formData, "steamId"),
+        durationPreset: formString(formData, "durationPreset") || "permanent",
+        expiresAt: formString(formData, "customExpiresAt") || null,
+        hideProfile: formBoolean(formData, "hideProfile"),
+        obscureName: formBoolean(formData, "obscureName"),
+        displayNameOverride: formString(formData, "displayNameOverride") || null,
+        reason: formString(formData, "reason") || null,
+        adminNote: formString(formData, "adminNote") || null,
+      });
+
+      const expiresAt = resolveBanExpiresAt(
+        parsed.durationPreset,
+        parsed.expiresAt,
+      );
+      const now = new Date();
+
+      const inserted = await auth.db.transaction(async (tx) => {
+        // Revoke any prior unrevoked row (active or expired) to satisfy partial unique index
+        await tx
+          .update(playerBans)
+          .set({
+            revokedAt: now,
+            revokedBySteamId: auth.session.steamId,
+            revokeReason: sql`COALESCE(${playerBans.revokeReason}, 'superseded_by_new_ban')`,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(playerBans.steamId, parsed.steamId),
+              isNull(playerBans.revokedAt),
+            ),
+          );
+
+        const [banRow] = await tx
+          .insert(playerBans)
+          .values({
+            steamId: parsed.steamId,
+            hideProfile: parsed.hideProfile,
+            reason: parsed.reason,
+            adminNote: parsed.adminNote,
+            createdBySteamId: auth.session.steamId,
+            expiresAt,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning({ id: playerBans.id });
+
+        if (parsed.obscureName) {
+          await tx
+            .insert(playerModeration)
+            .values({
+              steamId: parsed.steamId,
+              obscureName: true,
+              displayNameOverride: parsed.displayNameOverride,
+              note: parsed.adminNote,
+              updatedBySteamId: auth.session.steamId,
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: playerModeration.steamId,
+              set: {
+                obscureName: true,
+                displayNameOverride: parsed.displayNameOverride,
+                updatedBySteamId: auth.session.steamId,
+                updatedAt: now,
+              },
+            });
+        }
+
+        return banRow;
+      });
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "player.ban",
+        targetType: "player",
+        targetId: parsed.steamId,
+        payload: {
+          banId: inserted?.id ?? null,
+          durationPreset: parsed.durationPreset,
+          expiresAt: expiresAt ? expiresAt.toISOString() : null,
+          hideProfile: parsed.hideProfile,
+          obscureName: parsed.obscureName,
+          displayNameOverride: parsed.displayNameOverride,
+          reason: parsed.reason,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/moderation", {
+        notice: `Banned SteamID ${parsed.steamId} (${expiresAt ? `expires ${formatUtcTimestamp(expiresAt)}` : "permanent"}).`,
+      });
+    }
+
+    if (action === "ban_update") {
+      const banId = Number.parseInt(formString(formData, "banId"), 10);
+      const parsed = playerBanUpdateSchema.parse({
+        banId,
+        expiresAt: formString(formData, "expiresAt") || null,
+        hideProfile: formBoolean(formData, "hideProfile"),
+        reason: formString(formData, "reason") || null,
+        adminNote: formString(formData, "adminNote") || null,
+      });
+
+      const expiresAt = parseUtcDateInput(parsed.expiresAt);
+      const updated = await auth.db
+        .update(playerBans)
+        .set({
+          expiresAt,
+          hideProfile: parsed.hideProfile,
+          reason: parsed.reason,
+          adminNote: parsed.adminNote,
+          updatedAt: new Date(),
+        })
+        .where(eq(playerBans.id, parsed.banId))
+        .returning({ id: playerBans.id, steamId: playerBans.steamId });
+
+      if (!updated[0]) {
+        throw new Error(`Ban #${parsed.banId} not found.`);
+      }
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "player.ban_update",
+        targetType: "player",
+        targetId: updated[0].steamId,
+        payload: {
+          banId: updated[0].id,
+          expiresAt: expiresAt ? expiresAt.toISOString() : null,
+          hideProfile: parsed.hideProfile,
+          reason: parsed.reason,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/moderation", {
+        notice: `Updated ban #${updated[0].id} for ${updated[0].steamId}.`,
+      });
+    }
+
+    if (action === "unban") {
+      const banId = Number.parseInt(formString(formData, "banId"), 10);
+      const parsed = playerBanRevokeSchema.parse({
+        banId,
+        revokeReason: formString(formData, "revokeReason") || null,
+      });
+
+      const now = new Date();
+      const updated = await auth.db
+        .update(playerBans)
+        .set({
+          revokedAt: now,
+          revokedBySteamId: auth.session.steamId,
+          revokeReason: parsed.revokeReason,
+          updatedAt: now,
+        })
+        .where(and(eq(playerBans.id, parsed.banId), isNull(playerBans.revokedAt)))
+        .returning({ id: playerBans.id, steamId: playerBans.steamId });
+
+      if (!updated[0]) {
+        throw new Error(`Active ban #${parsed.banId} not found or already revoked.`);
+      }
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "player.unban",
+        targetType: "player",
+        targetId: updated[0].steamId,
+        payload: {
+          banId: updated[0].id,
+          revokeReason: parsed.revokeReason,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/moderation", {
+        notice: `Unbanned SteamID ${updated[0].steamId} (ban #${updated[0].id} revoked).`,
+      });
+    }
+
+    if (action === "moderation_upsert") {
+      const parsed = playerModerationUpsertSchema.parse({
+        steamId: formString(formData, "steamId"),
+        obscureName: formBoolean(formData, "obscureName"),
+        displayNameOverride: formString(formData, "displayNameOverride") || null,
+        note: formString(formData, "note") || null,
+      });
+
+      const now = new Date();
+      await auth.db
+        .insert(playerModeration)
+        .values({
+          steamId: parsed.steamId,
+          obscureName: parsed.obscureName,
+          displayNameOverride: parsed.displayNameOverride,
+          note: parsed.note,
+          updatedBySteamId: auth.session.steamId,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: playerModeration.steamId,
+          set: {
+            obscureName: parsed.obscureName,
+            displayNameOverride: parsed.displayNameOverride,
+            note: parsed.note,
+            updatedBySteamId: auth.session.steamId,
+            updatedAt: now,
+          },
+        });
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "player.moderation_update",
+        targetType: "player",
+        targetId: parsed.steamId,
+        payload: parsed,
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/moderation", {
+        notice: `Updated name obscuring for ${parsed.steamId} (obscure=${parsed.obscureName}).`,
+      });
+    }
+
+    throw new Error(`Unknown action "${action}".`);
+  } catch (err: unknown) {
+    return redirectWithStatus("/admin/moderation", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+// Query filters
+const params = Astro.url.searchParams;
+const banStatusFilter = params.get("banStatus")?.trim() || "active";
+const banSearch = sanitizeSearchQuery(params.get("q"));
+const prefillSteamId = params.get("banSteamId")?.trim() || "";
+const prefillObscure = params.get("banObscure") === "1";
+
+const eventTypeFilter = params.get("eventType")?.trim() || "";
+const eventServerIdRaw = params.get("serverId")?.trim() || "";
+const eventServerId = /^\d+$/.test(eventServerIdRaw)
+  ? Number.parseInt(eventServerIdRaw, 10)
+  : null;
+const eventSteamFilter = sanitizeSearchQuery(params.get("eventSteamId"));
+const eventSinceRaw = params.get("since")?.trim() || "";
+
+const banConditions = [];
+if (banStatusFilter === "active") {
+  banConditions.push(
+    isNull(playerBans.revokedAt),
+    or(isNull(playerBans.expiresAt), sql`${playerBans.expiresAt} > NOW()`),
+  );
+} else if (banStatusFilter === "expired") {
+  banConditions.push(
+    isNull(playerBans.revokedAt),
+    isNotNull(playerBans.expiresAt),
+    lte(playerBans.expiresAt, sql`NOW()`),
+  );
+} else if (banStatusFilter === "revoked") {
+  banConditions.push(isNotNull(playerBans.revokedAt));
+}
+if (banSearch) {
+  const pat = `%${banSearch}%`;
+  banConditions.push(
+    or(
+      ilike(playerBans.steamId, pat),
+      ilike(players.latestName, pat),
+      ilike(playerBans.reason, pat),
+    ),
+  );
+}
+
+const eventConditions = [];
+if (
+  eventTypeFilter &&
+  (MODERATION_EVENT_TYPES as readonly string[]).includes(eventTypeFilter)
+) {
+  eventConditions.push(eq(moderationEvents.eventType, eventTypeFilter));
+}
+if (eventServerId !== null) {
+  eventConditions.push(eq(moderationEvents.serverId, eventServerId));
+}
+if (eventSteamFilter) {
+  eventConditions.push(ilike(moderationEvents.steamId, `%${eventSteamFilter}%`));
+}
+if (eventSinceRaw && /^\d{4}-\d{2}-\d{2}$/.test(eventSinceRaw)) {
+  const sinceDate = new Date(`${eventSinceRaw}T00:00:00Z`);
+  if (Number.isFinite(sinceDate.getTime())) {
+    eventConditions.push(gte(moderationEvents.occurredAt, sinceDate));
+  }
+}
+
+const [banRows, moderationRows, eventRows, serverList, activeSlurRows, allowRows] =
+  auth.ok
+    ? await Promise.all([
+        auth.db
+          .select({
+            id: playerBans.id,
+            steamId: playerBans.steamId,
+            hideProfile: playerBans.hideProfile,
+            reason: playerBans.reason,
+            adminNote: playerBans.adminNote,
+            createdBySteamId: playerBans.createdBySteamId,
+            expiresAt: playerBans.expiresAt,
+            revokedAt: playerBans.revokedAt,
+            revokedBySteamId: playerBans.revokedBySteamId,
+            revokeReason: playerBans.revokeReason,
+            createdAt: playerBans.createdAt,
+            playerLatestName: players.latestName,
+            playerLatestNameRaw: players.latestNameRaw,
+          })
+          .from(playerBans)
+          .leftJoin(players, eq(playerBans.steamId, players.steamId))
+          .where(banConditions.length > 0 ? and(...banConditions) : undefined)
+          .orderBy(desc(playerBans.createdAt), desc(playerBans.id))
+          .limit(100),
+        auth.db
+          .select({
+            steamId: playerModeration.steamId,
+            obscureName: playerModeration.obscureName,
+            displayNameOverride: playerModeration.displayNameOverride,
+            note: playerModeration.note,
+            updatedBySteamId: playerModeration.updatedBySteamId,
+            updatedAt: playerModeration.updatedAt,
+            playerLatestName: players.latestName,
+          })
+          .from(playerModeration)
+          .leftJoin(players, eq(playerModeration.steamId, players.steamId))
+          .orderBy(desc(playerModeration.updatedAt))
+          .limit(100),
+        auth.db
+          .select({
+            id: moderationEvents.id,
+            serverId: moderationEvents.serverId,
+            serverSlug: servers.slug,
+            eventType: moderationEvents.eventType,
+            steamId: moderationEvents.steamId,
+            playerNameRaw: moderationEvents.playerNameRaw,
+            playerNameClean: moderationEvents.playerNameClean,
+            channel: moderationEvents.channel,
+            offendingText: moderationEvents.offendingText,
+            matchedRuleId: moderationEvents.matchedRuleId,
+            matchedTerm: moderationEvents.matchedTerm,
+            occurredAt: moderationEvents.occurredAt,
+          })
+          .from(moderationEvents)
+          .innerJoin(servers, eq(moderationEvents.serverId, servers.id))
+          .where(eventConditions.length > 0 ? and(...eventConditions) : undefined)
+          .orderBy(desc(moderationEvents.occurredAt), desc(moderationEvents.id))
+          .limit(100),
+        auth.db
+          .select({ id: servers.id, slug: servers.slug })
+          .from(servers)
+          .orderBy(asc(servers.slug)),
+        auth.db
+          .select({
+            id: slurRules.id,
+            normalizedTerm: slurRules.normalizedTerm,
+            matchMode: slurRules.matchMode,
+          })
+          .from(slurRules)
+          .where(eq(slurRules.isActive, true)),
+        auth.db
+          .select({ normalizedTerm: slurAllowlist.normalizedTerm })
+          .from(slurAllowlist),
+      ])
+    : [[], [], [], [], [], []];
+
+const banSteamIds = banRows.map((b) => b.steamId);
+const banModLookupRows =
+  auth.ok && banSteamIds.length > 0
+    ? await auth.db
+        .select({
+          steamId: playerModeration.steamId,
+          obscureName: playerModeration.obscureName,
+          displayNameOverride: playerModeration.displayNameOverride,
+        })
+        .from(playerModeration)
+        .where(inArray(playerModeration.steamId, banSteamIds))
+    : [];
+
+const modBySteam = new Map(banModLookupRows.map((m) => [m.steamId, m]));
+const slurMatcherRules: SlurRuleLike[] = activeSlurRows.map((r) => ({
+  id: r.id,
+  normalizedTerm: r.normalizedTerm,
+  matchMode: r.matchMode === "word" ? ("word" as SlurMatchMode) : "substring",
+}));
+const allowTerms = allowRows.map((a) => a.normalizedTerm);
+const nowMs = Date.now();
+---
+
+<AdminLayout title="Player Moderation" session={auth.session}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : (
+      <div class="space-y-8">
+        <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+          <div>
+            <h1 class="text-ink text-xl font-semibold tracking-tight">
+              Player Moderation &amp; Bans
+            </h1>
+            <p class="text-muted mt-0.5 text-sm">
+              Issue permanent or temporary SteamID64 bans, configure profile visibility and
+              name obscuring, and review automated game-server kick telemetry.
+            </p>
+          </div>
+          <a
+            href="/admin/slurs"
+            class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+          >
+            Manage Slur Filter &rarr;
+          </a>
+        </div>
+
+        {/* 1. Ban Player Form */}
+        <section id="ban-player-section" class="border-border bg-surface border p-4">
+          <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+            Ban Player (Tracked or Pre-emptive SteamID64)
+          </h2>
+          <p class="text-dim mt-0.5 text-xs">
+            Bans sync to all game servers within ~15 seconds and immediately exclude the
+            player from web and in-game leaderboards. Reasons and notes are strictly staff-only.
+          </p>
+
+          <div class="relative mt-3 max-w-md">
+            <label for="ban-player-search" class="text-muted block text-xs">
+              Search tracked player (optional)
+            </label>
+            <input
+              id="ban-player-search"
+              type="search"
+              autocomplete="off"
+              data-player-search-input
+              placeholder="Type player name or SteamID64..."
+              class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+            />
+            <div
+              data-player-search-results
+              class="border-border bg-surface absolute z-20 mt-1 hidden max-h-56 w-full overflow-y-auto border shadow-lg"
+            />
+          </div>
+
+          <form
+            method="post"
+            action="/admin/moderation"
+            class="mt-3 grid gap-3 sm:grid-cols-12"
+          >
+            <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+            <input type="hidden" name="action" value="ban" />
+
+            <div class="sm:col-span-4">
+              <label for="ban-steam-id" class="text-muted block text-xs">
+                SteamID64 *
+              </label>
+              <input
+                id="ban-steam-id"
+                name="steamId"
+                required
+                value={prefillSteamId}
+                placeholder="7656119..."
+                class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+              />
+            </div>
+
+            <div class="sm:col-span-4">
+              <label for="ban-duration" class="text-muted block text-xs">
+                Duration
+              </label>
+              <select
+                id="ban-duration"
+                name="durationPreset"
+                data-ban-duration-select
+                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+              >
+                <option value="permanent">Permanent</option>
+                <option value="24h">24 hours</option>
+                <option value="3d">3 days</option>
+                <option value="7d">7 days</option>
+                <option value="30d">30 days</option>
+                <option value="custom">Custom UTC date/time</option>
+              </select>
+            </div>
+
+            <div class="hidden sm:col-span-4" data-ban-custom-expires>
+              <label for="ban-custom-expires" class="text-muted block text-xs">
+                Expires At (UTC ISO, e.g. 2027-01-15T00:00:00Z)
+              </label>
+              <input
+                id="ban-custom-expires"
+                name="customExpiresAt"
+                placeholder="2027-01-15T00:00:00Z"
+                class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+              />
+            </div>
+
+            <div class="sm:col-span-6">
+              <label for="ban-reason" class="text-muted block text-xs">
+                Reason (Staff-only — never shown publicly)
+              </label>
+              <input
+                id="ban-reason"
+                name="reason"
+                maxlength={500}
+                placeholder="e.g. Slur abuse, match fixing, cheating..."
+                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+              />
+            </div>
+
+            <div class="sm:col-span-6">
+              <label for="ban-note" class="text-muted block text-xs">
+                Admin Note (Staff-only internal context)
+              </label>
+              <input
+                id="ban-note"
+                name="adminNote"
+                maxlength={500}
+                placeholder="Evidence links, demo notes, etc."
+                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+              />
+            </div>
+
+            <div class="flex flex-wrap items-center gap-5 sm:col-span-8">
+              <label class="text-ink flex cursor-pointer items-center gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  name="hideProfile"
+                  value="true"
+                  class="accent-fork"
+                />
+                <span>Hide profile on site (404)</span>
+              </label>
+              <label class="text-ink flex cursor-pointer items-center gap-2 text-xs">
+                <input
+                  id="ban-obscure-name"
+                  type="checkbox"
+                  name="obscureName"
+                  value="true"
+                  checked={prefillObscure}
+                  class="accent-fork"
+                />
+                <span>Obscure player name</span>
+              </label>
+              <div class="min-w-[180px] flex-1">
+                <input
+                  name="displayNameOverride"
+                  maxlength={32}
+                  placeholder={`Replacement label (default ${REDACTED_NAME})`}
+                  class="border-border bg-canvas text-ink w-full border px-2 py-1 text-xs"
+                />
+              </div>
+            </div>
+
+            <div class="flex items-end justify-end sm:col-span-4">
+              <button
+                type="submit"
+                class="border-negative/70 bg-negative/15 text-negative hover:bg-negative/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+              >
+                Issue Ban
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* 2. Active & Historical Bans Table */}
+        <section class="space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Bans ({banRows.length})
+            </h2>
+            <form method="get" action="/admin/moderation" class="flex flex-wrap items-center gap-2">
+              <select
+                name="banStatus"
+                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+              >
+                <option value="active" selected={banStatusFilter === "active"}>Active</option>
+                <option value="expired" selected={banStatusFilter === "expired"}>Expired</option>
+                <option value="revoked" selected={banStatusFilter === "revoked"}>Revoked</option>
+                <option value="all" selected={banStatusFilter === "all"}>All</option>
+              </select>
+              <input
+                name="q"
+                type="search"
+                value={banSearch}
+                placeholder="SteamID64, player, or reason..."
+                class="border-border bg-canvas text-ink border px-2.5 py-1 text-xs"
+              />
+              <button
+                type="submit"
+                class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs"
+              >
+                Filter
+              </button>
+            </form>
+          </div>
+
+          <div class="border-border bg-surface overflow-x-auto border">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">Player / SteamID64</th>
+                  <th class="text-left">Status &amp; Expiry</th>
+                  <th class="text-left">Visibility</th>
+                  <th class="text-left">Reason &amp; Note (Staff-only)</th>
+                  <th class="text-left">Actor</th>
+                  <th class="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {banRows.length === 0 ? (
+                  <tr>
+                    <td colspan={6} class="text-muted py-6 text-center text-sm">
+                      No bans match the current filter.
+                    </td>
+                  </tr>
+                ) : (
+                  banRows.map((b) => {
+                    const isRevoked = b.revokedAt !== null;
+                    const isExpired =
+                      !isRevoked && b.expiresAt !== null && b.expiresAt.getTime() <= nowMs;
+                    const isActive = !isRevoked && !isExpired;
+                    const mod = modBySteam.get(b.steamId);
+                    const hasSlurName =
+                      b.playerLatestNameRaw !== null &&
+                      containsSlur(b.playerLatestNameRaw, slurMatcherRules, allowTerms);
+
+                    return (
+                      <tr>
+                        <td class="text-xs">
+                          <div class="text-ink font-medium">
+                            {b.playerLatestName ?? "(Pre-emptive / unseen)"}
+                          </div>
+                          <div class="tabular-mono text-dim">{b.steamId}</div>
+                          <div class="mt-0.5 flex flex-wrap gap-1">
+                            {mod?.obscureName && (
+                              <span class="border-war/60 text-war tabular-mono border px-1 text-[10px]">
+                                OBSCURED: {mod.displayNameOverride || REDACTED_NAME}
+                              </span>
+                            )}
+                            {hasSlurName && (
+                              <span class="border-negative/60 text-negative tabular-mono border px-1 text-[10px]">
+                                AUTO-SLUR REDACTED
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td class="tabular-mono text-xs">
+                          {isActive ? (
+                            <span class="text-negative font-semibold">ACTIVE</span>
+                          ) : isRevoked ? (
+                            <span class="text-muted">REVOKED</span>
+                          ) : (
+                            <span class="text-dim">EXPIRED</span>
+                          )}
+                          <div class="text-muted mt-0.5">
+                            {formatExpiryCountdown(b.expiresAt, nowMs)}
+                          </div>
+                          {isRevoked && b.revokedAt && (
+                            <div class="text-dim">
+                              Revoked {formatUtcTimestamp(b.revokedAt)}
+                              {b.revokeReason ? ` (${b.revokeReason})` : ""}
+                            </div>
+                          )}
+                        </td>
+                        <td class="tabular-mono text-xs">
+                          {b.hideProfile ? (
+                            <span class="border-negative/60 text-negative border px-1.5 py-0.5 text-[11px]">
+                              Profile Hidden
+                            </span>
+                          ) : (
+                            <span class="border-border text-muted border px-1.5 py-0.5 text-[11px]">
+                              Profile Visible
+                            </span>
+                          )}
+                        </td>
+                        <td class="max-w-xs text-xs">
+                          <div class="text-ink">{b.reason ?? "—"}</div>
+                          {b.adminNote && (
+                            <div class="text-dim mt-0.5">Note: {b.adminNote}</div>
+                          )}
+                        </td>
+                        <td class="tabular-mono text-dim text-xs">
+                          <div>{b.createdBySteamId}</div>
+                          <div>{formatUtcTimestamp(b.createdAt)}</div>
+                        </td>
+                        <td class="text-right text-xs">
+                          <div class="flex flex-col items-end gap-1.5">
+                            <div class="flex flex-wrap justify-end gap-1.5">
+                              {b.playerLatestName && (
+                                <a
+                                  href={`/players/${b.steamId}`}
+                                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork border px-2 py-0.5 no-underline hover:no-underline"
+                                >
+                                  View Profile
+                                </a>
+                              )}
+                              {isActive && (
+                                <form
+                                  method="post"
+                                  action="/admin/moderation"
+                                  class="inline-flex items-center gap-1"
+                                  data-confirm={`Unban SteamID ${b.steamId}?`}
+                                >
+                                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                  <input type="hidden" name="action" value="unban" />
+                                  <input type="hidden" name="banId" value={b.id} />
+                                  <input
+                                    name="revokeReason"
+                                    maxlength={200}
+                                    placeholder="Revoke reason"
+                                    class="border-border bg-canvas text-ink w-28 border px-1.5 py-0.5 text-xs"
+                                  />
+                                  <button
+                                    type="submit"
+                                    class="border-positive/60 text-positive hover:bg-positive/10 cursor-pointer border px-2 py-0.5"
+                                  >
+                                    Unban
+                                  </button>
+                                </form>
+                              )}
+                            </div>
+
+                            {isActive && (
+                              <details class="w-full max-w-xs text-left">
+                                <summary class="text-fork cursor-pointer text-right text-xs">
+                                  Edit Ban
+                                </summary>
+                                <form
+                                  method="post"
+                                  action="/admin/moderation"
+                                  class="border-border bg-canvas mt-1.5 space-y-1.5 border p-2"
+                                >
+                                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                  <input type="hidden" name="action" value="ban_update" />
+                                  <input type="hidden" name="banId" value={b.id} />
+                                  <div>
+                                    <label class="text-muted block text-[11px]">
+                                      Expires At (blank = Permanent)
+                                    </label>
+                                    <input
+                                      name="expiresAt"
+                                      value={b.expiresAt ? b.expiresAt.toISOString() : ""}
+                                      placeholder="2027-01-15T00:00:00Z"
+                                      class="border-border bg-surface text-ink tabular-mono mt-0.5 w-full border px-1.5 py-1 text-xs"
+                                    />
+                                  </div>
+                                  <label class="text-ink flex items-center gap-1.5 text-[11px]">
+                                    <input
+                                      type="checkbox"
+                                      name="hideProfile"
+                                      value="true"
+                                      checked={b.hideProfile}
+                                      class="accent-fork"
+                                    />
+                                    <span>Hide profile on site (404)</span>
+                                  </label>
+                                  <input
+                                    name="reason"
+                                    value={b.reason ?? ""}
+                                    maxlength={500}
+                                    placeholder="Staff-only reason"
+                                    class="border-border bg-surface text-ink w-full border px-1.5 py-1 text-xs"
+                                  />
+                                  <input
+                                    name="adminNote"
+                                    value={b.adminNote ?? ""}
+                                    maxlength={500}
+                                    placeholder="Staff-only note"
+                                    class="border-border bg-surface text-ink w-full border px-1.5 py-1 text-xs"
+                                  />
+                                  <button
+                                    type="submit"
+                                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-2.5 py-1 text-xs font-medium"
+                                  >
+                                    Save Changes
+                                  </button>
+                                </form>
+                              </details>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* 3. Standalone Name Obscuring Section */}
+        <section class="space-y-3">
+          <div class="border-border bg-surface border p-4">
+            <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+              Standalone Name Obscuring
+            </h2>
+            <p class="text-dim mt-0.5 text-xs">
+              Replace a player&apos;s name and hide their aliases publicly without issuing a ban.
+              Persists independently of ban expiry until cleared.
+            </p>
+
+            <form
+              method="post"
+              action="/admin/moderation"
+              class="mt-3 grid gap-3 sm:grid-cols-12 sm:items-end"
+            >
+              <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+              <input type="hidden" name="action" value="moderation_upsert" />
+
+              <div class="sm:col-span-3">
+                <label for="mod-steam" class="text-muted block text-xs">SteamID64</label>
+                <input
+                  id="mod-steam"
+                  name="steamId"
+                  required
+                  placeholder="7656119..."
+                  class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                />
+              </div>
+              <div class="sm:col-span-3">
+                <label for="mod-override" class="text-muted block text-xs">
+                  Replacement Label (optional)
+                </label>
+                <input
+                  id="mod-override"
+                  name="displayNameOverride"
+                  maxlength={32}
+                  placeholder={REDACTED_NAME}
+                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                />
+              </div>
+              <div class="sm:col-span-3">
+                <label for="mod-note" class="text-muted block text-xs">Staff Note</label>
+                <input
+                  id="mod-note"
+                  name="note"
+                  maxlength={500}
+                  placeholder="Why name is obscured..."
+                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                />
+              </div>
+              <div class="sm:col-span-1">
+                <label class="text-ink flex items-center gap-1.5 pb-1.5 text-xs">
+                  <input
+                    type="checkbox"
+                    name="obscureName"
+                    value="true"
+                    checked
+                    class="accent-fork"
+                  />
+                  <span>Obscure</span>
+                </label>
+              </div>
+              <div class="sm:col-span-2">
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 w-full cursor-pointer border px-3 py-1.5 text-sm font-medium"
+                >
+                  Save Override
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {moderationRows.length > 0 && (
+            <div class="border-border bg-surface overflow-x-auto border">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-left">Player / SteamID64</th>
+                    <th class="text-left">Obscured</th>
+                    <th class="text-left">Public Label</th>
+                    <th class="text-left">Staff Note</th>
+                    <th class="text-left">Updated</th>
+                    <th class="text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {moderationRows.map((m) => (
+                    <tr>
+                      <td class="text-xs">
+                        <div class="text-ink font-medium">
+                          {m.playerLatestName ?? "(Unseen)"}
+                        </div>
+                        <div class="tabular-mono text-dim">{m.steamId}</div>
+                      </td>
+                      <td class="tabular-mono text-xs">
+                        {m.obscureName ? (
+                          <span class="text-war font-semibold">ACTIVE</span>
+                        ) : (
+                          <span class="text-dim">OFF</span>
+                        )}
+                      </td>
+                      <td class="tabular-mono text-ink text-xs">
+                        {m.obscureName
+                          ? m.displayNameOverride || REDACTED_NAME
+                          : "—"}
+                      </td>
+                      <td class="text-muted max-w-xs text-xs">{m.note ?? "—"}</td>
+                      <td class="tabular-mono text-dim text-xs">
+                        <div>{m.updatedBySteamId}</div>
+                        <div>{formatUtcTimestamp(m.updatedAt)}</div>
+                      </td>
+                      <td class="text-right">
+                        <form method="post" action="/admin/moderation" class="inline">
+                          <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                          <input type="hidden" name="action" value="moderation_upsert" />
+                          <input type="hidden" name="steamId" value={m.steamId} />
+                          <input
+                            type="hidden"
+                            name="displayNameOverride"
+                            value={m.displayNameOverride ?? ""}
+                          />
+                          <input type="hidden" name="note" value={m.note ?? ""} />
+                          <input
+                            type="hidden"
+                            name="obscureName"
+                            value={m.obscureName ? "false" : "true"}
+                          />
+                          <button
+                            type="submit"
+                            class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork cursor-pointer border px-2 py-0.5 text-xs"
+                          >
+                            {m.obscureName ? "Clear Obscure" : "Re-enable"}
+                          </button>
+                        </form>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {/* 4. Auto-Moderation Event Log */}
+        <section class="space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Auto-Moderation Event Log ({eventRows.length})
+            </h2>
+            <form method="get" action="/admin/moderation" class="flex flex-wrap items-center gap-2">
+              <select
+                name="eventType"
+                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+              >
+                <option value="">All event types</option>
+                {MODERATION_EVENT_TYPES.map((t) => (
+                  <option value={t} selected={t === eventTypeFilter}>{t}</option>
+                ))}
+              </select>
+              <select
+                name="serverId"
+                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+              >
+                <option value="">All servers</option>
+                {serverList.map((s) => (
+                  <option value={s.id} selected={s.id === eventServerId}>{s.slug}</option>
+                ))}
+              </select>
+              <input
+                name="eventSteamId"
+                type="search"
+                value={eventSteamFilter}
+                placeholder="SteamID64..."
+                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+              />
+              <input
+                name="since"
+                type="date"
+                value={eventSinceRaw}
+                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+              />
+              <button
+                type="submit"
+                class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs"
+              >
+                Filter
+              </button>
+            </form>
+          </div>
+
+          <div class="border-border bg-surface overflow-x-auto border">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">Time / Server</th>
+                  <th class="text-left">Event / Channel</th>
+                  <th class="text-left">Player / SteamID64</th>
+                  <th class="text-left">Offending Text (Staff-only)</th>
+                  <th class="text-left">Matched Rule</th>
+                  <th class="text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {eventRows.length === 0 ? (
+                  <tr>
+                    <td colspan={6} class="text-muted py-6 text-center text-sm">
+                      No automated moderation events recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  eventRows.map((ev) => (
+                    <tr>
+                      <td class="tabular-mono text-xs whitespace-nowrap">
+                        <div class="text-dim">{formatUtcTimestamp(ev.occurredAt)}</div>
+                        <div class="text-fork">{ev.serverSlug}</div>
+                      </td>
+                      <td class="tabular-mono text-xs">
+                        <span
+                          class:list={[
+                            "border px-1.5 py-0.5 text-[11px]",
+                            ev.eventType === "ban_kick"
+                              ? "border-war/60 text-war"
+                              : "border-negative/60 text-negative",
+                          ]}
+                        >
+                          {ev.eventType}
+                        </span>
+                        <div class="text-dim mt-0.5">{ev.channel}</div>
+                      </td>
+                      <td class="text-xs">
+                        <div class="text-ink font-medium">{ev.playerNameClean}</div>
+                        <div class="tabular-mono text-dim">{ev.steamId ?? "unverified"}</div>
+                      </td>
+                      <td class="text-ink max-w-xs text-xs break-all">
+                        {ev.offendingText ?? "—"}
+                      </td>
+                      <td class="tabular-mono text-muted text-xs">
+                        {ev.matchedTerm
+                          ? `${ev.matchedTerm}${ev.matchedRuleId ? ` (#${ev.matchedRuleId})` : ""}`
+                          : "—"}
+                      </td>
+                      <td class="text-right">
+                        {ev.steamId ? (
+                          <a
+                            href={`/admin/moderation?banSteamId=${encodeURIComponent(ev.steamId)}${ev.eventType === "slur_name_kick" ? "&banObscure=1" : ""}#ban-player-section`}
+                            data-prefill-ban-steamid={ev.steamId}
+                            data-prefill-ban-obscure={
+                              ev.eventType === "slur_name_kick" ? "true" : "false"
+                            }
+                            data-prefill-ban-reason={`Auto-kick (${ev.eventType}) on ${ev.serverSlug}`}
+                            class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 inline-block border px-2.5 py-1 text-xs font-medium no-underline hover:no-underline"
+                          >
+                            1-Click Ban
+                          </a>
+                        ) : (
+                          <span class="text-dim text-xs">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    )
+  }
+</AdminLayout>

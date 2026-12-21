@@ -7,6 +7,7 @@ import {
   exists,
   ilike,
   inArray,
+  isNull,
   or,
   sql,
   type SQL,
@@ -33,6 +34,10 @@ import {
   getMatchAchievements,
   type MatchAchievementItem,
 } from "./achievements.js";
+import {
+  loadPublicModerationContext,
+  notHiddenProfileSql,
+} from "./moderation.js";
 
 export interface MatchParticipantSummary {
   id: number;
@@ -41,6 +46,7 @@ export interface MatchParticipantSummary {
   nameClean: string;
   nameRaw: string;
   isBot: boolean;
+  profileHidden: boolean;
   score: number;
   frags: number;
   deaths: number;
@@ -192,6 +198,19 @@ export async function getMatches(
 
   if (playerFilter.length > 0) {
     const pattern = `%${escapeLikePattern(playerFilter)}%`;
+    // Exclude hidden-profile banned players and obscured original names/aliases from public match search.
+    const notObscuredSql = sql`NOT EXISTS (
+      SELECT 1 FROM player_moderation pm
+      WHERE pm.steam_id = ${matchParticipants.steamId}
+        AND pm.obscure_name = true
+    )`;
+    const obscuredOverrideMatchSql = sql`EXISTS (
+      SELECT 1 FROM player_moderation pm
+      WHERE pm.steam_id = ${matchParticipants.steamId}
+        AND pm.obscure_name = true
+        AND COALESCE(NULLIF(btrim(pm.display_name_override), ''), '[Redacted]') ILIKE ${pattern}
+    )`;
+
     conditions.push(
       exists(
         db
@@ -202,19 +221,29 @@ export async function getMatches(
             and(
               eq(matchParticipants.matchId, matches.id),
               or(
-                ilike(matchParticipants.nameClean, pattern),
+                isNull(matchParticipants.steamId),
+                notHiddenProfileSql(matchParticipants.steamId),
+              ),
+              or(
                 ilike(matchParticipants.steamId, pattern),
-                ilike(players.latestName, pattern),
-                exists(
-                  db
-                    .select({ one: sql`1` })
-                    .from(playerAliases)
-                    .where(
-                      and(
-                        eq(playerAliases.steamId, matchParticipants.steamId),
-                        ilike(playerAliases.name, pattern),
-                      ),
+                obscuredOverrideMatchSql,
+                and(
+                  notObscuredSql,
+                  or(
+                    ilike(matchParticipants.nameClean, pattern),
+                    ilike(players.latestName, pattern),
+                    exists(
+                      db
+                        .select({ one: sql`1` })
+                        .from(playerAliases)
+                        .where(
+                          and(
+                            eq(playerAliases.steamId, matchParticipants.steamId),
+                            ilike(playerAliases.name, pattern),
+                          ),
+                        ),
                     ),
+                  ),
                 ),
               ),
             ),
@@ -311,16 +340,39 @@ export async function getMatches(
     });
   }
 
+  const modCtx = await loadPublicModerationContext(
+    db,
+    participantRows.map((p) => p.steamId),
+  );
+
+  // If the search term itself triggers an active slur rule, return no matches so
+  // users cannot discover auto-redacted slurs via /matches?player=<slur>.
+  if (playerFilter.length > 0 && modCtx.isTextSlur(playerFilter)) {
+    return {
+      items: [],
+      total: 0,
+      gametype,
+      region: regionFilter,
+      map: mapFilter,
+      player: playerFilter,
+      rankedOnly,
+      limit,
+      offset,
+    };
+  }
+
   const participantsByMatch = new Map<number, MatchParticipantSummary[]>();
   for (const p of participantRows) {
+    const resolved = modCtx.resolveName(p.steamId, p.nameRaw, p.nameClean);
     const list = participantsByMatch.get(p.matchId) ?? [];
     list.push({
       id: p.id,
       steamId: p.steamId,
       teamIndex: p.teamIndex,
-      nameClean: p.nameClean,
-      nameRaw: p.nameRaw,
+      nameClean: resolved.nameClean,
+      nameRaw: resolved.nameRaw,
       isBot: p.isBot,
+      profileHidden: modCtx.isProfileHidden(p.steamId),
       score: p.score,
       frags: p.frags,
       deaths: p.deaths,
@@ -510,28 +562,37 @@ export async function getMatchDetail(
     }
   }
 
-  const participants: MatchDetailParticipant[] = participantRows.map((p) => ({
-    id: p.id,
-    steamId: p.steamId,
-    teamIndex: p.teamIndex,
-    nameClean: p.nameClean,
-    nameRaw: p.nameRaw,
-    isBot: p.isBot,
-    score: p.score,
-    frags: p.frags,
-    deaths: p.deaths,
-    suicides: p.suicides,
-    damageGiven: p.damageGiven,
-    damageTaken: p.damageTaken,
-    healthTaken: p.healthTaken,
-    armorTaken: p.armorTaken,
-    items: p.itemsJson ?? {},
-    weapons: p.weaponsJson ?? {},
-    ratingDelta:
-      p.steamId !== null ? (historyBySteamId.get(p.steamId) ?? null) : null,
-    mapRatingDelta:
-      p.steamId !== null ? (mapHistoryBySteamId.get(p.steamId) ?? null) : null,
-  }));
+  const detailModCtx = await loadPublicModerationContext(
+    db,
+    participantRows.map((p) => p.steamId),
+  );
+
+  const participants: MatchDetailParticipant[] = participantRows.map((p) => {
+    const resolved = detailModCtx.resolveName(p.steamId, p.nameRaw, p.nameClean);
+    return {
+      id: p.id,
+      steamId: p.steamId,
+      teamIndex: p.teamIndex,
+      nameClean: resolved.nameClean,
+      nameRaw: resolved.nameRaw,
+      isBot: p.isBot,
+      profileHidden: detailModCtx.isProfileHidden(p.steamId),
+      score: p.score,
+      frags: p.frags,
+      deaths: p.deaths,
+      suicides: p.suicides,
+      damageGiven: p.damageGiven,
+      damageTaken: p.damageTaken,
+      healthTaken: p.healthTaken,
+      armorTaken: p.armorTaken,
+      items: p.itemsJson ?? {},
+      weapons: p.weaponsJson ?? {},
+      ratingDelta:
+        p.steamId !== null ? (historyBySteamId.get(p.steamId) ?? null) : null,
+      mapRatingDelta:
+        p.steamId !== null ? (mapHistoryBySteamId.get(p.steamId) ?? null) : null,
+    };
+  });
 
   return {
     id: row.id,

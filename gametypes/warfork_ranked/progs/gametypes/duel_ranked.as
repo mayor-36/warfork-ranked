@@ -168,6 +168,10 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
         WF_Ranked_OnAchievementsCommand( @client );
         return true;
     }
+    else if ( cmdString == "say" || cmdString == "say_team" )
+    {
+        return WF_Ranked_Moderation_OnChatCommand( @client, cmdString, argsString );
+    }
     // --- WARFORK RANKED HOOK END ---
 
     return false;
@@ -346,6 +350,7 @@ void GT_ThinkRules()
     GENERIC_Think();
 
     // --- WARFORK RANKED HOOK START ---
+    WF_Ranked_Moderation_OnThink();
     WF_Ranked_Ratings_OnThink();
     // --- WARFORK RANKED HOOK END ---
 
@@ -579,5 +584,6 @@ void GT_InitGametype()
     // --- WARFORK RANKED HOOK START ---
     WF_Ranked_Init();
     WF_Ranked_Ratings_Init();
+    WF_Ranked_Moderation_Init();
     // --- WARFORK RANKED HOOK END ---
 }

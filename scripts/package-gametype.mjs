@@ -33,6 +33,7 @@ const REQUIRED_ENTRIES = [
   "progs/gametypes/duel_ranked.as",
   "progs/gametypes/ranked/ranked_logger.as",
   "progs/gametypes/ranked/ranked_ratings.as",
+  "progs/gametypes/ranked/ranked_moderation.as",
 ];
 
 function main() {

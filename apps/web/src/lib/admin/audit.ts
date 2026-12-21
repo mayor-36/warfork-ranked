@@ -58,7 +58,10 @@ export type AuditTargetType =
   | "server"
   | "rating"
   | "job"
-  | "admin_user";
+  | "admin_user"
+  | "player"
+  | "slur_rule"
+  | "slur_allowlist";
 
 export async function writeAuditLog(
   db: Database,

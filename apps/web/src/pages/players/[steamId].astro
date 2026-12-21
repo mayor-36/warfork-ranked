@@ -136,6 +136,14 @@ const tierClassMap = {
                 <h1 class="text-ink text-2xl font-semibold tracking-tight sm:text-3xl">
                   <WarforkName raw={profile.player.latestNameRaw} />
                 </h1>
+                {profile.isBanned && (
+                  <span class="border-negative/70 bg-negative/15 text-negative tabular-mono border px-2 py-0.5 text-xs font-semibold uppercase">
+                    Banned
+                    {profile.banExpiresAt
+                      ? ` · Expires ${formatUtcDate(new Date(profile.banExpiresAt))}`
+                      : ""}
+                  </span>
+                )}
                 <span class="border-border bg-canvas text-fork tabular-mono border px-2 py-0.5 text-xs font-semibold">
                   {activeRegionLabel}
                 </span>
@@ -675,7 +683,7 @@ const tierClassMap = {
                         </td>
                         <td>
                           {m.opponent ? (
-                            m.opponent.steamId ? (
+                            m.opponent.steamId && !m.opponent.profileHidden ? (
                               <a
                                 href={`/players/${m.opponent.steamId}?region=${encodeURIComponent(m.region)}`}
                                 class="font-medium no-underline hover:underline"

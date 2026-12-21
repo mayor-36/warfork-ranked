@@ -29,6 +29,7 @@ import {
   getPlayerAchievements,
   type PlayerAchievementsSummary,
 } from "./achievements.js";
+import { loadPublicModerationContext } from "./moderation.js";
 
 export interface PlayerRegionalRating {
   region: string;
@@ -106,6 +107,7 @@ export interface PlayerMatchHistoryItem {
     nameClean: string;
     nameRaw: string;
     isBot: boolean;
+    profileHidden: boolean;
   } | null;
   ratingDelta: {
     region: string;
@@ -124,6 +126,8 @@ export interface PlayerProfile {
     firstSeenAt: Date;
     lastSeenAt: Date;
   };
+  isBanned: boolean;
+  banExpiresAt: string | null;
   activeRegion: string;
   activeMap: string;
   provisionalThreshold: number;
@@ -175,14 +179,22 @@ export async function getPlayerProfile(
   const matchLimit = Math.min(100, Math.max(1, options.matchLimit ?? 15));
   const matchOffset = Math.min(10_000, Math.max(0, options.matchOffset ?? 0));
 
-  const playerRows = await db
-    .select()
-    .from(players)
-    .where(eq(players.steamId, trimmedSteamId))
-    .limit(1);
+  const [playerRows, selfModCtx] = await Promise.all([
+    db
+      .select()
+      .from(players)
+      .where(eq(players.steamId, trimmedSteamId))
+      .limit(1),
+    loadPublicModerationContext(db, [trimmedSteamId]),
+  ]);
 
   const playerRow = playerRows[0];
   if (!playerRow) {
+    return null;
+  }
+
+  const activeBan = selfModCtx.getActiveBan(trimmedSteamId);
+  if (activeBan?.hideProfile) {
     return null;
   }
 
@@ -547,6 +559,14 @@ export async function getPlayerProfile(
     participantsByMatchId.set(p.matchId, list);
   }
 
+  const opponentSteamIds = opponentRows
+    .map((p) => p.steamId)
+    .filter((id): id is string => id !== null && id !== trimmedSteamId);
+  const oppModCtx =
+    opponentSteamIds.length > 0
+      ? await loadPublicModerationContext(db, opponentSteamIds)
+      : selfModCtx;
+
   const matchItems: PlayerMatchHistoryItem[] = pageParticipations.map((row) => {
     const allInMatch = participantsByMatchId.get(row.matchId) ?? [];
     const opp =
@@ -558,6 +578,10 @@ export async function getPlayerProfile(
         : row.winnerTeam === row.teamIndex
           ? "win"
           : "loss";
+
+    const oppResolved = opp
+      ? oppModCtx.resolveName(opp.steamId, opp.nameRaw, opp.nameClean)
+      : null;
 
     return {
       matchId: row.matchId,
@@ -574,27 +598,49 @@ export async function getPlayerProfile(
       outcome,
       playerScore: row.score,
       opponentScore: opp?.score ?? null,
-      opponent: opp
-        ? {
-            steamId: opp.steamId,
-            nameClean: opp.nameClean,
-            nameRaw: opp.nameRaw,
-            isBot: opp.isBot,
-          }
-        : null,
+      opponent:
+        opp && oppResolved
+          ? {
+              steamId: opp.steamId,
+              nameClean: oppResolved.nameClean,
+              nameRaw: oppResolved.nameRaw,
+              isBot: opp.isBot,
+              profileHidden: oppModCtx.isProfileHidden(opp.steamId),
+            }
+          : null,
       ratingDelta: historyByMatchId.get(row.matchId) ?? null,
     };
   });
 
+  const resolvedSelf = selfModCtx.resolveName(
+    playerRow.steamId,
+    playerRow.latestNameRaw,
+    playerRow.latestName,
+  );
+
+  const sanitizedAliases = resolvedSelf.isObscured
+    ? []
+    : aliasRows.map((a) => {
+        const r = selfModCtx.resolveName(null, a.nameRaw, a.name);
+        return {
+          name: r.nameClean,
+          nameRaw: r.nameRaw,
+          firstUsedAt: a.firstUsedAt,
+          lastUsedAt: a.lastUsedAt,
+        };
+      });
+
   return {
     player: {
       steamId: playerRow.steamId,
-      latestName: playerRow.latestName,
-      latestNameRaw: playerRow.latestNameRaw,
+      latestName: resolvedSelf.nameClean,
+      latestNameRaw: resolvedSelf.nameRaw,
       countryCode: playerRow.countryCode,
       firstSeenAt: playerRow.firstSeenAt,
       lastSeenAt: playerRow.lastSeenAt,
     },
+    isBanned: activeBan !== null,
+    banExpiresAt: activeBan?.expiresAt ? activeBan.expiresAt.toISOString() : null,
     activeRegion,
     activeMap,
     provisionalThreshold,
@@ -609,7 +655,7 @@ export async function getPlayerProfile(
     mapStats,
     weaponStats,
     achievements,
-    aliases: aliasRows,
+    aliases: sanitizedAliases,
     matches: {
       items: matchItems,
       total: totalMatches,

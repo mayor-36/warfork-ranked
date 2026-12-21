@@ -16,6 +16,7 @@ import {
   players,
   type Database,
 } from "@warfork-ranked/db";
+import { loadPublicModerationContext } from "./moderation.js";
 
 export interface PlayerAchievementItem {
   id: string;
@@ -63,6 +64,7 @@ export interface MatchAchievementItem {
   steamId: string;
   playerNameClean: string;
   playerNameRaw: string;
+  profileHidden: boolean;
   id: string;
   name: string;
   description: string;
@@ -288,6 +290,11 @@ export async function getMatchAchievements(
       .map((p) => [p.steamId!, p] as const),
   );
 
+  const modCtx = await loadPublicModerationContext(
+    db,
+    unlockRows.map((r) => r.steamId),
+  );
+
   const result: MatchAchievementItem[] = [];
   for (const row of unlockRows) {
     const def = getAchievementById(row.achievementId);
@@ -295,10 +302,16 @@ export async function getMatchAchievements(
       continue;
     }
     const p = participantBySteam.get(row.steamId);
+    const resolved = modCtx.resolveName(
+      row.steamId,
+      p?.nameRaw ?? row.steamId,
+      p?.nameClean ?? row.steamId,
+    );
     result.push({
       steamId: row.steamId,
-      playerNameClean: p?.nameClean ?? row.steamId,
-      playerNameRaw: p?.nameRaw ?? row.steamId,
+      playerNameClean: resolved.nameClean,
+      playerNameRaw: resolved.nameRaw,
+      profileHidden: modCtx.isProfileHidden(row.steamId),
       id: def.id,
       name: def.name,
       description: def.description,

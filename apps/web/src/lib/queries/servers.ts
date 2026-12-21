@@ -11,6 +11,7 @@ import {
 } from "@warfork-ranked/db";
 import type { WebEnv } from "../env.js";
 import { resolveMapImageUrl } from "../mapImages.js";
+import { loadPublicModerationContext } from "./moderation.js";
 
 export interface LiveServerPlayerView extends LiveServerPlayer {
   steamId: string | null;
@@ -313,6 +314,10 @@ export async function getActiveServersWithSnapshots(
   }
 
   const playerLookup = await fetchLivePlayerLookup(db, allSnapshotPlayers);
+  const resolvedSteamIds = allSnapshotPlayers
+    .map((p) => resolveLivePlayerSteamId(p, playerLookup))
+    .filter((id): id is string => id !== null);
+  const modCtx = await loadPublicModerationContext(db, resolvedSteamIds);
 
   return sortLiveServers(
     rows.map((row) => ({
@@ -338,10 +343,24 @@ export async function getActiveServersWithSnapshots(
               maxPlayers: row.maxPlayers ?? 0,
               players: sortLiveServerPlayers(
                 (Array.isArray(row.playersJson) ? row.playersJson : []).map(
-                  (p) => ({
-                    ...p,
-                    steamId: resolveLivePlayerSteamId(p, playerLookup),
-                  }),
+                  (p) => {
+                    const matchedSteamId = resolveLivePlayerSteamId(
+                      p,
+                      playerLookup,
+                    );
+                    const resolvedName = modCtx.resolveName(
+                      matchedSteamId,
+                      p.nameRaw,
+                      p.nameClean,
+                    );
+                    const hidden = modCtx.isProfileHidden(matchedSteamId);
+                    return {
+                      ...p,
+                      nameRaw: resolvedName.nameRaw,
+                      nameClean: resolvedName.nameClean,
+                      steamId: hidden ? null : matchedSteamId,
+                    };
+                  },
                 ),
               ),
               polledAt: row.polledAt,
