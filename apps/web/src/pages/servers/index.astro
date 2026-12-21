@@ -29,7 +29,7 @@ const servers = await getActiveServersWithSnapshots(getDb());
           No active servers configured.
         </div>
       ) : (
-        <div class="space-y-2">
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
           {servers.map((server) => (
             <ServerCard server={server} />
           ))}
@@ -37,4 +37,5 @@ const servers = await getActiveServersWithSnapshots(getDb());
       )
     }
   </div>
+  <script defer src="/js/copy-text.js"></script>
 </BaseLayout>

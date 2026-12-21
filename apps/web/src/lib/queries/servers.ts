@@ -1,10 +1,14 @@
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
+import { normalizeMapSlug } from "@warfork-ranked/shared";
 import {
   liveServerSnapshots,
+  maps,
   servers,
   type Database,
   type LiveServerPlayer,
 } from "@warfork-ranked/db";
+import type { WebEnv } from "../env.js";
+import { resolveMapImageUrl } from "../mapImages.js";
 
 export interface LiveServerView {
   id: number;
@@ -19,11 +23,24 @@ export interface LiveServerView {
     hostnameRaw: string | null;
     gametype: string | null;
     mapName: string | null;
+    mapImageUrl: string | null;
     playerCount: number;
     maxPlayers: number;
     players: LiveServerPlayer[];
     polledAt: Date;
   } | null;
+}
+
+export function resolveServerMapImageUrl(
+  mapName: string | null | undefined,
+  thumbnailR2Key?: string | null,
+  env?: WebEnv,
+): string | null {
+  const slug = normalizeMapSlug(mapName);
+  if (!slug) {
+    return null;
+  }
+  return resolveMapImageUrl(slug, thumbnailR2Key, env);
 }
 
 export async function getActiveServersWithSnapshots(
@@ -42,6 +59,7 @@ export async function getActiveServersWithSnapshots(
       hostnameRaw: liveServerSnapshots.hostnameRaw,
       gametype: liveServerSnapshots.gametype,
       mapName: liveServerSnapshots.mapName,
+      mapThumbnailR2Key: maps.thumbnailR2Key,
       playerCount: liveServerSnapshots.playerCount,
       maxPlayers: liveServerSnapshots.maxPlayers,
       playersJson: liveServerSnapshots.playersJson,
@@ -49,6 +67,10 @@ export async function getActiveServersWithSnapshots(
     })
     .from(servers)
     .leftJoin(liveServerSnapshots, eq(servers.id, liveServerSnapshots.serverId))
+    .leftJoin(
+      maps,
+      eq(maps.slug, sql`lower(btrim(${liveServerSnapshots.mapName}))`),
+    )
     .where(eq(servers.isActive, true))
     .orderBy(asc(servers.id));
 
@@ -67,6 +89,10 @@ export async function getActiveServersWithSnapshots(
             hostnameRaw: row.hostnameRaw,
             gametype: row.gametype,
             mapName: row.mapName,
+            mapImageUrl: resolveServerMapImageUrl(
+              row.mapName,
+              row.mapThumbnailR2Key,
+            ),
             playerCount: row.playerCount ?? 0,
             maxPlayers: row.maxPlayers ?? 0,
             players: Array.isArray(row.playersJson) ? row.playersJson : [],
