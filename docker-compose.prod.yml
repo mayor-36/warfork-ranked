@@ -194,6 +194,7 @@ services:
       dockerfile: docker/clip-renderer.Dockerfile
     image: warfork-ranked-clip-renderer:latest
     restart: unless-stopped
+    init: true
     depends_on:
       postgres:
         condition: service_healthy

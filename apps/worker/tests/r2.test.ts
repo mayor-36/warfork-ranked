@@ -133,6 +133,28 @@ describe("buildDemoR2Key", () => {
     ).toBe("demos/duel/2026/01/sample.wfdz22");
   });
 
+  it("sanitizes player-nickname punctuation such as parentheses and brackets in demo filenames", () => {
+    expect(
+      buildDemoR2Key(
+        "duel",
+        "2026-12-20T22:53:00Z",
+        "2026-12-20_22-53_duel_ranked_wfdm5_vrrvs99handi_()vamp__auto5952.wfdz22",
+      ),
+    ).toBe(
+      "demos/duel/2026/12/2026-12-20_22-53_duel_ranked_wfdm5_vrrvs99handi__vamp__auto5952.wfdz22",
+    );
+
+    expect(
+      buildDemoR2Key(
+        "duel",
+        "2026-12-20T22:53:00Z",
+        "2026-12-20_22-53_duel_ranked_wfdm5_[tag]_vs_(p2).wfdz22",
+      ),
+    ).toBe(
+      "demos/duel/2026/12/2026-12-20_22-53_duel_ranked_wfdm5__tag__vs__p2_.wfdz22",
+    );
+  });
+
   it("throws on invalid date or empty/unsafe filename", () => {
     expect(() => buildDemoR2Key("duel", "not-a-date", "a.wfdz22")).toThrow(
       /Invalid startedAt/i,
@@ -145,6 +167,12 @@ describe("buildDemoR2Key", () => {
     ).toThrow(/Invalid demoFilename/i);
     expect(() =>
       buildDemoR2Key("duel", "2026-08-27T17:10:00Z", ".."),
+    ).toThrow(/Invalid demoFilename/i);
+    expect(() =>
+      buildDemoR2Key("duel", "2026-08-27T17:10:00Z", "a..b.wfdz22"),
+    ).toThrow(/Invalid demoFilename/i);
+    expect(() =>
+      buildDemoR2Key("duel", "2026-08-27T17:10:00Z", "bad\nname.wfdz22"),
     ).toThrow(/Invalid demoFilename/i);
   });
 });

@@ -9,6 +9,7 @@ import {
   detectAudioCaptureStrategy,
   discoverDemoAviOutput,
   formatDemoJumpTime,
+  resolveEffectiveCaptureFps,
 } from "../src/warforkHeadless.js";
 
 describe("formatDemoJumpTime", () => {
@@ -16,6 +17,16 @@ describe("formatDemoJumpTime", () => {
     expect(formatDemoJumpTime(0)).toBe("00:00");
     expect(formatDemoJumpTime(65.9)).toBe("01:05");
     expect(formatDemoJumpTime(612)).toBe("10:12");
+  });
+});
+
+describe("resolveEffectiveCaptureFps", () => {
+  it("prefers Warfork's adjusted cl_demoavi_fps when positive and finite", () => {
+    expect(resolveEffectiveCaptureFps(62.5, 60)).toBe(62.5);
+    expect(resolveEffectiveCaptureFps(null, 60)).toBe(60);
+    expect(resolveEffectiveCaptureFps(undefined, 60)).toBe(60);
+    expect(resolveEffectiveCaptureFps(0, 60)).toBe(60);
+    expect(resolveEffectiveCaptureFps(Number.NaN, 60)).toBe(60);
   });
 });
 

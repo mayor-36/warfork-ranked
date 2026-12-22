@@ -198,6 +198,7 @@ async function runLiveSmokeTest(
       await mkdir(tierDir, { recursive: true });
       const codec = tier === "720p60" ? "h264" : "hevc";
 
+      const captureStartMs = Date.now();
       const capture = await captureHeadlessClip({
         demoFilePath: demoPath,
         povCleanName,
@@ -213,11 +214,14 @@ async function runLiveSmokeTest(
         ffmpegPath: env.ffmpegPath,
         logger,
       });
+      const captureElapsedSec =
+        Math.round(((Date.now() - captureStartMs) / 1000) * 100) / 100;
 
       const outVideo = join(tierDir, `smoke_${tier}.mp4`);
       const outThumb =
         tier === "720p60" ? join(tierDir, "smoke_poster.webp") : null;
 
+      const encodeStartMs = Date.now();
       const encoded = await encodeCapturedClip({
         videoInputPattern: capture.videoInputPattern,
         inputFps: capture.captureFps,
@@ -236,6 +240,8 @@ async function runLiveSmokeTest(
         ffmpegPath: env.ffmpegPath,
         ffprobePath: env.ffprobePath,
       });
+      const encodeElapsedSec =
+        Math.round(((Date.now() - encodeStartMs) / 1000) * 100) / 100;
 
       const vol = await measureAudioMeanVolumeDb(outVideo, {
         ffmpegPath: env.ffmpegPath,
@@ -260,6 +266,10 @@ async function runLiveSmokeTest(
         durationSec: encoded.probe.durationSec,
         sizeBytes: encoded.videoSizeBytes,
         sizeOk,
+        captureFps: capture.captureFps,
+        frameCount: capture.frameCount,
+        captureElapsedSec,
+        encodeElapsedSec,
         audioStrategy: capture.audioStrategy,
         meanVolumeDb: vol.meanVolumeDb,
         integratedLufs: loudness?.integratedLufs ?? null,

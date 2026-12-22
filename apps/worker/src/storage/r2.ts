@@ -166,13 +166,22 @@ export function buildDemoR2Key(
     throw new Error(`Invalid gametype for R2 demo key: "${gametype}"`);
   }
 
-  const safeFilename = (demoFilename.split(/[/\\]/).pop() ?? "").trim();
+  const rawBase = (demoFilename.split(/[/\\]/).pop() ?? "").trim();
   if (
-    safeFilename.length === 0 ||
-    safeFilename === "." ||
-    safeFilename === ".." ||
+    rawBase.length === 0 ||
+    rawBase === "." ||
+    rawBase === ".." ||
+    rawBase.startsWith(".") ||
+    rawBase.includes("..") ||
+    /[\0\r\n]/.test(rawBase)
+  ) {
+    throw new Error(`Invalid demoFilename for R2 demo key: "${demoFilename}"`);
+  }
+
+  const safeFilename = rawBase.replace(/[^A-Za-z0-9._-]+/g, "_");
+  if (
     safeFilename.startsWith(".") ||
-    /[\0\r\n]/.test(safeFilename) ||
+    !/[A-Za-z0-9]/.test(safeFilename) ||
     !/^[A-Za-z0-9._-]+$/.test(safeFilename)
   ) {
     throw new Error(`Invalid demoFilename for R2 demo key: "${demoFilename}"`);

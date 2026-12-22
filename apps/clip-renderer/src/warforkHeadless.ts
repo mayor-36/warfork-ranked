@@ -19,7 +19,6 @@ import {
 } from "@warfork-ranked/shared";
 import { prepareJobHomeBasewf } from "./assets.js";
 import {
-  execFileAsync,
   measureAudioMeanVolumeDb,
   RENDER_TIER_SPECS,
 } from "./encoder.js";
@@ -365,6 +364,25 @@ export function detectAudioCaptureStrategy(
   return "pulseaudio_null_sink";
 }
 
+/**
+ * Resolves the effective capture framerate for FFmpeg/frame-counting,
+ * preferring Warfork's runtime-adjusted `cl_demoavi_fps` (e.g. `62.5`) when
+ * observed, otherwise falling back to the tier's target FPS.
+ */
+export function resolveEffectiveCaptureFps(
+  adjustedDemoAviFps: number | null | undefined,
+  fallbackFps: number,
+): number {
+  if (
+    typeof adjustedDemoAviFps === "number" &&
+    Number.isFinite(adjustedDemoAviFps) &&
+    adjustedDemoAviFps > 0
+  ) {
+    return adjustedDemoAviFps;
+  }
+  return fallbackFps;
+}
+
 export interface DemoAviOutputSummary {
   frameDir: string | null;
   frameExt: string | null;
@@ -597,27 +615,36 @@ async function startIsolatedPulseAudio(
       throw new Error(`pulseaudio exited early with code ${proc.exitCode}.`);
     }
     try {
-      await execFileAsync("pactl", ["info"], { timeout: 2000 });
+      await new Promise<void>((resolve, reject) => {
+        const check = spawn("pactl", ["info"], {
+          env: { ...process.env, ...env },
+          stdio: "ignore",
+        });
+        const killTimer = setTimeout(() => {
+          try {
+            check.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          reject(new Error("pactl info timed out"));
+        }, 2000);
+        check.once("exit", (code) => {
+          clearTimeout(killTimer);
+          if (code === 0) {
+            resolve();
+          } else {
+            reject(new Error(`pactl exit ${code}`));
+          }
+        });
+        check.once("error", (err) => {
+          clearTimeout(killTimer);
+          reject(err);
+        });
+      });
       ready = true;
       break;
     } catch {
-      // Check with explicit env using spawn/execFile
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const check = spawn("pactl", ["info"], {
-            env: { ...process.env, ...env },
-            stdio: "ignore",
-          });
-          check.once("exit", (code) =>
-            code === 0 ? resolve() : reject(new Error(`pactl exit ${code}`)),
-          );
-          check.once("error", reject);
-        });
-        ready = true;
-        break;
-      } catch {
-        await delay(200);
-      }
+      await delay(200);
     }
   }
 
@@ -706,9 +733,18 @@ class HeadlessWarforkSession {
         'seta logconsole_flush "1"',
         'set cg_autoaction_screenshot "0"',
         'set cg_autoaction_demo "0"',
+        // Fast software-rendering (llvmpipe) defaults before preset so admin
+        // presets retain authority if they explicitly override any of these.
         'set r_fxaa "0"',
         'set r_soft_particles "0"',
+        'set r_shadows "0"',
         'set r_shadows_pcf "0"',
+        'set r_offsetmapping "0"',
+        'set r_lighting_deluxemapping "0"',
+        'set r_lighting_specular "0"',
+        'set r_detailtextures "0"',
+        'set r_lighting_maxglsldlights "2"',
+        'set r_outlines_world "0"',
         "exec wf_clip_preset.cfg",
         ...extraCvarLines,
         'bind F8 "exec wf_clip_cmd.cfg"',
@@ -757,6 +793,7 @@ class HeadlessWarforkSession {
         XDG_CACHE_HOME: xdgCacheHome,
         DISPLAY: this.opts.display,
         LIBGL_ALWAYS_SOFTWARE: "1",
+        LP_NUM_THREADS: process.env.LP_NUM_THREADS ?? "3",
         MESA_GL_VERSION_OVERRIDE: "3.3",
         SDL_VIDEODRIVER: "x11",
         ...this.opts.extraEnv,
@@ -935,6 +972,10 @@ class HeadlessWarforkSession {
     }
   }
 
+  getRecentConsoleLines(count = 15): string[] {
+    return this.tailer.getRecentLines(count);
+  }
+
   async shutdown(): Promise<void> {
     try {
       if (this.proc && this.proc.exitCode === null) {
@@ -1049,42 +1090,80 @@ export async function captureHeadlessClip(
     });
 
     await session.launch();
-    const captureFps = session.adjustedDemoAviFps ?? spec.fps;
-    const targetFrames = Math.ceil(captureDurationSec * captureFps);
 
     await session.loadDemo(demoName);
     await session.lockMultipov(povStepOffset);
     await session.jumpTo(jumpSec);
 
+    // Confirm Warfork is actively accepting F8 triggers after demojump before
+    // issuing the non-retrying `demoavi` toggle command.
+    await session.runCommands([], {
+      timeoutMs: 15_000,
+      label: "pre-demoavi ping",
+      retryable: true,
+      retryIntervalMs: 1000,
+    });
+
     const aviRootDir = join(homeBasewfDir, "avi");
+    const passAStartMs = Date.now();
     await session.runCommands(["demoavi"], {
       timeoutMs: 20_000,
       label: "start demoavi",
-      retryable: true,
-      retryIntervalMs: 8000,
+      retryable: false,
     });
 
+    const getCaptureFps = (): number =>
+      resolveEffectiveCaptureFps(session?.adjustedDemoAviFps, spec.fps);
+    const getTargetFrames = (): number =>
+      Math.ceil(captureDurationSec * getCaptureFps());
+
+    const PASS_A_STALL_TIMEOUT_MS = 90_000;
     const passADeadline = Date.now() + spec.timeoutMs;
     let lastReportedPct = 15;
     let aviOutput = discoverDemoAviOutput(aviRootDir);
+    let lastFrameCount = aviOutput.frameCount;
+    let lastFrameProgressMs = Date.now();
 
-    while (aviOutput.frameCount < targetFrames && !session.demoCompleted) {
-      if (Date.now() > passADeadline) {
+    while (
+      aviOutput.frameCount < getTargetFrames() &&
+      !session.demoCompleted
+    ) {
+      const targetFrames = getTargetFrames();
+      const nowMs = Date.now();
+      if (nowMs > passADeadline) {
         throw new Error(
           `Pass A demoavi timed out after ${Math.round(spec.timeoutMs / 1000)}s (captured ${aviOutput.frameCount}/${targetFrames} frames).`,
         );
       }
-      await delay(500);
+      if (nowMs - lastFrameProgressMs > PASS_A_STALL_TIMEOUT_MS) {
+        const tail = session.getRecentConsoleLines(15).join(" | ");
+        throw new Error(
+          `Pass A demoavi stalled at ${aviOutput.frameCount}/${targetFrames} frames for ${Math.round(PASS_A_STALL_TIMEOUT_MS / 1000)}s${tail ? ` [console tail: ${tail}]` : ""}.`,
+        );
+      }
+      await delay(1000);
       aviOutput = discoverDemoAviOutput(aviRootDir);
+      if (aviOutput.frameCount > lastFrameCount) {
+        lastFrameCount = aviOutput.frameCount;
+        lastFrameProgressMs = Date.now();
+      }
       const pct = Math.min(
         60,
-        15 + Math.round((aviOutput.frameCount / Math.max(1, targetFrames)) * 45),
+        15 +
+          Math.round(
+            (aviOutput.frameCount / Math.max(1, getTargetFrames())) * 45,
+          ),
       );
       if (pct >= lastReportedPct + 5) {
         lastReportedPct = pct;
         await input.onProgress?.(pct, "rendering_video");
       }
     }
+
+    const captureFps = getCaptureFps();
+    const targetFrames = getTargetFrames();
+    const passAElapsedSec =
+      Math.round(((Date.now() - passAStartMs) / 1000) * 100) / 100;
 
     await session
       .runCommands(["demoavi"], {
@@ -1097,6 +1176,17 @@ export async function captureHeadlessClip(
     session = null;
 
     aviOutput = discoverDemoAviOutput(aviRootDir);
+    logger.info("clip_pass_a_complete", {
+      tier: input.tier,
+      frameCount: aviOutput.frameCount,
+      targetFrames,
+      captureFps,
+      elapsedSec: passAElapsedSec,
+      effectiveRenderFps:
+        passAElapsedSec > 0
+          ? Math.round((aviOutput.frameCount / passAElapsedSec) * 100) / 100
+          : 0,
+    });
     if (!aviOutput.framePattern || aviOutput.frameCount < 10) {
       throw new Error(
         `Warfork demoavi produced insufficient frames (${aviOutput.frameCount}) in ${aviRootDir}.`,
