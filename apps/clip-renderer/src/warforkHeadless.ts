@@ -509,8 +509,21 @@ async function startXvfb(
     { stdio: "ignore" },
   );
 
-  // Give Xvfb a moment to create its socket
-  await delay(600);
+  // Wait deterministically for the X11 Unix socket to appear (up to 5s)
+  const displayNum = display.replace(/^:/, "").split(".")[0] ?? "99";
+  const socketPath = `/tmp/.X11-unix/X${displayNum}`;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`Xvfb exited immediately with code ${proc.exitCode}.`);
+    }
+    if (existsSync(socketPath)) {
+      await delay(150);
+      return proc;
+    }
+    await delay(100);
+  }
+
   if (proc.exitCode !== null) {
     throw new Error(`Xvfb exited immediately with code ${proc.exitCode}.`);
   }
