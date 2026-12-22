@@ -1,4 +1,4 @@
-﻿CREATE TABLE IF NOT EXISTS "r2_usage_snapshots" (
+CREATE TABLE IF NOT EXISTS "r2_usage_snapshots" (
 	"id" serial PRIMARY KEY NOT NULL,
 	"measured_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"total_bytes" bigint NOT NULL,
