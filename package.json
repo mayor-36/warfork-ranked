@@ -37,7 +37,9 @@
     "gametype:package": "node scripts/package-gametype.mjs",
     "kit:package": "node scripts/package-community-kit.mjs",
     "maps:optimize": "node scripts/optimize-map-images.mjs",
-    "maps:sync-r2": "pnpm --filter @warfork-ranked/worker maps:sync-r2"
+    "maps:sync-r2": "pnpm --filter @warfork-ranked/worker maps:sync-r2",
+    "clip-renderer:start": "pnpm --filter @warfork-ranked/clip-renderer start",
+    "clip-renderer:doctor": "pnpm --filter @warfork-ranked/clip-renderer doctor"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

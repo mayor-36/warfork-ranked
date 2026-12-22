@@ -1,0 +1,1112 @@
+import { randomBytes } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  statSync,
+} from "node:fs";
+import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { extname, join } from "node:path";
+import {
+  computeDemoJumpWindow,
+  stripWarforkColors,
+  validateClipRenderPresetCfg,
+  type ClipRenderTier,
+} from "@warfork-ranked/shared";
+import { prepareJobHomeBasewf } from "./assets.js";
+import {
+  execFileAsync,
+  measureAudioMeanVolumeDb,
+  RENDER_TIER_SPECS,
+} from "./encoder.js";
+import { defaultLogger, type Logger } from "./logger.js";
+
+const DEMO_LOAD_ERROR_MATCHERS: ReadonlyArray<{
+  pattern: RegExp;
+  message: string;
+}> = [
+  { pattern: /No valid demo file found/i, message: "No valid demo file found" },
+  { pattern: /Can't find demo/i, message: "Can't find demo" },
+  { pattern: /Unable to open demo/i, message: "Unable to open demo" },
+  { pattern: /Couldn't open file/i, message: "Couldn't open file" },
+  { pattern: /^ERROR:/i, message: "Warfork ERROR while loading demo" },
+  {
+    pattern: /Failed to load client game/i,
+    message: "Failed to load client game module",
+  },
+];
+
+const DEMO_LOADED_RE =
+  /^(?:cam:\s*demos\/|={10,}|CL_GameModule_Init:|Playing demo|Loading map)/i;
+
+const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".tga"]);
+
+function delay(ms: number): Promise<void> {
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makeNonce(): string {
+  return randomBytes(6).toString("hex");
+}
+
+/**
+ * Formats seconds into `MM:SS` for Warfork `demojump`.
+ */
+export function formatDemoJumpTime(seconds: number): string {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export interface ConsoleLogEntry {
+  line: string;
+  cleanLine: string;
+  cursor: number;
+}
+
+interface LogWaiter {
+  matcher: RegExp | ((cleanLine: string, rawLine: string) => boolean);
+  fromCursor: number;
+  abortMatchers: ReadonlyArray<{ pattern: RegExp; message: string }> | null;
+  signal: AbortSignal | null;
+  onAbort: (() => void) | null;
+  resolve: (entry: ConsoleLogEntry) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/**
+ * Polls Warfork's `console.log` from its initial byte offset with cursor-based
+ * matching to avoid race conditions during echo-nonce handshakes.
+ */
+export class ConsoleLogTailer {
+  private readonly logPath: string;
+  private readonly pollIntervalMs: number;
+  private readonly maxBufferedLines: number;
+  private readonly onLine: ((entry: ConsoleLogEntry) => void) | null;
+  private offset = 0;
+  private remainder = "";
+  private lines: ConsoleLogEntry[] = [];
+  private baseCursor = 0;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private running = false;
+  private waiters = new Set<LogWaiter>();
+
+  constructor(
+    logPath: string,
+    options: {
+      pollIntervalMs?: number;
+      maxBufferedLines?: number;
+      onLine?: (entry: ConsoleLogEntry) => void;
+    } = {},
+  ) {
+    this.logPath = logPath;
+    this.pollIntervalMs = options.pollIntervalMs ?? 100;
+    this.maxBufferedLines = options.maxBufferedLines ?? 2000;
+    this.onLine = options.onLine ?? null;
+  }
+
+  getCursor(): number {
+    return this.baseCursor + this.lines.length;
+  }
+
+  start(fromStart = false): void {
+    if (this.running) {
+      return;
+    }
+    this.running = true;
+    this.remainder = "";
+    this.lines = [];
+    this.baseCursor = 0;
+    this.offset =
+      !fromStart && existsSync(this.logPath) ? statSync(this.logPath).size : 0;
+
+    this.timer = setInterval(() => {
+      this.poll();
+    }, this.pollIntervalMs);
+    this.timer.unref?.();
+  }
+
+  poll(): void {
+    if (!this.running || !existsSync(this.logPath)) {
+      return;
+    }
+
+    let fd: number | undefined;
+    try {
+      fd = openSync(this.logPath, "r");
+      const st = fstatSync(fd);
+      if (st.size < this.offset) {
+        this.offset = 0;
+        this.remainder = "";
+      }
+      if (st.size === this.offset) {
+        return;
+      }
+
+      const bytesToRead = st.size - this.offset;
+      const buf = Buffer.allocUnsafe(bytesToRead);
+      const bytesRead = readSync(fd, buf, 0, bytesToRead, this.offset);
+      this.offset += bytesRead;
+      if (bytesRead <= 0) {
+        return;
+      }
+
+      const chunk = this.remainder + buf.subarray(0, bytesRead).toString("utf8");
+      const parts = chunk.split(/\r?\n/);
+      this.remainder = parts.pop() ?? "";
+
+      for (const rawLine of parts) {
+        this.pushLine(rawLine);
+      }
+    } catch {
+      // File may be momentarily rotated/locked; retry on next poll
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private pushLine(rawLine: string): void {
+    const cleanLine = stripWarforkColors(rawLine);
+    const entry: ConsoleLogEntry = {
+      line: rawLine,
+      cleanLine,
+      cursor: this.getCursor(),
+    };
+    this.lines.push(entry);
+
+    if (this.lines.length > this.maxBufferedLines) {
+      const overflow = this.lines.length - this.maxBufferedLines;
+      this.lines.splice(0, overflow);
+      this.baseCursor += overflow;
+    }
+
+    if (this.onLine) {
+      try {
+        this.onLine(entry);
+      } catch {
+        // ignore listener errors
+      }
+    }
+
+    for (const waiter of [...this.waiters]) {
+      this.checkWaiter(waiter, entry);
+    }
+  }
+
+  private checkWaiter(waiter: LogWaiter, entry: ConsoleLogEntry): void {
+    if (entry.cursor < waiter.fromCursor) {
+      return;
+    }
+    if (waiter.abortMatchers) {
+      for (const abort of waiter.abortMatchers) {
+        if (abort.pattern.test(entry.cleanLine)) {
+          this.settleWaiter(
+            waiter,
+            null,
+            new Error(`${abort.message}: ${entry.cleanLine.trim()}`),
+          );
+          return;
+        }
+      }
+    }
+
+    const matched =
+      typeof waiter.matcher === "function"
+        ? waiter.matcher(entry.cleanLine, entry.line)
+        : waiter.matcher.test(entry.cleanLine);
+    if (matched) {
+      this.settleWaiter(waiter, entry, null);
+    }
+  }
+
+  private settleWaiter(
+    waiter: LogWaiter,
+    entry: ConsoleLogEntry | null,
+    err: Error | null,
+  ): void {
+    if (!this.waiters.has(waiter)) {
+      return;
+    }
+    this.waiters.delete(waiter);
+    if (waiter.timer) {
+      clearTimeout(waiter.timer);
+    }
+    if (waiter.signal && waiter.onAbort) {
+      waiter.signal.removeEventListener("abort", waiter.onAbort);
+    }
+    if (err) {
+      waiter.reject(err);
+    } else if (entry) {
+      waiter.resolve(entry);
+    }
+  }
+
+  waitForLine(
+    matcher: RegExp | ((cleanLine: string, rawLine: string) => boolean),
+    timeoutMs: number,
+    options: {
+      fromCursor?: number;
+      abortMatchers?: ReadonlyArray<{ pattern: RegExp; message: string }>;
+      signal?: AbortSignal;
+      label?: string;
+    } = {},
+  ): Promise<ConsoleLogEntry> {
+    const fromCursor = options.fromCursor ?? this.getCursor();
+    const label = options.label ?? "expected console line";
+    this.poll();
+
+    return new Promise((resolve, reject) => {
+      if (options.signal?.aborted) {
+        const reason = options.signal.reason;
+        reject(reason instanceof Error ? reason : new Error(String(reason || "Aborted")));
+        return;
+      }
+
+      const waiter: LogWaiter = {
+        matcher,
+        fromCursor,
+        abortMatchers: options.abortMatchers ?? null,
+        signal: options.signal ?? null,
+        onAbort: null,
+        resolve,
+        reject,
+        timer: null,
+      };
+      this.waiters.add(waiter);
+
+      const startIdx = Math.max(0, fromCursor - this.baseCursor);
+      for (let i = startIdx; i < this.lines.length; i++) {
+        this.checkWaiter(waiter, this.lines[i]!);
+        if (!this.waiters.has(waiter)) {
+          return;
+        }
+      }
+
+      waiter.timer = setTimeout(() => {
+        this.settleWaiter(
+          waiter,
+          null,
+          new Error(`Timed out waiting for ${label} after ${timeoutMs}ms.`),
+        );
+      }, timeoutMs);
+
+      if (options.signal) {
+        waiter.onAbort = () => {
+          const reason = options.signal?.reason;
+          this.settleWaiter(
+            waiter,
+            null,
+            reason instanceof Error ? reason : new Error(String(reason || "Aborted")),
+          );
+        };
+        options.signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+    });
+  }
+
+  stop(): void {
+    this.running = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    const err = new Error("ConsoleLogTailer stopped.");
+    for (const waiter of [...this.waiters]) {
+      this.settleWaiter(waiter, null, err);
+    }
+  }
+}
+
+export type AudioCaptureStrategy = "native_demoavi_wav" | "pulseaudio_null_sink";
+
+export interface AudioStrategyInput {
+  hasSndQfLib: boolean;
+  nativeWavPath: string | null;
+  nativeWavSizeBytes: number;
+  nativeWavMeanDb: number | null;
+}
+
+/**
+ * Decides whether the native `demoavi` `.wav` output is valid & non-silent
+ * (when `libsnd_qf_x86_64.so` is present) or whether to run the automatic
+ * `320×240` PulseAudio null-sink OpenAL audio pass.
+ */
+export function detectAudioCaptureStrategy(
+  input: AudioStrategyInput,
+): AudioCaptureStrategy {
+  if (
+    input.hasSndQfLib &&
+    input.nativeWavPath !== null &&
+    input.nativeWavSizeBytes > 44 &&
+    input.nativeWavMeanDb !== null &&
+    input.nativeWavMeanDb > -60
+  ) {
+    return "native_demoavi_wav";
+  }
+  return "pulseaudio_null_sink";
+}
+
+export interface DemoAviOutputSummary {
+  frameDir: string | null;
+  frameExt: string | null;
+  framePattern: string | null;
+  frameCount: number;
+  wavPath: string | null;
+}
+
+/**
+ * Recursively scans `<homeBasewf>/avi/` to discover Warfork's `demoavi` frame
+ * output directory, sequential image extension (`.jpg` / `.png` / `.tga`),
+ * frame count, and optional native `.wav` file.
+ */
+export function discoverDemoAviOutput(aviRootDir: string): DemoAviOutputSummary {
+  if (!existsSync(aviRootDir)) {
+    return {
+      frameDir: null,
+      frameExt: null,
+      framePattern: null,
+      frameCount: 0,
+      wavPath: null,
+    };
+  }
+
+  let bestDir: string | null = null;
+  let bestExt: string | null = null;
+  let bestCount = 0;
+  let wavPath: string | null = null;
+
+  const walk = (dir: string): void => {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    const countByExt = new Map<string, number>();
+
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      const lowerExt = extname(entry.name).toLowerCase();
+      if (lowerExt === ".wav" && wavPath === null) {
+        wavPath = fullPath;
+      } else if (IMAGE_EXTENSIONS.has(lowerExt) && /^\d+\./.test(entry.name)) {
+        countByExt.set(lowerExt, (countByExt.get(lowerExt) ?? 0) + 1);
+      }
+    }
+
+    for (const [ext, count] of countByExt.entries()) {
+      if (count > bestCount) {
+        bestCount = count;
+        bestDir = dir;
+        bestExt = ext;
+      }
+    }
+  };
+
+  walk(aviRootDir);
+
+  return {
+    frameDir: bestDir,
+    frameExt: bestExt,
+    framePattern: bestDir && bestExt ? join(bestDir, `%06d${bestExt}`) : null,
+    frameCount: bestCount,
+    wavPath,
+  };
+}
+
+/**
+ * Validates preset `.cfg` strictly against the Phase 5 cvar allowlist before
+ * writing it to disk for `warfork.x86_64`.
+ */
+export function buildSafePresetCfgContent(rawPresetCfg: string): string {
+  const validated = validateClipRenderPresetCfg(rawPresetCfg);
+  if (!validated.ok) {
+    const summary = validated.errors
+      .slice(0, 5)
+      .map((e) => `line ${e.line}: ${e.message}`)
+      .join("; ");
+    throw new Error(`Rejected unsafe clip render preset .cfg: ${summary}`);
+  }
+  return `${validated.normalizedCfg}\n`;
+}
+
+async function killChildProcess(proc: ChildProcess | null): Promise<void> {
+  if (!proc || proc.exitCode !== null || proc.killed) {
+    return;
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    return;
+  }
+  await Promise.race([
+    new Promise<void>((resolve) => proc.once("exit", () => resolve())),
+    delay(3000),
+  ]);
+  if (proc.exitCode === null) {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function startXvfb(
+  display: string,
+  width: number,
+  height: number,
+): Promise<ChildProcess> {
+  const proc = spawn(
+    "Xvfb",
+    [
+      display,
+      "-screen",
+      "0",
+      `${width}x${height}x24`,
+      "-ac",
+      "+extension",
+      "GLX",
+      "+render",
+      "-noreset",
+    ],
+    { stdio: "ignore" },
+  );
+
+  // Give Xvfb a moment to create its socket
+  await delay(600);
+  if (proc.exitCode !== null) {
+    throw new Error(`Xvfb exited immediately with code ${proc.exitCode}.`);
+  }
+  return proc;
+}
+
+async function startIsolatedPulseAudio(
+  scratchDir: string,
+): Promise<{ proc: ChildProcess; env: Record<string, string> }> {
+  const xdgRuntimeDir = join(scratchDir, "pulse-run");
+  const pulseHomeDir = join(scratchDir, "pulse-home");
+  await mkdir(xdgRuntimeDir, { recursive: true, mode: 0o700 });
+  await mkdir(pulseHomeDir, { recursive: true });
+
+  const env: Record<string, string> = {
+    XDG_RUNTIME_DIR: xdgRuntimeDir,
+    HOME: pulseHomeDir,
+    PULSE_SERVER: `unix:${join(xdgRuntimeDir, "pulse", "native")}`,
+    PULSE_SINK: "wf_clip_sink",
+  };
+
+  const proc = spawn(
+    "pulseaudio",
+    [
+      "--daemonize=no",
+      "--exit-idle-time=-1",
+      "--disallow-exit",
+      "--load=module-native-protocol-unix",
+      "--load=module-null-sink sink_name=wf_clip_sink sink_properties=device.description=wf_clip_sink",
+    ],
+    {
+      env: { ...process.env, ...env },
+      stdio: "ignore",
+    },
+  );
+
+  // Wait until pactl can talk to our isolated PulseAudio server
+  const deadline = Date.now() + 8000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`pulseaudio exited early with code ${proc.exitCode}.`);
+    }
+    try {
+      await execFileAsync("pactl", ["info"], { timeout: 2000 });
+      ready = true;
+      break;
+    } catch {
+      // Check with explicit env using spawn/execFile
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const check = spawn("pactl", ["info"], {
+            env: { ...process.env, ...env },
+            stdio: "ignore",
+          });
+          check.once("exit", (code) =>
+            code === 0 ? resolve() : reject(new Error(`pactl exit ${code}`)),
+          );
+          check.once("error", reject);
+        });
+        ready = true;
+        break;
+      } catch {
+        await delay(200);
+      }
+    }
+  }
+
+  if (!ready) {
+    await killChildProcess(proc);
+    throw new Error("Timed out waiting for isolated PulseAudio server.");
+  }
+
+  return { proc, env };
+}
+
+async function sendXdotoolKey(display: string, key: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn("xdotool", ["key", "--clearmodifiers", key], {
+      env: { ...process.env, DISPLAY: display },
+      stdio: "ignore",
+    });
+    child.once("exit", (code) =>
+      code === 0 ? resolve() : reject(new Error(`xdotool exited with ${code}`)),
+    );
+    child.once("error", reject);
+  });
+}
+
+interface WarforkSessionOptions {
+  clientDir: string;
+  homeDir: string;
+  homeBasewfDir: string;
+  display: string;
+  width: number;
+  height: number;
+  presetCfgContent: string;
+  extraArgs: string[];
+  extraEnv?: Record<string, string>;
+  timeoutMs: number;
+}
+
+class HeadlessWarforkSession {
+  private readonly opts: WarforkSessionOptions;
+  private readonly cmdCfgPath: string;
+  private readonly consoleLogPath: string;
+  private readonly tailer: ConsoleLogTailer;
+  private proc: ChildProcess | null = null;
+  private exitAbort = new AbortController();
+  public demoCompleted = false;
+
+  constructor(opts: WarforkSessionOptions) {
+    this.opts = opts;
+    this.cmdCfgPath = join(opts.homeBasewfDir, "wf_clip_cmd.cfg");
+    this.consoleLogPath = join(opts.homeBasewfDir, "console.log");
+    this.tailer = new ConsoleLogTailer(this.consoleLogPath, {
+      pollIntervalMs: 100,
+      onLine: (entry) => {
+        if (/Demo completed/i.test(entry.cleanLine)) {
+          this.demoCompleted = true;
+        }
+      },
+    });
+  }
+
+  async launch(): Promise<void> {
+    const presetPath = join(this.opts.homeBasewfDir, "wf_clip_preset.cfg");
+    await writeFile(presetPath, this.opts.presetCfgContent, "utf8");
+
+    this.tailer.start(true);
+    const bootCursor = this.tailer.getCursor();
+
+    const binaryPath = join(this.opts.clientDir, "warfork.x86_64");
+    const args = [
+      "+set",
+      "fs_basepath",
+      this.opts.clientDir,
+      "+set",
+      "vid_fullscreen",
+      "0",
+      "+set",
+      "vid_width",
+      String(this.opts.width),
+      "+set",
+      "vid_height",
+      String(this.opts.height),
+      "+set",
+      "logconsole",
+      "console.log",
+      "+set",
+      "logconsole_flush",
+      "1",
+      "+set",
+      "cg_autoaction_screenshot",
+      "0",
+      "+set",
+      "cg_autoaction_demo",
+      "0",
+      "+exec",
+      "wf_clip_preset.cfg",
+      ...this.opts.extraArgs,
+      "+bind",
+      "F8",
+      "exec wf_clip_cmd.cfg",
+      "+echo",
+      "__WF_CLIP_BOOT_READY__",
+    ];
+
+    this.proc = spawn(binaryPath, args, {
+      cwd: this.opts.clientDir,
+      env: {
+        ...process.env,
+        HOME: this.opts.homeDir,
+        DISPLAY: this.opts.display,
+        LIBGL_ALWAYS_SOFTWARE: "1",
+        MESA_GL_VERSION_OVERRIDE: "3.3",
+        SDL_VIDEODRIVER: "x11",
+        ...this.opts.extraEnv,
+      },
+      stdio: "ignore",
+    });
+
+    this.proc.once("exit", (code, signal) => {
+      this.exitAbort.abort(
+        new Error(`warfork.x86_64 exited (code=${code}, signal=${signal}).`),
+      );
+    });
+    this.proc.once("error", (err) => {
+      this.exitAbort.abort(err);
+    });
+
+    await this.tailer.waitForLine(
+      (clean) => clean.includes("__WF_CLIP_BOOT_READY__"),
+      Math.min(30_000, this.opts.timeoutMs),
+      {
+        fromCursor: bootCursor,
+        signal: this.exitAbort.signal,
+        label: "__WF_CLIP_BOOT_READY__",
+      },
+    );
+
+    // Confirm F8 trigger works via xdotool
+    await this.runCommands([], 15_000, "boot ping");
+  }
+
+  async runCommands(
+    lines: string[],
+    timeoutMs: number = 20_000,
+    label: string = "command",
+    abortMatchers?: ReadonlyArray<{ pattern: RegExp; message: string }>,
+  ): Promise<void> {
+    const token = `__WF_CLIP_ACK_${makeNonce()}__`;
+    const cursor = this.tailer.getCursor();
+    await writeFile(
+      this.cmdCfgPath,
+      `${[...lines, `echo ${token}`].join("\n")}\n`,
+      "utf8",
+    );
+
+    const waitPromise = this.tailer.waitForLine(
+      (clean) => clean.includes(token),
+      timeoutMs,
+      {
+        fromCursor: cursor,
+        abortMatchers,
+        signal: this.exitAbort.signal,
+        label,
+      },
+    );
+
+    let settled = false;
+    waitPromise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+
+    await sendXdotoolKey(this.opts.display, "F8").catch(() => {});
+    const retryTimer = setInterval(() => {
+      if (!settled) {
+        void sendXdotoolKey(this.opts.display, "F8").catch(() => {});
+      }
+    }, 800);
+
+    try {
+      await waitPromise;
+    } finally {
+      settled = true;
+      clearInterval(retryTimer);
+    }
+  }
+
+  async loadDemo(demoRelName: string): Promise<void> {
+    const cursor = this.tailer.getCursor();
+    const loadedAck = this.tailer.waitForLine(
+      (clean) => DEMO_LOADED_RE.test(clean.trim()),
+      25_000,
+      {
+        fromCursor: cursor,
+        abortMatchers: DEMO_LOAD_ERROR_MATCHERS,
+        signal: this.exitAbort.signal,
+        label: `demo load (${demoRelName})`,
+      },
+    );
+
+    await Promise.all([
+      this.runCommands(
+        [`demo "${demoRelName}"`],
+        25_000,
+        `demo cmd (${demoRelName})`,
+        DEMO_LOAD_ERROR_MATCHERS,
+      ),
+      loadedAck,
+    ]);
+    this.demoCompleted = false;
+    await delay(400);
+  }
+
+  async lockMultipov(povCleanName: string): Promise<void> {
+    const safeName = povCleanName.replace(/["\r\n;]/g, "").trim();
+    if (!safeName) {
+      return;
+    }
+    await this.runCommands(
+      [`chase "${safeName}"`],
+      10_000,
+      `chase ${safeName}`,
+    );
+    await delay(250);
+  }
+
+  async jumpTo(seconds: number): Promise<void> {
+    const mmss = formatDemoJumpTime(seconds);
+    await this.runCommands([`demojump ${mmss}`], 20_000, `demojump ${mmss}`);
+    await delay(500);
+  }
+
+  async shutdown(): Promise<void> {
+    try {
+      if (this.proc && this.proc.exitCode === null) {
+        await writeFile(this.cmdCfgPath, "quit\n", "utf8").catch(() => {});
+        await sendXdotoolKey(this.opts.display, "F8").catch(() => {});
+        await Promise.race([
+          new Promise<void>((resolve) =>
+            this.proc?.once("exit", () => resolve()),
+          ),
+          delay(3000),
+        ]);
+      }
+    } finally {
+      await killChildProcess(this.proc);
+      this.proc = null;
+      this.tailer.stop();
+    }
+  }
+}
+
+export interface HeadlessCaptureInput {
+  demoFilePath: string;
+  povCleanName: string;
+  startSec: number;
+  endSec: number;
+  tier: ClipRenderTier;
+  presetCfg: string;
+  warforkClientDir: string;
+  clipAssetsDir: string;
+  scratchDir: string;
+  xvfbDisplay: string;
+  ffmpegPath?: string;
+  logger?: Logger;
+  onProgress?: (pct: number, stage: string) => void | Promise<void>;
+}
+
+export interface HeadlessCaptureResult {
+  videoInputPattern: string;
+  frameCount: number;
+  audioPath: string;
+  audioStrategy: AudioCaptureStrategy;
+  jumpSec: number;
+  actualLeadInSec: number;
+  clipDurationSec: number;
+}
+
+/**
+ * Runs headless Linux Warfork capture inside isolated Xvfb + Mesa `llvmpipe`:
+ * - Pass A: Offline `demoavi` at target resolution & 60 FPS for exact frame count.
+ * - Audio auto-detect: uses native `demoavi` `.wav` if `snd_qf` wrote non-silent
+ *   audio, otherwise runs Pass B (`320×240`, `r_picmip 16`, `r_drawflat 1`)
+ *   routed into an isolated PulseAudio `module-null-sink` + `ffmpeg -f pulse`.
+ */
+export async function captureHeadlessClip(
+  input: HeadlessCaptureInput,
+): Promise<HeadlessCaptureResult> {
+  const logger = input.logger ?? defaultLogger;
+  const spec = RENDER_TIER_SPECS[input.tier];
+  const ffmpegPath = input.ffmpegPath ?? "ffmpeg";
+  const safePresetCfg = buildSafePresetCfgContent(input.presetCfg);
+  const { jumpSec, actualLeadInSec } = computeDemoJumpWindow(input.startSec);
+  const clipDurationSec = Math.max(1, input.endSec - input.startSec);
+  const captureDurationSec = Math.max(1, input.endSec - jumpSec);
+  const targetFrames = Math.ceil(captureDurationSec * spec.fps);
+
+  const hasSndQfLib = existsSync(
+    join(input.warforkClientDir, "libs", "libsnd_qf_x86_64.so"),
+  );
+
+  const { homeDir, homeBasewfDir, demosDir } = await prepareJobHomeBasewf(
+    input.scratchDir,
+    input.clipAssetsDir,
+  );
+  const demoName = "clip_job.wfdz22";
+  await copyFile(input.demoFilePath, join(demosDir, demoName));
+
+  let xvfbProc: ChildProcess | null = null;
+  let pulseProc: ChildProcess | null = null;
+  let audioRecProc: ChildProcess | null = null;
+  let session: HeadlessWarforkSession | null = null;
+
+  try {
+    await input.onProgress?.(15, "rendering_video");
+    xvfbProc = await startXvfb(input.xvfbDisplay, spec.width, spec.height);
+
+    // Pass A: Offline demoavi video capture (zero dropped frames)
+    session = new HeadlessWarforkSession({
+      clientDir: input.warforkClientDir,
+      homeDir,
+      homeBasewfDir,
+      display: input.xvfbDisplay,
+      width: spec.width,
+      height: spec.height,
+      presetCfgContent: safePresetCfg,
+      extraArgs: [
+        "+set",
+        "cl_demoavi_fps",
+        String(spec.fps),
+        "+set",
+        "cl_demoavi_video",
+        "1",
+        "+set",
+        "cl_demoavi_audio",
+        "1",
+        "+set",
+        "r_screenshot_format",
+        "1",
+        ...(hasSndQfLib ? ["+set", "s_module", "1"] : []),
+      ],
+      extraEnv: {
+        ALSOFT_DRIVERS: "null",
+      },
+      timeoutMs: spec.timeoutMs,
+    });
+
+    await session.launch();
+    await session.loadDemo(demoName);
+    await session.lockMultipov(input.povCleanName);
+    await session.jumpTo(jumpSec);
+
+    const aviRootDir = join(homeBasewfDir, "avi");
+    await session.runCommands(["demoavi"], 15_000, "start demoavi");
+
+    const passADeadline = Date.now() + spec.timeoutMs;
+    let lastReportedPct = 15;
+    let aviOutput = discoverDemoAviOutput(aviRootDir);
+
+    while (aviOutput.frameCount < targetFrames && !session.demoCompleted) {
+      if (Date.now() > passADeadline) {
+        throw new Error(
+          `Pass A demoavi timed out after ${Math.round(spec.timeoutMs / 1000)}s (captured ${aviOutput.frameCount}/${targetFrames} frames).`,
+        );
+      }
+      await delay(500);
+      aviOutput = discoverDemoAviOutput(aviRootDir);
+      const pct = Math.min(
+        60,
+        15 + Math.round((aviOutput.frameCount / Math.max(1, targetFrames)) * 45),
+      );
+      if (pct >= lastReportedPct + 5) {
+        lastReportedPct = pct;
+        await input.onProgress?.(pct, "rendering_video");
+      }
+    }
+
+    await session.runCommands(["demoavi"], 15_000, "stop demoavi").catch(() => {});
+    await session.shutdown();
+    session = null;
+
+    aviOutput = discoverDemoAviOutput(aviRootDir);
+    if (!aviOutput.framePattern || aviOutput.frameCount < 10) {
+      throw new Error(
+        `Warfork demoavi produced insufficient frames (${aviOutput.frameCount}) in ${aviRootDir}.`,
+      );
+    }
+
+    // Check whether Pass A produced a valid non-silent native .wav
+    let nativeWavSizeBytes = 0;
+    let nativeWavMeanDb: number | null = null;
+    if (aviOutput.wavPath && existsSync(aviOutput.wavPath)) {
+      nativeWavSizeBytes = statSync(aviOutput.wavPath).size;
+      if (nativeWavSizeBytes > 44) {
+        const vol = await measureAudioMeanVolumeDb(aviOutput.wavPath, {
+          ffmpegPath,
+        }).catch(() => ({ meanVolumeDb: null, maxVolumeDb: null }));
+        nativeWavMeanDb = vol.meanVolumeDb;
+      }
+    }
+
+    const audioStrategy = detectAudioCaptureStrategy({
+      hasSndQfLib,
+      nativeWavPath: aviOutput.wavPath,
+      nativeWavSizeBytes,
+      nativeWavMeanDb,
+    });
+
+    let finalAudioPath: string;
+
+    if (audioStrategy === "native_demoavi_wav" && aviOutput.wavPath) {
+      finalAudioPath = aviOutput.wavPath;
+      logger.info("clip_audio_native_demoavi_wav", {
+        wavPath: finalAudioPath,
+        meanVolumeDb: nativeWavMeanDb,
+      });
+    } else {
+      // Pass B: Lightweight 320x240 PulseAudio null-sink OpenAL audio capture
+      await input.onProgress?.(65, "capturing_audio");
+      const pulse = await startIsolatedPulseAudio(input.scratchDir);
+      pulseProc = pulse.proc;
+
+      // Clean avi dir is NOT touched — keep Pass A frames intact; use separate home for Pass B
+      const audioScratchDir = join(input.scratchDir, "audio-pass");
+      const audioPrep = await prepareJobHomeBasewf(
+        audioScratchDir,
+        input.clipAssetsDir,
+      );
+      await copyFile(input.demoFilePath, join(audioPrep.demosDir, demoName));
+
+      session = new HeadlessWarforkSession({
+        clientDir: input.warforkClientDir,
+        homeDir: audioPrep.homeDir,
+        homeBasewfDir: audioPrep.homeBasewfDir,
+        display: input.xvfbDisplay,
+        width: 320,
+        height: 240,
+        presetCfgContent: safePresetCfg,
+        extraArgs: [
+          "+set",
+          "r_picmip",
+          "16",
+          "+set",
+          "r_drawflat",
+          "1",
+          "+set",
+          "r_dynamiclight",
+          "0",
+          "+set",
+          "s_volume",
+          "1",
+          "+set",
+          "s_musicvolume",
+          "0",
+          "+set",
+          "cl_demoavi_video",
+          "0",
+          "+set",
+          "cl_demoavi_audio",
+          "0",
+        ],
+        extraEnv: {
+          ...pulse.env,
+          ALSOFT_DRIVERS: "pulse",
+        },
+        timeoutMs: Math.max(120_000, captureDurationSec * 3000),
+      });
+
+      await session.launch();
+      await session.loadDemo(demoName);
+      await session.lockMultipov(input.povCleanName);
+      await session.runCommands(["demopause"], 10_000, "pause before jump");
+      await session.jumpTo(jumpSec);
+
+      finalAudioPath = join(input.scratchDir, "audio_pass.wav");
+      audioRecProc = spawn(
+        ffmpegPath,
+        [
+          "-y",
+          "-hide_banner",
+          "-f",
+          "pulse",
+          "-i",
+          "wf_clip_sink.monitor",
+          "-ar",
+          "48000",
+          "-ac",
+          "2",
+          "-c:a",
+          "pcm_s16le",
+          finalAudioPath,
+        ],
+        {
+          env: { ...process.env, ...pulse.env },
+          stdio: "ignore",
+        },
+      );
+
+      await delay(250);
+      await session.runCommands(["demopause"], 10_000, "unpause audio capture");
+
+      const waitMs = Math.ceil((captureDurationSec + 0.6) * 1000);
+      const audioDeadline = Date.now() + waitMs;
+      while (Date.now() < audioDeadline && !session.demoCompleted) {
+        await delay(200);
+      }
+
+      // Send SIGINT so FFmpeg flushes and finalizes the WAV RIFF header cleanly
+      if (audioRecProc && audioRecProc.exitCode === null) {
+        audioRecProc.kill("SIGINT");
+        await Promise.race([
+          new Promise<void>((resolve) =>
+            audioRecProc?.once("exit", () => resolve()),
+          ),
+          delay(5000),
+        ]);
+      }
+      await killChildProcess(audioRecProc);
+      audioRecProc = null;
+
+      await session.shutdown();
+      session = null;
+
+      await rm(audioScratchDir, { recursive: true, force: true }).catch(() => {});
+
+      if (!existsSync(finalAudioPath) || statSync(finalAudioPath).size <= 44) {
+        throw new Error(
+          `PulseAudio Pass B failed to produce a valid WAV file at "${finalAudioPath}".`,
+        );
+      }
+    }
+
+    return {
+      videoInputPattern: aviOutput.framePattern,
+      frameCount: aviOutput.frameCount,
+      audioPath: finalAudioPath,
+      audioStrategy,
+      jumpSec,
+      actualLeadInSec,
+      clipDurationSec,
+    };
+  } finally {
+    if (session) {
+      await session.shutdown().catch(() => {});
+    }
+    await killChildProcess(audioRecProc);
+    await killChildProcess(pulseProc);
+    await killChildProcess(xvfbProc);
+  }
+}

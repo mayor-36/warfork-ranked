@@ -13,6 +13,11 @@ export const DEFAULT_INTERNAL_API_HOST = "0.0.0.0";
 export const DEFAULT_INTERNAL_API_PORT = 4322;
 export const DEFAULT_ADMIN_UPLOAD_DIR = "./.tmp/admin-uploads";
 export const DEFAULT_ADMIN_RESTART_SSH_COMMAND = "{slug}";
+export const DEFAULT_CLIP_INGEST_INTERVAL_MS = 30_000;
+export const DEFAULT_CLIP_RETENTION_INTERVAL_MS = 900_000;
+export const DEFAULT_R2_BUCKET_SOFT_LIMIT_BYTES = 9_000_000_000;
+export const DEFAULT_R2_BUCKET_TARGET_BYTES = 8_500_000_000;
+export const DEFAULT_CLIP_STALE_JOB_TIMEOUT_MS = 300_000;
 
 export interface WorkerEnv {
   databaseUrl?: string;
@@ -58,6 +63,13 @@ export interface WorkerEnv {
   gametypeDistDir: string;
   serverConfigsDir: string;
   localMapThumbnailsDir: string;
+
+  // Phase 5 Clips Ingestion & R2 Budget Retention
+  clipIngestIntervalMs: number;
+  clipRetentionIntervalMs: number;
+  r2BucketSoftLimitBytes: number;
+  r2BucketTargetBytes: number;
+  clipStaleJobTimeoutMs: number;
 }
 
 export function loadWorkspaceEnv(): void {
@@ -113,7 +125,7 @@ function readPositiveInt(
   }
   const parsed = Number.parseInt(raw, 10);
   if (
-    !Number.isInteger(parsed) ||
+    !Number.isSafeInteger(parsed) ||
     parsed <= 0 ||
     (maxValue !== undefined && parsed > maxValue)
   ) {
@@ -260,6 +272,32 @@ export function parseWorkerEnv(
               dirname(fileURLToPath(import.meta.url)),
               "../../../apps/web/public/maps",
             )),
+    ),
+
+    clipIngestIntervalMs: readPositiveInt(
+      source,
+      "CLIP_INGEST_INTERVAL_MS",
+      DEFAULT_CLIP_INGEST_INTERVAL_MS,
+    ),
+    clipRetentionIntervalMs: readPositiveInt(
+      source,
+      "CLIP_RETENTION_INTERVAL_MS",
+      DEFAULT_CLIP_RETENTION_INTERVAL_MS,
+    ),
+    r2BucketSoftLimitBytes: readPositiveInt(
+      source,
+      "R2_BUCKET_SOFT_LIMIT_BYTES",
+      DEFAULT_R2_BUCKET_SOFT_LIMIT_BYTES,
+    ),
+    r2BucketTargetBytes: readPositiveInt(
+      source,
+      "R2_BUCKET_TARGET_BYTES",
+      DEFAULT_R2_BUCKET_TARGET_BYTES,
+    ),
+    clipStaleJobTimeoutMs: readPositiveInt(
+      source,
+      "CLIP_STALE_JOB_TIMEOUT_MS",
+      DEFAULT_CLIP_STALE_JOB_TIMEOUT_MS,
     ),
   };
 }

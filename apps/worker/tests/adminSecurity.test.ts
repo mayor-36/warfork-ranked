@@ -495,6 +495,7 @@ describe("SSH restart slug validation & R2 map sync", () => {
             ? pk3Objects
             : [{ key: "maps/thumbnails/wfdm2.webp", size: 100 }],
         ),
+        deleteObject: vi.fn(async () => {}),
       };
 
       const res = await syncMapsWithR2(mockDb, {

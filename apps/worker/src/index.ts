@@ -15,6 +15,11 @@ import {
 import { createR2Uploader } from "./storage/r2.js";
 import { pollActiveServersUdp } from "./udp/query.js";
 import { processPendingAdminJobs } from "./admin/jobRunner.js";
+import {
+  ingestClipsForMatchById,
+  sweepPendingMatchClips,
+} from "./clips/clipIngestor.js";
+import { runClipRetentionCycle } from "./clips/retention.js";
 
 export interface WorkerCliArgs {
   dryRun: boolean;
@@ -172,6 +177,15 @@ export async function startWorkerDaemon(
             archiveProcessed: env.sftpArchiveProcessed,
             r2Uploader,
             sftpConfig: sftpAuth,
+            onDemoAttachedFn: cliArgs.dryRun
+              ? undefined
+              : async ({ matchId, demoBuffer }) => {
+                  await ingestClipsForMatchById(db, matchId, {
+                    r2Uploader,
+                    demoBuffer,
+                    logger,
+                  });
+                },
             logger,
           });
 
@@ -218,6 +232,37 @@ export async function startWorkerDaemon(
       )
     : null;
 
+  const clipIngestLoop = !cliArgs.dryRun
+    ? startNonOverlappingLoop(
+        "clip_ingestor",
+        env.clipIngestIntervalMs,
+        async () => {
+          await sweepPendingMatchClips(db, {
+            r2Uploader,
+            logger,
+          });
+        },
+        logger,
+      )
+    : null;
+
+  const clipRetentionLoop = !cliArgs.dryRun
+    ? startNonOverlappingLoop(
+        "clip_retention",
+        env.clipRetentionIntervalMs,
+        async () => {
+          await runClipRetentionCycle(db, {
+            r2Uploader,
+            softLimitBytes: env.r2BucketSoftLimitBytes,
+            targetBytes: env.r2BucketTargetBytes,
+            staleTimeoutMs: env.clipStaleJobTimeoutMs,
+            logger,
+          });
+        },
+        logger,
+      )
+    : null;
+
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) {
@@ -230,6 +275,8 @@ export async function startWorkerDaemon(
       udpLoop.stop(),
       sftpLoop.stop(),
       adminJobsLoop ? adminJobsLoop.stop() : Promise.resolve(),
+      clipIngestLoop ? clipIngestLoop.stop() : Promise.resolve(),
+      clipRetentionLoop ? clipRetentionLoop.stop() : Promise.resolve(),
       internalApiServer
         ? stopInternalApiServer(internalApiServer)
         : Promise.resolve(),

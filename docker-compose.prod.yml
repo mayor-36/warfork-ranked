@@ -166,6 +166,11 @@ services:
       ADMIN_RESTART_SSH_KEY_PATH: ${ADMIN_RESTART_SSH_KEY_PATH:-}
       ADMIN_RESTART_SSH_USERNAME: ${ADMIN_RESTART_SSH_USERNAME:-}
       ADMIN_RESTART_SSH_COMMAND: ${ADMIN_RESTART_SSH_COMMAND:-{slug}}
+      CLIP_INGEST_INTERVAL_MS: ${CLIP_INGEST_INTERVAL_MS:-30000}
+      CLIP_RETENTION_INTERVAL_MS: ${CLIP_RETENTION_INTERVAL_MS:-900000}
+      R2_BUCKET_SOFT_LIMIT_BYTES: ${R2_BUCKET_SOFT_LIMIT_BYTES:-9000000000}
+      R2_BUCKET_TARGET_BYTES: ${R2_BUCKET_TARGET_BYTES:-8500000000}
+      CLIP_STALE_JOB_TIMEOUT_MS: ${CLIP_STALE_JOB_TIMEOUT_MS:-300000}
     volumes:
       - ./secrets/sftp_id_ed25519:/run/secrets/sftp_id_ed25519:ro
       - ./secrets/restart_id_ed25519:/run/secrets/restart_id_ed25519:ro
@@ -179,6 +184,49 @@ services:
       - no-new-privileges:true
     mem_limit: 512m
     pids_limit: 128
+    logging: *default-logging
+    networks:
+      - internal
+
+  clip-renderer:
+    build:
+      context: .
+      dockerfile: docker/clip-renderer.Dockerfile
+    image: warfork-ranked-clip-renderer:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-warfork}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET_NAME: ${R2_BUCKET_NAME:-your-r2-bucket}
+      R2_PUBLIC_BASE_URL: ${R2_PUBLIC_BASE_URL:-https://files.example.com}
+      WARFORK_CLIENT_DIR: /opt/warfork-client
+      CLIP_ASSETS_DIR: /var/lib/warfork-ranked/clip-assets/basewf
+      CLIP_SCRATCH_DIR: /var/lib/warfork-ranked/clip-scratch
+      CLIP_POLL_INTERVAL_MS: ${CLIP_POLL_INTERVAL_MS:-5000}
+      CLIP_HEARTBEAT_INTERVAL_MS: ${CLIP_HEARTBEAT_INTERVAL_MS:-15000}
+    volumes:
+      - /opt/warfork-client:/opt/warfork-client:ro
+      - /var/lib/warfork-ranked/clip-assets/basewf:/var/lib/warfork-ranked/clip-assets/basewf
+      - /var/lib/warfork-ranked/clip-scratch:/var/lib/warfork-ranked/clip-scratch
+    read_only: true
+    tmpfs:
+      - /tmp:nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: "2.5"
+    mem_limit: 3g
+    pids_limit: 256
+    shm_size: 512m
     logging: *default-logging
     networks:
       - internal

@@ -1,0 +1,347 @@
+import { accessSync, constants, existsSync, readdirSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  CLIP_PUBLIC_PREVIEW_MAX_BYTES,
+  DEFAULT_CLIP_RENDER_PRESET_CFG,
+  parseDemoEvents,
+  type ClipRenderTier,
+} from "@warfork-ranked/shared";
+import { syncPersistentAssetsFromR2 } from "./assets.js";
+import {
+  encodeCapturedClip,
+  execFileAsync,
+  measureAudioLoudness,
+  measureAudioMeanVolumeDb,
+} from "./encoder.js";
+import {
+  isMainModule,
+  loadWorkspaceEnv,
+  parseClipRendererEnv,
+} from "./env.js";
+import { createJsonLogger, serializeError } from "./logger.js";
+import { createClipR2Client } from "./r2.js";
+import { captureHeadlessClip } from "./warforkHeadless.js";
+
+interface CheckResult {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+async function checkBinary(name: string, args: string[]): Promise<CheckResult> {
+  try {
+    const { stdout, stderr } = await execFileAsync(name, args, { timeout: 5000 });
+    const firstLine =
+      (stdout || stderr).split(/\r?\n/).find((l) => l.trim().length > 0) ?? "ok";
+    return { name: `bin:${name}`, ok: true, detail: firstLine.trim().slice(0, 120) };
+  } catch (err: unknown) {
+    return {
+      name: `bin:${name}`,
+      ok: false,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function runPreflightChecks(
+  warforkClientDir: string,
+  clipAssetsDir: string,
+  clipScratchDir: string,
+): Promise<CheckResult[]> {
+  const results: CheckResult[] = [];
+
+  results.push(await checkBinary("Xvfb", ["-help"]));
+  results.push(await checkBinary("xdotool", ["--version"]));
+  results.push(await checkBinary("pulseaudio", ["--version"]));
+  results.push(await checkBinary("pactl", ["--version"]));
+  results.push(await checkBinary("ffmpeg", ["-version"]));
+  results.push(await checkBinary("ffprobe", ["-version"]));
+
+  // Check llvmpipe OpenGL via xvfb-run / glxinfo if available
+  try {
+    const { stdout } = await execFileAsync(
+      "sh",
+      [
+        "-c",
+        "LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 640x480x24 +extension GLX' glxinfo -B 2>/dev/null | grep -i -E 'OpenGL renderer|OpenGL version' || true",
+      ],
+      { timeout: 10_000 },
+    );
+    const trimmed = stdout.trim();
+    results.push({
+      name: "gl:llvmpipe",
+      ok: trimmed.length > 0,
+      detail: trimmed || "glxinfo returned no renderer (check mesa-utils / Xvfb)",
+    });
+  } catch (err: unknown) {
+    results.push({
+      name: "gl:llvmpipe",
+      ok: false,
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  const wfBin = join(warforkClientDir, "warfork.x86_64");
+  const hasWfBin = existsSync(wfBin);
+  results.push({
+    name: "client:warfork.x86_64",
+    ok: hasWfBin,
+    detail: hasWfBin ? wfBin : `Missing ${wfBin}`,
+  });
+
+  const basewfDir = join(warforkClientDir, "basewf");
+  const dataPk3s = existsSync(basewfDir)
+    ? readdirSync(basewfDir).filter((f) => /^data0_.*\.pk3$/i.test(f))
+    : [];
+  results.push({
+    name: "client:basewf_pk3s",
+    ok: dataPk3s.length > 0,
+    detail:
+      dataPk3s.length > 0
+        ? `${dataPk3s.length} stock data0_*.pk3 found`
+        : `No data0_*.pk3 found in ${basewfDir}`,
+  });
+
+  const hasOpenAl = existsSync(
+    join(warforkClientDir, "libs", "libsnd_openal_x86_64.so"),
+  );
+  const hasSndQf = existsSync(
+    join(warforkClientDir, "libs", "libsnd_qf_x86_64.so"),
+  );
+  results.push({
+    name: "client:sound_libs",
+    ok: hasOpenAl || hasSndQf,
+    detail: `openal=${hasOpenAl}, snd_qf=${hasSndQf} (audioMode=${hasSndQf ? "native_or_pulse" : "pulseaudio_null_sink"})`,
+  });
+
+  for (const [label, dir] of [
+    ["dir:clipAssetsDir", clipAssetsDir],
+    ["dir:clipScratchDir", clipScratchDir],
+  ] as const) {
+    try {
+      await mkdir(dir, { recursive: true });
+      accessSync(dir, constants.W_OK | constants.R_OK);
+      results.push({ name: label, ok: true, detail: `writable: ${dir}` });
+    } catch (err: unknown) {
+      results.push({
+        name: label,
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return results;
+}
+
+async function runLiveSmokeTest(
+  demoPath: string,
+  options: {
+    tiers: ClipRenderTier[];
+    startSec?: number;
+    endSec?: number;
+    povName?: string;
+  },
+): Promise<void> {
+  loadWorkspaceEnv();
+  const env = parseClipRendererEnv();
+  const logger = createJsonLogger({ service: "warfork-clip-renderer-doctor" });
+
+  if (!existsSync(demoPath)) {
+    throw new Error(`Sample demo not found: ${demoPath}`);
+  }
+
+  const parsed = parseDemoEvents(demoPath);
+  const players = Object.values(parsed.players);
+  const targetPlayer = options.povName
+    ? players.find(
+        (p) => p.cleanName.toLowerCase() === options.povName!.toLowerCase(),
+      )
+    : players[0];
+  const povCleanName = options.povName ?? targetPlayer?.cleanName ?? "";
+
+  const duration = Math.max(
+    10,
+    parsed.header?.duration ?? parsed.lastDemoSec ?? 30,
+  );
+  const fightStart = parsed.fightStartSec ?? 5;
+  const firstKill = parsed.events.find((e) => e.type !== "award");
+
+  const startSec =
+    options.startSec ??
+    Math.max(fightStart, (firstKill?.demoSec ?? fightStart + 10) - 4);
+  const endSec =
+    options.endSec ?? Math.min(duration, startSec + 8);
+
+  logger.info("doctor_live_demo_parsed", {
+    demoPath,
+    map: parsed.header?.mapname ?? "unknown",
+    duration,
+    multipov: parsed.header?.multipov ?? false,
+    povCleanName,
+    startSec,
+    endSec,
+    tiers: options.tiers,
+  });
+
+  const smokeScratch = join(env.clipScratchDir, `doctor_live_${Date.now()}`);
+  await mkdir(smokeScratch, { recursive: true });
+
+  try {
+    for (const tier of options.tiers) {
+      const tierDir = join(smokeScratch, tier);
+      await mkdir(tierDir, { recursive: true });
+      const codec = tier === "720p60" ? "h264" : "hevc";
+
+      const capture = await captureHeadlessClip({
+        demoFilePath: demoPath,
+        povCleanName,
+        startSec,
+        endSec,
+        tier,
+        presetCfg: DEFAULT_CLIP_RENDER_PRESET_CFG,
+        warforkClientDir: env.warforkClientDir,
+        clipAssetsDir: env.clipAssetsDir,
+        scratchDir: tierDir,
+        xvfbDisplay: env.xvfbDisplay,
+        ffmpegPath: env.ffmpegPath,
+        logger,
+      });
+
+      const outVideo = join(tierDir, `smoke_${tier}.mp4`);
+      const outThumb =
+        tier === "720p60" ? join(tierDir, "smoke_poster.webp") : null;
+
+      const encoded = await encodeCapturedClip({
+        videoInputPattern: capture.videoInputPattern,
+        audioPath: capture.audioPath,
+        tier,
+        codec,
+        targetMaxBytes:
+          tier === "720p60" ? CLIP_PUBLIC_PREVIEW_MAX_BYTES : null,
+        actualLeadInSec: capture.actualLeadInSec,
+        clipDurationSec: capture.clipDurationSec,
+        outputVideoPath: outVideo,
+        outputThumbnailPath: outThumb,
+        scratchDir: tierDir,
+        ffmpegPath: env.ffmpegPath,
+        ffprobePath: env.ffprobePath,
+      });
+
+      const vol = await measureAudioMeanVolumeDb(outVideo, {
+        ffmpegPath: env.ffmpegPath,
+      });
+      const loudness = await measureAudioLoudness(outVideo, {
+        ffmpegPath: env.ffmpegPath,
+      }).catch(() => null);
+
+      const audioOk =
+        vol.meanVolumeDb !== null && vol.meanVolumeDb > -60;
+      const sizeOk =
+        tier !== "720p60" ||
+        encoded.videoSizeBytes <= CLIP_PUBLIC_PREVIEW_MAX_BYTES;
+      const thumbOk =
+        outThumb === null || existsSync(outThumb);
+
+      logger.info("doctor_live_tier_result", {
+        tier,
+        codec: encoded.probe.videoCodec,
+        width: encoded.probe.width,
+        height: encoded.probe.height,
+        durationSec: encoded.probe.durationSec,
+        sizeBytes: encoded.videoSizeBytes,
+        sizeOk,
+        audioStrategy: capture.audioStrategy,
+        meanVolumeDb: vol.meanVolumeDb,
+        integratedLufs: loudness?.integratedLufs ?? null,
+        audioOk,
+        thumbOk,
+      });
+
+      if (!encoded.probe.hasVideo || !encoded.probe.hasAudio) {
+        throw new Error(
+          `Tier ${tier} output missing video or audio stream (hasVideo=${encoded.probe.hasVideo}, hasAudio=${encoded.probe.hasAudio}).`,
+        );
+      }
+      if (!sizeOk) {
+        throw new Error(
+          `Tier ${tier} size ${encoded.videoSizeBytes} exceeded 19 MiB cap.`,
+        );
+      }
+      if (!audioOk) {
+        throw new Error(
+          `Tier ${tier} game audio is silent (mean_volume=${vol.meanVolumeDb} dB <= -60 dB).`,
+        );
+      }
+      if (!thumbOk) {
+        throw new Error(`Tier ${tier} WebP poster thumbnail missing.`);
+      }
+    }
+  } finally {
+    await rm(smokeScratch, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function main(): Promise<void> {
+  loadWorkspaceEnv();
+  const env = parseClipRendererEnv();
+  const argv = process.argv.slice(2);
+
+  if (argv[0] === "sync-assets") {
+    const logger = createJsonLogger({ service: "warfork-clip-renderer-assets" });
+    const r2Client = createClipR2Client(env, { logger });
+    const result = await syncPersistentAssetsFromR2(r2Client, {
+      clientBasewfDir: join(env.warforkClientDir, "basewf"),
+      assetsBasewfDir: env.clipAssetsDir,
+      logger,
+    });
+    console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+    return;
+  }
+
+  const checks = await runPreflightChecks(
+    env.warforkClientDir,
+    env.clipAssetsDir,
+    env.clipScratchDir,
+  );
+  const allOk = checks.every((c) => c.ok);
+  console.log(JSON.stringify({ preflightOk: allOk, checks }, null, 2));
+  if (!allOk) {
+    process.exit(1);
+  }
+
+  const liveIdx = argv.indexOf("--live");
+  if (liveIdx >= 0) {
+    const demoPath = argv[liveIdx + 1];
+    if (!demoPath) {
+      throw new Error("Usage: doctor --live <sample.wfdz22> [--all-tiers] [--tier=720p60]");
+    }
+    const allTiers = argv.includes("--all-tiers");
+    const tierArg = argv.find((a) => a.startsWith("--tier="))?.split("=")[1] as
+      | ClipRenderTier
+      | undefined;
+    const startArg = argv.find((a) => a.startsWith("--start="))?.split("=")[1];
+    const endArg = argv.find((a) => a.startsWith("--end="))?.split("=")[1];
+    const povArg = argv.find((a) => a.startsWith("--pov="))?.split("=")[1];
+
+    const tiers: ClipRenderTier[] = allTiers
+      ? ["720p60", "1080p60"]
+      : [tierArg ?? "720p60"];
+
+    await runLiveSmokeTest(demoPath, {
+      tiers,
+      startSec: startArg !== undefined ? Number(startArg) : undefined,
+      endSec: endArg !== undefined ? Number(endArg) : undefined,
+      povName: povArg,
+    });
+    console.log(JSON.stringify({ liveSmokeTestOk: true, tiers }, null, 2));
+  }
+}
+
+if (isMainModule(import.meta.url)) {
+  main().catch((err: unknown) => {
+    console.error(JSON.stringify({ ok: false, error: serializeError(err) }, null, 2));
+    process.exit(1);
+  });
+}

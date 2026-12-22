@@ -1,0 +1,26 @@
+{
+  "name": "@warfork-ranked/clip-renderer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "start": "tsx src/index.ts",
+    "doctor": "tsx src/doctor.ts",
+    "sync-assets": "tsx src/doctor.ts sync-assets"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1189.0",
+    "@warfork-ranked/db": "workspace:*",
+    "@warfork-ranked/shared": "workspace:*",
+    "dotenv": "^18.0.10",
+    "drizzle-orm": "^0.45.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.23.15",
+    "vitest": "^3.0.8"
+  }
+}

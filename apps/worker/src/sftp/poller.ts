@@ -120,6 +120,11 @@ export interface PollServerSftpOptions {
     matchId: number,
     demo: AttachMatchDemoInput,
   ) => Promise<void>;
+  onDemoAttachedFn?: (params: {
+    matchId: number;
+    demoR2Key: string;
+    demoBuffer: Buffer | null;
+  }) => Promise<void>;
   logger?: Logger;
   now?: () => number;
   minDemoStableAgeMs?: number;
@@ -830,7 +835,7 @@ export async function pollServerSftp(
       filename: string,
       parsedMatch: { gametype: string; startedAt: string },
       matchedDemo: DemoFileCandidate,
-    ): Promise<string | null> => {
+    ): Promise<{ r2Key: string | null; demoBuffer: Buffer | null }> => {
       if (options.r2Uploader.enabled) {
         if (
           matchedDemo.sizeBytes != null &&
@@ -843,7 +848,7 @@ export async function pollServerSftp(
             sizeBytes: matchedDemo.sizeBytes,
             maxBytes: MAX_DEMO_BYTES,
           });
-          return null;
+          return { r2Key: null, demoBuffer: null };
         }
 
         const remoteDemoPath = posix.join(demosDir, matchedDemo.filename);
@@ -858,7 +863,7 @@ export async function pollServerSftp(
             sizeBytes: demoBuffer.byteLength,
             maxBytes: MAX_DEMO_BYTES,
           });
-          return null;
+          return { r2Key: null, demoBuffer: null };
         }
 
         const uploadedKey = await options.r2Uploader.uploadDemo({
@@ -871,16 +876,17 @@ export async function pollServerSftp(
         if (uploadedKey !== null) {
           demosUploaded += 1;
         }
-        return uploadedKey;
+        return { r2Key: uploadedKey, demoBuffer };
       }
 
       // Invoke no-op uploader without downloading demo bytes over SFTP
-      return options.r2Uploader.uploadDemo({
+      const r2Key = await options.r2Uploader.uploadDemo({
         gametype: parsedMatch.gametype,
         startedAt: parsedMatch.startedAt,
         demoFilename: matchedDemo.filename,
         body: Buffer.alloc(0),
       });
+      return { r2Key, demoBuffer: null };
     };
 
     for (const filename of jsonFiles) {
@@ -1078,9 +1084,36 @@ export async function pollServerSftp(
         }
 
         let demoR2Key: string | null = null;
+        let uploadedDemoBuffer: Buffer | null = null;
         if (matchedDemo !== null) {
-          demoR2Key = await uploadMatchedDemo(filename, parsedMatch, matchedDemo);
+          const uploaded = await uploadMatchedDemo(
+            filename,
+            parsedMatch,
+            matchedDemo,
+          );
+          demoR2Key = uploaded.r2Key;
+          uploadedDemoBuffer = uploaded.demoBuffer;
         }
+
+        const triggerDemoAttachedHook = async (matchId: number): Promise<void> => {
+          if (!options.onDemoAttachedFn || demoR2Key === null) {
+            return;
+          }
+          try {
+            await options.onDemoAttachedFn({
+              matchId,
+              demoR2Key,
+              demoBuffer: uploadedDemoBuffer,
+            });
+          } catch (hookErr: unknown) {
+            logger.error("sftp_clip_ingest_hook_error", {
+              serverSlug: server.slug,
+              matchId,
+              demoR2Key,
+              error: serializeError(hookErr),
+            });
+          }
+        };
 
         if (existingRecord && !existingRecord.hasDemo) {
           skippedDuplicates += 1;
@@ -1099,6 +1132,7 @@ export async function pollServerSftp(
               demoFilename: matchedDemo.filename,
               demoR2Key,
             });
+            await triggerDemoAttachedHook(existingRecord.matchId);
           } else {
             logger.info("sftp_match_demo_backfill_expired", {
               serverSlug: server.slug,
@@ -1150,6 +1184,9 @@ export async function pollServerSftp(
               demoFilename: ingestResult.demoFilename,
               demoR2Key,
             });
+            if (parsedMatch.clips.length > 0) {
+              await triggerDemoAttachedHook(ingestResult.matchId);
+            }
           } else {
             skippedDuplicates += 1;
             logger.info("sftp_match_skipped_duplicate", {

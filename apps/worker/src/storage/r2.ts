@@ -1,4 +1,5 @@
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
@@ -50,6 +51,7 @@ export interface R2Uploader {
   uploadMapPk3?(params: UploadMapPk3Params): Promise<string | null>;
   downloadObject?(key: string): Promise<Buffer>;
   listObjects?(prefix: string): Promise<R2ObjectSummary[]>;
+  deleteObject?(key: string): Promise<void>;
 }
 
 export interface R2FullUploader extends R2Uploader {
@@ -57,11 +59,16 @@ export interface R2FullUploader extends R2Uploader {
   uploadMapPk3(params: UploadMapPk3Params): Promise<string | null>;
   downloadObject(key: string): Promise<Buffer>;
   listObjects(prefix: string): Promise<R2ObjectSummary[]>;
+  deleteObject(key: string): Promise<void>;
 }
 
 export interface S3ClientLike {
   send(
-    command: PutObjectCommand | GetObjectCommand | ListObjectsV2Command,
+    command:
+      | PutObjectCommand
+      | GetObjectCommand
+      | ListObjectsV2Command
+      | DeleteObjectCommand,
   ): Promise<unknown>;
 }
 
@@ -209,6 +216,9 @@ export function createR2Uploader(
       async listObjects(): Promise<R2ObjectSummary[]> {
         return [];
       },
+      async deleteObject(key: string): Promise<void> {
+        logger.info("r2_disabled_skipping_delete", { key });
+      },
     };
   }
 
@@ -348,7 +358,7 @@ export function createR2Uploader(
         const res = (await s3Client.send(
           new ListObjectsV2Command({
             Bucket: bucketName,
-            Prefix: normalizedPrefix,
+            ...(normalizedPrefix.length > 0 ? { Prefix: normalizedPrefix } : {}),
             ContinuationToken: continuationToken,
           }),
         )) as {
@@ -371,6 +381,22 @@ export function createR2Uploader(
       } while (continuationToken);
 
       return results;
+    },
+    async deleteObject(key: string): Promise<void> {
+      const normalizedKey = key.replace(/^\/+/, "");
+      if (!normalizedKey) {
+        return;
+      }
+      await s3Client.send(
+        new DeleteObjectCommand({
+          Bucket: bucketName,
+          Key: normalizedKey,
+        }),
+      );
+      logger.info("r2_object_deleted", {
+        bucket: bucketName,
+        key: normalizedKey,
+      });
     },
   };
 }

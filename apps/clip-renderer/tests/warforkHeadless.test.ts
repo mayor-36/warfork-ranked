@@ -1,0 +1,124 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { DEFAULT_CLIP_RENDER_PRESET_CFG } from "@warfork-ranked/shared";
+import {
+  buildSafePresetCfgContent,
+  ConsoleLogTailer,
+  detectAudioCaptureStrategy,
+  discoverDemoAviOutput,
+  formatDemoJumpTime,
+} from "../src/warforkHeadless.js";
+
+describe("formatDemoJumpTime", () => {
+  it("formats seconds into MM:SS", () => {
+    expect(formatDemoJumpTime(0)).toBe("00:00");
+    expect(formatDemoJumpTime(65.9)).toBe("01:05");
+    expect(formatDemoJumpTime(612)).toBe("10:12");
+  });
+});
+
+describe("detectAudioCaptureStrategy", () => {
+  it("selects native_demoavi_wav only when snd_qf is present and WAV is non-silent", () => {
+    expect(
+      detectAudioCaptureStrategy({
+        hasSndQfLib: true,
+        nativeWavPath: "/tmp/avi/000.wav",
+        nativeWavSizeBytes: 500_000,
+        nativeWavMeanDb: -22.5,
+      }),
+    ).toBe("native_demoavi_wav");
+  });
+
+  it("falls back to pulseaudio_null_sink when snd_qf is absent or native WAV is silent", () => {
+    expect(
+      detectAudioCaptureStrategy({
+        hasSndQfLib: false,
+        nativeWavPath: "/tmp/avi/000.wav",
+        nativeWavSizeBytes: 500_000,
+        nativeWavMeanDb: -20,
+      }),
+    ).toBe("pulseaudio_null_sink");
+
+    expect(
+      detectAudioCaptureStrategy({
+        hasSndQfLib: true,
+        nativeWavPath: "/tmp/avi/000.wav",
+        nativeWavSizeBytes: 500_000,
+        nativeWavMeanDb: -75,
+      }),
+    ).toBe("pulseaudio_null_sink");
+
+    expect(
+      detectAudioCaptureStrategy({
+        hasSndQfLib: true,
+        nativeWavPath: null,
+        nativeWavSizeBytes: 0,
+        nativeWavMeanDb: null,
+      }),
+    ).toBe("pulseaudio_null_sink");
+  });
+});
+
+describe("buildSafePresetCfgContent", () => {
+  it("accepts default preset and rejects command injection", () => {
+    const safe = buildSafePresetCfgContent(DEFAULT_CLIP_RENDER_PRESET_CFG);
+    expect(safe).toContain('set fov "105"');
+    expect(() =>
+      buildSafePresetCfgContent('set fov "105"; quit'),
+    ).toThrow(/Rejected unsafe clip render preset/i);
+    expect(() =>
+      buildSafePresetCfgContent("exec evil.cfg"),
+    ).toThrow(/Rejected unsafe clip render preset/i);
+  });
+});
+
+describe("discoverDemoAviOutput & ConsoleLogTailer", () => {
+  it("discovers sequential frames and optional WAV inside nested avi/ dirs", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "wf-avi-test-"));
+    try {
+      const sub = join(tmp, "clip_job");
+      mkdirSync(sub, { recursive: true });
+      writeFileSync(join(sub, "000000.jpg"), "a");
+      writeFileSync(join(sub, "000001.jpg"), "b");
+      writeFileSync(join(sub, "000002.jpg"), "c");
+      writeFileSync(join(sub, "audio.wav"), "RIFF");
+
+      const found = discoverDemoAviOutput(tmp);
+      expect(found.frameDir).toBe(sub);
+      expect(found.frameExt).toBe(".jpg");
+      expect(found.framePattern).toBe(join(sub, "%06d.jpg"));
+      expect(found.frameCount).toBe(3);
+      expect(found.wavPath).toBe(join(sub, "audio.wav"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("tails newly appended console.log lines and strips Warfork color codes", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "wf-tail-test-"));
+    const logPath = join(tmp, "console.log");
+    writeFileSync(logPath, "old line\n", "utf8");
+    const tailer = new ConsoleLogTailer(logPath, { pollIntervalMs: 25 });
+    try {
+      tailer.start();
+      const cursor = tailer.getCursor();
+      const promise = tailer.waitForLine(
+        (clean) => clean.includes("__WF_CLIP_BOOT_READY__"),
+        2000,
+        { fromCursor: cursor },
+      );
+      writeFileSync(
+        logPath,
+        "old line\n^2__WF_CLIP_BOOT_READY__^7\n",
+        "utf8",
+      );
+      const entry = await promise;
+      expect(entry.cleanLine).toBe("__WF_CLIP_BOOT_READY__");
+    } finally {
+      tailer.stop();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

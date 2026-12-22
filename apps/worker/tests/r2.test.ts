@@ -269,4 +269,80 @@ describe("createR2Uploader", () => {
       { key: "basewf/map_acidwdm2.pk3", size: 2373596 },
     ]);
   });
+
+  it("lists entire bucket across pages when prefix is empty and deletes objects cleanly", async () => {
+    const { logger, entries } = createTestLogger();
+    const sentCommands: Array<{ name: string; input: Record<string, unknown> }> = [];
+    let listCalls = 0;
+
+    const mockS3: S3ClientLike = {
+      send: vi.fn(async (cmd: unknown) => {
+        const name =
+          (cmd as { constructor?: { name?: string } })?.constructor?.name ?? "";
+        const input =
+          (cmd as { input?: Record<string, unknown> })?.input ?? {};
+        sentCommands.push({ name, input });
+
+        if (name === "ListObjectsV2Command") {
+          listCalls += 1;
+          if (listCalls === 1) {
+            return {
+              Contents: [{ Key: "demos/duel/2026/12/a.wfdz22", Size: 1000 }],
+              IsTruncated: true,
+              NextContinuationToken: "page-2",
+            };
+          }
+          return {
+            Contents: [{ Key: "clips/public/2026/12/clip_1_v1.mp4", Size: 5000 }],
+            IsTruncated: false,
+          };
+        }
+        return {};
+      }),
+    };
+
+    const uploader = createR2Uploader(
+      {
+        r2AccountId: "acct999",
+        r2AccessKeyId: "ak_live_999",
+        r2SecretAccessKey: "sk_live_999",
+        r2BucketName: "warfork-ranked-files",
+      },
+      { logger, s3Client: mockS3 },
+    );
+
+    const all = await uploader.listObjects("");
+    expect(all).toEqual([
+      { key: "demos/duel/2026/12/a.wfdz22", size: 1000 },
+      { key: "clips/public/2026/12/clip_1_v1.mp4", size: 5000 },
+    ]);
+    expect(sentCommands[0]?.input.Prefix).toBeUndefined();
+    expect(sentCommands[1]?.input.ContinuationToken).toBe("page-2");
+
+    await uploader.deleteObject("/clips/exports/2026/12/export_1_1080p60.mp4");
+    const deleteCmd = sentCommands.find((c) => c.name === "DeleteObjectCommand");
+    expect(deleteCmd?.input).toEqual({
+      Bucket: "warfork-ranked-files",
+      Key: "clips/exports/2026/12/export_1_1080p60.mp4",
+    });
+    expect(entries).toContainEqual({
+      level: "info",
+      event: "r2_object_deleted",
+      fields: {
+        bucket: "warfork-ranked-files",
+        key: "clips/exports/2026/12/export_1_1080p60.mp4",
+      },
+    });
+  });
+
+  it("no-ops deleteObject when R2 is disabled", async () => {
+    const { logger, entries } = createTestLogger();
+    const uploader = createR2Uploader({}, { logger });
+    await uploader.deleteObject("clips/public/2026/12/clip_1_v1.mp4");
+    expect(entries).toContainEqual({
+      level: "info",
+      event: "r2_disabled_skipping_delete",
+      fields: { key: "clips/public/2026/12/clip_1_v1.mp4" },
+    });
+  });
 });
