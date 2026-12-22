@@ -735,6 +735,7 @@ class HeadlessWarforkSession {
         'set cg_autoaction_demo "0"',
         // Fast software-rendering (llvmpipe) defaults before preset so admin
         // presets retain authority if they explicitly override any of these.
+        'set r_multithreading "0"',
         'set r_fxaa "0"',
         'set r_soft_particles "0"',
         'set r_shadows "0"',
@@ -777,6 +778,9 @@ class HeadlessWarforkSession {
       "+set",
       "vid_height",
       String(this.opts.height),
+      "+set",
+      "r_multithreading",
+      "0",
       "+toggleconsole",
       "+wait",
       "+echo",
@@ -951,9 +955,19 @@ class HeadlessWarforkSession {
 
   async lockMultipov(povStepOffset: number): Promise<void> {
     const steps = Math.max(0, Math.floor(povStepOffset));
+    if (steps === 0) {
+      return;
+    }
+    await delay(500);
+    await this.runCommands([], {
+      timeoutMs: 30_000,
+      label: "pre-chasenext ping",
+      retryable: true,
+      retryIntervalMs: 1000,
+    });
     for (let i = 0; i < steps; i++) {
       await this.runCommands(["chasenext"], {
-        timeoutMs: 10_000,
+        timeoutMs: 30_000,
         label: `chasenext (${i + 1}/${steps})`,
         retryable: false,
       });
@@ -1080,7 +1094,7 @@ export async function captureHeadlessClip(
         cl_demoavi_fps: String(spec.fps),
         cl_demoavi_video: "1",
         cl_demoavi_audio: "1",
-        r_screenshot_format: "1",
+        r_screenshot_format: "2",
         ...(hasSndQfLib ? { s_module: "1" } : {}),
       },
       extraEnv: {
