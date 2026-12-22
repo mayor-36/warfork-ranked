@@ -64,7 +64,7 @@ async function runPreflightChecks(
       "sh",
       [
         "-c",
-        "LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 640x480x24 +extension GLX' glxinfo -B 2>/dev/null | grep -i -E 'OpenGL renderer|OpenGL version' || true",
+        "LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -n 88 -s '-screen 0 640x480x24 +extension GLX' glxinfo -B 2>/dev/null | grep -i -E 'OpenGL renderer|OpenGL version' || true",
       ],
       { timeout: 10_000 },
     );

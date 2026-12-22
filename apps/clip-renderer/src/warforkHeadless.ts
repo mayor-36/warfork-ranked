@@ -488,11 +488,32 @@ async function killChildProcess(proc: ChildProcess | null): Promise<void> {
   }
 }
 
+function pickFreeXvfbDisplay(preferredDisplay: string): {
+  display: string;
+  displayNum: number;
+} {
+  const parsed = Number.parseInt(
+    preferredDisplay.replace(/^:/, "").split(".")[0] ?? "99",
+    10,
+  );
+  const startNum = Number.isInteger(parsed) && parsed > 0 ? parsed : 99;
+  for (let n = startNum; n <= startNum + 50; n++) {
+    if (
+      !existsSync(`/tmp/.X${n}-lock`) &&
+      !existsSync(`/tmp/.X11-unix/X${n}`)
+    ) {
+      return { display: `:${n}`, displayNum: n };
+    }
+  }
+  return { display: `:${startNum}`, displayNum: startNum };
+}
+
 async function startXvfb(
-  display: string,
+  preferredDisplay: string,
   width: number,
   height: number,
-): Promise<ChildProcess> {
+): Promise<{ proc: ChildProcess; display: string }> {
+  const { display, displayNum } = pickFreeXvfbDisplay(preferredDisplay);
   const proc = spawn(
     "Xvfb",
     [
@@ -510,24 +531,32 @@ async function startXvfb(
   );
 
   // Wait deterministically for the X11 Unix socket to appear (up to 5s)
-  const displayNum = display.replace(/^:/, "").split(".")[0] ?? "99";
   const socketPath = `/tmp/.X11-unix/X${displayNum}`;
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     if (proc.exitCode !== null) {
-      throw new Error(`Xvfb exited immediately with code ${proc.exitCode}.`);
+      throw new Error(
+        `Xvfb (${display}) exited immediately with code ${proc.exitCode}.`,
+      );
     }
     if (existsSync(socketPath)) {
       await delay(150);
-      return proc;
+      if (proc.exitCode !== null) {
+        throw new Error(
+          `Xvfb (${display}) exited during settle with code ${proc.exitCode}.`,
+        );
+      }
+      return { proc, display };
     }
     await delay(100);
   }
 
   if (proc.exitCode !== null) {
-    throw new Error(`Xvfb exited immediately with code ${proc.exitCode}.`);
+    throw new Error(
+      `Xvfb (${display}) exited immediately with code ${proc.exitCode}.`,
+    );
   }
-  return proc;
+  return { proc, display };
 }
 
 async function startIsolatedPulseAudio(
@@ -734,6 +763,7 @@ class HeadlessWarforkSession {
       "__WF_CLIP_BOOT_READY__",
     ];
 
+    let stderrTail = "";
     this.proc = spawn(binaryPath, args, {
       cwd: this.opts.clientDir,
       env: {
@@ -747,12 +777,19 @@ class HeadlessWarforkSession {
         SDL_VIDEODRIVER: "x11",
         ...this.opts.extraEnv,
       },
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+
+    this.proc.stderr?.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2048);
     });
 
     this.proc.once("exit", (code, signal) => {
+      const cleanedStderr = stderrTail.trim().replace(/\s+/g, " ");
       this.exitAbort.abort(
-        new Error(`warfork.x86_64 exited (code=${code}, signal=${signal}).`),
+        new Error(
+          `warfork.x86_64 exited (code=${code}, signal=${signal})${cleanedStderr ? `: ${cleanedStderr}` : "."}`,
+        ),
       );
     });
     this.proc.once("error", (err) => {
@@ -990,14 +1027,16 @@ export async function captureHeadlessClip(
 
   try {
     await input.onProgress?.(15, "rendering_video");
-    xvfbProc = await startXvfb(input.xvfbDisplay, spec.width, spec.height);
+    const xvfb = await startXvfb(input.xvfbDisplay, spec.width, spec.height);
+    xvfbProc = xvfb.proc;
+    const activeDisplay = xvfb.display;
 
     // Pass A: Offline demoavi video capture (zero dropped frames)
     session = new HeadlessWarforkSession({
       clientDir: input.warforkClientDir,
       homeDir,
       homeBasewfDir,
-      display: input.xvfbDisplay,
+      display: activeDisplay,
       width: spec.width,
       height: spec.height,
       presetCfgContent: safePresetCfg,
@@ -1122,7 +1161,7 @@ export async function captureHeadlessClip(
         clientDir: input.warforkClientDir,
         homeDir: audioPrep.homeDir,
         homeBasewfDir: audioPrep.homeBasewfDir,
-        display: input.xvfbDisplay,
+        display: activeDisplay,
         width: 320,
         height: 240,
         presetCfgContent: safePresetCfg,
