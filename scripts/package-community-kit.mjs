@@ -9,6 +9,7 @@
  *   - `README.txt`
  */
 
+import { Buffer } from "node:buffer";
 import console from "node:console";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";

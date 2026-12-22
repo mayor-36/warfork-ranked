@@ -8,7 +8,7 @@
 
   const startedAt = Date.now();
   const MAX_MS = 30 * 60 * 1000;
-  let timer = 0;
+  let timer;
 
   const poll = async () => {
     if (Date.now() - startedAt > MAX_MS) return;

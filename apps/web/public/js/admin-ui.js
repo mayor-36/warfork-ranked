@@ -1,3 +1,4 @@
+/* global document, window, navigator, Element, HTMLElement, HTMLInputElement, HTMLTextAreaElement, HTMLFormElement, HTMLSelectElement, URL, fetch */
 // Strict-CSP progressive enhancements for /admin/* pages (no inline scripts/styles).
 (() => {
   // 1. Copy-to-clipboard buttons: <button data-copy-target="element-id">Copy</button>

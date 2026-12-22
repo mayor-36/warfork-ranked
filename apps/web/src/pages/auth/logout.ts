@@ -23,7 +23,7 @@ export const POST: APIRoute = async (context) => {
   const adminDb = getAdminDb();
   const ip = getAdminClientIp(context, env);
 
-  let returnTo: string | null = null;
+  let returnTo: string | null;
   try {
     const formData = await context.request.formData();
     const raw = formData.get("return_to");
