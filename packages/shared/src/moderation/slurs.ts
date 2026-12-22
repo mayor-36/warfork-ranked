@@ -40,16 +40,68 @@ export interface ResolvedPublicPlayerName {
 }
 
 const ZERO_WIDTH_CODE_POINTS = new Set<number>([
-  0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2060, 0xfeff, 0x00ad, 0x034f,
+  0x00ad, // soft hyphen
+  0x034f, // combining grapheme joiner
+  0x061c, // arabic letter mark
+  0x115f, // hangul choseong filler
+  0x1160, // hangul jungseong filler
+  0x17b4, // khmer vowel inherent aq
+  0x17b5, // khmer vowel inherent aa
+  0x180e, // mongolian vowel separator
+  0x200b, // zero width space
+  0x200c, // zero width non-joiner
+  0x200d, // zero width joiner
+  0x200e, // left-to-right mark
+  0x200f, // right-to-left mark
+  0x202a, // left-to-right embedding
+  0x202b, // right-to-left embedding
+  0x202c, // pop directional formatting
+  0x202d, // left-to-right override
+  0x202e, // right-to-left override
+  0x2060, // word joiner
+  0x2061,
+  0x2062,
+  0x2063,
+  0x2064,
+  0x2065,
+  0x2066,
+  0x2067,
+  0x2068,
+  0x2069,
+  0x206a,
+  0x206b,
+  0x206c,
+  0x206d,
+  0x206e,
+  0x206f,
+  0x3164, // hangul filler
+  0xfe00, // variation selectors
+  0xfe01,
+  0xfe02,
+  0xfe03,
+  0xfe04,
+  0xfe05,
+  0xfe06,
+  0xfe07,
+  0xfe08,
+  0xfe09,
+  0xfe0a,
+  0xfe0b,
+  0xfe0c,
+  0xfe0d,
+  0xfe0e,
+  0xfe0f,
+  0xfeff, // BOM / ZWNBSP
+  0xffa0, // halfwidth hangul filler
 ]);
 const COMBINING_MARKS_REGEX = /\p{Mn}/gu;
 
 function stripZeroWidth(input: string): string {
   let out = "";
-  for (let i = 0; i < input.length; i++) {
-    const code = input.charCodeAt(i);
-    if (!ZERO_WIDTH_CODE_POINTS.has(code)) {
-      out += input[i]!;
+  for (const ch of input) {
+    const code = ch.codePointAt(0);
+    if (code !== undefined && !ZERO_WIDTH_CODE_POINTS.has(code)) {
+      out += ch;
     }
   }
   return out;
@@ -93,6 +145,11 @@ const HOMOGLYPH_MAP: Readonly<Record<string, string>> = {
   "\u0405": "s",
   "\u0458": "j",
   "\u0408": "j",
+  "\u0501": "d",
+  // Armenian lookalikes
+  "\u0578": "n",
+  "\u057c": "n",
+  "\u0585": "o",
   // Greek lookalikes
   "\u03b1": "a",
   "\u0391": "a",
@@ -120,7 +177,7 @@ const HOMOGLYPH_MAP: Readonly<Record<string, string>> = {
   "\u03a5": "y",
   "\u03c7": "x",
   "\u03a7": "x",
-  // Latin-extended / special
+  // Latin-extended & IPA lookalikes
   "\u0131": "i",
   "\u0142": "l",
   "\u0141": "l",
@@ -129,12 +186,196 @@ const HOMOGLYPH_MAP: Readonly<Record<string, string>> = {
   "\u00d8": "o",
   "\u00e6": "ae",
   "\u00c6": "ae",
+  "\u0111": "d",
+  "\u0110": "d",
+  "\u00f0": "d",
+  "\u00d0": "d",
+  "\u014b": "n",
+  "\u017f": "s",
+  "\u0261": "g",
+  "\u0251": "a",
+  "\u0269": "i",
+  // Currency & symbol homoglyphs
+  "\u20ac": "e", // €
+  "\u00a3": "l", // £
+  "\u00a5": "y", // ¥
+  "\u00a2": "c", // ¢
+  "\u00a9": "c", // ©
+  "\u00ae": "r", // ®
+  "\u00a7": "s", // §
+  "\u00b5": "u", // µ
+  // Unicode Small Caps (not folded by NFKD)
+  "\u1d00": "a", // ᴀ
+  "\u0299": "b", // ʙ
+  "\u1d04": "c", // ᴄ
+  "\u1d05": "d", // ᴅ
+  "\u1d07": "e", // ᴇ
+  "\ua730": "f", // ꜰ
+  "\u0262": "g", // ɢ
+  "\u029c": "h", // ʜ
+  "\u026a": "i", // ɪ
+  "\u1d0a": "j", // ᴊ
+  "\u1d0b": "k", // ᴋ
+  "\u029f": "l", // ʟ
+  "\u1d0d": "m", // ᴍ
+  "\u0274": "n", // ɴ
+  "\u1d0f": "o", // ᴏ
+  "\u1d18": "p", // ᴘ
+  "\u01eb": "q", // ǫ
+  "\ua7af": "q", // ꞯ
+  "\u0280": "r", // ʀ
+  "\ua731": "s", // ꜱ
+  "\u1d1b": "t", // ᴛ
+  "\u1d1c": "u", // ᴜ
+  "\u1d20": "v", // ᴠ
+  "\u1d21": "w", // ᴡ
+  "\u028f": "y", // ʏ
+  "\u1d22": "z", // ᴢ
+  // Unicode censor/redaction blocks & bullets -> canonical '*'
+  "\u2022": "*", // •
+  "\u25cf": "*", // ●
+  "\u25a0": "*", // ■
+  "\u25aa": "*", // ▪
+  "\u2588": "*", // █
+  "\u2593": "*", // ▓
+  "\u2592": "*", // ▒
+  "\u2591": "*", // ░
+  "\u00d7": "*", // ×
+  "\u2217": "*", // ∗
+  "\u2731": "*", // ✱
+  "\u2733": "*", // ✳
+  "\u2605": "*", // ★
+  "\u2606": "*", // ☆
 };
 
 function foldHomoglyphs(input: string): string {
   let out = "";
   for (const ch of input) {
-    out += HOMOGLYPH_MAP[ch] ?? ch;
+    const mapped = HOMOGLYPH_MAP[ch];
+    if (mapped !== undefined) {
+      out += mapped;
+      continue;
+    }
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined) {
+      // Circled Ⓐ-Ⓩ (U+24B6..U+24CF)
+      if (cp >= 0x24b6 && cp <= 0x24cf) {
+        out += String.fromCharCode(97 + (cp - 0x24b6));
+        continue;
+      }
+      // Circled ⓐ-ⓩ (U+24D0..U+24E9)
+      if (cp >= 0x24d0 && cp <= 0x24e9) {
+        out += String.fromCharCode(97 + (cp - 0x24d0));
+        continue;
+      }
+      // Squared 🄰-🅉 (U+1F130..U+1F149)
+      if (cp >= 0x1f130 && cp <= 0x1f149) {
+        out += String.fromCharCode(97 + (cp - 0x1f130));
+        continue;
+      }
+      // Negative Circled 🅐-🅩 (U+1F150..U+1F169)
+      if (cp >= 0x1f150 && cp <= 0x1f169) {
+        out += String.fromCharCode(97 + (cp - 0x1f150));
+        continue;
+      }
+      // Negative Squared 🅰-🆉 (U+1F170..U+1F189)
+      if (cp >= 0x1f170 && cp <= 0x1f189) {
+        out += String.fromCharCode(97 + (cp - 0x1f170));
+        continue;
+      }
+      // Regional Indicators 🇦-🇿 (U+1F1E6..U+1F1FF)
+      if (cp >= 0x1f1e6 && cp <= 0x1f1ff) {
+        out += String.fromCharCode(97 + (cp - 0x1f1e6));
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function isAsciiLetter(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isCensorAdjacentWordChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    ch === "@" ||
+    ch === "$" ||
+    ch === "!" ||
+    ch === "|" ||
+    ch === "+" ||
+    ch === "*" ||
+    ch === "#"
+  );
+}
+
+/**
+ * Normalizes `#` (when adjacent to an ASCII letter or `*`) and strictly
+ * internal `?` (preceded and followed by word-like chars) into canonical `*`
+ * BEFORE digit-to-letter leet folding so `#1` / `Player #42` / `hey?` stay safe.
+ */
+function normalizeCensorSymbols(casePreserved: string): string {
+  let out = "";
+  const len = casePreserved.length;
+  for (let i = 0; i < len; i++) {
+    const ch = casePreserved[i]!;
+    if (ch === "#") {
+      const prev = i > 0 ? casePreserved[i - 1] : undefined;
+      const next = i + 1 < len ? casePreserved[i + 1] : undefined;
+      if (
+        isAsciiLetter(prev) ||
+        prev === "*" ||
+        prev === "#" ||
+        isAsciiLetter(next) ||
+        next === "*" ||
+        next === "#"
+      ) {
+        // Only treat `#` run as wildcard if at least one neighbor of the run is a letter or `*`
+        let runEnd = i;
+        while (runEnd + 1 < len && casePreserved[runEnd + 1] === "#") {
+          runEnd++;
+        }
+        const beforeRun = i > 0 ? casePreserved[i - 1] : undefined;
+        const afterRun = runEnd + 1 < len ? casePreserved[runEnd + 1] : undefined;
+        if (
+          isAsciiLetter(beforeRun) ||
+          beforeRun === "*" ||
+          isAsciiLetter(afterRun) ||
+          afterRun === "*"
+        ) {
+          out += "*".repeat(runEnd - i + 1);
+          i = runEnd;
+          continue;
+        }
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === "?") {
+      let runEnd = i;
+      while (runEnd + 1 < len && casePreserved[runEnd + 1] === "?") {
+        runEnd++;
+      }
+      const beforeRun = i > 0 ? casePreserved[i - 1] : undefined;
+      const afterRun = runEnd + 1 < len ? casePreserved[runEnd + 1] : undefined;
+      if (isCensorAdjacentWordChar(beforeRun) && isCensorAdjacentWordChar(afterRun)) {
+        out += "*".repeat(runEnd - i + 1);
+        i = runEnd;
+        continue;
+      }
+      out += "?".repeat(runEnd - i + 1);
+      i = runEnd;
+      continue;
+    }
+    out += ch;
   }
   return out;
 }
@@ -149,7 +390,8 @@ function isWordChar(ch: string | undefined): boolean {
     ch === "$" ||
     ch === "!" ||
     ch === "|" ||
-    ch === "+"
+    ch === "+" ||
+    ch === "*"
   );
 }
 
@@ -158,9 +400,77 @@ function foldLeet(
   mapOne: "i" | "l",
   mapBang: "i" | "l" = mapOne,
   mapPipe: "i" | "l" = mapOne,
+  mapCaretToA = false,
 ): string {
   let out = "";
-  for (let i = 0; i < input.length; i++) {
+  const len = input.length;
+  for (let i = 0; i < len; i++) {
+    // Multi-character ASCII art lookalikes (longest first)
+    if (i + 3 < len) {
+      const s4 = input.slice(i, i + 4);
+      if (s4 === "/\\/\\" || s4 === "|\\/|") {
+        out += "m";
+        i += 3;
+        continue;
+      }
+      if (s4 === "\\/\\/") {
+        out += "w";
+        i += 3;
+        continue;
+      }
+    }
+    if (i + 2 < len) {
+      const s3 = input.slice(i, i + 3);
+      if (s3 === "|\\|") {
+        out += "n";
+        i += 2;
+        continue;
+      }
+      if (s3 === "|_|") {
+        out += "u";
+        i += 2;
+        continue;
+      }
+      if (s3 === "|-|") {
+        out += "h";
+        i += 2;
+        continue;
+      }
+    }
+    if (i + 1 < len) {
+      const s2 = input.slice(i, i + 2);
+      if (s2 === "/\\") {
+        out += "a";
+        i += 1;
+        continue;
+      }
+      if (s2 === "\\/") {
+        out += "v";
+        i += 1;
+        continue;
+      }
+      if (s2 === "|<") {
+        out += "k";
+        i += 1;
+        continue;
+      }
+      if (s2 === "|)") {
+        out += "d";
+        i += 1;
+        continue;
+      }
+      if (s2 === "|3") {
+        out += "b";
+        i += 1;
+        continue;
+      }
+      if (s2 === "()") {
+        out += "o";
+        i += 1;
+        continue;
+      }
+    }
+
     const ch = input[i]!;
     switch (ch) {
       case "0":
@@ -187,6 +497,9 @@ function foldLeet(
       case "$":
         out += "s";
         break;
+      case "6":
+        out += "g";
+        break;
       case "7":
       case "+":
         out += "t";
@@ -197,26 +510,76 @@ function foldLeet(
       case "9":
         out += "g";
         break;
+      case "^":
+        out += mapCaretToA ? "a" : "^";
+        break;
       default:
         out += ch;
         break;
     }
   }
-  return out.replaceAll("ph", "f").replaceAll("vv", "w");
+  return out
+    .replaceAll("ph", "f")
+    .replaceAll("vv", "w")
+    .replaceAll("qq", "gg");
 }
 
-function preprocessBase(raw: string): string {
+function preprocessCasePreserving(raw: string): string {
   const stripped = stripWarforkColors(raw);
   const nfkd = stripZeroWidth(
     stripped.normalize("NFKD").replace(COMBINING_MARKS_REGEX, ""),
   );
-  return foldHomoglyphs(nfkd).toLowerCase();
+  return foldHomoglyphs(nfkd);
+}
+
+function preprocessBase(raw: string): string {
+  return preprocessCasePreserving(raw).toLowerCase();
 }
 
 function tokenizeAlnum(text: string): string[] {
   return text
     .split(/[^a-z0-9]+/)
     .filter((token) => token.length > 0);
+}
+
+function tokenizeWildcard(text: string): string[] {
+  return text
+    .split(/[^a-z0-9*]+/)
+    .filter((token) => token.length > 0);
+}
+
+function trimOuterStars(token: string): string {
+  let start = 0;
+  let end = token.length;
+  while (start < end && token[start] === "*") start++;
+  while (end > start && token[end - 1] === "*") end--;
+  return token.slice(start, end);
+}
+
+function collapseStars(input: string): string {
+  let out = "";
+  let prevStar = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === "*") {
+      if (!prevStar) {
+        out += "*";
+        prevStar = true;
+      }
+    } else {
+      out += ch;
+      prevStar = false;
+    }
+  }
+  return out;
+}
+
+function isAllStars(token: string): boolean {
+  if (token.length === 0) return false;
+  for (let i = 0; i < token.length; i++) {
+    if (token[i] !== "*") return false;
+  }
+  return true;
 }
 
 /**
@@ -332,6 +695,275 @@ export function containsSubstringStretched(
   return false;
 }
 
+function matchesTokenWildcardCore(tok: string, needle: string): boolean {
+  const nLen = needle.length;
+  if (nLen < 3 || tok.length < 3 || !tok.includes("*")) {
+    return false;
+  }
+
+  // 1. Exact-length star check (handles n****r, f****t, r****d, n***a, d**e, etc.)
+  if (
+    tok.length === nLen &&
+    nLen >= 4 &&
+    tok[0] === needle[0] &&
+    tok[nLen - 1] === needle[nLen - 1]
+  ) {
+    let stars = 0;
+    let lit = 0;
+    let exactOk = true;
+    for (let i = 0; i < nLen; i++) {
+      const ch = tok[i]!;
+      if (ch === "*") {
+        stars++;
+      } else if (ch === needle[i]) {
+        lit++;
+      } else {
+        exactOk = false;
+        break;
+      }
+    }
+    if (exactOk && stars >= 1 && lit >= 2) {
+      return true;
+    }
+  }
+
+  // 2. Collapsed-star stretched DP (O(P * N))
+  const cpat = collapseStars(tok);
+  const pLen = cpat.length;
+  if (pLen > 160 || nLen > 80) {
+    return false;
+  }
+
+  let cur = new Int32Array(nLen + 1).fill(-1);
+  let nxt = new Int32Array(nLen + 1).fill(-1);
+  cur[0] = 0;
+
+  for (let pi = 0; pi < pLen; pi++) {
+    nxt.fill(-1);
+    const pch = cpat[pi]!;
+    for (let ni = 0; ni <= nLen; ni++) {
+      const best = cur[ni]!;
+      if (best < 0) continue;
+
+      if (pch === "*") {
+        for (let nextNi = ni + 1; nextNi <= nLen; nextNi++) {
+          if (best > nxt[nextNi]!) {
+            nxt[nextNi] = best;
+          }
+        }
+      } else {
+        if (ni < nLen && needle[ni] === pch) {
+          if (best + 1 > nxt[ni + 1]!) {
+            nxt[ni + 1] = best + 1;
+          }
+        }
+        if (ni > 0 && pi > 0 && needle[ni - 1] === pch && cpat[pi - 1] === pch) {
+          if (best > nxt[ni]!) {
+            nxt[ni] = best;
+          }
+        }
+      }
+    }
+    const tmp = cur;
+    cur = nxt;
+    nxt = tmp;
+  }
+
+  const lit = cur[nLen]!;
+  if (lit < 0) {
+    return false;
+  }
+
+  const firstLit = cpat[0] === needle[0];
+  const lastLit = cpat[pLen - 1] === needle[nLen - 1];
+
+  if (nLen === 3) {
+    return firstLit && lastLit && lit >= 2;
+  }
+  if (nLen === 4) {
+    return firstLit && lastLit && lit >= 3;
+  }
+  if (firstLit) {
+    return lit >= 3 && lit * 2 >= nLen;
+  }
+  return nLen >= 6 && lastLit && lit >= nLen - 1;
+}
+
+/**
+ * Matches a whole token containing `*` wildcards against `needle` using
+ * polynomial-time DP with strict false-positive guardrails.
+ */
+export function matchesTokenWildcard(rawTok: string, needle: string): boolean {
+  if (needle.length < 3 || rawTok.length < 3 || !rawTok.includes("*")) {
+    return false;
+  }
+
+  // Guard against decorative outer stars like *** or **gg** or *ag*
+  if (rawTok.startsWith("*") && rawTok.endsWith("*")) {
+    const inner = trimOuterStars(rawTok);
+    if (!inner.includes("*")) {
+      return false;
+    }
+    return matchesTokenWildcardCore(inner, needle);
+  }
+
+  return matchesTokenWildcardCore(rawTok, needle);
+}
+
+/**
+ * Checks whether `needle` (length >= 5) matches as a wildcard substring inside
+ * `rawHaystack`, requiring literal start & end, at least one `*` consumed
+ * inside the match, and `lit >= 4 && lit * 3 >= needle.length * 2`.
+ */
+export function containsSubstringWildcard(
+  rawHaystack: string,
+  needle: string,
+): boolean {
+  const nLen = needle.length;
+  if (nLen < 5 || rawHaystack.length < 5 || !rawHaystack.includes("*")) {
+    return false;
+  }
+
+  const cpat = collapseStars(rawHaystack);
+  const pLen = cpat.length;
+  if (pLen > 256 || nLen > 80) {
+    return false;
+  }
+
+  const firstCh = needle[0]!;
+  const lastCh = needle[nLen - 1]!;
+  let noStar = new Int32Array(nLen + 1);
+  let withStar = new Int32Array(nLen + 1);
+  let nextNoStar = new Int32Array(nLen + 1);
+  let nextWithStar = new Int32Array(nLen + 1);
+
+  for (let start = 0; start < pLen; start++) {
+    if (cpat[start] !== firstCh) {
+      continue;
+    }
+    if (pLen - start < 4) {
+      break;
+    }
+
+    noStar.fill(-1);
+    withStar.fill(-1);
+    noStar[1] = 1;
+
+    for (let pi = start + 1; pi < pLen; pi++) {
+      nextNoStar.fill(-1);
+      nextWithStar.fill(-1);
+      const pch = cpat[pi]!;
+      let anyReachable = false;
+
+      if (pch === "*") {
+        for (let ni = 1; ni < nLen; ni++) {
+          const best = Math.max(noStar[ni]!, withStar[ni]!);
+          if (best < 0) continue;
+          for (let nextNi = ni + 1; nextNi <= nLen; nextNi++) {
+            if (best > nextWithStar[nextNi]!) {
+              nextWithStar[nextNi] = best;
+              anyReachable = true;
+            }
+          }
+        }
+      } else {
+        for (let ni = 1; ni <= nLen; ni++) {
+          const ns = noStar[ni]!;
+          if (ns >= 0) {
+            if (ni < nLen && needle[ni] === pch) {
+              if (ns + 1 > nextNoStar[ni + 1]!) {
+                nextNoStar[ni + 1] = ns + 1;
+                anyReachable = true;
+              }
+            }
+            if (pi > start && needle[ni - 1] === pch && cpat[pi - 1] === pch) {
+              if (ns > nextNoStar[ni]!) {
+                nextNoStar[ni] = ns;
+                anyReachable = true;
+              }
+            }
+          }
+
+          const ws = withStar[ni]!;
+          if (ws >= 0) {
+            if (ni < nLen && needle[ni] === pch) {
+              const newLit = ws + 1;
+              if (
+                ni + 1 === nLen &&
+                pch === lastCh &&
+                newLit >= 4 &&
+                newLit * 3 >= nLen * 2
+              ) {
+                return true;
+              }
+              if (newLit > nextWithStar[ni + 1]!) {
+                nextWithStar[ni + 1] = newLit;
+                anyReachable = true;
+              }
+            }
+            if (pi > start && needle[ni - 1] === pch && cpat[pi - 1] === pch) {
+              if (ws > nextWithStar[ni]!) {
+                nextWithStar[ni] = ws;
+                anyReachable = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (!anyReachable) {
+        break;
+      }
+
+      const tmpNs = noStar;
+      noStar = nextNoStar;
+      nextNoStar = tmpNs;
+
+      const tmpWs = withStar;
+      withStar = nextWithStar;
+      nextWithStar = tmpWs;
+    }
+  }
+
+  return false;
+}
+
+function matchWordRulesAgainstTokens(
+  tokens: readonly string[],
+  rules: readonly SlurRuleLike[],
+  allowWildcard: boolean,
+): SlurRuleLike | null {
+  if (tokens.length === 0) return null;
+  for (const rule of rules) {
+    if (rule.matchMode !== "word" || !rule.normalizedTerm) continue;
+    const ruleTokens = rule.normalizedTerm.split(" ").filter(Boolean);
+    if (ruleTokens.length === 0 || ruleTokens.length > tokens.length) continue;
+
+    for (let i = 0; i <= tokens.length - ruleTokens.length; i++) {
+      let allMatch = true;
+      let hasWildcardInSpan = false;
+      for (let j = 0; j < ruleTokens.length; j++) {
+        const tok = tokens[i + j]!;
+        const rTok = ruleTokens[j]!;
+        if (tok.includes("*")) {
+          hasWildcardInSpan = true;
+          if (!allowWildcard || !matchesTokenWildcard(tok, rTok)) {
+            allMatch = false;
+            break;
+          }
+        } else if (!matchesTokenStretched(tok, rTok)) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch && (!allowWildcard || hasWildcardInSpan)) {
+        return rule;
+      }
+    }
+  }
+  return null;
+}
+
 function evaluateVariant(
   variantText: string,
   rules: readonly SlurRuleLike[],
@@ -340,67 +972,286 @@ function evaluateVariant(
   allowlistHits: Set<string>,
 ): SlurRuleLike | null {
   const tokens = tokenizeAlnum(variantText);
-  if (tokens.length === 0) {
-    return null;
-  }
 
-  const fullJoined = tokens.join(" ");
-  const fullCollapsed = tokens.join("");
-  if (allowSet.has(fullJoined)) {
-    allowlistHits.add(fullJoined);
-    return null;
-  }
-  if (allowCollapsedSet.has(fullCollapsed)) {
-    allowlistHits.add(fullCollapsed);
-    return null;
-  }
-
-  const unmaskedTokens: string[] = [];
-  for (const tok of tokens) {
-    if (allowSet.has(tok) || allowCollapsedSet.has(tok)) {
-      allowlistHits.add(tok);
-      continue;
+  if (tokens.length > 0) {
+    const fullJoined = tokens.join(" ");
+    const fullCollapsed = tokens.join("");
+    if (allowSet.has(fullJoined)) {
+      allowlistHits.add(fullJoined);
+      return null;
     }
-    unmaskedTokens.push(tok);
-  }
-
-  if (unmaskedTokens.length === 0) {
-    return null;
-  }
-
-  const collapsed = unmaskedTokens.join("");
-
-  for (const rule of rules) {
-    const norm = rule.normalizedTerm;
-    if (!norm) {
-      continue;
+    if (allowCollapsedSet.has(fullCollapsed)) {
+      allowlistHits.add(fullCollapsed);
+      return null;
     }
 
-    if (rule.matchMode === "word") {
-      const ruleTokens = norm.split(" ").filter(Boolean);
-      if (ruleTokens.length === 0 || ruleTokens.length > unmaskedTokens.length) {
+    const unmaskedTokens: string[] = [];
+    for (const tok of tokens) {
+      if (allowSet.has(tok) || allowCollapsedSet.has(tok)) {
+        allowlistHits.add(tok);
         continue;
       }
-      for (let i = 0; i <= unmaskedTokens.length - ruleTokens.length; i++) {
-        let allMatch = true;
-        for (let j = 0; j < ruleTokens.length; j++) {
-          if (!matchesTokenStretched(unmaskedTokens[i + j]!, ruleTokens[j]!)) {
-            allMatch = false;
+      unmaskedTokens.push(tok);
+    }
+
+    if (unmaskedTokens.length > 0) {
+      const collapsed = unmaskedTokens.join("");
+
+      for (const rule of rules) {
+        const norm = rule.normalizedTerm;
+        if (!norm) {
+          continue;
+        }
+
+        if (rule.matchMode === "word") {
+          const ruleTokens = norm.split(" ").filter(Boolean);
+          if (ruleTokens.length === 0 || ruleTokens.length > unmaskedTokens.length) {
+            continue;
+          }
+          for (let i = 0; i <= unmaskedTokens.length - ruleTokens.length; i++) {
+            let allMatch = true;
+            for (let j = 0; j < ruleTokens.length; j++) {
+              if (!matchesTokenStretched(unmaskedTokens[i + j]!, ruleTokens[j]!)) {
+                allMatch = false;
+                break;
+              }
+            }
+            if (allMatch) {
+              return rule;
+            }
+          }
+        } else {
+          if (containsSubstringStretched(collapsed, norm)) {
+            return rule;
+          }
+        }
+      }
+
+      // Spaced single-char runs for word rules (e.g. "k y s", "f a g", "g o d i e")
+      let runIdx = 0;
+      while (runIdx < unmaskedTokens.length) {
+        if (unmaskedTokens[runIdx]!.length !== 1) {
+          runIdx++;
+          continue;
+        }
+        let runEnd = runIdx;
+        while (
+          runEnd + 1 < unmaskedTokens.length &&
+          unmaskedTokens[runEnd + 1]!.length === 1
+        ) {
+          runEnd++;
+        }
+        const runLen = runEnd - runIdx + 1;
+        if (runLen >= 2) {
+          const runWord = unmaskedTokens.slice(runIdx, runEnd + 1).join("");
+          if (!allowSet.has(runWord) && !allowCollapsedSet.has(runWord)) {
+            for (const rule of rules) {
+              if (rule.matchMode !== "word" || !rule.normalizedTerm) continue;
+              const ruleTokens = rule.normalizedTerm.split(" ").filter(Boolean);
+              if (ruleTokens.length === 1) {
+                if (matchesTokenStretched(runWord, ruleTokens[0]!)) {
+                  return rule;
+                }
+              } else if (ruleTokens.length > 1 && runLen >= 3) {
+                if (matchesTokenStretched(runWord, ruleTokens.join(""))) {
+                  return rule;
+                }
+              }
+            }
+          }
+        }
+        runIdx = runEnd + 1;
+      }
+
+      // Intra-word punctuation collapse for word rules (e.g. "f.a.g", "f.ag", "k-y-s", "g.o d.i.e")
+      const wsChunks = variantText.split(/\s+/).filter(Boolean);
+      const wsCollapsedTokens: string[] = [];
+      for (const chunk of wsChunks) {
+        const subTokens = tokenizeAlnum(chunk);
+        if (subTokens.length === 0) continue;
+        let hasAllow = false;
+        for (const st of subTokens) {
+          if (allowSet.has(st) || allowCollapsedSet.has(st)) {
+            hasAllow = true;
             break;
           }
         }
-        if (allMatch) {
+        if (hasAllow) continue;
+        const joined = subTokens.join("");
+        if (allowSet.has(joined) || allowCollapsedSet.has(joined)) continue;
+        wsCollapsedTokens.push(joined);
+      }
+      const wsWordHit = matchWordRulesAgainstTokens(wsCollapsedTokens, rules, false);
+      if (wsWordHit) {
+        return wsWordHit;
+      }
+    }
+  }
+
+  // Wildcard pass (only runs when '*' is present in variantText)
+  if (!variantText.includes("*")) {
+    return null;
+  }
+
+  const wTokens = tokenizeWildcard(variantText);
+  if (wTokens.length === 0) {
+    return null;
+  }
+
+  const unmaskedWTokens: string[] = [];
+  for (const tok of wTokens) {
+    if (!tok.includes("*")) {
+      if (allowSet.has(tok) || allowCollapsedSet.has(tok)) {
+        allowlistHits.add(tok);
+        continue;
+      }
+    } else {
+      const trimmed = trimOuterStars(tok);
+      if (
+        trimmed.length > 0 &&
+        !trimmed.includes("*") &&
+        (allowSet.has(trimmed) || allowCollapsedSet.has(trimmed))
+      ) {
+        allowlistHits.add(trimmed);
+        continue;
+      }
+    }
+    unmaskedWTokens.push(tok);
+  }
+
+  if (unmaskedWTokens.length === 0) {
+    return null;
+  }
+
+  // Single-char / star-only token runs (e.g. "n * g g e r" -> "n*gger", "f * g" -> "f*g")
+  const singleCharRunWTokens: string[] = [];
+  {
+    let i = 0;
+    while (i < unmaskedWTokens.length) {
+      const tok = unmaskedWTokens[i]!;
+      if (tok.length !== 1 && !isAllStars(tok)) {
+        i++;
+        continue;
+      }
+      let end = i;
+      while (
+        end + 1 < unmaskedWTokens.length &&
+        (unmaskedWTokens[end + 1]!.length === 1 || isAllStars(unmaskedWTokens[end + 1]!))
+      ) {
+        end++;
+      }
+      if (end - i + 1 >= 2) {
+        const joined = unmaskedWTokens.slice(i, end + 1).join("");
+        if (joined.includes("*")) {
+          singleCharRunWTokens.push(joined);
+        }
+      }
+      i = end + 1;
+    }
+  }
+
+  // Intra-word punctuation collapse preserving '*' (e.g. "n.*.g.g.e.r" -> "n*gger", "f.*.g" -> "f*g")
+  const wsCollapsedWTokens: string[] = [];
+  for (const chunk of variantText.split(/\s+/).filter(Boolean)) {
+    const alnumSubs = tokenizeAlnum(chunk);
+    let hasAllow = false;
+    for (const st of alnumSubs) {
+      if (allowSet.has(st) || allowCollapsedSet.has(st)) {
+        hasAllow = true;
+        break;
+      }
+    }
+    if (hasAllow) continue;
+    const wSubs = tokenizeWildcard(chunk);
+    if (wSubs.length === 0) continue;
+    const joined = wSubs.join("");
+    const trimmed = trimOuterStars(joined);
+    if (
+      trimmed.length > 0 &&
+      !trimmed.includes("*") &&
+      (allowSet.has(trimmed) || allowCollapsedSet.has(trimmed))
+    ) {
+      continue;
+    }
+    wsCollapsedWTokens.push(joined);
+  }
+
+  // 1. Word rules with wildcards
+  const wWordHit1 = matchWordRulesAgainstTokens(unmaskedWTokens, rules, true);
+  if (wWordHit1) return wWordHit1;
+
+  const wWordHit2 = matchWordRulesAgainstTokens(wsCollapsedWTokens, rules, true);
+  if (wWordHit2) return wWordHit2;
+
+  for (const runTok of singleCharRunWTokens) {
+    for (const rule of rules) {
+      if (rule.matchMode !== "word" || !rule.normalizedTerm) continue;
+      const ruleTokens = rule.normalizedTerm.split(" ").filter(Boolean);
+      if (ruleTokens.length === 1) {
+        if (matchesTokenWildcard(runTok, ruleTokens[0]!)) {
+          return rule;
+        }
+      } else if (ruleTokens.length > 1) {
+        if (matchesTokenWildcard(runTok, ruleTokens.join(""))) {
           return rule;
         }
       }
-    } else {
-      if (containsSubstringStretched(collapsed, norm)) {
+    }
+  }
+
+  // 2. Substring rules with wildcards
+  const candidateWildcardTokens = new Set<string>();
+  for (const t of unmaskedWTokens) {
+    if (t.includes("*")) candidateWildcardTokens.add(t);
+  }
+  for (const t of wsCollapsedWTokens) {
+    if (t.includes("*")) candidateWildcardTokens.add(t);
+  }
+  for (const t of singleCharRunWTokens) {
+    if (t.includes("*")) candidateWildcardTokens.add(t);
+  }
+
+  const longCollapsed = unmaskedWTokens
+    .filter((t) => !isAllStars(t))
+    .join("");
+
+  for (const rule of rules) {
+    if (rule.matchMode !== "substring" || !rule.normalizedTerm) continue;
+    const norm = rule.normalizedTerm;
+
+    for (const tok of candidateWildcardTokens) {
+      if (matchesTokenWildcard(tok, norm) || containsSubstringWildcard(tok, norm)) {
+        return rule;
+      }
+    }
+
+    if (norm.length >= 8 && longCollapsed.includes("*")) {
+      if (containsSubstringWildcard(longCollapsed, norm)) {
         return rule;
       }
     }
   }
 
   return null;
+}
+
+function maskAllowlistedInCaseBase(
+  caseBase: string,
+  allowSet: ReadonlySet<string>,
+  allowCollapsedSet: ReadonlySet<string>,
+): string {
+  const fullTokens = tokenizeAlnum(caseBase.toLowerCase());
+  if (fullTokens.length === 0) return "";
+  if (
+    allowSet.has(fullTokens.join(" ")) ||
+    allowCollapsedSet.has(fullTokens.join(""))
+  ) {
+    return "";
+  }
+  return caseBase.replace(/[A-Za-z0-9]+/g, (word) => {
+    const lower = word.toLowerCase();
+    return allowSet.has(lower) || allowCollapsedSet.has(lower) ? " " : word;
+  });
 }
 
 /**
@@ -412,7 +1263,9 @@ export function matchSlurText(
   rules: readonly SlurRuleLike[],
   allowlist: readonly string[] = [],
 ): SlurMatchResult {
-  const base = preprocessBase(raw);
+  const hasBidiRlo = raw.includes("\u202e");
+  const caseBase = normalizeCensorSymbols(preprocessCasePreserving(raw));
+  const base = caseBase.toLowerCase();
   const variantI = foldLeet(base, "i");
   const variantL = foldLeet(base, "l");
   const normalizedTextI = tokenizeAlnum(variantI).join(" ");
@@ -446,6 +1299,35 @@ export function matchSlurText(
     foldLeet(base, "i", "i", "l"),
     foldLeet(base, "l", "i", "l"),
   ]);
+
+  // Surviving caret '^' -> 'a' (after Warfork color codes stripped), evaluated AFTER primary passes
+  if (base.includes("^")) {
+    variants.add(foldLeet(base, "i", "i", "l", true));
+    variants.add(foldLeet(base, "l", "i", "l", true));
+  }
+
+  // Visual I / l confusable passes (pre-lowercase, with allowlisted base words already masked)
+  const confusableBase =
+    caseBase.includes("l") || caseBase.includes("I")
+      ? maskAllowlistedInCaseBase(caseBase, allowSet, allowCollapsedSet)
+      : "";
+  if (confusableBase.includes("l")) {
+    const lToI = confusableBase.replaceAll("l", "i").toLowerCase();
+    variants.add(foldLeet(lToI, "i", "i", "l"));
+    variants.add(foldLeet(lToI, "i", "i", "i"));
+  }
+  if (confusableBase.includes("I")) {
+    const iToL = confusableBase.replaceAll("I", "l").toLowerCase();
+    variants.add(foldLeet(iToL, "i", "i", "l"));
+    variants.add(foldLeet(iToL, "l", "i", "l"));
+  }
+
+  // Bidi Right-to-Left Override (\u202E) reversal check
+  if (hasBidiRlo) {
+    const revBase = [...caseBase].reverse().join("").toLowerCase();
+    variants.add(foldLeet(revBase, "i", "i", "l"));
+    variants.add(foldLeet(revBase, "l", "i", "l"));
+  }
 
   for (const variant of variants) {
     const matched = evaluateVariant(
