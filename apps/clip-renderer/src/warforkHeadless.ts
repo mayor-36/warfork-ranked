@@ -319,6 +319,10 @@ export class ConsoleLogTailer {
     });
   }
 
+  getRecentLines(count = 15): string[] {
+    return this.lines.slice(-count).map((l) => l.cleanLine);
+  }
+
   stop(): void {
     this.running = false;
     if (this.timer) {
@@ -621,6 +625,24 @@ class HeadlessWarforkSession {
     const presetPath = join(this.opts.homeBasewfDir, "wf_clip_preset.cfg");
     await writeFile(presetPath, this.opts.presetCfgContent, "utf8");
 
+    // Warfork's stock default.cfg resets logconsole to ""; setting it in
+    // autoexec.cfg ensures console.log is opened & flushed on every boot.
+    const autoexecPath = join(this.opts.homeBasewfDir, "autoexec.cfg");
+    await writeFile(
+      autoexecPath,
+      [
+        'seta logconsole "console.log"',
+        'seta logconsole_flush "1"',
+        'bind F8 "exec wf_clip_cmd.cfg"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const xdgDataHome = join(this.opts.homeDir, ".local", "share");
+    const xdgCacheHome = join(this.opts.homeDir, ".cache");
+    await mkdir(xdgCacheHome, { recursive: true });
+
     this.tailer.start(true);
     const bootCursor = this.tailer.getCursor();
 
@@ -629,6 +651,9 @@ class HeadlessWarforkSession {
       "+set",
       "fs_basepath",
       this.opts.clientDir,
+      "+set",
+      "fs_usehomedir",
+      "1",
       "+set",
       "vid_fullscreen",
       "0",
@@ -656,6 +681,8 @@ class HeadlessWarforkSession {
       "+bind",
       "F8",
       "exec wf_clip_cmd.cfg",
+      "+toggleconsole",
+      "+wait",
       "+echo",
       "__WF_CLIP_BOOT_READY__",
     ];
@@ -665,6 +692,8 @@ class HeadlessWarforkSession {
       env: {
         ...process.env,
         HOME: this.opts.homeDir,
+        XDG_DATA_HOME: xdgDataHome,
+        XDG_CACHE_HOME: xdgCacheHome,
         DISPLAY: this.opts.display,
         LIBGL_ALWAYS_SOFTWARE: "1",
         MESA_GL_VERSION_OVERRIDE: "3.3",
@@ -683,15 +712,23 @@ class HeadlessWarforkSession {
       this.exitAbort.abort(err);
     });
 
-    await this.tailer.waitForLine(
-      (clean) => clean.includes("__WF_CLIP_BOOT_READY__"),
-      Math.min(30_000, this.opts.timeoutMs),
-      {
-        fromCursor: bootCursor,
-        signal: this.exitAbort.signal,
-        label: "__WF_CLIP_BOOT_READY__",
-      },
-    );
+    try {
+      await this.tailer.waitForLine(
+        (clean) => clean.includes("__WF_CLIP_BOOT_READY__"),
+        Math.min(45_000, this.opts.timeoutMs),
+        {
+          fromCursor: bootCursor,
+          signal: this.exitAbort.signal,
+          label: "__WF_CLIP_BOOT_READY__",
+        },
+      );
+    } catch (err: unknown) {
+      const tail = this.tailer.getRecentLines(15).join(" | ");
+      throw new Error(
+        `${err instanceof Error ? err.message : String(err)}${tail ? ` [console tail: ${tail}]` : ""}`,
+        { cause: err },
+      );
+    }
 
     // Confirm F8 trigger works via xdotool
     await this.runCommands([], 15_000, "boot ping");
@@ -732,15 +769,30 @@ class HeadlessWarforkSession {
       },
     );
 
+    let retryCount = 0;
     await sendXdotoolKey(this.opts.display, "F8").catch(() => {});
     const retryTimer = setInterval(() => {
-      if (!settled) {
-        void sendXdotoolKey(this.opts.display, "F8").catch(() => {});
+      if (settled) {
+        return;
       }
+      retryCount += 1;
+      void (async () => {
+        if (retryCount % 3 === 0) {
+          await sendXdotoolKey(this.opts.display, "grave").catch(() => {});
+          await delay(80);
+        }
+        await sendXdotoolKey(this.opts.display, "F8").catch(() => {});
+      })();
     }, 800);
 
     try {
       await waitPromise;
+    } catch (err: unknown) {
+      const tail = this.tailer.getRecentLines(15).join(" | ");
+      throw new Error(
+        `${err instanceof Error ? err.message : String(err)}${tail ? ` [console tail: ${tail}]` : ""}`,
+        { cause: err },
+      );
     } finally {
       settled = true;
       clearInterval(retryTimer);
