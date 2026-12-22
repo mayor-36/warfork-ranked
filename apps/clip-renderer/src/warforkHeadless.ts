@@ -798,7 +798,6 @@ class HeadlessWarforkSession {
         DISPLAY: this.opts.display,
         LIBGL_ALWAYS_SOFTWARE: "1",
         LP_NUM_THREADS: process.env.LP_NUM_THREADS ?? "3",
-        MESA_GL_VERSION_OVERRIDE: "3.3",
         SDL_VIDEODRIVER: "x11",
         ...this.opts.extraEnv,
       },
@@ -961,14 +960,14 @@ class HeadlessWarforkSession {
     await delay(500);
     await this.runCommands([], {
       timeoutMs: 30_000,
-      label: "pre-chasenext ping",
+      label: "pre-pov-switch ping",
       retryable: true,
       retryIntervalMs: 1000,
     });
     for (let i = 0; i < steps; i++) {
-      await this.runCommands(["chasenext"], {
+      await this.runCommands(["weapnext"], {
         timeoutMs: 30_000,
-        label: `chasenext (${i + 1}/${steps})`,
+        label: `weapnext (${i + 1}/${steps})`,
         retryable: false,
       });
       await delay(150);
@@ -1093,7 +1092,7 @@ export async function captureHeadlessClip(
       extraCvars: {
         cl_demoavi_fps: String(spec.fps),
         cl_demoavi_video: "1",
-        cl_demoavi_audio: "1",
+        cl_demoavi_audio: hasSndQfLib ? "1" : "0",
         r_screenshot_format: "2",
         ...(hasSndQfLib ? { s_module: "1" } : {}),
       },

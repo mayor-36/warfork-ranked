@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-slim AS base
+FROM node:22-trixie-slim AS base
 WORKDIR /app
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
@@ -34,7 +34,7 @@ COPY apps/clip-renderer/package.json ./apps/clip-renderer/
 
 RUN pnpm install --frozen-lockfile --prod --filter @warfork-ranked/clip-renderer...
 
-FROM node:22-slim AS runtime
+FROM node:22-trixie-slim AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production
