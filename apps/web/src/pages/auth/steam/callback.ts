@@ -4,16 +4,27 @@ import { resolveEffectiveRole } from "@warfork-ranked/shared";
 import { adminUsers } from "@warfork-ranked/db";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import { getAdminClientIp } from "../../../lib/admin/pageHelpers.js";
-import { createAdminSession, parseCookies } from "../../../lib/admin/session.js";
+import {
+  createAdminSession,
+  getSessionCookieName,
+  hashSessionToken,
+  parseCookies,
+  revokeSessionByHash,
+} from "../../../lib/admin/session.js";
 import { verifySteamCallback } from "../../../lib/admin/steamOpenId.js";
 import { getAdminDb, getPlayerDb } from "../../../lib/db.js";
 import { getWebEnv } from "../../../lib/env.js";
 import {
   buildClearLoginNextCookieHeader,
+  buildClearLoginStateCookieHeader,
   buildPlayerHintCookieHeader,
   createPlayerSession,
+  getPlayerSessionCookieName,
   LOGIN_NEXT_COOKIE_NAME,
+  LOGIN_STATE_COOKIE_NAME,
+  revokePlayerSessionByHash,
   sanitizeNextPath,
+  verifyLoginStateNonce,
 } from "../../../lib/playerSession.js";
 
 function renderErrorHtml(
@@ -45,6 +56,35 @@ export const GET: APIRoute = async (context) => {
   const env = getWebEnv();
   const db = getAdminDb();
   const ip = getAdminClientIp(context, env);
+  const cookies = parseCookies(context.request.headers.get("cookie"));
+
+  if (
+    !verifyLoginStateNonce(
+      cookies[LOGIN_STATE_COOKIE_NAME],
+      context.url.searchParams.get("state"),
+    )
+  ) {
+    await writeAuditLog(db, {
+      actorSteamId: "unknown",
+      actorRole: "denied",
+      action: "auth.invalid_callback",
+      targetType: "auth",
+      targetId: "steam_openid",
+      payload: { reason: "Missing or mismatched login state nonce." },
+      ipAddress: ip,
+    });
+    return renderErrorHtml(
+      403,
+      "Steam Authentication Failed",
+      "Login session expired or state mismatch. Please start Sign in again.",
+      "/clips",
+      "Return to Clips",
+      [
+        buildClearLoginNextCookieHeader(env),
+        buildClearLoginStateCookieHeader(env),
+      ],
+    );
+  }
 
   const verification = await verifySteamCallback(
     context.url.searchParams,
@@ -67,16 +107,34 @@ export const GET: APIRoute = async (context) => {
       verification.reason,
       "/clips",
       "Return to Clips",
-      [buildClearLoginNextCookieHeader(env)],
+      [
+        buildClearLoginNextCookieHeader(env),
+        buildClearLoginStateCookieHeader(env),
+      ],
     );
   }
 
   const { steamId } = verification;
-  const cookies = parseCookies(context.request.headers.get("cookie"));
   const next = sanitizeNextPath(cookies[LOGIN_NEXT_COOKIE_NAME]) ?? "/clips";
   const userAgent = context.request.headers.get("user-agent");
 
-  const playerSession = await createPlayerSession(getPlayerDb(), {
+  // Revoke any prior player/admin session tokens before issuing fresh ones
+  const playerDb = getPlayerDb();
+  const prevPlayerToken = cookies[getPlayerSessionCookieName(env.publicSiteUrl)];
+  if (prevPlayerToken && prevPlayerToken.length >= 32) {
+    await revokePlayerSessionByHash(
+      playerDb,
+      hashSessionToken(prevPlayerToken),
+    ).catch(() => {});
+  }
+  const prevAdminToken = cookies[getSessionCookieName(env.publicSiteUrl)];
+  if (prevAdminToken && prevAdminToken.length >= 32) {
+    await revokeSessionByHash(db, hashSessionToken(prevAdminToken)).catch(
+      () => {},
+    );
+  }
+
+  const playerSession = await createPlayerSession(playerDb, {
     steamId,
     ipAddress: ip,
     userAgent,
@@ -87,6 +145,7 @@ export const GET: APIRoute = async (context) => {
   headers.append("Set-Cookie", playerSession.cookieHeader);
   headers.append("Set-Cookie", buildPlayerHintCookieHeader(env));
   headers.append("Set-Cookie", buildClearLoginNextCookieHeader(env));
+  headers.append("Set-Cookie", buildClearLoginStateCookieHeader(env));
 
   const userRows = await db
     .select({

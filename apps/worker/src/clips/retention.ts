@@ -30,6 +30,7 @@ export interface ExpireExportsResult {
 
 export interface PruneR2BudgetOptions {
   r2Uploader: Pick<R2FullUploader, "enabled" | "listObjects" | "deleteObject">;
+  prelistedObjects?: readonly R2ObjectSummary[];
   softLimitBytes?: number;
   targetBytes?: number;
   now?: () => Date;
@@ -78,6 +79,7 @@ export interface ClipRetentionCycleResult {
 
 export interface SweepOrphansOptions {
   r2Uploader: Pick<R2FullUploader, "enabled" | "listObjects" | "deleteObject">;
+  prelistedObjects?: readonly R2ObjectSummary[];
   minAgeMs?: number;
   now?: () => Date;
   logger?: Logger;
@@ -86,6 +88,7 @@ export interface SweepOrphansOptions {
 export interface SweepOrphansResult {
   deletedCount: number;
   deletedBytes: number;
+  deletedKeys?: string[];
   errors: number;
 }
 
@@ -154,7 +157,10 @@ export async function expireOldClipExports(
 
   for (const row of expiredRows) {
     try {
-      if (row.r2Key && options.r2Uploader.enabled) {
+      if (row.r2Key) {
+        if (!options.r2Uploader.enabled) {
+          continue;
+        }
         try {
           await options.r2Uploader.deleteObject(row.r2Key);
         } catch (err: unknown) {
@@ -229,7 +235,8 @@ export async function prunePublicClipsForR2Budget(
     };
   }
 
-  const allObjects = await options.r2Uploader.listObjects("");
+  const allObjects =
+    options.prelistedObjects ?? (await options.r2Uploader.listObjects(""));
   const sizeByKey = new Map<string, number>();
   const breakdownBytes: Record<string, number> = {};
   let totalBytesBefore = 0;
@@ -240,7 +247,7 @@ export async function prunePublicClipsForR2Budget(
     const category = categorizeR2Key(obj.key);
     breakdownBytes[category] = (breakdownBytes[category] ?? 0) + size;
   }
-  const objectCount = allObjects.length;
+  let objectCount = allObjects.length;
 
   if (totalBytesBefore <= softLimitBytes) {
     return {
@@ -290,9 +297,10 @@ export async function prunePublicClipsForR2Budget(
         }
       }
 
-      const objectSize = sizeByKey.get(key) ?? clip.previewSizeBytes ?? 0;
+      const existedInListing = sizeByKey.has(key);
+      const objectSize = sizeByKey.get(key) ?? 0;
 
-      await db
+      const updated = await db
         .update(clips)
         .set({
           previewStatus: "pruned",
@@ -300,15 +308,27 @@ export async function prunePublicClipsForR2Budget(
           previewSizeBytes: null,
           updatedAt: now,
         })
-        .where(eq(clips.id, clip.id));
+        .where(
+          and(
+            eq(clips.id, clip.id),
+            eq(clips.previewR2Key, key),
+            eq(clips.previewStatus, "ready"),
+          ),
+        )
+        .returning({ id: clips.id });
 
-      currentBytes = Math.max(0, currentBytes - objectSize);
-      breakdownBytes.public_clips = Math.max(
-        0,
-        (breakdownBytes.public_clips ?? 0) - objectSize,
-      );
-      reclaimedBytes += objectSize;
-      prunedCount += 1;
+      if (updated.length > 0) {
+        prunedCount += 1;
+      }
+      if (existedInListing) {
+        currentBytes = Math.max(0, currentBytes - objectSize);
+        breakdownBytes.public_clips = Math.max(
+          0,
+          (breakdownBytes.public_clips ?? 0) - objectSize,
+        );
+        reclaimedBytes += objectSize;
+        objectCount = Math.max(0, objectCount - 1);
+      }
     } catch (err: unknown) {
       errors += 1;
       logger.error("clip_r2_budget_prune_error", {
@@ -357,6 +377,7 @@ export async function sweepOrphanClipObjects(
   const result: SweepOrphansResult = {
     deletedCount: 0,
     deletedBytes: 0,
+    deletedKeys: [],
     errors: 0,
   };
 
@@ -364,9 +385,17 @@ export async function sweepOrphanClipObjects(
     return result;
   }
 
-  const listed: R2ObjectSummary[] = [];
-  for (const prefix of ["clips/public/", "clips/thumbs/", "clips/exports/"]) {
-    listed.push(...(await options.r2Uploader.listObjects(prefix)));
+  const orphanPrefixes = ["clips/public/", "clips/thumbs/", "clips/exports/"];
+  let listed: R2ObjectSummary[];
+  if (options.prelistedObjects) {
+    listed = options.prelistedObjects.filter((obj) =>
+      orphanPrefixes.some((p) => obj.key.startsWith(p)),
+    );
+  } else {
+    listed = [];
+    for (const prefix of orphanPrefixes) {
+      listed.push(...(await options.r2Uploader.listObjects(prefix)));
+    }
   }
   if (listed.length === 0) {
     return result;
@@ -408,6 +437,7 @@ export async function sweepOrphanClipObjects(
       }
       result.deletedCount += 1;
       result.deletedBytes += Math.max(0, obj.size);
+      result.deletedKeys?.push(obj.key);
     } catch (err: unknown) {
       result.errors += 1;
       logger.error("clip_orphan_sweep_error", {
@@ -461,7 +491,7 @@ export async function recoverStaleRenderJobs(
   for (const job of staleJobs) {
     if (job.attempts < maxAttempts) {
       const msg = "Worker heartbeat timed out; requeued automatically.";
-      await db
+      const updated = await db
         .update(clipRenderJobs)
         .set({
           status: "queued",
@@ -471,7 +501,18 @@ export async function recoverStaleRenderJobs(
           stageText: "requeued_after_stale_heartbeat",
           errorText: msg,
         })
-        .where(eq(clipRenderJobs.id, job.id));
+        .where(
+          and(
+            eq(clipRenderJobs.id, job.id),
+            eq(clipRenderJobs.status, "running"),
+            sql`COALESCE(${clipRenderJobs.workerHeartbeatAt}, ${clipRenderJobs.startedAt}, ${clipRenderJobs.createdAt}) < ${cutoff}`,
+          ),
+        )
+        .returning({ id: clipRenderJobs.id });
+
+      if (updated.length === 0) {
+        continue;
+      }
 
       if (job.jobKind === "public_preview") {
         await db
@@ -501,7 +542,7 @@ export async function recoverStaleRenderJobs(
       });
     } else {
       const msg = "Render job timed out after maximum retry attempts.";
-      await db
+      const updated = await db
         .update(clipRenderJobs)
         .set({
           status: "failed",
@@ -509,7 +550,18 @@ export async function recoverStaleRenderJobs(
           stageText: "failed_stale_timeout",
           errorText: msg,
         })
-        .where(eq(clipRenderJobs.id, job.id));
+        .where(
+          and(
+            eq(clipRenderJobs.id, job.id),
+            eq(clipRenderJobs.status, "running"),
+            sql`COALESCE(${clipRenderJobs.workerHeartbeatAt}, ${clipRenderJobs.startedAt}, ${clipRenderJobs.createdAt}) < ${cutoff}`,
+          ),
+        )
+        .returning({ id: clipRenderJobs.id });
+
+      if (updated.length === 0) {
+        continue;
+      }
 
       if (job.jobKind === "public_preview") {
         await db
@@ -519,7 +571,9 @@ export async function recoverStaleRenderJobs(
             lastError: msg,
             updatedAt: now,
           })
-          .where(eq(clips.id, job.clipId));
+          .where(
+            and(eq(clips.id, job.clipId), eq(clips.previewStatus, "rendering")),
+          );
       } else if (job.exportId !== null) {
         await db
           .update(clipExports)
@@ -527,7 +581,12 @@ export async function recoverStaleRenderJobs(
             status: "failed",
             errorText: msg,
           })
-          .where(eq(clipExports.id, job.exportId));
+          .where(
+            and(
+              eq(clipExports.id, job.exportId),
+              eq(clipExports.status, "rendering"),
+            ),
+          );
       }
 
       failedCount += 1;
@@ -553,67 +612,124 @@ export async function runClipRetentionCycle(
   db: Database,
   options: ClipRetentionCycleOptions,
 ): Promise<ClipRetentionCycleResult> {
-  const exports = await expireOldClipExports(db, {
-    r2Uploader: options.r2Uploader,
-    now: options.now,
-    logger: options.logger,
-  });
-
-  const budget = await prunePublicClipsForR2Budget(db, {
-    r2Uploader: options.r2Uploader,
-    softLimitBytes: options.softLimitBytes,
-    targetBytes: options.targetBytes,
-    now: options.now,
-    logger: options.logger,
-  });
-
   const logger = options.logger ?? defaultLogger;
   const nowDate = (options.now ?? (() => new Date()))();
 
-  if (!budget.skipped) {
-    try {
-      await db.insert(r2UsageSnapshots).values({
-        measuredAt: nowDate,
-        totalBytes: budget.totalBytesAfter,
-        objectCount: budget.objectCount,
-        breakdownJson: budget.breakdownBytes,
-      });
-      await db
-        .delete(r2UsageSnapshots)
-        .where(
-          lte(
-            r2UsageSnapshots.measuredAt,
-            new Date(nowDate.getTime() - R2_USAGE_SNAPSHOT_RETENTION_MS),
-          ),
-        );
-    } catch (err: unknown) {
-      logger.error("r2_usage_snapshot_error", { error: serializeError(err) });
-    }
+  let exportsResult: ExpireExportsResult = {
+    expiredCount: 0,
+    deletedBytes: 0,
+    errors: 0,
+  };
+  try {
+    exportsResult = await expireOldClipExports(db, {
+      r2Uploader: options.r2Uploader,
+      now: options.now,
+      logger,
+    });
+  } catch (err: unknown) {
+    exportsResult.errors += 1;
+    logger.error("clip_export_expiry_cycle_error", {
+      error: serializeError(err),
+    });
   }
 
   let orphans: SweepOrphansResult = {
     deletedCount: 0,
     deletedBytes: 0,
+    deletedKeys: [],
     errors: 0,
   };
+  let budget: PruneR2BudgetResult = {
+    skipped: !options.r2Uploader.enabled,
+    totalBytesBefore: 0,
+    totalBytesAfter: 0,
+    objectCount: 0,
+    breakdownBytes: {},
+    prunedCount: 0,
+    reclaimedBytes: 0,
+    errors: 0,
+  };
+
   if (options.r2Uploader.enabled) {
     try {
-      orphans = await sweepOrphanClipObjects(db, {
+      const allObjects = await options.r2Uploader.listObjects("");
+
+      try {
+        orphans = await sweepOrphanClipObjects(db, {
+          r2Uploader: options.r2Uploader,
+          prelistedObjects: allObjects,
+          now: options.now,
+          logger,
+        });
+      } catch (err: unknown) {
+        orphans.errors += 1;
+        logger.error("clip_orphan_sweep_failed", {
+          error: serializeError(err),
+        });
+      }
+
+      const deletedOrphanKeys = new Set(orphans.deletedKeys ?? []);
+      const remainingObjects =
+        deletedOrphanKeys.size > 0
+          ? allObjects.filter((obj) => !deletedOrphanKeys.has(obj.key))
+          : allObjects;
+
+      budget = await prunePublicClipsForR2Budget(db, {
         r2Uploader: options.r2Uploader,
+        prelistedObjects: remainingObjects,
+        softLimitBytes: options.softLimitBytes,
+        targetBytes: options.targetBytes,
         now: options.now,
-        logger: options.logger,
+        logger,
       });
+
+      if (!budget.skipped) {
+        try {
+          await db.insert(r2UsageSnapshots).values({
+            measuredAt: nowDate,
+            totalBytes: budget.totalBytesAfter,
+            objectCount: budget.objectCount,
+            breakdownJson: budget.breakdownBytes,
+          });
+          await db
+            .delete(r2UsageSnapshots)
+            .where(
+              lte(
+                r2UsageSnapshots.measuredAt,
+                new Date(nowDate.getTime() - R2_USAGE_SNAPSHOT_RETENTION_MS),
+              ),
+            );
+        } catch (err: unknown) {
+          logger.error("r2_usage_snapshot_error", {
+            error: serializeError(err),
+          });
+        }
+      }
     } catch (err: unknown) {
-      logger.error("clip_orphan_sweep_failed", { error: serializeError(err) });
+      budget.skipped = true;
+      budget.errors += 1;
+      logger.error("clip_r2_budget_cycle_error", {
+        error: serializeError(err),
+      });
     }
   }
 
-  const staleJobs = await recoverStaleRenderJobs(db, {
-    staleTimeoutMs: options.staleTimeoutMs,
-    maxAttempts: options.maxAttempts,
-    now: options.now,
-    logger: options.logger,
-  });
+  let staleJobs: RecoverStaleJobsResult = {
+    requeuedCount: 0,
+    failedCount: 0,
+  };
+  try {
+    staleJobs = await recoverStaleRenderJobs(db, {
+      staleTimeoutMs: options.staleTimeoutMs,
+      maxAttempts: options.maxAttempts,
+      now: options.now,
+      logger,
+    });
+  } catch (err: unknown) {
+    logger.error("clip_stale_job_recovery_error", {
+      error: serializeError(err),
+    });
+  }
 
-  return { exports, budget, orphans, staleJobs };
+  return { exports: exportsResult, budget, orphans, staleJobs };
 }

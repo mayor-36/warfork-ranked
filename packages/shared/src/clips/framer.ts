@@ -160,20 +160,26 @@ function formatNearbyEvent(ev: DemoEvent): ClipNearbyEvent | null {
  */
 export function frameClipBookmark(input: FrameClipInput): FramedClip {
   const { parsedDemo } = input;
-  const duration = Math.max(
-    0,
-    parsedDemo.header?.duration ?? parsedDemo.lastDemoSec ?? 0,
-  );
+  const headerDuration =
+    parsedDemo.header?.duration && parsedDemo.header.duration > 0
+      ? parsedDemo.header.duration
+      : 0;
+  const duration = Math.max(0, headerDuration, parsedDemo.lastDemoSec ?? 0);
   const fightStartSec = parsedDemo.fightStartSec;
   const floorSec = fightStartSec !== null && fightStartSec >= 0 ? fightStartSec : 0;
   const markerSec = roundSec(clamp(input.markerSec, 0, duration));
-  const effectiveKillCount = clamp(Math.floor(input.killCount ?? 1), 1, 5);
+  const rawKillCount = Number.isFinite(input.killCount)
+    ? Number(input.killCount)
+    : 1;
+  const effectiveKillCount = clamp(Math.floor(rawKillCount), 1, 5);
 
   const sortedEvents = [...parsedDemo.events].sort(
     (a, b) => a.demoSec - b.demoSec,
   );
   const userKills = sortedEvents.filter(
-    (ev): ev is DemoKillEvent => ev.type === "user_kill",
+    (ev): ev is DemoKillEvent =>
+      ev.type === "user_kill" &&
+      (fightStartSec === null || ev.demoSec >= floorSec),
   );
 
   // 1. Anchor kill lookup: 30s default -> 90s extended -> timestamp fallback
@@ -251,6 +257,14 @@ export function frameClipBookmark(input: FrameClipInput): FramedClip {
     }
   }
 
+  // Ensure a valid >= 1s window whenever the demo itself is at least 1s long
+  if (duration >= 1 && endSec - startSec < 1) {
+    endSec = roundSec(Math.min(duration, startSec + 1));
+    if (endSec - startSec < 1) {
+      startSec = roundSec(Math.max(0, endSec - 1));
+    }
+  }
+
   const capturedKills: ClipCapturedKill[] = selectedKills.map((k) => ({
     demoSec: k.demoSec,
     mod: k.mod,
@@ -263,9 +277,9 @@ export function frameClipBookmark(input: FrameClipInput): FramedClip {
       ? (capturedKills[capturedKills.length - 1]?.weapon ?? null)
       : null;
 
-  // 3. Nearby events capture (±60s)
-  const nearbyMin = startSec - NEARBY_WINDOW_SEC;
-  const nearbyMax = endSec + NEARBY_WINDOW_SEC;
+  // 3. Nearby events capture (±60s spanning both clip window and marker)
+  const nearbyMin = Math.min(startSec, markerSec) - NEARBY_WINDOW_SEC;
+  const nearbyMax = Math.max(endSec, markerSec) + NEARBY_WINDOW_SEC;
   const nearbyEvents: ClipNearbyEvent[] = [];
   for (const ev of sortedEvents) {
     if (ev.demoSec < nearbyMin || ev.demoSec > nearbyMax) {
@@ -293,7 +307,8 @@ export function frameClipBookmark(input: FrameClipInput): FramedClip {
     matchId: input.matchId,
     creatorSteamId: input.creatorSteamId,
     povSteamId: input.povSteamId,
-    povClientNum: input.povClientNum ?? input.targetClientNum ?? null,
+    povClientNum:
+      input.povClientNum ?? input.targetClientNum ?? input.clientNum ?? null,
     demoDurationSec: duration,
     fightStartSec,
     markerSec,
@@ -367,11 +382,14 @@ export function mergeOverlappingClips(
   mergeGapSec: number = MERGE_GAP_SEC,
 ): FramedClip[] {
   const byPov = new Map<string, FramedClip[]>();
+  let unknownCounter = 0;
 
   for (const clip of candidates) {
     const povKey = clip.povSteamId
       ? `${clip.matchId}:steam:${clip.povSteamId}`
-      : `${clip.matchId}:client:${clip.povClientNum ?? "unknown"}`;
+      : clip.povClientNum !== null
+        ? `${clip.matchId}:client:${clip.povClientNum}`
+        : `${clip.matchId}:unknown:${unknownCounter++}`;
     let group = byPov.get(povKey);
     if (!group) {
       group = [];
@@ -418,7 +436,14 @@ export function mergeOverlappingClips(
         prev.autoEndSec = newEnd;
 
         prev.markers = dedupAndSortMarkers([...prev.markers, ...next.markers]);
-        prev.markerSec = prev.markers[0]?.demoSec ?? prev.markerSec;
+        const inWindowMarker = prev.markers.find(
+          (m) => m.demoSec >= newStart && m.demoSec <= newEnd,
+        );
+        const fallbackMarker =
+          prev.markers[prev.markers.length - 1]?.demoSec ?? prev.markerSec;
+        prev.markerSec = inWindowMarker
+          ? inWindowMarker.demoSec
+          : roundSec(clamp(fallbackMarker, newStart, newEnd));
         prev.clipKey = buildClipKey(
           prev.matchId,
           prev.povSteamId,

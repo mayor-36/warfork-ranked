@@ -1,4 +1,7 @@
-import { readFile } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { stat } from "node:fs/promises";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import {
   GetObjectCommand,
   ListObjectsV2Command,
@@ -33,6 +36,7 @@ export interface UploadFileOptions {
 export interface ClipR2Client {
   readonly enabled: boolean;
   downloadObject(key: string): Promise<Buffer>;
+  downloadObjectToFile?(key: string, destPath: string): Promise<number>;
   uploadBuffer(
     key: string,
     body: Buffer | Uint8Array,
@@ -46,9 +50,14 @@ export interface ClipR2Client {
   listObjects(prefix: string): Promise<R2ObjectSummary[]>;
 }
 
+const R2_META_TIMEOUT_MS = 30_000;
+const R2_DOWNLOAD_TIMEOUT_MS = 120_000;
+const R2_UPLOAD_TIMEOUT_MS = 300_000;
+
 export interface S3ClientLike {
   send(
     command: PutObjectCommand | GetObjectCommand | ListObjectsV2Command,
+    options?: { abortSignal?: AbortSignal },
   ): Promise<unknown>;
 }
 
@@ -127,6 +136,9 @@ export function createClipR2Client(
       async downloadObject(key: string): Promise<Buffer> {
         throw new Error(`R2 is not configured; cannot download "${key}".`);
       },
+      async downloadObjectToFile(key: string): Promise<number> {
+        throw new Error(`R2 is not configured; cannot download "${key}".`);
+      },
       async uploadBuffer(key: string): Promise<string> {
         throw new Error(`R2 is not configured; cannot upload "${key}".`);
       },
@@ -176,6 +188,7 @@ export function createClipR2Client(
           ? { ContentDisposition: uploadOptions.contentDisposition }
           : {}),
       }),
+      { abortSignal: AbortSignal.timeout(R2_UPLOAD_TIMEOUT_MS) },
     );
     logger.info("r2_clip_object_uploaded", {
       bucket: bucketName,
@@ -195,6 +208,7 @@ export function createClipR2Client(
           Bucket: bucketName,
           Key: normalizedKey,
         }),
+        { abortSignal: AbortSignal.timeout(R2_DOWNLOAD_TIMEOUT_MS) },
       )) as {
         Body?: {
           transformToByteArray?: () => Promise<Uint8Array>;
@@ -214,15 +228,75 @@ export function createClipR2Client(
       }
       return Buffer.concat(chunks);
     },
+    async downloadObjectToFile(key: string, destPath: string): Promise<number> {
+      const normalizedKey = key.replace(/^\/+/, "");
+      const res = (await s3Client.send(
+        new GetObjectCommand({
+          Bucket: bucketName,
+          Key: normalizedKey,
+        }),
+        { abortSignal: AbortSignal.timeout(R2_DOWNLOAD_TIMEOUT_MS) },
+      )) as {
+        Body?:
+          | Readable
+          | {
+              transformToByteArray?: () => Promise<Uint8Array>;
+              [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
+            };
+      };
+
+      if (!res.Body) {
+        throw new Error(`R2 object "${normalizedKey}" returned an empty body.`);
+      }
+
+      if (res.Body instanceof Readable) {
+        await pipeline(res.Body, createWriteStream(destPath));
+      } else if (Symbol.asyncIterator in res.Body) {
+        await pipeline(
+          Readable.from(res.Body as AsyncIterable<Uint8Array>),
+          createWriteStream(destPath),
+        );
+      } else if (typeof res.Body.transformToByteArray === "function") {
+        const bytes = await res.Body.transformToByteArray();
+        await pipeline(Readable.from([bytes]), createWriteStream(destPath));
+      } else {
+        throw new Error(`R2 object "${normalizedKey}" returned an unsupported body stream.`);
+      }
+      const st = await stat(destPath);
+      return st.size;
+    },
     uploadBuffer,
     async uploadFile(
       key: string,
       filePath: string,
       uploadOptions: UploadFileOptions,
     ): Promise<{ key: string; sizeBytes: number }> {
-      const body = await readFile(filePath);
-      const uploadedKey = await uploadBuffer(key, body, uploadOptions);
-      return { key: uploadedKey, sizeBytes: body.byteLength };
+      const normalizedKey = key.replace(/^\/+/, "");
+      const st = await stat(filePath);
+      const stream = createReadStream(filePath);
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: bucketName,
+          Key: normalizedKey,
+          Body: stream,
+          ContentLength: st.size,
+          ContentType: uploadOptions.contentType,
+          ...(uploadOptions.cacheControl
+            ? { CacheControl: uploadOptions.cacheControl }
+            : {}),
+          ...(uploadOptions.contentDisposition
+            ? { ContentDisposition: uploadOptions.contentDisposition }
+            : {}),
+        }),
+        { abortSignal: AbortSignal.timeout(R2_UPLOAD_TIMEOUT_MS) },
+      );
+      logger.info("r2_clip_object_uploaded", {
+        bucket: bucketName,
+        key: normalizedKey,
+        sizeBytes: st.size,
+        contentType: uploadOptions.contentType,
+      });
+      return { key: normalizedKey, sizeBytes: st.size };
     },
     async listObjects(prefix: string): Promise<R2ObjectSummary[]> {
       const normalizedPrefix = prefix.replace(/^\/+/, "");
@@ -236,6 +310,7 @@ export function createClipR2Client(
             ...(normalizedPrefix.length > 0 ? { Prefix: normalizedPrefix } : {}),
             ContinuationToken: continuationToken,
           }),
+          { abortSignal: AbortSignal.timeout(R2_META_TIMEOUT_MS) },
         )) as {
           Contents?: Array<{ Key?: string; Size?: number }>;
           IsTruncated?: boolean;

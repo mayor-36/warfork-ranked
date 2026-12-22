@@ -1,13 +1,19 @@
 import type { APIRoute } from "astro";
-import { getDb } from "../../../../../lib/db.js";
+import { resolveClipViewer } from "../../../../../lib/clips/actionAuth.js";
+import { getDb, getPlayerDb } from "../../../../../lib/db.js";
+import { getWebEnv } from "../../../../../lib/env.js";
 import { errorResponse, jsonResponse } from "../../../../../lib/http.js";
+import {
+  hasPlayerSessionCookie,
+  resolvePlayerSession,
+} from "../../../../../lib/playerSession.js";
 import {
   getClipDetail,
   getClipJobStatus,
-  isClipPubliclyVisible,
+  isClipVisibleToViewer,
 } from "../../../../../lib/queries/clips.js";
 
-export const GET: APIRoute = async ({ params }) => {
+export const GET: APIRoute = async ({ params, request }) => {
   const rawId = params.id ?? "";
   if (!/^\d{1,10}$/.test(rawId)) {
     return errorResponse("NOT_FOUND", "Clip not found.", 404);
@@ -15,10 +21,22 @@ export const GET: APIRoute = async ({ params }) => {
   try {
     const db = getDb();
     const clip = await getClipDetail(db, Number.parseInt(rawId, 10));
-    if (!clip || !isClipPubliclyVisible(clip)) {
+    if (!clip) {
       return errorResponse("NOT_FOUND", "Clip not found.", 404);
     }
-    const activeJobs = await getClipJobStatus(db, clip.id);
+
+    const env = getWebEnv();
+    let viewer = null;
+    if (hasPlayerSessionCookie(request, env)) {
+      const player = await resolvePlayerSession(getPlayerDb(), request, env);
+      viewer = await resolveClipViewer(request, env, player);
+    }
+
+    if (!isClipVisibleToViewer(clip, viewer)) {
+      return errorResponse("NOT_FOUND", "Clip not found.", 404);
+    }
+
+    const activeJobs = await getClipJobStatus(db, clip.id, viewer);
     return jsonResponse(
       {
         clipId: clip.id,

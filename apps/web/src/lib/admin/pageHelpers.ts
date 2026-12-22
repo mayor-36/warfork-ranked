@@ -26,7 +26,8 @@ export function redirectWithStatus(
     qs.set("error", params.error);
   }
   const suffix = qs.toString();
-  const location = suffix ? `${path}?${suffix}` : path;
+  const sep = path.includes("?") ? "&" : "?";
+  const location = suffix ? `${path}${sep}${suffix}` : path;
   return new Response(null, {
     status: 303,
     headers: {

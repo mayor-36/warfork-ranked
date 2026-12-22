@@ -9,13 +9,14 @@ import {
   type SQL,
 } from "drizzle-orm";
 import {
-  clipRenderJobs,
   clips,
   matches,
+  matchParticipants,
   type Database,
 } from "@warfork-ranked/db";
 import {
   STEAM_ID_64_REGEX,
+  stripWarforkColors,
   type ClipCapturedKill,
   type ClipMarkerEntry,
   type ClipNearbyEvent,
@@ -137,20 +138,50 @@ async function mapClipRows(
   db: Database,
   rows: ClipListRow[],
 ): Promise<PublicClipItem[]> {
-  const modCtx = await loadPublicModerationContext(
-    db,
-    rows.map((r) => r.povSteamId),
-  );
+  if (rows.length === 0) {
+    return [];
+  }
+
+  // Look up opponent SteamIDs from match_participants so name obscuring & overrides apply to opponents
+  const matchIds = [...new Set(rows.map((r) => r.matchId))];
+  const participantRows = await db
+    .select({
+      matchId: matchParticipants.matchId,
+      steamId: matchParticipants.steamId,
+      isBot: matchParticipants.isBot,
+    })
+    .from(matchParticipants)
+    .where(inArray(matchParticipants.matchId, matchIds));
+
+  const opponentSteamIdByRowKey = new Map<string, string>();
+  const steamIds = new Set<string>(rows.map((r) => r.povSteamId));
+  for (const row of rows) {
+    const oppPart = participantRows.find(
+      (p) =>
+        p.matchId === row.matchId &&
+        !p.isBot &&
+        p.steamId !== null &&
+        p.steamId !== row.povSteamId,
+    );
+    if (oppPart?.steamId) {
+      opponentSteamIdByRowKey.set(`${row.matchId}:${row.povSteamId}`, oppPart.steamId);
+      steamIds.add(oppPart.steamId);
+    }
+  }
+
+  const modCtx = await loadPublicModerationContext(db, [...steamIds]);
   return rows.map((row) => {
     const pov = modCtx.resolveName(
       row.povSteamId,
       row.povNameRaw,
       row.povNameClean,
     );
+    const oppSteamId =
+      opponentSteamIdByRowKey.get(`${row.matchId}:${row.povSteamId}`) ?? null;
     const opp =
       row.opponentNameRaw !== null
         ? modCtx.resolveName(
-            null,
+            oppSteamId,
             row.opponentNameRaw,
             row.opponentNameClean ?? row.opponentNameRaw,
           )
@@ -296,6 +327,51 @@ export async function getClipDetail(
   if (!item) {
     return null;
   }
+
+  // Apply slur filter & name moderation to capturedKillsJson and nearbyEventsJson
+  const participants = await db
+    .select({
+      steamId: matchParticipants.steamId,
+      nameClean: matchParticipants.nameClean,
+      isBot: matchParticipants.isBot,
+    })
+    .from(matchParticipants)
+    .where(eq(matchParticipants.matchId, row.matchId));
+
+  const steamByCleanName = new Map<string, string>();
+  const detailSteamIds = new Set<string>([row.povSteamId]);
+  for (const p of participants) {
+    if (!p.isBot && p.steamId) {
+      detailSteamIds.add(p.steamId);
+      steamByCleanName.set(p.nameClean.toLowerCase(), p.steamId);
+    }
+  }
+  const modCtx = await loadPublicModerationContext(db, [...detailSteamIds]);
+  const sanitizePlayerName = (raw: string): string => {
+    const clean = stripWarforkColors(raw);
+    const sid = steamByCleanName.get(clean.toLowerCase()) ?? null;
+    return modCtx.resolveName(sid, raw, clean).nameClean;
+  };
+
+  const sanitizedKills: ClipCapturedKill[] = (row.capturedKillsJson ?? []).map(
+    (k) => ({
+      ...k,
+      victim: sanitizePlayerName(k.victim),
+    }),
+  );
+
+  const sanitizedNearby: ClipNearbyEvent[] = (row.nearbyEventsJson ?? []).map(
+    (ev) => {
+      if (ev.type === "user_kill") {
+        return { ...ev, victim: sanitizePlayerName(ev.victim) };
+      }
+      if (ev.type === "user_death") {
+        return { ...ev, attacker: sanitizePlayerName(ev.attacker) };
+      }
+      return ev;
+    },
+  );
+
   return {
     ...item,
     creatorSteamId: row.creatorSteamId,
@@ -305,8 +381,8 @@ export async function getClipDetail(
     autoStartSec: row.autoStartSec,
     autoEndSec: row.autoEndSec,
     markersJson: row.markersJson,
-    capturedKillsJson: row.capturedKillsJson,
-    nearbyEventsJson: row.nearbyEventsJson,
+    capturedKillsJson: sanitizedKills,
+    nearbyEventsJson: sanitizedNearby,
     isHidden: row.isHidden,
     lastError: row.lastError,
     matchHidden: row.matchHidden,
@@ -322,6 +398,28 @@ export function isClipPubliclyVisible(clip: ClipDetail): boolean {
     !clip.povProfileHidden &&
     clip.previewStatus !== "failed"
   );
+}
+
+export function isClipVisibleToViewer(
+  clip: ClipDetail,
+  viewer: { steamId: string; isAdmin: boolean } | null,
+): boolean {
+  if (viewer?.isAdmin) {
+    return true;
+  }
+  if (isClipPubliclyVisible(clip)) {
+    return true;
+  }
+  if (
+    viewer &&
+    !clip.isHidden &&
+    !clip.matchHidden &&
+    (clip.creatorSteamId === viewer.steamId ||
+      clip.povSteamId === viewer.steamId)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export async function getClipsForMatch(
@@ -367,50 +465,68 @@ export interface ClipJobStatusItem {
 export async function getClipJobStatus(
   db: Database,
   clipId: number,
+  viewer?: { steamId: string; isAdmin: boolean } | null,
 ): Promise<ClipJobStatusItem[]> {
-  const rows = await db
-    .select({
-      id: clipRenderJobs.id,
-      jobKind: clipRenderJobs.jobKind,
-      tier: clipRenderJobs.tier,
-      status: clipRenderJobs.status,
-      progressPct: clipRenderJobs.progressPct,
-      stageText: clipRenderJobs.stageText,
-      priority: clipRenderJobs.priority,
-      createdAt: clipRenderJobs.createdAt,
-    })
-    .from(clipRenderJobs)
-    .where(
-      and(
-        eq(clipRenderJobs.clipId, clipId),
-        inArray(clipRenderJobs.status, ["queued", "running"]),
-      ),
+  const res = await db.execute(sql`
+    WITH queued_ranks AS (
+      SELECT
+        id,
+        ROW_NUMBER() OVER (ORDER BY priority DESC, created_at ASC, id ASC)::int AS queue_position
+      FROM clip_render_jobs
+      WHERE status = 'queued'
     )
-    .orderBy(asc(clipRenderJobs.id));
+    SELECT
+      j.id,
+      j.job_kind AS "jobKind",
+      j.tier,
+      j.status,
+      j.progress_pct AS "progressPct",
+      j.stage_text AS "stageText",
+      j.requested_by_steam_id AS "requestedBySteamId",
+      qr.queue_position AS "queuePosition"
+    FROM clip_render_jobs j
+    LEFT JOIN queued_ranks qr ON qr.id = j.id
+    WHERE j.clip_id = ${clipId}
+      AND j.status IN ('queued', 'running')
+    ORDER BY j.id ASC
+  `);
+
+  const rawRows = (
+    Array.isArray(res)
+      ? res
+      : ((res as { rows?: Array<Record<string, unknown>> }).rows ?? [])
+  ) as Array<{
+    id: number;
+    jobKind: string;
+    tier: string;
+    status: string;
+    progressPct: number;
+    stageText: string | null;
+    requestedBySteamId: string | null;
+    queuePosition: number | null;
+  }>;
 
   const result: ClipJobStatusItem[] = [];
-  for (const row of rows) {
-    let queuePosition: number | null = null;
-    if (row.status === "queued") {
-      const ahead = await db
-        .select({ n: sql<number>`count(*)::int` })
-        .from(clipRenderJobs)
-        .where(
-          and(
-            eq(clipRenderJobs.status, "queued"),
-            sql`(${clipRenderJobs.priority} > ${row.priority} OR (${clipRenderJobs.priority} = ${row.priority} AND ${clipRenderJobs.createdAt} < ${row.createdAt}))`,
-          ),
-        );
-      queuePosition = 1 + (ahead[0]?.n ?? 0);
+  for (const row of rawRows) {
+    // Only expose personal high_quality_export progress to the requester or an admin
+    if (
+      row.jobKind === "high_quality_export" &&
+      !viewer?.isAdmin &&
+      (!viewer || row.requestedBySteamId !== viewer.steamId)
+    ) {
+      continue;
     }
     result.push({
-      id: row.id,
-      jobKind: row.jobKind,
-      tier: row.tier,
-      status: row.status,
-      progressPct: row.progressPct,
-      stageText: row.stageText,
-      queuePosition,
+      id: Number(row.id),
+      jobKind: String(row.jobKind),
+      tier: String(row.tier),
+      status: String(row.status),
+      progressPct: Number(row.progressPct) || 0,
+      stageText: row.stageText ?? null,
+      queuePosition:
+        row.status === "queued" && row.queuePosition !== null
+          ? Number(row.queuePosition)
+          : null,
     });
   }
   return result;

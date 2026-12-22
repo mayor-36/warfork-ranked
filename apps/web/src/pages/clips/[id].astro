@@ -12,7 +12,12 @@ import WeaponIcon from "../../components/WeaponIcon.astro";
 import { getDb, getPlayerDb } from "../../lib/db.js";
 import { buildR2PublicUrl, getWebEnv } from "../../lib/env.js";
 import { formatBytes, formatUtcTimestamp } from "../../lib/format.js";
-import { resolvePlayerSession } from "../../lib/playerSession.js";
+import {
+  buildClearPlayerHintCookieHeader,
+  buildClearPlayerSessionCookieHeader,
+  hasPlayerSessionCookie,
+  resolvePlayerSession,
+} from "../../lib/playerSession.js";
 import { resolveClipViewer } from "../../lib/clips/actionAuth.js";
 import {
   DEFAULT_DAILY_EXPORT_LIMIT,
@@ -32,7 +37,7 @@ import { formatClipTime } from "../../lib/clips/timing.js";
 import {
   getClipDetail,
   getClipJobStatus,
-  isClipPubliclyVisible,
+  isClipVisibleToViewer,
 } from "../../lib/queries/clips.js";
 
 Astro.response.headers.set("Cache-Control", "no-store, private");
@@ -44,13 +49,25 @@ const clip = Number.isSafeInteger(clipId) && clipId > 0
   ? await getClipDetail(getDb(), clipId)
   : null;
 
-const playerDb = getPlayerDb();
-const player = clip
-  ? await resolvePlayerSession(playerDb, Astro.request, env)
-  : null;
+const hasPlayerCookie = hasPlayerSessionCookie(Astro.request, env);
+const playerDb = hasPlayerCookie ? getPlayerDb() : null;
+const player =
+  clip && playerDb
+    ? await resolvePlayerSession(playerDb, Astro.request, env)
+    : null;
+if (clip && hasPlayerCookie && !player) {
+  Astro.response.headers.append(
+    "Set-Cookie",
+    buildClearPlayerSessionCookieHeader(env),
+  );
+  Astro.response.headers.append(
+    "Set-Cookie",
+    buildClearPlayerHintCookieHeader(env),
+  );
+}
 const viewer = await resolveClipViewer(Astro.request, env, player);
 
-const visible = clip !== null && (isClipPubliclyVisible(clip) || viewer?.isAdmin === true);
+const visible = clip !== null && isClipVisibleToViewer(clip, viewer);
 if (!clip || !visible) {
   Astro.response.status = 404;
 }
@@ -73,50 +90,57 @@ let myExports: Array<{
   fileSizeBytes: number | null;
   expiresAt: Date | null;
 }> = [];
+let activeJobs: Awaited<ReturnType<typeof getClipJobStatus>> = [];
 
-if (clip && visible && player) {
-  const permRows = await playerDb
-    .select({
-      allowedExportTiers: clipPermissions.allowedExportTiers,
-      canExportAnyClip: clipPermissions.canExportAnyClip,
-      dailyExportLimit: clipPermissions.dailyExportLimit,
-    })
-    .from(clipPermissions)
-    .where(eq(clipPermissions.steamId, player.steamId))
-    .limit(1);
-  permission = permRows[0] ?? null;
-
-  presets = await playerDb
-    .select({
-      id: clipRenderPresets.id,
-      name: clipRenderPresets.name,
-      isDefault: clipRenderPresets.isDefault,
-    })
-    .from(clipRenderPresets)
-    .where(eq(clipRenderPresets.isActive, true))
-    .orderBy(desc(clipRenderPresets.isDefault), clipRenderPresets.name);
-
-  myExports = await playerDb
-    .select({
-      id: clipExports.id,
-      tier: clipExports.tier,
-      status: clipExports.status,
-      r2Key: clipExports.r2Key,
-      fileSizeBytes: clipExports.fileSizeBytes,
-      expiresAt: clipExports.expiresAt,
-    })
-    .from(clipExports)
-    .where(
-      and(
-        eq(clipExports.clipId, clip.id),
-        eq(clipExports.requestedBySteamId, player.steamId),
-      ),
-    )
-    .orderBy(desc(clipExports.id))
-    .limit(10);
+if (clip && visible) {
+  if (player && playerDb) {
+    const [permRows, presetRows, exportRows, jobs] = await Promise.all([
+      playerDb
+        .select({
+          allowedExportTiers: clipPermissions.allowedExportTiers,
+          canExportAnyClip: clipPermissions.canExportAnyClip,
+          dailyExportLimit: clipPermissions.dailyExportLimit,
+        })
+        .from(clipPermissions)
+        .where(eq(clipPermissions.steamId, player.steamId))
+        .limit(1),
+      playerDb
+        .select({
+          id: clipRenderPresets.id,
+          name: clipRenderPresets.name,
+          isDefault: clipRenderPresets.isDefault,
+        })
+        .from(clipRenderPresets)
+        .where(eq(clipRenderPresets.isActive, true))
+        .orderBy(desc(clipRenderPresets.isDefault), clipRenderPresets.name),
+      playerDb
+        .select({
+          id: clipExports.id,
+          tier: clipExports.tier,
+          status: clipExports.status,
+          r2Key: clipExports.r2Key,
+          fileSizeBytes: clipExports.fileSizeBytes,
+          expiresAt: clipExports.expiresAt,
+        })
+        .from(clipExports)
+        .where(
+          and(
+            eq(clipExports.clipId, clip.id),
+            eq(clipExports.requestedBySteamId, player.steamId),
+          ),
+        )
+        .orderBy(desc(clipExports.id))
+        .limit(10),
+      getClipJobStatus(getDb(), clip.id, viewer),
+    ]);
+    permission = permRows[0] ?? null;
+    presets = presetRows;
+    myExports = exportRows;
+    activeJobs = jobs;
+  } else {
+    activeJobs = await getClipJobStatus(getDb(), clip.id, viewer);
+  }
 }
-
-const activeJobs = clip && visible ? await getClipJobStatus(getDb(), clip.id) : [];
 const showEditor =
   clip !== null &&
   visible &&
@@ -165,7 +189,9 @@ function expiryText(expiresAt: Date | null): string {
   if (!expiresAt) return "";
   const ms = expiresAt.getTime() - Date.now();
   if (ms <= 0) return "expired";
-  const hours = Math.floor(ms / 3_600_000);
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `expires in ${Math.max(1, mins)}m`;
+  const hours = Math.floor(mins / 60);
   const days = Math.floor(hours / 24);
   return `expires in ${days}d ${hours % 24}h`;
 }
@@ -355,7 +381,12 @@ const ogDescription = clip
               <span class="text-muted">
                 {job.jobKind === "public_preview" ? "720p60 render" : `${job.tier} export`}
               </span>
-              <progress max="100" value={job.progressPct} data-job-progress></progress>
+              <progress
+                max="100"
+                value={job.progressPct}
+                class="wf-progress"
+                data-job-progress
+              ></progress>
               <span class="text-dim tabular-mono text-xs" data-job-stage>
                 {job.status === "queued"
                   ? `#${job.queuePosition ?? 1} in queue`
@@ -462,6 +493,7 @@ const ogDescription = clip
                     );
                   }
                   if (m.kind === "death" || m.kind === "suicide") {
+                    const labelText = `${m.label} ${formatClipTime(m.sec)}`;
                     return (
                       <path
                         class="clip-tl-death"
@@ -469,12 +501,14 @@ const ogDescription = clip
                         data-sec={m.sec}
                         tabindex="0"
                         role="button"
+                        aria-label={labelText}
                       >
-                        <title>{m.label} {formatClipTime(m.sec)}</title>
+                        <title>{labelText}</title>
                       </path>
                     );
                   }
                   if (m.kind === "award") {
+                    const labelText = `${m.label} ${formatClipTime(m.sec)}`;
                     return (
                       <polygon
                         class="clip-tl-award"
@@ -482,11 +516,13 @@ const ogDescription = clip
                         data-sec={m.sec}
                         tabindex="0"
                         role="button"
+                        aria-label={labelText}
                       >
-                        <title>{m.label} {formatClipTime(m.sec)}</title>
+                        <title>{labelText}</title>
                       </polygon>
                     );
                   }
+                  const labelText = `${m.label} ${formatClipTime(m.sec)}`;
                   return (
                     <circle
                       class={m.kind === "captured_kill" ? "clip-tl-captured" : "clip-tl-povkill"}
@@ -496,8 +532,9 @@ const ogDescription = clip
                       data-sec={m.sec}
                       tabindex="0"
                       role="button"
+                      aria-label={labelText}
                     >
-                      <title>{m.label} {formatClipTime(m.sec)}</title>
+                      <title>{labelText}</title>
                     </circle>
                   );
                 })}
@@ -508,7 +545,7 @@ const ogDescription = clip
                 start, a later kill to set the end.
               </p>
 
-              {canEdit && (
+              {canEdit ? (
                 <form
                   method="post"
                   action={`/clips/${clip.id}/actions`}
@@ -552,6 +589,24 @@ const ogDescription = clip
                     Update Public Clip (720p60)
                   </button>
                 </form>
+              ) : (
+                <div class="flex flex-wrap items-center gap-3 text-sm">
+                  <output id="clip-duration-output" class="text-muted tabular-mono text-xs">
+                    {formatClipTime(clip.endSec - clip.startSec)}
+                  </output>
+                  <button type="button" data-clip-shift="earlier" class="border-border cursor-pointer border px-2 py-1">
+                    -5s Earlier
+                  </button>
+                  <button type="button" data-clip-shift="longer" class="border-border cursor-pointer border px-2 py-1">
+                    +5s Longer
+                  </button>
+                  <button type="button" data-clip-reset class="border-border cursor-pointer border px-2 py-1">
+                    Reset to Auto
+                  </button>
+                  <span class="text-dim text-xs">
+                    Timeline adjustments populate the Custom HEVC export window below.
+                  </span>
+                </div>
               )}
             </div>
 

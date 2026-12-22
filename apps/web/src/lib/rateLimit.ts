@@ -100,6 +100,15 @@ function parseSingleIpHeader(raw: string | null): string | null {
   return IP_CHAR_REGEX.test(first) ? first : null;
 }
 
+function parseRightmostIpHeader(raw: string | null): string | null {
+  if (!raw) {
+    return null;
+  }
+  const parts = raw.split(",");
+  const last = parts[parts.length - 1]?.trim() ?? "";
+  return IP_CHAR_REGEX.test(last) ? last : null;
+}
+
 export function extractClientIp(
   request: Request,
   clientAddress: string | undefined,
@@ -112,13 +121,18 @@ export function extractClientIp(
     }
   }
 
-  const forwarded = parseSingleIpHeader(request.headers.get("x-forwarded-for"));
+  const trimmed = clientAddress?.trim() ?? "";
+  if (trimmed.length > 0 && IP_CHAR_REGEX.test(trimmed)) {
+    return trimmed;
+  }
+
+  // Only fall back to rightmost X-Forwarded-For hop when clientAddress is unavailable
+  const forwarded = parseRightmostIpHeader(request.headers.get("x-forwarded-for"));
   if (forwarded) {
     return forwarded;
   }
 
-  const trimmed = clientAddress?.trim() ?? "";
-  return trimmed.length > 0 ? trimmed : "unknown";
+  return "unknown";
 }
 
 export function isLoopbackIp(ip: string): boolean {

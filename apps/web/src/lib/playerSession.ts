@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, lt } from "drizzle-orm";
 import { playerSessions, type Database } from "@warfork-ranked/db";
 import { getWebEnv, type WebEnv } from "./env.js";
@@ -14,6 +14,7 @@ const LAST_SEEN_REFRESH_INTERVAL_MS = 60 * 1000;
 
 export const PLAYER_HINT_COOKIE_NAME = "wf_player_hint";
 export const LOGIN_NEXT_COOKIE_NAME = "wf_login_next";
+export const LOGIN_STATE_COOKIE_NAME = "wf_login_state";
 export const LOGIN_NEXT_MAX_AGE_SECONDS = 300;
 
 export interface AuthenticatedPlayerSession {
@@ -77,6 +78,56 @@ export function buildPlayerHintCookieHeader(
 
 export function buildClearPlayerHintCookieHeader(env: EnvUrl): string {
   return buildPlayerHintCookieHeader(env, 0, "");
+}
+
+export function hasPlayerSessionCookie(
+  request: Request,
+  env: EnvUrl,
+): boolean {
+  const cookies = parseCookies(request.headers.get("cookie"));
+  const raw = cookies[getPlayerSessionCookieName(env.publicSiteUrl)];
+  return typeof raw === "string" && raw.length >= 32;
+}
+
+export function buildLoginStateCookieHeader(
+  state: string,
+  env: EnvUrl,
+  maxAgeSeconds = LOGIN_NEXT_MAX_AGE_SECONDS,
+): string {
+  const parts = [
+    `${LOGIN_STATE_COOKIE_NAME}=${encodeURIComponent(state)}`,
+    "Path=/auth",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (isHttps(env)) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export function buildClearLoginStateCookieHeader(env: EnvUrl): string {
+  return buildLoginStateCookieHeader("", env, 0);
+}
+
+export function generateLoginStateNonce(): string {
+  return randomBytes(24).toString("hex");
+}
+
+export function verifyLoginStateNonce(
+  cookieState: string | undefined,
+  queryState: string | null,
+): boolean {
+  if (!cookieState || !queryState) {
+    return false;
+  }
+  const a = Buffer.from(cookieState, "utf8");
+  const b = Buffer.from(queryState, "utf8");
+  if (a.length !== b.length || a.length < 16) {
+    return false;
+  }
+  return timingSafeEqual(a, b);
 }
 
 export function buildLoginNextCookieHeader(

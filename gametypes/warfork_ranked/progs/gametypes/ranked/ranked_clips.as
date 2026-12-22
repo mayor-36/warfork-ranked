@@ -28,6 +28,7 @@ const int WF_RANKED_CLIP_MAX_PER_MATCH = 60;
 class WfRankedClipBookmark
 {
     int64 timestampMs;
+    int64 displayClockMs;
     String creatorSteamId;
     int creatorClientNum;
     String targetSteamId;
@@ -38,6 +39,7 @@ class WfRankedClipBookmark
     WfRankedClipBookmark()
     {
         this.timestampMs = 0;
+        this.displayClockMs = 0;
         this.creatorSteamId = "";
         this.creatorClientNum = 0;
         this.targetSteamId = "";
@@ -138,10 +140,10 @@ void WF_Ranked_ReloadClipPermsIfChanged( bool force )
 
 void WF_Ranked_Clips_OnThink()
 {
-    int64 nowLevel = int64( levelTime );
-    if ( nowLevel - g_wfLastClipPermsReloadTime >= int64( WF_RANKED_CLIP_RELOAD_MS ) )
+    int64 nowMono = WF_Ranked_GetMonoClockMs();
+    if ( nowMono - g_wfLastClipPermsReloadTime >= int64( WF_RANKED_CLIP_RELOAD_MS ) )
     {
-        g_wfLastClipPermsReloadTime = nowLevel;
+        g_wfLastClipPermsReloadTime = nowMono;
         WF_Ranked_ReloadClipPermsIfChanged( false );
     }
 }
@@ -203,8 +205,6 @@ void WF_Ranked_Clips_OnCommand( Client @client )
     if ( @ent == null )
         return;
 
-    WF_Ranked_ReloadClipPermsIfChanged( false );
-
     if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
     {
         G_PrintMsg( ent, "^3[clip]^7 Clip bookmarks can only be saved during live match play.\n" );
@@ -254,7 +254,7 @@ void WF_Ranked_Clips_OnCommand( Client @client )
         return;
     }
 
-    int64 nowLevel = int64( levelTime );
+    int64 nowMono = WF_Ranked_GetMonoClockMs();
     int callerCount = 0;
     int lastCallerIdx = -1;
     uint totalBookmarks = g_wfClipBookmarks.length();
@@ -271,16 +271,16 @@ void WF_Ranked_Clips_OnCommand( Client @client )
     if ( lastCallerIdx >= 0 )
     {
         WfRankedClipBookmark @lastBm = @g_wfClipBookmarks[uint( lastCallerIdx )];
-        int64 deltaMs = nowLevel - lastBm.lastPressLevelTime;
+        int64 deltaMs = nowMono - lastBm.lastPressLevelTime;
         bool samePov = ( lastBm.targetSteamId == targetSteamId && lastBm.targetClientNum == targetClientNum );
 
         if ( samePov && deltaMs >= 0 && deltaMs <= WF_RANKED_CLIP_BURST_MS )
         {
-            String clockStr = WF_Clips_FormatClock( lastBm.timestampMs );
+            String clockStr = WF_Clips_FormatClock( lastBm.displayClockMs );
             if ( lastBm.killCount < WF_RANKED_CLIP_MAX_KILLS )
             {
                 lastBm.killCount++;
-                lastBm.lastPressLevelTime = nowLevel;
+                lastBm.lastPressLevelTime = nowMono;
                 G_PrintMsg( ent, "^2[clip]^7 Updated bookmark (" + clockStr + " - last " + lastBm.killCount + " kills).\n" );
             }
             else
@@ -312,23 +312,27 @@ void WF_Ranked_Clips_OnCommand( Client @client )
         return;
     }
 
-    int64 elapsedMs = WF_Ranked_GetElapsedPlayMs();
-    if ( elapsedMs < 0 )
-        elapsedMs = 0;
+    int64 demoElapsedMs = WF_Ranked_GetDemoElapsedMs();
+    if ( demoElapsedMs < 0 )
+        demoElapsedMs = 0;
+    int64 playElapsedMs = WF_Ranked_GetElapsedPlayMs();
+    if ( playElapsedMs < 0 )
+        playElapsedMs = 0;
 
     WfRankedClipBookmark bm;
-    bm.timestampMs = elapsedMs;
+    bm.timestampMs = demoElapsedMs;
+    bm.displayClockMs = playElapsedMs;
     bm.creatorSteamId = callerSteamId;
     bm.creatorClientNum = WF_Ranked_MaxInt( 0, ent.playerNum );
     bm.targetSteamId = targetSteamId;
     bm.targetClientNum = WF_Ranked_MaxInt( 0, targetClientNum );
     bm.killCount = 1;
-    bm.lastPressLevelTime = nowLevel;
+    bm.lastPressLevelTime = nowMono;
 
     g_wfClipBookmarks.resize( totalBookmarks + 1 );
     g_wfClipBookmarks[totalBookmarks] = bm;
 
-    String clockStr = WF_Clips_FormatClock( bm.timestampMs );
+    String clockStr = WF_Clips_FormatClock( bm.displayClockMs );
     G_PrintMsg( ent, "^2[clip]^7 Bookmark saved (" + clockStr + " - last 1 kill; press again within 3s for more).\n" );
 }
 

@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import { readdir, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { createDb } from "@warfork-ranked/db";
 import {
   isMainModule,
@@ -14,8 +17,43 @@ import {
 import { createClipR2Client } from "./r2.js";
 import { executeRenderJob } from "./renderer.js";
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function sweepOrphanedScratch(
+  clipScratchDir: string,
+  clipAssetsDir: string,
+  logger: ReturnType<typeof createJsonLogger>,
+): Promise<void> {
+  if (existsSync(clipScratchDir)) {
+    try {
+      const entries = await readdir(clipScratchDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (
+          entry.name.startsWith("job_") ||
+          entry.name.startsWith("doctor_live_")
+        ) {
+          await rm(join(clipScratchDir, entry.name), {
+            recursive: true,
+            force: true,
+          }).catch(() => {});
+          logger.info("clip_startup_scratch_swept", { entry: entry.name });
+        }
+      }
+    } catch {
+      // ignore startup sweep error
+    }
+  }
+  for (const dir of [clipAssetsDir, join(clipAssetsDir, "huds")]) {
+    if (!existsSync(dir)) continue;
+    try {
+      const entries = await readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.name.includes(".tmp_")) {
+          await rm(join(dir, entry.name), { force: true }).catch(() => {});
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export async function startClipRendererDaemon(): Promise<void> {
@@ -24,6 +62,8 @@ export async function startClipRendererDaemon(): Promise<void> {
   const logger = createJsonLogger({ service: "warfork-clip-renderer" });
   const { db, close } = createDb(env.databaseUrl);
   const r2Client = createClipR2Client(env, { logger });
+
+  await sweepOrphanedScratch(env.clipScratchDir, env.clipAssetsDir, logger);
 
   logger.info("clip_renderer_starting", {
     warforkClientDir: env.warforkClientDir,
@@ -35,12 +75,31 @@ export async function startClipRendererDaemon(): Promise<void> {
   });
 
   let shuttingDown = false;
+  let cancelSleep: (() => void) | null = null;
+  const interruptibleDelay = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (shuttingDown) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        cancelSleep = null;
+        resolve();
+      }, ms);
+      cancelSleep = () => {
+        clearTimeout(timer);
+        cancelSleep = null;
+        resolve();
+      };
+    });
+
   const onSignal = (signal: string): void => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
     logger.info("clip_renderer_shutdown_requested", { signal });
+    cancelSleep?.();
   };
   process.once("SIGINT", () => onSignal("SIGINT"));
   process.once("SIGTERM", () => onSignal("SIGTERM"));
@@ -50,7 +109,7 @@ export async function startClipRendererDaemon(): Promise<void> {
       try {
         const job = await claimNextRenderJob(db);
         if (!job) {
-          await delay(env.clipPollIntervalMs);
+          await interruptibleDelay(env.clipPollIntervalMs);
           continue;
         }
 
@@ -106,7 +165,7 @@ export async function startClipRendererDaemon(): Promise<void> {
         logger.error("clip_renderer_poll_error", {
           error: serializeError(loopErr),
         });
-        await delay(env.clipPollIntervalMs);
+        await interruptibleDelay(env.clipPollIntervalMs);
       }
     }
   } finally {

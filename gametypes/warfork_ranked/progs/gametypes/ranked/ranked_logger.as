@@ -143,6 +143,7 @@ bool g_wfRankedOvertimeCaptured = false;
 bool g_wfRankedClockValid = false;
 uint g_wfRankedClockSegmentStart = 0;   // pause-adjusted match.startTime() of the current play segment
 int64 g_wfRankedClockAccumMs = 0;       // play time of completed segments (regulation before overtime)
+int64 g_wfRankedPausedAccumMs = 0;      // cumulative timeout pause shifts in serverTime during PLAYTIME
 int64 g_wfRankedSegmentLevelStart = 0;  // levelTime at the start of the current play segment
 bool g_wfRankedEndServerTimeValid = false;
 uint g_wfRankedEndServerTime = 0;       // serverTime when POSTMATCH was launched
@@ -583,6 +584,7 @@ void WF_Ranked_ResetState()
     g_wfRankedClockValid = false;
     g_wfRankedClockSegmentStart = 0;
     g_wfRankedClockAccumMs = 0;
+    g_wfRankedPausedAccumMs = 0;
     g_wfRankedSegmentLevelStart = 0;
     g_wfRankedEndServerTimeValid = false;
     g_wfRankedEndServerTime = 0;
@@ -596,7 +598,14 @@ void WF_Ranked_TrackPlayClock()
 {
     if ( !g_wfRankedMatchActive || !g_wfRankedClockValid || match.getState() != MATCH_STATE_PLAYTIME )
         return;
-    g_wfRankedClockSegmentStart = match.startTime();
+    uint curStart = match.startTime();
+    if ( curStart != g_wfRankedClockSegmentStart )
+    {
+        uint delta = curStart - g_wfRankedClockSegmentStart; // wrap-safe uint math
+        if ( delta < 0x80000000 )
+            g_wfRankedPausedAccumMs += int64( delta );
+        g_wfRankedClockSegmentStart = curStart;
+    }
 }
 
 // Called right after match.checkExtendPlayTime() returned true. The engine has
@@ -627,6 +636,21 @@ int64 WF_Ranked_GetElapsedPlayMs()
     }
     int64 fallbackMs = int64( levelTime ) - g_wfRankedStartLevelTime;
     return fallbackMs > 0 ? fallbackMs : 0;
+}
+
+// Demo-clock elapsed time since FIGHT! (includes timeout pauses so clip
+// bookmarks stay aligned with svc_frame serverTime in .wfdz22 demos).
+int64 WF_Ranked_GetDemoElapsedMs()
+{
+    WF_Ranked_TrackPlayClock();
+    return WF_Ranked_GetElapsedPlayMs() + g_wfRankedPausedAccumMs;
+}
+
+// Monotonic millisecond clock that continues advancing during timeouts.
+int64 WF_Ranked_GetMonoClockMs()
+{
+    WF_Ranked_TrackPlayClock();
+    return int64( levelTime ) + g_wfRankedPausedAccumMs;
 }
 
 // Remaining time on the current regulation/overtime clock in milliseconds, or -1
@@ -980,6 +1004,7 @@ void WF_Ranked_OnMatchStart()
     g_wfRankedClockValid = true;
     g_wfRankedClockSegmentStart = match.startTime();
     g_wfRankedClockAccumMs = 0;
+    g_wfRankedPausedAccumMs = 0;
     g_wfRankedSegmentLevelStart = levelTime;
     WF_Ranked_SnapshotActiveTeams();
     WF_Ranked_AnnounceMatchStart();

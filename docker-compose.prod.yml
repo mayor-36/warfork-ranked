@@ -213,17 +213,25 @@ services:
       CLIP_SCRATCH_DIR: /var/lib/warfork-ranked/clip-scratch
       CLIP_POLL_INTERVAL_MS: ${CLIP_POLL_INTERVAL_MS:-5000}
       CLIP_HEARTBEAT_INTERVAL_MS: ${CLIP_HEARTBEAT_INTERVAL_MS:-15000}
+      LP_NUM_THREADS: ${LP_NUM_THREADS:-2}
     volumes:
       - /opt/warfork-client:/opt/warfork-client:ro
       - /var/lib/warfork-ranked/clip-assets/basewf:/var/lib/warfork-ranked/clip-assets/basewf
       - /var/lib/warfork-ranked/clip-scratch:/var/lib/warfork-ranked/clip-scratch
     read_only: true
     tmpfs:
-      - /tmp:nosuid,size=64m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "test -x /opt/warfork-client/warfork.x86_64 && kill -0 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     cpus: "2.5"
     mem_limit: 3g
     pids_limit: 256

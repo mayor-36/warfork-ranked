@@ -1,3 +1,5 @@
+import { unlink } from "node:fs/promises";
+import { resolve } from "node:path";
 import type { APIRoute } from "astro";
 import { adminJobs } from "@warfork-ranked/db";
 import { isSafeHudAssetFilename } from "@warfork-ranked/shared";
@@ -11,7 +13,7 @@ import { requireAdminAuth } from "../../../../lib/admin/session.js";
 import {
   MAX_PK3_BYTES,
   stageUploadBuffer,
-  validatePk3Upload,
+  validateHudPk3Upload,
 } from "../../../../lib/admin/uploads.js";
 
 const MAX_HUD_TEXT_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -23,6 +25,7 @@ export const POST: APIRoute = async (context) => {
   }
 
   const returnPath = "/admin/clips?tab=assets";
+  let stagedName: string | null = null;
 
   try {
     const formData = await context.request.formData();
@@ -50,9 +53,8 @@ export const POST: APIRoute = async (context) => {
     }
 
     const buf = Buffer.from(await hudEntry.arrayBuffer());
-    let stagedName: string;
     if (isPk3) {
-      const validated = validatePk3Upload(rawName, buf);
+      const validated = validateHudPk3Upload(rawName, buf);
       stagedName = await stageUploadBuffer(
         auth.env.adminUploadDir,
         "hud_pk3",
@@ -62,6 +64,11 @@ export const POST: APIRoute = async (context) => {
     } else {
       if (buf.includes(0)) {
         throw new Error(".hud file must be plain UTF-8 text (no binary bytes).");
+      }
+      try {
+        new TextDecoder("utf-8", { fatal: true }).decode(buf);
+      } catch {
+        throw new Error(".hud file must be valid UTF-8 text.");
       }
       stagedName = await stageUploadBuffer(
         auth.env.adminUploadDir,
@@ -101,6 +108,9 @@ export const POST: APIRoute = async (context) => {
       notice: `Queued HUD upload job #${job?.id} for "${rawName}".`,
     });
   } catch (err: unknown) {
+    if (stagedName) {
+      await unlink(resolve(auth.env.adminUploadDir, stagedName)).catch(() => {});
+    }
     return redirectWithStatus(returnPath, {
       error: err instanceof Error ? err.message : String(err),
     });

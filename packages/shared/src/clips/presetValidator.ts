@@ -48,6 +48,26 @@ const ALLOWED_CVAR_PATTERNS = [
   /^hud[a-z0-9_]*$/i,
 ];
 
+const DENYLISTED_CVARS = new Set([
+  "gl_driver",
+  "gl_finish",
+  "r_multithreading",
+  "r_samples",
+  "r_fullscreen",
+  "r_mode",
+  "r_customwidth",
+  "r_customheight",
+  "r_portalmaps_maxtexsize",
+  "r_screenshot_fmtstr",
+  "r_screenshot_format",
+  "cg_autoaction_demo",
+  "cg_autoaction_screenshot",
+  "cg_autoaction_stats",
+]);
+
+const HUD_NAME_CVARS = new Set(["cg_clienthud", "cg_spechud"]);
+const BOUNDED_VOLUME_CVARS = new Set(["s_volume", "s_musicvolume"]);
+
 const FORBIDDEN_COMMANDS = new Set([
   "exec",
   "vstr",
@@ -103,6 +123,9 @@ export type ClipPresetCfgValidationResult =
 
 export function isAllowedPresetCvar(cvarName: string): boolean {
   const lower = cvarName.toLowerCase();
+  if (DENYLISTED_CVARS.has(lower)) {
+    return false;
+  }
   if (ALLOWED_EXACT_CVARS.has(lower)) {
     return true;
   }
@@ -112,7 +135,10 @@ export function isAllowedPresetCvar(cvarName: string): boolean {
 function hasDisallowedControlChars(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
-    if (code === 0 || code === 127) {
+    if (code === 0 || code === 127 || (code >= 0x80 && code <= 0x9f)) {
+      return true;
+    }
+    if (code === 0x2028 || code === 0x2029) {
       return true;
     }
     if (code < 32 && code !== 9 && code !== 10 && code !== 13) {
@@ -223,7 +249,7 @@ export function validateClipRenderPresetCfg(
     };
   }
 
-  const lines = rawCfg.split(/\r?\n/);
+  const lines = rawCfg.split(/\r\n|\r|\n/);
   const errors: ClipPresetCfgError[] = [];
   const entries: ClipPresetCfgEntry[] = [];
 
@@ -246,7 +272,6 @@ export function validateClipRenderPresetCfg(
       cleaned.includes(";") ||
       cleaned.includes("`") ||
       cleaned.includes("|") ||
-      cleaned.includes("$(") ||
       cleaned.includes("$")
     ) {
       errors.push({
@@ -325,6 +350,33 @@ export function validateClipRenderPresetCfg(
       continue;
     }
 
+    if (/[\r\n\\]/.test(valueToken)) {
+      errors.push({
+        line: lineNum,
+        message: `Value for "${cvarToken}" contains forbidden escape or line-break characters`,
+      });
+      continue;
+    }
+
+    if (HUD_NAME_CVARS.has(cvarLower) && (valueToken.includes("..") || valueToken.includes("/"))) {
+      errors.push({
+        line: lineNum,
+        message: `HUD cvar "${cvarToken}" must not contain path separators or traversal`,
+      });
+      continue;
+    }
+
+    if (BOUNDED_VOLUME_CVARS.has(cvarLower)) {
+      const vol = Number(valueToken);
+      if (!Number.isFinite(vol) || vol < 0 || vol > 2) {
+        errors.push({
+          line: lineNum,
+          message: `Volume cvar "${cvarToken}" must be a number between 0 and 2`,
+        });
+        continue;
+      }
+    }
+
     entries.push({ cvar: cvarToken, value: valueToken });
   }
 
@@ -395,6 +447,13 @@ export const clipRenderPresetUpsertSchema = z
         });
       }
     }
+  })
+  .transform((data) => {
+    const validated = validateClipRenderPresetCfg(data.cfgContent);
+    return {
+      ...data,
+      cfgContent: validated.ok ? validated.normalizedCfg : data.cfgContent,
+    };
   });
 
 export type ClipRenderPresetUpsertInput = z.input<

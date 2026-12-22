@@ -3,6 +3,11 @@ import zlib from "node:zlib";
 import { stripWarforkColors } from "../warfork/colors.js";
 
 const HEADER_READ_BYTES = 8192;
+export const MAX_DEMO_FILE_BYTES = 64 * 1024 * 1024;
+export const MAX_DEMO_DECOMPRESSED_BYTES = 128 * 1024 * 1024;
+export const MAX_CHUNK_INFLATED_BYTES = 8 * 1024 * 1024;
+export const MAX_TOTAL_INFLATED_BYTES = 256 * 1024 * 1024;
+export const MAX_DEMO_CHUNKS = 200_000;
 const SVC_CLCACK = 0x0a;
 const SVC_FRAME = 0x0c;
 const SVC_DEMOINFO = 0x0d;
@@ -94,6 +99,8 @@ export interface DemoKillEvent {
   attacker: string;
   victimEnt: number;
   attackerEnt: number;
+  victimSteamId?: string;
+  attackerSteamId?: string;
 }
 
 export interface DemoAwardEvent {
@@ -129,7 +136,7 @@ export function getDemoWeaponName(mod: number): string {
  * Parses a Qfusion backslash-delimited userinfo string (e.g. `\name\36\steam_id\...`).
  */
 export function parseDemoUserinfo(str: string): Record<string, string> {
-  const result: Record<string, string> = {};
+  const result = Object.create(null) as Record<string, string>;
   if (!str) {
     return result;
   }
@@ -191,7 +198,7 @@ function parseDemoInfoPayload(
 
   const metaStr = payload.subarray(metaStart, metaEnd).toString("latin1");
   const parts = metaStr.split("\0");
-  const meta: Record<string, string> = {};
+  const meta = Object.create(null) as Record<string, string>;
   for (let i = 0; i + 1 < parts.length; i += 2) {
     const key = parts[i];
     const value = parts[i + 1];
@@ -253,7 +260,9 @@ function extractChunk0Payload(
     if (4 + len > buf.length) {
       return { needsFullRead: true, requiredBytes: 4 + len };
     }
-    const inflated = zlib.inflateSync(buf.subarray(4, 4 + len));
+    const inflated = zlib.inflateSync(buf.subarray(4, 4 + len), {
+      maxOutputLength: MAX_CHUNK_INFLATED_BYTES,
+    });
     return { needsFullRead: false, payload: inflated };
   }
 
@@ -289,6 +298,14 @@ export function parseDemoHeader(
     let isFullBuf = false;
 
     if (typeof input === "string") {
+      const fileStat = fs.statSync(input);
+      if (fileStat.size > MAX_DEMO_FILE_BYTES) {
+        warn(
+          `[demo-parser] Demo file exceeds ${MAX_DEMO_FILE_BYTES} byte limit: ${sourceLabel}`,
+        );
+        return null;
+      }
+
       const fd = fs.openSync(input, "r");
       try {
         const alloc = Buffer.allocUnsafe(HEADER_READ_BYTES);
@@ -300,16 +317,24 @@ export function parseDemoHeader(
 
       if (isGzipBuffer(workBuf)) {
         const rawBuf = fs.readFileSync(input);
-        const decompressed = zlib.gunzipSync(rawBuf);
-        workBuf = decompressed.subarray(
-          0,
-          Math.min(decompressed.length, HEADER_READ_BYTES),
-        );
-        isFullBuf = workBuf.length === decompressed.length;
+        workBuf = zlib.gunzipSync(rawBuf, {
+          maxOutputLength: MAX_DEMO_DECOMPRESSED_BYTES,
+        });
+        isFullBuf = true;
       }
     } else {
       const rawBuf = toBuffer(input);
-      workBuf = isGzipBuffer(rawBuf) ? zlib.gunzipSync(rawBuf) : rawBuf;
+      if (rawBuf.length > MAX_DEMO_FILE_BYTES) {
+        warn(
+          `[demo-parser] Demo buffer exceeds ${MAX_DEMO_FILE_BYTES} byte limit: ${sourceLabel}`,
+        );
+        return null;
+      }
+      workBuf = isGzipBuffer(rawBuf)
+        ? zlib.gunzipSync(rawBuf, {
+            maxOutputLength: MAX_DEMO_DECOMPRESSED_BYTES,
+          })
+        : rawBuf;
       isFullBuf = true;
     }
 
@@ -320,7 +345,11 @@ export function parseDemoHeader(
 
     if (extracted.needsFullRead && !isFullBuf && typeof input === "string") {
       const rawBuf = fs.readFileSync(input);
-      workBuf = isGzipBuffer(rawBuf) ? zlib.gunzipSync(rawBuf) : rawBuf;
+      workBuf = isGzipBuffer(rawBuf)
+        ? zlib.gunzipSync(rawBuf, {
+            maxOutputLength: MAX_DEMO_DECOMPRESSED_BYTES,
+          })
+        : rawBuf;
       extracted = extractChunk0Payload(workBuf, sourceLabel, warn);
       if (!extracted || extracted.needsFullRead) {
         warn(`[demo-parser] Truncated chunk 0 in ${sourceLabel}`);
@@ -385,7 +414,10 @@ function resolveUserEntNum(
     }
   }
   if (fallbackEntNum !== null) {
-    return { entNum: fallbackEntNum, bySteamId: false, byName: false };
+    const existing = players.get(fallbackEntNum);
+    if (!targetSteamId || !existing?.steamId || existing.steamId === targetSteamId) {
+      return { entNum: fallbackEntNum, bySteamId: false, byName: false };
+    }
   }
   return { entNum: null, bySteamId: false, byName: false };
 }
@@ -432,10 +464,27 @@ export function parseDemoEvents(
   const sourceLabel =
     typeof input === "string" ? input : (options.label ?? "<buffer>");
 
-  let buf =
-    typeof input === "string" ? fs.readFileSync(input) : toBuffer(input);
+  let buf: Buffer;
+  if (typeof input === "string") {
+    const fileStat = fs.statSync(input);
+    if (fileStat.size > MAX_DEMO_FILE_BYTES) {
+      throw new Error(
+        `Demo file exceeds ${MAX_DEMO_FILE_BYTES} byte limit (${fileStat.size} bytes)`,
+      );
+    }
+    buf = fs.readFileSync(input);
+  } else {
+    buf = toBuffer(input);
+    if (buf.length > MAX_DEMO_FILE_BYTES) {
+      throw new Error(
+        `Demo buffer exceeds ${MAX_DEMO_FILE_BYTES} byte limit (${buf.length} bytes)`,
+      );
+    }
+  }
   if (isGzipBuffer(buf)) {
-    buf = zlib.gunzipSync(buf);
+    buf = zlib.gunzipSync(buf, {
+      maxOutputLength: MAX_DEMO_DECOMPRESSED_BYTES,
+    });
   }
 
   const targetSteamId = getEffectiveTargetSteamId(playerConfig);
@@ -444,7 +493,7 @@ export function parseDemoEvents(
 
   let header: DemoHeader | null = null;
   const players = new Map<number, DemoPlayerInfo>();
-  let userEntNum: number | null = fallbackEntNum;
+  let userEntNum: number | null = targetSteamId ? null : fallbackEntNum;
   let userMatchedBySteam = false;
   let userMatchedByName = false;
   let firstServerTime: number | null = null;
@@ -452,6 +501,7 @@ export function parseDemoEvents(
   let lastDemoSec = 0;
   let fightStartSec: number | null = null;
   let matchEndSec: number | null = null;
+  let totalInflatedBytes = 0;
 
   const lastSeenCmd = new Map<string, number>();
   const events: DemoEvent[] = [];
@@ -467,6 +517,13 @@ export function parseDemoEvents(
   let chunkIndex = 0;
 
   while (offset + 4 <= buf.length) {
+    if (chunkIndex >= MAX_DEMO_CHUNKS) {
+      warn(
+        `[demo-parser] Exceeded max chunk count (${MAX_DEMO_CHUNKS}) in ${sourceLabel}; stopping parse.`,
+      );
+      break;
+    }
+
     const rawLen = buf.readUInt32LE(offset);
     offset += 4;
 
@@ -488,7 +545,24 @@ export function parseDemoEvents(
     offset += len;
 
     if (isZlib) {
-      payload = zlib.inflateSync(payload);
+      try {
+        payload = zlib.inflateSync(payload, {
+          maxOutputLength: MAX_CHUNK_INFLATED_BYTES,
+        });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        warn(
+          `[demo-parser] Failed to inflate chunk #${chunkIndex} in ${sourceLabel}: ${message}`,
+        );
+        break;
+      }
+      totalInflatedBytes += payload.length;
+      if (totalInflatedBytes > MAX_TOTAL_INFLATED_BYTES) {
+        warn(
+          `[demo-parser] Exceeded max total inflated bytes (${MAX_TOTAL_INFLATED_BYTES}) in ${sourceLabel}; stopping parse.`,
+        );
+        break;
+      }
     }
 
     if (chunkIndex === 0 && payload.length > 0 && payload[0] === SVC_DEMOINFO) {
@@ -514,7 +588,7 @@ export function parseDemoEvents(
 
     const demoSec =
       firstServerTime !== null && curServerTime !== null
-        ? roundSec((curServerTime - firstServerTime) / 1000)
+        ? Math.max(0, roundSec((curServerTime - firstServerTime) / 1000))
         : 0;
     if (demoSec > lastDemoSec) {
       lastDemoSec = demoSec;
@@ -542,7 +616,7 @@ export function parseDemoEvents(
           userEntNum = entNum;
           userMatchedBySteam = true;
           userMatchedByName = false;
-        } else if (entNum === userEntNum && (userMatchedBySteam || userMatchedByName)) {
+        } else if (entNum === userEntNum && (userMatchedBySteam || userMatchedByName || (targetSteamId && steamId && steamId !== targetSteamId))) {
           // Existing matched slot was overwritten by someone else; re-resolve from map
           const resolved = resolveUserEntNum(
             players,
@@ -559,6 +633,15 @@ export function parseDemoEvents(
         ) {
           userEntNum = entNum;
           userMatchedByName = true;
+        } else if (
+          userEntNum === null &&
+          !userMatchedBySteam &&
+          !userMatchedByName &&
+          fallbackEntNum !== null &&
+          entNum === fallbackEntNum &&
+          (!targetSteamId || !steamId)
+        ) {
+          userEntNum = entNum;
         }
       }
     }
@@ -587,12 +670,13 @@ export function parseDemoEvents(
         const mod = Number(om[3]);
         const type = classifyObryType(victimEnt, attackerEnt, userEntNum);
 
-        const victim =
-          players.get(victimEnt)?.cleanName ?? `Player ${victimEnt}`;
+        const victimInfo = players.get(victimEnt);
+        const attackerInfo = attackerEnt === 0 ? undefined : players.get(attackerEnt);
+        const victim = victimInfo?.cleanName ?? `Player ${victimEnt}`;
         const attacker =
           attackerEnt === 0
             ? "World"
-            : (players.get(attackerEnt)?.cleanName ?? `Player ${attackerEnt}`);
+            : (attackerInfo?.cleanName ?? `Player ${attackerEnt}`);
 
         events.push({
           type,
@@ -603,6 +687,10 @@ export function parseDemoEvents(
           attacker,
           victimEnt,
           attackerEnt,
+          ...(victimInfo?.steamId ? { victimSteamId: victimInfo.steamId } : {}),
+          ...(attackerInfo?.steamId
+            ? { attackerSteamId: attackerInfo.steamId }
+            : {}),
         });
       } else if (verb === "aw") {
         const am = quotedArgRegex.exec(cmdStr);
@@ -670,9 +758,10 @@ export function reclassifyDemoEventsForPov(
     playersMap.set(info.entNum, info);
   }
 
+  const targetSteamId = getEffectiveTargetSteamId(selector);
   const resolved = resolveUserEntNum(
     playersMap,
-    getEffectiveTargetSteamId(selector),
+    targetSteamId,
     buildFallbackNameSet(selector),
     getFallbackEntNum(selector),
   );
@@ -680,6 +769,21 @@ export function reclassifyDemoEventsForPov(
   const reclassifiedEvents: DemoEvent[] = parsed.events.map((ev) => {
     if (ev.type === "award") {
       return { ...ev };
+    }
+    if (targetSteamId && (ev.attackerSteamId || ev.victimSteamId)) {
+      let type: DemoKillEvent["type"] = "other_kill";
+      if (
+        ev.attackerSteamId === targetSteamId &&
+        ev.victimSteamId !== targetSteamId
+      ) {
+        type = "user_kill";
+      } else if (ev.victimSteamId === targetSteamId) {
+        type =
+          ev.attackerEnt === 0 || ev.attackerSteamId === targetSteamId
+            ? "user_suicide"
+            : "user_death";
+      }
+      return { ...ev, type };
     }
     return {
       ...ev,

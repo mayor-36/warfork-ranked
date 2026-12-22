@@ -3,9 +3,14 @@ export const STEAM_OPENID_NS = "http://specs.openid.net/auth/2.0";
 export const STEAM_CLAIMED_ID_REGEX =
   /^https:\/\/steamcommunity\.com\/openid\/id\/(7656\d{13})$/;
 
-export function buildSteamLoginUrl(publicSiteUrl: string): string {
+export function buildSteamLoginUrl(
+  publicSiteUrl: string,
+  state?: string,
+): string {
   const siteOrigin = new URL(publicSiteUrl).origin;
-  const returnTo = `${siteOrigin}/auth/steam/callback`;
+  const returnTo = state
+    ? `${siteOrigin}/auth/steam/callback?state=${encodeURIComponent(state)}`
+    : `${siteOrigin}/auth/steam/callback`;
 
   const params = new URLSearchParams({
     "openid.ns": STEAM_OPENID_NS,
@@ -103,6 +108,7 @@ export async function verifySteamCallback(
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body: verifyParams.toString(),
+      signal: AbortSignal.timeout(10_000),
     });
   } catch (err: unknown) {
     return {

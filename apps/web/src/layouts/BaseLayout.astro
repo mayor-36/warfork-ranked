@@ -107,7 +107,7 @@ const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
           ><span class="text-war">J</span><span class="text-fork">CA</span></a>
           <a
             data-nav-signed-out
-            href={`/auth/steam/login?next=${encodeURIComponent(pathname)}`}
+            href={`/auth/steam/login?next=${encodeURIComponent(pathname + Astro.url.search)}`}
             class="text-muted hover:text-ink border-b-2 border-transparent px-3 py-3 text-[0.95rem] font-medium no-underline hover:no-underline"
             rel="nofollow">Sign in</a
           >
@@ -116,9 +116,12 @@ const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
             hidden
             method="post"
             action="/auth/logout"
-            class="px-3"
+            class="flex items-center gap-2 px-3"
           >
-            <input type="hidden" name="return_to" value={pathname} />
+            <input type="hidden" name="return_to" value={pathname + Astro.url.search} />
+            <span class="border-border text-dim border px-1.5 py-0.5 text-[11px] uppercase">
+              Steam
+            </span>
             <button
               type="submit"
               class="text-muted hover:text-ink cursor-pointer py-3 text-[0.95rem] font-medium"

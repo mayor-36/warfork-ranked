@@ -1,7 +1,8 @@
 ---
-import { desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import {
   adminJobs,
+  clipExports,
   clipHudAssets,
   clipPermissions,
   clipRenderJobs,
@@ -30,7 +31,11 @@ import {
   redirectWithStatus,
 } from "../../../lib/admin/pageHelpers.js";
 import { requireAdminAuth } from "../../../lib/admin/session.js";
-import { formatBytes, formatUtcTimestamp } from "../../../lib/format.js";
+import {
+  escapeLikePattern,
+  formatBytes,
+  formatUtcTimestamp,
+} from "../../../lib/format.js";
 
 const R2_SOFT_CAP_BYTES = 9_000_000_000;
 const R2_HARD_LIMIT_BYTES = 10_000_000_000;
@@ -44,6 +49,9 @@ const rawTab = (Astro.url.searchParams.get("tab") ?? "permissions").toLowerCase(
 const activeTab =
   rawTab === "queue" || rawTab === "assets" ? rawTab : "permissions";
 const canEditAssets = auth.ok && hasPermission(auth.session.role, "clips:assets");
+const canSeeHudJobs =
+  canEditAssets ||
+  (auth.ok && hasPermission(auth.session.role, "admin:audit_read"));
 
 if (Astro.request.method === "POST") {
   const writeAuth = await requireAdminAuth(Astro, "clips:manage");
@@ -158,19 +166,53 @@ if (Astro.request.method === "POST") {
       if (!Number.isSafeInteger(jobId) || jobId <= 0) {
         throw new Error("Invalid render job ID.");
       }
-      await writeAuth.db
-        .update(clipRenderJobs)
-        .set({
-          status: "queued",
-          attempts: 0,
-          progressPct: 0,
-          stageText: "requeued_by_admin",
-          errorText: null,
-          workerHeartbeatAt: null,
-          startedAt: null,
-          finishedAt: null,
-        })
-        .where(eq(clipRenderJobs.id, jobId));
+      const updated = await writeAuth.db.transaction(async (tx) => {
+        const rows = await tx
+          .update(clipRenderJobs)
+          .set({
+            status: "queued",
+            attempts: 0,
+            progressPct: 0,
+            stageText: "requeued_by_admin",
+            errorText: null,
+            workerHeartbeatAt: null,
+            startedAt: null,
+            finishedAt: null,
+          })
+          .where(
+            and(
+              eq(clipRenderJobs.id, jobId),
+              inArray(clipRenderJobs.status, ["failed", "cancelled"]),
+            ),
+          )
+          .returning({
+            id: clipRenderJobs.id,
+            jobKind: clipRenderJobs.jobKind,
+            clipId: clipRenderJobs.clipId,
+            exportId: clipRenderJobs.exportId,
+          });
+        const row = rows[0];
+        if (!row) {
+          return null;
+        }
+        if (row.jobKind === "public_preview") {
+          await tx
+            .update(clips)
+            .set({ previewStatus: "queued", lastError: null, updatedAt: now })
+            .where(eq(clips.id, row.clipId));
+        } else if (row.exportId !== null) {
+          await tx
+            .update(clipExports)
+            .set({ status: "queued", errorText: null })
+            .where(eq(clipExports.id, row.exportId));
+        }
+        return row;
+      });
+      if (!updated) {
+        throw new Error(
+          `Render job #${jobId} is not in a retryable (failed/cancelled) state.`,
+        );
+      }
 
       await writeAuditLog(writeAuth.db, {
         actorSteamId: writeAuth.session.steamId,
@@ -193,16 +235,65 @@ if (Astro.request.method === "POST") {
       if (!Number.isSafeInteger(jobId) || jobId <= 0) {
         throw new Error("Invalid render job ID.");
       }
-      await writeAuth.db
-        .update(clipRenderJobs)
-        .set({
-          status: "cancelled",
-          stageText: "cancelled_by_admin",
-          finishedAt: now,
-        })
-        .where(
-          eq(clipRenderJobs.id, jobId),
+      const cancelled = await writeAuth.db.transaction(async (tx) => {
+        const rows = await tx
+          .update(clipRenderJobs)
+          .set({
+            status: "cancelled",
+            stageText: "cancelled_by_admin",
+            finishedAt: now,
+          })
+          .where(
+            and(
+              eq(clipRenderJobs.id, jobId),
+              inArray(clipRenderJobs.status, ["queued", "running"]),
+            ),
+          )
+          .returning({
+            id: clipRenderJobs.id,
+            jobKind: clipRenderJobs.jobKind,
+            clipId: clipRenderJobs.clipId,
+            exportId: clipRenderJobs.exportId,
+          });
+        const row = rows[0];
+        if (!row) {
+          return null;
+        }
+        if (row.jobKind === "public_preview") {
+          await tx
+            .update(clips)
+            .set({
+              previewStatus: "failed",
+              lastError: "Cancelled by admin.",
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(clips.id, row.clipId),
+                inArray(clips.previewStatus, ["queued", "rendering"]),
+              ),
+            );
+        } else if (row.exportId !== null) {
+          await tx
+            .update(clipExports)
+            .set({
+              status: "failed",
+              errorText: "Cancelled by admin.",
+            })
+            .where(
+              and(
+                eq(clipExports.id, row.exportId),
+                inArray(clipExports.status, ["queued", "rendering"]),
+              ),
+            );
+        }
+        return row;
+      });
+      if (!cancelled) {
+        throw new Error(
+          `Render job #${jobId} is not queued or running and cannot be cancelled.`,
         );
+      }
 
       await writeAuditLog(writeAuth.db, {
         actorSteamId: writeAuth.session.steamId,
@@ -274,8 +365,30 @@ if (Astro.request.method === "POST") {
       const defaultPresetRows = await writeAuth.db
         .select({ id: clipRenderPresets.id })
         .from(clipRenderPresets)
-        .where(eq(clipRenderPresets.isDefault, true))
+        .where(
+          and(
+            eq(clipRenderPresets.isDefault, true),
+            eq(clipRenderPresets.isActive, true),
+          ),
+        )
         .limit(1);
+
+      const existingActive = await writeAuth.db
+        .select({ id: clipRenderJobs.id })
+        .from(clipRenderJobs)
+        .where(
+          and(
+            eq(clipRenderJobs.clipId, clip.id),
+            eq(clipRenderJobs.jobKind, "public_preview"),
+            inArray(clipRenderJobs.status, ["queued", "running"]),
+          ),
+        )
+        .limit(1);
+      if (existingActive.length > 0) {
+        return redirectWithStatus("/admin/clips?tab=queue", {
+          notice: `Clip #${clip.id} already has an active public preview job (#${existingActive[0]!.id}).`,
+        });
+      }
 
       const [job] = await writeAuth.db
         .insert(clipRenderJobs)
@@ -335,6 +448,7 @@ if (Astro.request.method === "POST") {
           isActive: formBoolean(formData, "isActive"),
         });
 
+        const effectiveActive = parsed.isDefault ? true : parsed.isActive;
         await assetAuth.db.transaction(async (tx) => {
           if (parsed.isDefault) {
             await tx
@@ -349,7 +463,7 @@ if (Astro.request.method === "POST") {
               description: parsed.description,
               cfgContent: parsed.cfgContent,
               isDefault: parsed.isDefault,
-              isActive: parsed.isActive,
+              isActive: effectiveActive,
               updatedBySteamId: assetAuth.session.steamId,
               createdAt: now,
               updatedAt: now,
@@ -361,7 +475,7 @@ if (Astro.request.method === "POST") {
                 description: parsed.description,
                 cfgContent: parsed.cfgContent,
                 isDefault: parsed.isDefault,
-                isActive: parsed.isActive,
+                isActive: effectiveActive,
                 updatedBySteamId: assetAuth.session.steamId,
                 updatedAt: now,
               },
@@ -389,6 +503,14 @@ if (Astro.request.method === "POST") {
           throw new Error("Invalid preset ID.");
         }
         await assetAuth.db.transaction(async (tx) => {
+          const targetRows = await tx
+            .select({ id: clipRenderPresets.id })
+            .from(clipRenderPresets)
+            .where(eq(clipRenderPresets.id, presetId))
+            .limit(1);
+          if (targetRows.length === 0) {
+            throw new Error(`Preset #${presetId} not found.`);
+          }
           await tx
             .update(clipRenderPresets)
             .set({ isDefault: false, updatedAt: now });
@@ -453,84 +575,82 @@ if (Astro.request.method === "POST") {
   }
 }
 
-const searchQuery = (Astro.url.searchParams.get("q") ?? "").trim();
+const searchQuery = (Astro.url.searchParams.get("q") ?? "").trim().slice(0, 64);
 
-const permissionRows = auth.ok
-  ? await auth.db
-      .select({
-        steamId: clipPermissions.steamId,
-        canIngameClip: clipPermissions.canIngameClip,
-        allowedExportTiers: clipPermissions.allowedExportTiers,
-        canExportAnyClip: clipPermissions.canExportAnyClip,
-        dailyExportLimit: clipPermissions.dailyExportLimit,
-        note: clipPermissions.note,
-        updatedAt: clipPermissions.updatedAt,
-        latestName: players.latestName,
-      })
-      .from(clipPermissions)
-      .leftJoin(players, eq(players.steamId, clipPermissions.steamId))
-      .orderBy(desc(clipPermissions.updatedAt))
-  : [];
+const [
+  filteredPermissions,
+  r2SnapshotRows,
+  renderJobRows,
+  recentClipRows,
+  presetRows,
+  hudRows,
+  recentHudJobs,
+] = auth.ok
+  ? await Promise.all([
+      auth.db
+        .select({
+          steamId: clipPermissions.steamId,
+          canIngameClip: clipPermissions.canIngameClip,
+          allowedExportTiers: clipPermissions.allowedExportTiers,
+          canExportAnyClip: clipPermissions.canExportAnyClip,
+          dailyExportLimit: clipPermissions.dailyExportLimit,
+          note: clipPermissions.note,
+          updatedAt: clipPermissions.updatedAt,
+          latestName: players.latestName,
+        })
+        .from(clipPermissions)
+        .leftJoin(players, eq(players.steamId, clipPermissions.steamId))
+        .where(
+          searchQuery
+            ? or(
+                sql`${clipPermissions.steamId} ILIKE ${"%" + escapeLikePattern(searchQuery) + "%"}`,
+                sql`COALESCE(${players.latestName}, '') ILIKE ${"%" + escapeLikePattern(searchQuery) + "%"}`,
+              )
+            : undefined,
+        )
+        .orderBy(desc(clipPermissions.updatedAt))
+        .limit(200),
+      auth.db
+        .select()
+        .from(r2UsageSnapshots)
+        .orderBy(desc(r2UsageSnapshots.measuredAt))
+        .limit(1),
+      auth.db
+        .select()
+        .from(clipRenderJobs)
+        .orderBy(
+          sql`CASE ${clipRenderJobs.status} WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END`,
+          desc(clipRenderJobs.priority),
+          desc(clipRenderJobs.createdAt),
+        )
+        .limit(40),
+      auth.db
+        .select()
+        .from(clips)
+        .orderBy(desc(clips.createdAt), desc(clips.id))
+        .limit(40),
+      auth.db
+        .select()
+        .from(clipRenderPresets)
+        .orderBy(desc(clipRenderPresets.isDefault), clipRenderPresets.slug)
+        .limit(100),
+      auth.db
+        .select()
+        .from(clipHudAssets)
+        .orderBy(desc(clipHudAssets.updatedAt))
+        .limit(100),
+      canSeeHudJobs
+        ? auth.db
+            .select()
+            .from(adminJobs)
+            .where(inArray(adminJobs.type, ["asset.upload_hud"]))
+            .orderBy(desc(adminJobs.createdAt))
+            .limit(10)
+        : Promise.resolve([]),
+    ])
+  : [[], [], [], [], [], [], []];
 
-const filteredPermissions = searchQuery
-  ? permissionRows.filter(
-      (r) =>
-        r.steamId.includes(searchQuery) ||
-        (r.latestName ?? "").toLowerCase().includes(searchQuery.toLowerCase()),
-    )
-  : permissionRows;
-
-const r2SnapshotRows = auth.ok
-  ? await auth.db
-      .select()
-      .from(r2UsageSnapshots)
-      .orderBy(desc(r2UsageSnapshots.measuredAt))
-      .limit(1)
-  : [];
 const latestR2 = r2SnapshotRows[0] ?? null;
-
-const renderJobRows = auth.ok
-  ? await auth.db
-      .select()
-      .from(clipRenderJobs)
-      .orderBy(
-        sql`CASE ${clipRenderJobs.status} WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END`,
-        desc(clipRenderJobs.priority),
-        desc(clipRenderJobs.createdAt),
-      )
-      .limit(40)
-  : [];
-
-const recentClipRows = auth.ok
-  ? await auth.db
-      .select()
-      .from(clips)
-      .orderBy(desc(clips.createdAt), desc(clips.id))
-      .limit(40)
-  : [];
-
-const presetRows = auth.ok
-  ? await auth.db
-      .select()
-      .from(clipRenderPresets)
-      .orderBy(desc(clipRenderPresets.isDefault), clipRenderPresets.slug)
-  : [];
-
-const hudRows = auth.ok
-  ? await auth.db
-      .select()
-      .from(clipHudAssets)
-      .orderBy(desc(clipHudAssets.updatedAt))
-  : [];
-
-const recentHudJobs = auth.ok
-  ? await auth.db
-      .select()
-      .from(adminJobs)
-      .where(inArray(adminJobs.type, ["asset.upload_hud"]))
-      .orderBy(desc(adminJobs.createdAt))
-      .limit(10)
-  : [];
 
 const r2Pct = latestR2
   ? Math.min(100, Math.round((latestR2.totalBytes / R2_HARD_LIMIT_BYTES) * 100))
@@ -572,7 +692,7 @@ const r2BreakdownEntries = latestR2
                 : "text-muted hover:text-ink border-transparent",
             ]}
           >
-            Permissions ({permissionRows.length})
+            Permissions ({filteredPermissions.length})
           </a>
           <a
             href="/admin/clips?tab=queue"
@@ -734,7 +854,10 @@ const r2BreakdownEntries = latestR2
                             {formatUtcTimestamp(row.updatedAt)}
                           </td>
                           <td>
-                            <form method="post">
+                            <form
+                              method="post"
+                              data-confirm={`Remove clip permissions for ${row.steamId}?`}
+                            >
                               <input
                                 type="hidden"
                                 name="_csrf"
@@ -902,7 +1025,10 @@ const r2BreakdownEntries = latestR2
                               )}
                               {(job.status === "queued" ||
                                 job.status === "running") && (
-                                <form method="post">
+                                <form
+                                  method="post"
+                                  data-confirm={`Cancel render job #${job.id}?`}
+                                >
                                   <input
                                     type="hidden"
                                     name="_csrf"
@@ -1055,7 +1181,11 @@ const r2BreakdownEntries = latestR2
                 <h2 class="text-ink mb-3 text-sm font-semibold tracking-wider uppercase">
                   Create or Update Render Preset
                 </h2>
-                <form method="post" class="grid gap-3 md:grid-cols-2">
+                <form
+                  id="preset-upsert-form"
+                  method="post"
+                  class="grid gap-3 md:grid-cols-2"
+                >
                   <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                   <input type="hidden" name="action" value="upsert_preset" />
                   <label class="block text-xs">
@@ -1092,12 +1222,14 @@ const r2BreakdownEntries = latestR2
                       Allowlisted Warfork .cfg (validated against safe cvar allowlist)
                     </span>
                     <textarea
+                      id="preset-cfg-input"
                       name="cfgContent"
                       required
                       rows="6"
                       placeholder="seta fov 105&#10;seta cg_hudFiles 1&#10;seta s_volume 1"
                       class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
                     />
+                    <div id="preset-cfg-feedback" class="text-dim mt-1 text-[11px]"></div>
                   </label>
                   <div class="flex flex-wrap items-center gap-4 text-xs md:col-span-2">
                     <label class="flex items-center gap-1.5">
@@ -1145,30 +1277,47 @@ const r2BreakdownEntries = latestR2
                           </span>
                         )}
                       </div>
-                      {canEditAssets && !preset.isDefault && (
-                        <form method="post">
-                          <input
-                            type="hidden"
-                            name="_csrf"
-                            value={auth.session.csrfToken}
-                          />
-                          <input
-                            type="hidden"
-                            name="action"
-                            value="set_default_preset"
-                          />
-                          <input
-                            type="hidden"
-                            name="presetId"
-                            value={preset.id}
-                          />
+                      {canEditAssets && (
+                        <div class="flex items-center gap-1.5">
                           <button
-                            type="submit"
-                            class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                            type="button"
+                            data-edit-preset
+                            data-preset-slug={preset.slug}
+                            data-preset-name={preset.name}
+                            data-preset-desc={preset.description ?? ""}
+                            data-preset-cfg={preset.cfgContent}
+                            data-preset-default={String(preset.isDefault)}
+                            data-preset-active={String(preset.isActive)}
+                            class="border-border text-muted hover:text-ink cursor-pointer border px-2 py-0.5 text-[11px]"
                           >
-                            Set Default
+                            Edit
                           </button>
-                        </form>
+                          {!preset.isDefault && (
+                            <form method="post">
+                              <input
+                                type="hidden"
+                                name="_csrf"
+                                value={auth.session.csrfToken}
+                              />
+                              <input
+                                type="hidden"
+                                name="action"
+                                value="set_default_preset"
+                              />
+                              <input
+                                type="hidden"
+                                name="presetId"
+                                value={preset.id}
+                              />
+                              <button
+                                type="submit"
+                                class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                              >
+                                Set Default
+                              </button>
+                            </form>
+                          )}
+                        </div>
                       )}
                     </div>
                     {preset.description && (
@@ -1291,19 +1440,22 @@ const r2BreakdownEntries = latestR2
                 </table>
               </div>
 
-              {recentHudJobs.length > 0 && (
+              {canSeeHudJobs && recentHudJobs.length > 0 && (
                 <div class="mt-4 space-y-1 text-xs">
                   <div class="text-muted font-semibold uppercase">
                     Recent HUD Upload Jobs
                   </div>
-                  {recentHudJobs.map((job) => (
-                    <div class="border-border bg-canvas tabular-mono flex flex-wrap justify-between gap-2 border px-2.5 py-1.5">
-                      <span>
-                        #{job.id} · {job.status} · {formatAdminJobSummary(job)}
-                      </span>
-                      <span class="text-dim">{formatUtcTimestamp(job.createdAt)}</span>
-                    </div>
-                  ))}
+                  {recentHudJobs.map((job) => {
+                    const summary = formatAdminJobSummary(job);
+                    return (
+                      <div class="border-border bg-canvas tabular-mono flex flex-wrap justify-between gap-2 border px-2.5 py-1.5">
+                        <span>
+                          #{job.id} · {job.status} · {summary.label}: {summary.summary}
+                        </span>
+                        <span class="text-dim">{formatUtcTimestamp(job.createdAt)}</span>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -1312,4 +1464,5 @@ const r2BreakdownEntries = latestR2
       </div>
     )
   }
+  {auth.ok && <script src="/js/admin-clips.js" defer></script>}
 </AdminLayout>

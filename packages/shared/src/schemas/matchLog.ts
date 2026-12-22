@@ -58,11 +58,11 @@ export const playerHighlightsSchema = z
 
 export const matchClipSchema = z
   .object({
-    timestampSeconds: z.number().nonnegative(),
+    timestampSeconds: z.number().nonnegative().max(86_400),
     steamId: steamId64Schema.nullable().optional(),
-    clientNum: z.number().int().nonnegative().optional(),
+    clientNum: z.number().int().nonnegative().max(255).optional(),
     targetSteamId: steamId64Schema.nullable().optional(),
-    targetClientNum: z.number().int().nonnegative().optional(),
+    targetClientNum: z.number().int().nonnegative().max(255).optional(),
     killCount: z.number().int().min(1).max(5).optional().default(1),
     label: z.string().max(200).optional(),
   })

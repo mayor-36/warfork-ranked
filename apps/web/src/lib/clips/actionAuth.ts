@@ -3,10 +3,17 @@ import { and, eq } from "drizzle-orm";
 import { hasPermission } from "@warfork-ranked/shared";
 import { clipRenderPresets, type Database } from "@warfork-ranked/db";
 import { redirectWithStatus } from "../admin/pageHelpers.js";
-import { resolveAdminSession } from "../admin/session.js";
+import {
+  getSessionCookieName,
+  parseCookies,
+  resolveAdminSession,
+} from "../admin/session.js";
 import { getAdminDb, getDb, getPlayerDb } from "../db.js";
 import { getWebEnv, type WebEnv } from "../env.js";
 import {
+  buildClearPlayerHintCookieHeader,
+  buildClearPlayerSessionCookieHeader,
+  hasPlayerSessionCookie,
   resolvePlayerSession,
   verifyPlayerCsrfToken,
   type AuthenticatedPlayerSession,
@@ -41,13 +48,19 @@ export async function resolveClipViewer(
     return null;
   }
   let isAdmin = false;
-  const adminSession = await resolveAdminSession(getAdminDb(), request, env);
-  if (
-    adminSession &&
-    adminSession.steamId === player.steamId &&
-    hasPermission(adminSession.role, "clips:manage")
-  ) {
-    isAdmin = true;
+  const cookies = parseCookies(request.headers.get("cookie"));
+  const hasAdminCookie =
+    typeof cookies[getSessionCookieName(env.publicSiteUrl)] === "string" &&
+    cookies[getSessionCookieName(env.publicSiteUrl)]!.length >= 32;
+  if (hasAdminCookie) {
+    const adminSession = await resolveAdminSession(getAdminDb(), request, env);
+    if (
+      adminSession &&
+      adminSession.steamId === player.steamId &&
+      hasPermission(adminSession.role, "clips:manage")
+    ) {
+      isAdmin = true;
+    }
   }
   return { steamId: player.steamId, isAdmin };
 }
@@ -72,9 +85,7 @@ export async function requirePlayerClipContext(
   context: Pick<APIContext, "request" | "params">,
 ): Promise<PlayerClipContextResult> {
   const env = getWebEnv();
-  const playerDb = getPlayerDb();
-  const player = await resolvePlayerSession(playerDb, context.request, env);
-  if (!player) {
+  if (!hasPlayerSessionCookie(context.request, env)) {
     return {
       ok: false,
       response: new Response("Sign in with Steam first.", {
@@ -83,8 +94,32 @@ export async function requirePlayerClipContext(
       }),
     };
   }
+  const playerDb = getPlayerDb();
+  const player = await resolvePlayerSession(playerDb, context.request, env);
+  if (!player) {
+    const headers = new Headers({ "Cache-Control": "no-store, private" });
+    headers.append("Set-Cookie", buildClearPlayerSessionCookieHeader(env));
+    headers.append("Set-Cookie", buildClearPlayerHintCookieHeader(env));
+    return {
+      ok: false,
+      response: new Response("Sign in with Steam first.", {
+        status: 401,
+        headers,
+      }),
+    };
+  }
 
-  const formData = await context.request.formData();
+  let formData: FormData;
+  try {
+    formData = await context.request.formData();
+  } catch {
+    return {
+      ok: false,
+      response: new Response("Bad Request: Expected form-encoded body.", {
+        status: 400,
+      }),
+    };
+  }
   const csrf = formData.get("_csrf");
   if (!verifyPlayerCsrfToken(player, typeof csrf === "string" ? csrf : null)) {
     return {
@@ -102,7 +137,17 @@ export async function requirePlayerClipContext(
     isAdmin: false,
   };
 
-  if (!clip || (!viewer.isAdmin && !isClipPubliclyVisible(clip))) {
+  const isOwnerOrPov =
+    clip !== null &&
+    (clip.creatorSteamId === viewer.steamId ||
+      clip.povSteamId === viewer.steamId);
+  const visibleToViewer =
+    clip !== null &&
+    (viewer.isAdmin ||
+      isClipPubliclyVisible(clip) ||
+      (isOwnerOrPov && !clip.isHidden));
+
+  if (!clip || !visibleToViewer) {
     return {
       ok: false,
       response: new Response("Clip not found.", { status: 404 }),

@@ -7,6 +7,7 @@ import {
   type ClipCodec,
   type ClipRenderTier,
 } from "@warfork-ranked/shared";
+import { defaultLogger, type Logger } from "./logger.js";
 
 export interface RenderTierSpec {
   tier: ClipRenderTier;
@@ -69,10 +70,33 @@ export type ExecFileLike = (
   options?: { timeout?: number },
 ) => Promise<ExecFileResult>;
 
+const ALLOWED_CHILD_ENV_KEYS = [
+  "PATH",
+  "LANG",
+  "LC_ALL",
+  "TZ",
+  "LP_NUM_THREADS",
+  "SYSTEMROOT",
+  "COMSPEC",
+] as const;
+
+export function buildSanitizedChildEnv(
+  overrides: Record<string, string> = {},
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const key of ALLOWED_CHILD_ENV_KEYS) {
+    const val = process.env[key];
+    if (val !== undefined) {
+      clean[key] = val;
+    }
+  }
+  return { ...clean, ...overrides };
+}
+
 export function execFileAsync(
   cmd: string,
   args: string[],
-  options: { timeout?: number } = {},
+  options: { timeout?: number; env?: NodeJS.ProcessEnv } = {},
 ): Promise<ExecFileResult> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -81,7 +105,8 @@ export function execFileAsync(
       {
         windowsHide: true,
         maxBuffer: 20 * 1024 * 1024,
-        ...options,
+        env: options.env ?? buildSanitizedChildEnv(),
+        ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -182,7 +207,7 @@ export async function measureAudioLoudness(
     nullSink,
   ];
 
-  const { stderr } = await execFn(ffmpeg, args);
+  const { stderr } = await execFn(ffmpeg, args, { timeout: 60_000 });
   const summaryIdx = stderr.lastIndexOf("Summary:");
   const summary = summaryIdx >= 0 ? stderr.slice(summaryIdx) : stderr;
 
@@ -308,19 +333,23 @@ export async function measureAudioMeanVolumeDb(
   const ffmpeg = options.ffmpegPath ?? "ffmpeg";
   const execFn = options.execFile ?? execFileAsync;
   const nullSink = process.platform === "win32" ? "NUL" : "/dev/null";
-  const { stderr } = await execFn(ffmpeg, [
-    "-hide_banner",
-    "-i",
-    filePath,
-    "-af",
-    "volumedetect",
-    "-vn",
-    "-sn",
-    "-dn",
-    "-f",
-    "null",
-    nullSink,
-  ]);
+  const { stderr } = await execFn(
+    ffmpeg,
+    [
+      "-hide_banner",
+      "-i",
+      filePath,
+      "-af",
+      "volumedetect",
+      "-vn",
+      "-sn",
+      "-dn",
+      "-f",
+      "null",
+      nullSink,
+    ],
+    { timeout: 60_000 },
+  );
   return parseVolumeDetectStderr(stderr);
 }
 
@@ -329,6 +358,7 @@ export interface MediaProbeSummary {
   width: number | null;
   height: number | null;
   videoCodec: string | null;
+  videoCodecTag: string | null;
   audioCodec: string | null;
   hasVideo: boolean;
   hasAudio: boolean;
@@ -341,21 +371,26 @@ export async function probeMediaFile(
 ): Promise<MediaProbeSummary> {
   const ffprobe = options.ffprobePath ?? "ffprobe";
   const execFn = options.execFile ?? execFileAsync;
-  const { stdout } = await execFn(ffprobe, [
-    "-v",
-    "error",
-    "-show_format",
-    "-show_streams",
-    "-of",
-    "json",
-    filePath,
-  ]);
+  const { stdout } = await execFn(
+    ffprobe,
+    [
+      "-v",
+      "error",
+      "-show_format",
+      "-show_streams",
+      "-of",
+      "json",
+      filePath,
+    ],
+    { timeout: 30_000 },
+  );
 
   const parsed = JSON.parse(stdout) as {
     format?: { duration?: string; size?: string };
     streams?: Array<{
       codec_type?: string;
       codec_name?: string;
+      codec_tag_string?: string;
       width?: number;
       height?: number;
     }>;
@@ -373,6 +408,7 @@ export async function probeMediaFile(
     width: typeof videoStream?.width === "number" ? videoStream.width : null,
     height: typeof videoStream?.height === "number" ? videoStream.height : null,
     videoCodec: videoStream?.codec_name ?? null,
+    videoCodecTag: videoStream?.codec_tag_string ?? null,
     audioCodec: audioStream?.codec_name ?? null,
     hasVideo: Boolean(videoStream),
     hasAudio: Boolean(audioStream),
@@ -395,6 +431,7 @@ export interface EncodeArgsInput {
   passLogPrefix?: string;
   videoBitrateKbps?: number;
   audioBitrateKbps?: number;
+  tier?: ClipRenderTier;
 }
 
 export function buildH264TwoPassArgs(input: EncodeArgsInput): {
@@ -411,10 +448,11 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
   const outFps = input.outputFps ?? input.fps;
   const startNum = input.startNumber ?? 0;
   const vBitrate = input.videoBitrateKbps ?? 4000;
+  const maxRate = Math.min(10_000, Math.round(vBitrate * 1.4));
   const aBitrate = input.audioBitrateKbps ?? 128;
   const passLog = input.passLogPrefix ?? `${input.outputPath}.x264pass`;
 
-  const commonInput = [
+  const videoInput = [
     "-y",
     "-hide_banner",
     ...(videoLeadIn > 0.001 ? ["-ss", String(videoLeadIn)] : []),
@@ -423,19 +461,18 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
     ...(startNum > 0 ? ["-start_number", String(startNum)] : []),
     "-i",
     input.videoInputPattern,
-    ...(audioLeadIn > 0.001 ? ["-ss", String(audioLeadIn)] : []),
-    "-i",
-    input.audioPath,
-    "-t",
-    String(dur),
   ];
 
   const pass1 = [
-    ...commonInput,
+    ...videoInput,
+    "-t",
+    String(dur),
     "-map",
     "0:v:0",
     "-c:v",
     "libx264",
+    "-threads",
+    "2",
     "-r",
     String(outFps),
     "-preset",
@@ -443,9 +480,9 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
     "-b:v",
     `${vBitrate}k`,
     "-maxrate",
-    `${vBitrate}k`,
+    `${maxRate}k`,
     "-bufsize",
-    `${vBitrate * 2}k`,
+    `${maxRate * 2}k`,
     "-pix_fmt",
     "yuv420p",
     "-pass",
@@ -459,13 +496,20 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
   ];
 
   const pass2 = [
-    ...commonInput,
+    ...videoInput,
+    ...(audioLeadIn > 0.001 ? ["-ss", String(audioLeadIn)] : []),
+    "-i",
+    input.audioPath,
+    "-t",
+    String(dur),
     "-map",
     "0:v:0",
     "-map",
     "1:a:0",
     "-c:v",
     "libx264",
+    "-threads",
+    "2",
     "-r",
     String(outFps),
     "-preset",
@@ -473,9 +517,9 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
     "-b:v",
     `${vBitrate}k`,
     "-maxrate",
-    `${vBitrate}k`,
+    `${maxRate}k`,
     "-bufsize",
-    `${vBitrate * 2}k`,
+    `${maxRate * 2}k`,
     "-pix_fmt",
     "yuv420p",
     "-pass",
@@ -505,6 +549,7 @@ export function buildHevcEncodeArgs(input: EncodeArgsInput): string[] {
   const outFps = input.outputFps ?? input.fps;
   const startNum = input.startNumber ?? 0;
   const aBitrate = input.audioBitrateKbps ?? 320;
+  const frameThreads = input.tier === "2160p60" ? 1 : 2;
 
   return [
     "-y",
@@ -526,6 +571,10 @@ export function buildHevcEncodeArgs(input: EncodeArgsInput): string[] {
     "1:a:0",
     "-c:v",
     "libx265",
+    "-threads",
+    "2",
+    "-x265-params",
+    `pools=2:frame-threads=${frameThreads}`,
     "-r",
     String(outFps),
     "-preset",
@@ -564,6 +613,8 @@ export interface EncodeCapturedClipInput {
   scratchDir: string;
   ffmpegPath?: string;
   ffprobePath?: string;
+  deadlineMs?: number;
+  logger?: Logger;
   execFile?: ExecFileLike;
 }
 
@@ -584,23 +635,27 @@ export async function extractPosterThumbnail(
   const ffmpeg = options.ffmpegPath ?? "ffmpeg";
   const execFn = options.execFile ?? execFileAsync;
   const safeSeek = roundSec(Math.max(0, seekSec));
-  await execFn(ffmpeg, [
-    "-y",
-    "-hide_banner",
-    "-ss",
-    String(safeSeek),
-    "-i",
-    videoPath,
-    "-frames:v",
-    "1",
-    "-vf",
-    "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
-    "-c:v",
-    "libwebp",
-    "-quality",
-    "82",
-    outWebpPath,
-  ]);
+  await execFn(
+    ffmpeg,
+    [
+      "-y",
+      "-hide_banner",
+      "-ss",
+      String(safeSeek),
+      "-i",
+      videoPath,
+      "-frames:v",
+      "1",
+      "-vf",
+      "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+      "-c:v",
+      "libwebp",
+      "-quality",
+      "82",
+      outWebpPath,
+    ],
+    { timeout: 60_000 },
+  );
 }
 
 /**
@@ -616,6 +671,19 @@ export async function encodeCapturedClip(
   const ffmpeg = input.ffmpegPath ?? "ffmpeg";
   const ffprobe = input.ffprobePath ?? "ffprobe";
   const execFn = input.execFile ?? execFileAsync;
+  const logger = input.logger ?? defaultLogger;
+  const remainingTimeoutMs = (): number => {
+    if (input.deadlineMs === undefined) {
+      return spec.timeoutMs;
+    }
+    const rem = input.deadlineMs - Date.now();
+    if (rem <= 5_000) {
+      throw new Error(
+        `Clip render job exceeded ${Math.round(spec.timeoutMs / 1000)}s tier watchdog deadline during encoding.`,
+      );
+    }
+    return rem;
+  };
 
   let loudnessPlan: NormalizationPlan | null = null;
   try {
@@ -626,8 +694,11 @@ export async function encodeCapturedClip(
       execFile: execFn,
     });
     loudnessPlan = computeNormalizationPlan(measurement);
-  } catch {
-    // Fall back to unnormalized audio if measurement fails
+  } catch (err: unknown) {
+    logger.warn("clip_loudness_measure_failed", {
+      audioPath: input.audioPath,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 
   const audioFilter =
@@ -657,17 +728,30 @@ export async function encodeCapturedClip(
         passLogPrefix: join(input.scratchDir, "x264pass"),
         videoBitrateKbps: kbps,
         audioBitrateKbps: spec.audioBitrateKbps,
+        tier: input.tier,
       });
-      await execFn(ffmpeg, pass1, { timeout: spec.timeoutMs });
-      await execFn(ffmpeg, pass2, { timeout: spec.timeoutMs });
+      await execFn(ffmpeg, pass1, { timeout: remainingTimeoutMs() });
+      await execFn(ffmpeg, pass2, { timeout: remainingTimeoutMs() });
       const st = await stat(input.outputVideoPath);
       return st.size;
     };
 
-    const firstSizeBytes = await runTwoPass(videoBitrateKbps);
-    if (firstSizeBytes > maxBytes) {
-      videoBitrateKbps = Math.max(400, Math.floor(videoBitrateKbps * 0.88));
-      await runTwoPass(videoBitrateKbps);
+    let currentSizeBytes = await runTwoPass(videoBitrateKbps);
+    for (let retry = 0; retry < 2 && currentSizeBytes > maxBytes; retry++) {
+      const ratio = (maxBytes / Math.max(1, currentSizeBytes)) * 0.94;
+      videoBitrateKbps = Math.max(
+        400,
+        Math.min(
+          Math.floor(videoBitrateKbps * 0.88),
+          Math.floor(videoBitrateKbps * ratio),
+        ),
+      );
+      currentSizeBytes = await runTwoPass(videoBitrateKbps);
+    }
+    if (currentSizeBytes > maxBytes) {
+      throw new Error(
+        `Encoded H.264 clip (${currentSizeBytes} bytes) still exceeds target ceiling (${maxBytes} bytes) after bitrate retries.`,
+      );
     }
   } else {
     const args = buildHevcEncodeArgs({
@@ -683,8 +767,9 @@ export async function encodeCapturedClip(
       audioFilter,
       outputPath: input.outputVideoPath,
       audioBitrateKbps: spec.audioBitrateKbps,
+      tier: input.tier,
     });
-    await execFn(ffmpeg, args, { timeout: spec.timeoutMs });
+    await execFn(ffmpeg, args, { timeout: remainingTimeoutMs() });
   }
 
   const probe = await probeMediaFile(input.outputVideoPath, {
@@ -692,9 +777,15 @@ export async function encodeCapturedClip(
     execFile: execFn,
   });
 
-  if (!probe.hasVideo || probe.durationSec < 0.2) {
+  if (!probe.hasVideo || !probe.hasAudio || probe.durationSec < 0.2) {
     throw new Error(
-      `Encoded video "${input.outputVideoPath}" is invalid (hasVideo=${probe.hasVideo}, duration=${probe.durationSec}s).`,
+      `Encoded video "${input.outputVideoPath}" is invalid (hasVideo=${probe.hasVideo}, hasAudio=${probe.hasAudio}, duration=${probe.durationSec}s).`,
+    );
+  }
+
+  if (loudnessPlan?.reason === "silent") {
+    throw new Error(
+      `Encoded clip "${input.outputVideoPath}" has silent game audio (measuredLufs=${loudnessPlan.measuredLufs}).`,
     );
   }
 

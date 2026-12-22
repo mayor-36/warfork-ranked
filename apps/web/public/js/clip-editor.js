@@ -67,7 +67,14 @@
     return radio instanceof HTMLInputElement && radio.checked;
   };
 
-  const render = () => {
+  const selectCustomTiming = () => {
+    const radio = document.querySelector('input[name="timing"][value="custom"]');
+    if (radio instanceof HTMLInputElement && !radio.checked) {
+      radio.checked = true;
+    }
+  };
+
+  const render = (syncCustom = false) => {
     if (startInput instanceof HTMLInputElement) startInput.value = fmt(start);
     if (endInput instanceof HTMLInputElement) endInput.value = fmt(end);
     if (durationOut) durationOut.textContent = fmt(end - start);
@@ -75,6 +82,9 @@
       const x = xOf(start);
       rect.setAttribute("x", String(x));
       rect.setAttribute("width", String(Math.max(1, xOf(end) - x)));
+    }
+    if (syncCustom && !(startInput instanceof HTMLInputElement)) {
+      selectCustomTiming();
     }
     if (customChecked()) {
       if (exportStart instanceof HTMLInputElement) exportStart.value = fmt(start);
@@ -92,7 +102,7 @@
       end = Math.min(duration, sec + 3);
       clamp("end");
     }
-    render();
+    render(true);
   };
 
   root.addEventListener("click", (event) => {
@@ -112,14 +122,14 @@
         end = Math.min(duration, end + 5);
         clamp("end");
       }
-      render();
+      render(true);
       return;
     }
     if (target.closest("[data-clip-reset]")) {
       start = autoStart;
       end = autoEnd;
       clamp("end");
-      render();
+      render(true);
     }
   });
 
@@ -146,6 +156,29 @@
     endInput.addEventListener("change", () => {
       const v = parse(endInput.value);
       if (v !== null) {
+        end = v;
+        clamp("end");
+      }
+      render();
+    });
+  }
+
+  if (exportStart instanceof HTMLInputElement) {
+    exportStart.addEventListener("change", () => {
+      const v = parse(exportStart.value);
+      if (v !== null) {
+        selectCustomTiming();
+        start = v;
+        clamp("start");
+      }
+      render();
+    });
+  }
+  if (exportEnd instanceof HTMLInputElement) {
+    exportEnd.addEventListener("change", () => {
+      const v = parse(exportEnd.value);
+      if (v !== null) {
+        selectCustomTiming();
         end = v;
         clamp("end");
       }

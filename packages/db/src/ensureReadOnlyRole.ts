@@ -67,6 +67,10 @@ export async function ensureReadOnlyWebRole(
         v_db   text := current_database();
         tbl    text;
       BEGIN
+        IF v_user = current_user THEN
+          RAISE EXCEPTION 'Refusing to alter current_user role %', v_user;
+        END IF;
+
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_user) THEN
           EXECUTE format(
             'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
@@ -92,8 +96,19 @@ export async function ensureReadOnlyWebRole(
           v_user
         );
 
-        -- Keep admin auth/session/audit/job/moderation-event and player session tables unreadable to the public web role
-        FOREACH tbl IN ARRAY ARRAY['admin_users', 'admin_sessions', 'admin_audit_logs', 'admin_jobs', 'moderation_events', 'player_sessions'] LOOP
+        -- Keep admin auth/session/audit/job/moderation-event, player session,
+        -- internal R2 telemetry, clip permissions, and personal exports unreadable to the public web role
+        FOREACH tbl IN ARRAY ARRAY[
+          'admin_users',
+          'admin_sessions',
+          'admin_audit_logs',
+          'admin_jobs',
+          'moderation_events',
+          'player_sessions',
+          'r2_usage_snapshots',
+          'clip_permissions',
+          'clip_exports'
+        ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
           END IF;

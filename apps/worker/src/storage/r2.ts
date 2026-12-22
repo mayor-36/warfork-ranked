@@ -55,7 +55,7 @@ export interface R2Uploader {
     body: Buffer | Uint8Array,
     contentType: string,
   ): Promise<string>;
-  downloadObject?(key: string): Promise<Buffer>;
+  downloadObject?(key: string, maxBytes?: number): Promise<Buffer>;
   listObjects?(prefix: string): Promise<R2ObjectSummary[]>;
   deleteObject?(key: string): Promise<void>;
 }
@@ -68,10 +68,14 @@ export interface R2FullUploader extends R2Uploader {
     body: Buffer | Uint8Array,
     contentType: string,
   ): Promise<string>;
-  downloadObject(key: string): Promise<Buffer>;
+  downloadObject(key: string, maxBytes?: number): Promise<Buffer>;
   listObjects(prefix: string): Promise<R2ObjectSummary[]>;
   deleteObject(key: string): Promise<void>;
 }
+
+export const DEFAULT_R2_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+const R2_META_TIMEOUT_MS = 30_000;
+const R2_DATA_TIMEOUT_MS = 120_000;
 
 export interface S3ClientLike {
   send(
@@ -80,6 +84,7 @@ export interface S3ClientLike {
       | GetObjectCommand
       | ListObjectsV2Command
       | DeleteObjectCommand,
+    options?: { abortSignal?: AbortSignal },
   ): Promise<unknown>;
 }
 
@@ -284,7 +289,9 @@ export function createR2Uploader(
         ContentDisposition: `attachment; filename="${sanitizedFilename}"`,
       });
 
-      await s3Client.send(command);
+      await s3Client.send(command, {
+        abortSignal: AbortSignal.timeout(R2_DATA_TIMEOUT_MS),
+      });
 
       logger.info("r2_demo_uploaded", {
         bucket: bucketName,
@@ -313,6 +320,7 @@ export function createR2Uploader(
           ContentType: params.contentType,
           CacheControl: "public, max-age=86400",
         }),
+        { abortSignal: AbortSignal.timeout(R2_DATA_TIMEOUT_MS) },
       );
       logger.info("r2_map_thumbnail_uploaded", {
         bucket: bucketName,
@@ -340,6 +348,7 @@ export function createR2Uploader(
           ContentType: "application/octet-stream",
           ContentDisposition: `attachment; filename="${sanitized}"`,
         }),
+        { abortSignal: AbortSignal.timeout(R2_DATA_TIMEOUT_MS) },
       );
       logger.info("r2_map_pk3_uploaded", {
         bucket: bucketName,
@@ -361,6 +370,7 @@ export function createR2Uploader(
           Body: body,
           ContentType: contentType,
         }),
+        { abortSignal: AbortSignal.timeout(R2_DATA_TIMEOUT_MS) },
       );
       logger.info("r2_asset_uploaded", {
         bucket: bucketName,
@@ -369,29 +379,57 @@ export function createR2Uploader(
       });
       return normalizedKey;
     },
-    async downloadObject(key: string): Promise<Buffer> {
+    async downloadObject(
+      key: string,
+      maxBytes: number = DEFAULT_R2_MAX_DOWNLOAD_BYTES,
+    ): Promise<Buffer> {
       const normalizedKey = key.replace(/^\/+/, "");
       const res = (await s3Client.send(
         new GetObjectCommand({
           Bucket: bucketName,
           Key: normalizedKey,
         }),
+        { abortSignal: AbortSignal.timeout(R2_DATA_TIMEOUT_MS) },
       )) as {
+        ContentLength?: number;
         Body?: {
           transformToByteArray?: () => Promise<Uint8Array>;
           [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
         };
       };
 
+      if (
+        typeof res.ContentLength === "number" &&
+        res.ContentLength > maxBytes
+      ) {
+        throw new Error(
+          `R2 object "${normalizedKey}" exceeds max download size (${res.ContentLength} > ${maxBytes} bytes).`,
+        );
+      }
+
       if (!res.Body) {
         throw new Error(`R2 object "${normalizedKey}" returned an empty body.`);
       }
       if (typeof res.Body.transformToByteArray === "function") {
-        return Buffer.from(await res.Body.transformToByteArray());
+        const bytes = await res.Body.transformToByteArray();
+        if (bytes.byteLength > maxBytes) {
+          throw new Error(
+            `R2 object "${normalizedKey}" exceeds max download size (${bytes.byteLength} > ${maxBytes} bytes).`,
+          );
+        }
+        return Buffer.from(bytes);
       }
       const chunks: Buffer[] = [];
+      let totalBytes = 0;
       for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
-        chunks.push(Buffer.from(chunk));
+        const bufChunk = Buffer.from(chunk);
+        totalBytes += bufChunk.byteLength;
+        if (totalBytes > maxBytes) {
+          throw new Error(
+            `R2 object "${normalizedKey}" exceeds max download size (> ${maxBytes} bytes).`,
+          );
+        }
+        chunks.push(bufChunk);
       }
       return Buffer.concat(chunks);
     },
@@ -407,6 +445,7 @@ export function createR2Uploader(
             ...(normalizedPrefix.length > 0 ? { Prefix: normalizedPrefix } : {}),
             ContinuationToken: continuationToken,
           }),
+          { abortSignal: AbortSignal.timeout(R2_META_TIMEOUT_MS) },
         )) as {
           Contents?: Array<{ Key?: string; Size?: number; LastModified?: Date }>;
           IsTruncated?: boolean;
@@ -441,6 +480,7 @@ export function createR2Uploader(
           Bucket: bucketName,
           Key: normalizedKey,
         }),
+        { abortSignal: AbortSignal.timeout(R2_META_TIMEOUT_MS) },
       );
       logger.info("r2_object_deleted", {
         bucket: bucketName,

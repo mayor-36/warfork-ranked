@@ -1,4 +1,8 @@
-import type { ClipCapturedKill, ClipNearbyEvent } from "@warfork-ranked/shared";
+import {
+  stripWarforkColors,
+  type ClipCapturedKill,
+  type ClipNearbyEvent,
+} from "@warfork-ranked/shared";
 
 export const TIMELINE_WIDTH = 1000;
 
@@ -67,7 +71,7 @@ export function buildTimelineMarkers(clip: {
     markers.push({
       kind: "captured_kill",
       sec: kill.demoSec,
-      label: `Kill: ${kill.victim} (${kill.weapon})`,
+      label: `Kill: ${stripWarforkColors(kill.victim)} (${kill.weapon})`,
     });
   }
 
@@ -81,7 +85,7 @@ export function buildTimelineMarkers(clip: {
           markers.push({
             kind: "pov_kill",
             sec: ev.demoSec,
-            label: `Kill: ${ev.victim} (${ev.weapon})`,
+            label: `Kill: ${stripWarforkColors(ev.victim)} (${ev.weapon})`,
           });
         }
         break;
@@ -90,7 +94,7 @@ export function buildTimelineMarkers(clip: {
         markers.push({
           kind: "death",
           sec: ev.demoSec,
-          label: `Death: ${ev.attacker} (${ev.weapon})`,
+          label: `Death: ${stripWarforkColors(ev.attacker)} (${ev.weapon})`,
         });
         break;
       case "user_suicide":
@@ -101,7 +105,11 @@ export function buildTimelineMarkers(clip: {
         });
         break;
       case "award":
-        markers.push({ kind: "award", sec: ev.demoSec, label: ev.text });
+        markers.push({
+          kind: "award",
+          sec: ev.demoSec,
+          label: stripWarforkColors(ev.text),
+        });
         break;
     }
   }

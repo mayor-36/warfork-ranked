@@ -1,5 +1,5 @@
 import type { APIRoute } from "astro";
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { clipExportRequestSchema } from "@warfork-ranked/shared";
 import {
   clipExports,
@@ -105,38 +105,43 @@ export const POST: APIRoute = async (context) => {
     endSec = timing.endSec;
   }
 
-  const [activeRows, dailyRows] = await Promise.all([
-    playerDb
-      .select({ n: sql<number>`count(*)::int` })
-      .from(clipExports)
-      .where(
-        and(
-          eq(clipExports.requestedBySteamId, player.steamId),
-          inArray(clipExports.status, ["queued", "rendering"]),
-        ),
-      ),
-    playerDb
-      .select({ n: sql<number>`count(*)::int` })
-      .from(clipExports)
-      .where(
-        and(
-          eq(clipExports.requestedBySteamId, player.steamId),
-          gt(clipExports.createdAt, sql`now() - interval '24 hours'`),
-        ),
-      ),
-  ]);
+  const txResult = await playerDb.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`clip_export:${player.steamId}`}))`,
+    );
 
-  const quota = evaluateExportQuota({
-    isAdmin: viewer.isAdmin,
-    activeCount: activeRows[0]?.n ?? 0,
-    dailyCount: dailyRows[0]?.n ?? 0,
-    dailyLimit: permission?.dailyExportLimit ?? null,
-  });
-  if (!quota.ok) {
-    return clipRedirect(clip.id, { error: quota.error });
-  }
+    const [activeRows, dailyRows] = await Promise.all([
+      tx
+        .select({ n: sql<number>`count(*)::int` })
+        .from(clipExports)
+        .where(
+          and(
+            eq(clipExports.requestedBySteamId, player.steamId),
+            inArray(clipExports.status, ["queued", "rendering"]),
+          ),
+        ),
+      tx
+        .select({ n: sql<number>`count(*)::int` })
+        .from(clipExports)
+        .where(
+          and(
+            eq(clipExports.requestedBySteamId, player.steamId),
+            ne(clipExports.status, "failed"),
+            gt(clipExports.createdAt, sql`now() - interval '24 hours'`),
+          ),
+        ),
+    ]);
 
-  const exportId = await playerDb.transaction(async (tx) => {
+    const quota = evaluateExportQuota({
+      isAdmin: viewer.isAdmin,
+      activeCount: activeRows[0]?.n ?? 0,
+      dailyCount: dailyRows[0]?.n ?? 0,
+      dailyLimit: permission?.dailyExportLimit ?? null,
+    });
+    if (!quota.ok) {
+      return { ok: false as const, error: quota.error };
+    }
+
     const [created] = await tx
       .insert(clipExports)
       .values({
@@ -165,10 +170,14 @@ export const POST: APIRoute = async (context) => {
       priority: exportJobPriority(tier),
       requestedBySteamId: player.steamId,
     });
-    return created.id;
+    return { ok: true as const, exportId: created.id };
   });
 
+  if (!txResult.ok) {
+    return clipRedirect(clip.id, { error: txResult.error });
+  }
+
   return clipRedirect(clip.id, {
-    notice: `HEVC ${tier} export queued (#${exportId}).`,
+    notice: `HEVC ${tier} export queued (#${txResult.exportId}).`,
   });
 };

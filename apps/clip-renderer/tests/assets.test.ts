@@ -105,4 +105,32 @@ describe("syncAssetDescriptors", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("rejects path traversal in asset filenames before touching disk", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "wf-assets-trav-"));
+    try {
+      await expect(
+        syncAssetDescriptors(
+          [
+            {
+              kind: "hud_pk3",
+              filename: "../../evil.pk3",
+              r2Key: "assets/huds/evil.pk3",
+              expectedSha256: null,
+            },
+          ],
+          {
+            enabled: true,
+            downloadObject: async () => Buffer.from("PK\x03\x04"),
+          },
+          {
+            clientBasewfDir: join(tmp, "client"),
+            assetsBasewfDir: join(tmp, "assets"),
+          },
+        ),
+      ).rejects.toThrow(/Unsafe persistent asset filename/i);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

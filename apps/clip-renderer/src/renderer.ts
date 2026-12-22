@@ -6,7 +6,7 @@ import {
 } from "@warfork-ranked/shared";
 import type { Database } from "@warfork-ranked/db";
 import { syncPersistentAssetsFromDb } from "./assets.js";
-import { encodeCapturedClip } from "./encoder.js";
+import { encodeCapturedClip, RENDER_TIER_SPECS } from "./encoder.js";
 import type { ClipRendererEnv } from "./env.js";
 import { defaultLogger, type Logger } from "./logger.js";
 import {
@@ -43,12 +43,27 @@ export async function executeRenderJob(
   deps: RenderJobDeps,
 ): Promise<CompletedRenderArtifacts> {
   const logger = deps.logger ?? defaultLogger;
+  const spec = RENDER_TIER_SPECS[job.tier];
+  const deadlineMs = Date.now() + spec.timeoutMs;
   const jobScratchDir = join(
     deps.env.clipScratchDir,
     `job_${job.id}_${Date.now()}`,
   );
 
   await mkdir(jobScratchDir, { recursive: true });
+
+  const safeUpdateProgress = async (pct: number, stage: string): Promise<void> => {
+    try {
+      await updateJobProgress(deps.db, job.id, pct, stage);
+    } catch (err: unknown) {
+      logger.warn("clip_render_progress_update_failed", {
+        jobId: job.id,
+        pct,
+        stage,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
 
   try {
     if (!job.match.demoR2Key) {
@@ -57,7 +72,7 @@ export async function executeRenderJob(
       );
     }
 
-    await updateJobProgress(deps.db, job.id, 10, "preparing_assets");
+    await safeUpdateProgress(10, "preparing_assets");
 
     await syncPersistentAssetsFromDb(deps.db, deps.r2Client, {
       clientBasewfDir: join(deps.env.warforkClientDir, "basewf"),
@@ -72,10 +87,23 @@ export async function executeRenderJob(
     let povStepOffset = 0;
     try {
       const parsed = parseDemoEvents(demoBytes);
-      const sortedPlayers = Object.values(parsed.players).sort(
+      // Filter to active combatants (players involved in kills/deaths/suicides)
+      // so spectators in lower entity slots do not shift multipov weapnext offset.
+      const combatEnts = new Set<number>();
+      for (const ev of parsed.events) {
+        if (ev.type !== "award") {
+          if (ev.victimEnt > 0) combatEnts.add(ev.victimEnt);
+          if (ev.attackerEnt > 0) combatEnts.add(ev.attackerEnt);
+        }
+      }
+      const allPlayers = Object.values(parsed.players).sort(
         (a, b) => a.entNum - b.entNum,
       );
-      const idx = sortedPlayers.findIndex(
+      const activePlayers =
+        combatEnts.size >= 2
+          ? allPlayers.filter((p) => combatEnts.has(p.entNum))
+          : allPlayers;
+      const idx = activePlayers.findIndex(
         (p) =>
           (p.steamId && p.steamId === job.clip.povSteamId) ||
           p.cleanName.toLowerCase() === job.clip.povNameClean.toLowerCase(),
@@ -83,7 +111,12 @@ export async function executeRenderJob(
       if (idx >= 0) {
         povStepOffset = idx;
       }
-    } catch {
+    } catch (err: unknown) {
+      logger.warn("clip_render_pov_offset_parse_failed", {
+        jobId: job.id,
+        clipId: job.clip.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
       povStepOffset = 0;
     }
 
@@ -100,13 +133,12 @@ export async function executeRenderJob(
       scratchDir: jobScratchDir,
       xvfbDisplay: deps.env.xvfbDisplay,
       ffmpegPath: deps.env.ffmpegPath,
+      deadlineMs,
       logger,
-      onProgress: async (pct, stage) => {
-        await updateJobProgress(deps.db, job.id, pct, stage);
-      },
+      onProgress: safeUpdateProgress,
     });
 
-    await updateJobProgress(deps.db, job.id, 75, "encoding");
+    await safeUpdateProgress(75, "encoding");
 
     const isPublicPreview = job.jobKind === "public_preview";
     const outputVideoPath = join(jobScratchDir, "output.mp4");
@@ -114,10 +146,14 @@ export async function executeRenderJob(
       ? join(jobScratchDir, "poster.webp")
       : null;
 
-    // Pick anchor kill timestamp relative to clip start for poster thumbnail
+    // Pick anchor kill timestamp relative to clip start only if it falls inside [startSec, endSec]
     const lastKill =
       job.clip.capturedKills[job.clip.capturedKills.length - 1];
-    const thumbnailSeekSec = lastKill
+    const hasInWindowKill =
+      lastKill !== undefined &&
+      lastKill.demoSec >= job.startSec &&
+      lastKill.demoSec <= job.endSec;
+    const thumbnailSeekSec = hasInWindowKill
       ? Math.max(0, lastKill.demoSec - job.startSec)
       : Math.max(0, (job.endSec - job.startSec) / 2);
 
@@ -138,9 +174,11 @@ export async function executeRenderJob(
       scratchDir: jobScratchDir,
       ffmpegPath: deps.env.ffmpegPath,
       ffprobePath: deps.env.ffprobePath,
+      deadlineMs,
+      logger,
     });
 
-    await updateJobProgress(deps.db, job.id, 90, "uploading_r2");
+    await safeUpdateProgress(90, "uploading_r2");
 
     const now = new Date();
     if (isPublicPreview) {

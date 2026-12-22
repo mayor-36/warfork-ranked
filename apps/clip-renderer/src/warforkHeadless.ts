@@ -9,16 +9,17 @@ import {
   readSync,
   statSync,
 } from "node:fs";
-import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import {
-  computeDemoJumpWindow,
+  LEAD_IN_SEC,
   stripWarforkColors,
   validateClipRenderPresetCfg,
   type ClipRenderTier,
 } from "@warfork-ranked/shared";
 import { prepareJobHomeBasewf } from "./assets.js";
 import {
+  buildSanitizedChildEnv,
   measureAudioMeanVolumeDb,
   RENDER_TIER_SPECS,
 } from "./encoder.js";
@@ -63,6 +64,44 @@ export function formatDemoJumpTime(seconds: number): string {
   const mins = Math.floor(total / 60);
   const secs = total % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+/**
+ * Computes integer-second `demojump MM:SS` target and exact lead-in seconds to
+ * trim in FFmpeg so sub-second fractional parts of `startSec` are never lost.
+ */
+export function computeIntegerDemoJumpWindow(
+  startSec: number,
+  leadInSec: number = LEAD_IN_SEC,
+): { jumpSec: number; actualLeadInSec: number } {
+  const safeStart = Math.max(0, Number(startSec) || 0);
+  const safeLead = Math.max(0, Number(leadInSec) || 0);
+  const jumpSec = Math.floor(Math.max(0, safeStart - safeLead));
+  const actualLeadInSec = Math.round((safeStart - jumpSec) * 1000) / 1000;
+  return { jumpSec, actualLeadInSec };
+}
+
+async function linkOrCopyDemo(srcPath: string, destPath: string): Promise<void> {
+  try {
+    await symlink(srcPath, destPath);
+  } catch {
+    await copyFile(srcPath, destPath);
+  }
+}
+
+async function countAviFramesAsync(dir: string): Promise<number> {
+  try {
+    const entries = await readdir(dir);
+    let count = 0;
+    for (const name of entries) {
+      if (IMAGE_EXTENSIONS.has(extname(name).toLowerCase())) {
+        count += 1;
+      }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
 }
 
 export interface ConsoleLogEntry {
@@ -484,8 +523,8 @@ export function buildSafePresetCfgContent(rawPresetCfg: string): string {
   return `${validated.normalizedCfg}\n`;
 }
 
-async function killChildProcess(proc: ChildProcess | null): Promise<void> {
-  if (!proc || proc.exitCode !== null || proc.killed) {
+export async function killChildProcess(proc: ChildProcess | null): Promise<void> {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
     return;
   }
   try {
@@ -497,7 +536,7 @@ async function killChildProcess(proc: ChildProcess | null): Promise<void> {
     new Promise<void>((resolve) => proc.once("exit", () => resolve())),
     delay(3000),
   ]);
-  if (proc.exitCode === null) {
+  if (proc.exitCode === null && proc.signalCode === null) {
     try {
       proc.kill("SIGKILL");
     } catch {
@@ -539,13 +578,15 @@ async function startXvfb(
       "-screen",
       "0",
       `${width}x${height}x24`,
+      "-nolisten",
+      "tcp",
       "-ac",
       "+extension",
       "GLX",
       "+render",
       "-noreset",
     ],
-    { stdio: "ignore" },
+    { env: buildSanitizedChildEnv(), stdio: "ignore" },
   );
 
   // Wait deterministically for the X11 Unix socket to appear (up to 5s)
@@ -569,12 +610,10 @@ async function startXvfb(
     await delay(100);
   }
 
-  if (proc.exitCode !== null) {
-    throw new Error(
-      `Xvfb (${display}) exited immediately with code ${proc.exitCode}.`,
-    );
-  }
-  return { proc, display };
+  await killChildProcess(proc);
+  throw new Error(
+    `Timed out waiting for Xvfb (${display}) socket at ${socketPath}.`,
+  );
 }
 
 async function startIsolatedPulseAudio(
@@ -602,7 +641,7 @@ async function startIsolatedPulseAudio(
       "--load=module-null-sink sink_name=wf_clip_sink sink_properties=device.description=wf_clip_sink",
     ],
     {
-      env: { ...process.env, ...env },
+      env: buildSanitizedChildEnv(env),
       stdio: "ignore",
     },
   );
@@ -617,7 +656,7 @@ async function startIsolatedPulseAudio(
     try {
       await new Promise<void>((resolve, reject) => {
         const check = spawn("pactl", ["info"], {
-          env: { ...process.env, ...env },
+          env: buildSanitizedChildEnv(env),
           stdio: "ignore",
         });
         const killTimer = setTimeout(() => {
@@ -659,13 +698,29 @@ async function startIsolatedPulseAudio(
 async function sendXdotoolKey(display: string, key: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const child = spawn("xdotool", ["key", "--clearmodifiers", key], {
-      env: { ...process.env, DISPLAY: display },
+      env: buildSanitizedChildEnv({ DISPLAY: display }),
       stdio: "ignore",
     });
-    child.once("exit", (code) =>
-      code === 0 ? resolve() : reject(new Error(`xdotool exited with ${code}`)),
-    );
-    child.once("error", reject);
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      reject(new Error(`xdotool key "${key}" timed out after 10s`));
+    }, 10_000);
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`xdotool exited with ${code}`));
+      }
+    });
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
   });
 }
 
@@ -729,13 +784,8 @@ class HeadlessWarforkSession {
     await writeFile(
       autoexecPath,
       [
-        'seta logconsole "console.log"',
-        'seta logconsole_flush "1"',
-        'set cg_autoaction_screenshot "0"',
-        'set cg_autoaction_demo "0"',
         // Fast software-rendering (llvmpipe) defaults before preset so admin
-        // presets retain authority if they explicitly override any of these.
-        'set r_multithreading "0"',
+        // presets retain authority over cosmetic visual settings.
         'set r_fxaa "0"',
         'set r_soft_particles "0"',
         'set r_shadows "0"',
@@ -747,6 +797,13 @@ class HeadlessWarforkSession {
         'set r_lighting_maxglsldlights "2"',
         'set r_outlines_world "0"',
         "exec wf_clip_preset.cfg",
+        // Safety-critical engine & logging cvars enforced AFTER preset
+        'seta logconsole "console.log"',
+        'seta logconsole_flush "1"',
+        'set cg_autoaction_screenshot "0"',
+        'set cg_autoaction_demo "0"',
+        'set cg_autoaction_stats "0"',
+        'set r_multithreading "0"',
         ...extraCvarLines,
         'bind F8 "exec wf_clip_cmd.cfg"',
         "",
@@ -790,17 +847,16 @@ class HeadlessWarforkSession {
     let stderrTail = "";
     this.proc = spawn(binaryPath, args, {
       cwd: this.opts.clientDir,
-      env: {
-        ...process.env,
+      env: buildSanitizedChildEnv({
         HOME: this.opts.homeDir,
         XDG_DATA_HOME: xdgDataHome,
         XDG_CACHE_HOME: xdgCacheHome,
         DISPLAY: this.opts.display,
         LIBGL_ALWAYS_SOFTWARE: "1",
-        LP_NUM_THREADS: process.env.LP_NUM_THREADS ?? "3",
+        LP_NUM_THREADS: process.env.LP_NUM_THREADS ?? "2",
         SDL_VIDEODRIVER: "x11",
-        ...this.opts.extraEnv,
-      },
+        ...(this.opts.extraEnv ?? {}),
+      }),
       stdio: ["ignore", "ignore", "pipe"],
     });
 
@@ -919,7 +975,23 @@ class HeadlessWarforkSession {
     }
   }
 
+  get hasExited(): boolean {
+    return this.exitAbort.signal.aborted;
+  }
+
+  get exitReason(): string {
+    const r = this.exitAbort.signal.reason;
+    return r instanceof Error ? r.message : String(r ?? "warfork.x86_64 exited unexpectedly");
+  }
+
   async loadDemo(demoRelName: string): Promise<void> {
+    await this.runCommands([], {
+      timeoutMs: 15_000,
+      label: `pre-demo-load ping (${demoRelName})`,
+      retryable: true,
+      retryIntervalMs: 1000,
+    });
+
     const cursor = this.tailer.getCursor();
     const loadedAck = this.tailer.waitForLine(
       (clean) => DEMO_LOADED_RE.test(clean.trim()),
@@ -936,6 +1008,7 @@ class HeadlessWarforkSession {
       this.runCommands([`demo "${demoRelName}"`], {
         timeoutMs: 25_000,
         label: `demo cmd (${demoRelName})`,
+        retryable: false,
         abortMatchers: DEMO_LOAD_ERROR_MATCHERS,
       }),
       loadedAck,
@@ -979,6 +1052,7 @@ class HeadlessWarforkSession {
     await this.runCommands([`demojump ${mmss}`], {
       timeoutMs: 20_000,
       label: `demojump ${mmss}`,
+      retryable: false,
     });
     if (settleMs > 0) {
       await delay(settleMs);
@@ -1022,6 +1096,7 @@ export interface HeadlessCaptureInput {
   scratchDir: string;
   xvfbDisplay: string;
   ffmpegPath?: string;
+  deadlineMs?: number;
   logger?: Logger;
   onProgress?: (pct: number, stage: string) => void | Promise<void>;
 }
@@ -1053,7 +1128,9 @@ export async function captureHeadlessClip(
   const spec = RENDER_TIER_SPECS[input.tier];
   const ffmpegPath = input.ffmpegPath ?? "ffmpeg";
   const safePresetCfg = buildSafePresetCfgContent(input.presetCfg);
-  const { jumpSec, actualLeadInSec } = computeDemoJumpWindow(input.startSec);
+  const { jumpSec, actualLeadInSec } = computeIntegerDemoJumpWindow(
+    input.startSec,
+  );
   const clipDurationSec = Math.max(1, input.endSec - input.startSec);
   const captureDurationSec = Math.max(1, input.endSec - jumpSec);
   const povStepOffset = Math.max(0, Math.floor(input.povStepOffset ?? 0));
@@ -1067,7 +1144,7 @@ export async function captureHeadlessClip(
     input.clipAssetsDir,
   );
   const demoName = "clip_job.wfdz22";
-  await copyFile(input.demoFilePath, join(demosDir, demoName));
+  await linkOrCopyDemo(input.demoFilePath, join(demosDir, demoName));
 
   let xvfbProc: ChildProcess | null = null;
   let pulseProc: ChildProcess | null = null;
@@ -1106,10 +1183,10 @@ export async function captureHeadlessClip(
 
     await session.loadDemo(demoName);
     await session.lockMultipov(povStepOffset);
-    await session.jumpTo(jumpSec);
 
-    // Confirm Warfork is actively accepting F8 triggers after demojump before
-    // issuing the non-retrying `demoavi` toggle command.
+    // Confirm Warfork is actively accepting F8 triggers BEFORE issuing the
+    // atomic `demojump + demoavi` sequence so video frame 0 aligns exactly
+    // with `jumpSec` (zero post-jump settle/ping drift).
     await session.runCommands([], {
       timeoutMs: 15_000,
       label: "pre-demoavi ping",
@@ -1119,9 +1196,10 @@ export async function captureHeadlessClip(
 
     const aviRootDir = join(homeBasewfDir, "avi");
     const passAStartMs = Date.now();
-    await session.runCommands(["demoavi"], {
-      timeoutMs: 20_000,
-      label: "start demoavi",
+    const jumpMmss = formatDemoJumpTime(jumpSec);
+    await session.runCommands([`demojump ${jumpMmss}`, "demoavi"], {
+      timeoutMs: 25_000,
+      label: `demojump ${jumpMmss} + start demoavi`,
       retryable: false,
     });
 
@@ -1131,40 +1209,57 @@ export async function captureHeadlessClip(
       Math.ceil(captureDurationSec * getCaptureFps());
 
     const PASS_A_STALL_TIMEOUT_MS = 90_000;
-    const passADeadline = Date.now() + spec.timeoutMs;
+    const passADeadline =
+      input.deadlineMs !== undefined
+        ? Math.min(input.deadlineMs, Date.now() + spec.timeoutMs)
+        : Date.now() + spec.timeoutMs;
     let lastReportedPct = 15;
     let aviOutput = discoverDemoAviOutput(aviRootDir);
+    let cachedFrameDir = aviOutput.frameDir;
     let lastFrameCount = aviOutput.frameCount;
     let lastFrameProgressMs = Date.now();
 
     while (
-      aviOutput.frameCount < getTargetFrames() &&
+      lastFrameCount < getTargetFrames() &&
       !session.demoCompleted
     ) {
+      if (session.hasExited) {
+        const tail = session.getRecentConsoleLines(15).join(" | ");
+        throw new Error(
+          `Pass A warfork.x86_64 exited unexpectedly (${session.exitReason}) at ${lastFrameCount}/${getTargetFrames()} frames${tail ? ` [console tail: ${tail}]` : ""}.`,
+        );
+      }
       const targetFrames = getTargetFrames();
       const nowMs = Date.now();
       if (nowMs > passADeadline) {
         throw new Error(
-          `Pass A demoavi timed out after ${Math.round(spec.timeoutMs / 1000)}s (captured ${aviOutput.frameCount}/${targetFrames} frames).`,
+          `Pass A demoavi timed out after ${Math.round(spec.timeoutMs / 1000)}s (captured ${lastFrameCount}/${targetFrames} frames).`,
         );
       }
       if (nowMs - lastFrameProgressMs > PASS_A_STALL_TIMEOUT_MS) {
         const tail = session.getRecentConsoleLines(15).join(" | ");
         throw new Error(
-          `Pass A demoavi stalled at ${aviOutput.frameCount}/${targetFrames} frames for ${Math.round(PASS_A_STALL_TIMEOUT_MS / 1000)}s${tail ? ` [console tail: ${tail}]` : ""}.`,
+          `Pass A demoavi stalled at ${lastFrameCount}/${targetFrames} frames for ${Math.round(PASS_A_STALL_TIMEOUT_MS / 1000)}s${tail ? ` [console tail: ${tail}]` : ""}.`,
         );
       }
       await delay(1000);
-      aviOutput = discoverDemoAviOutput(aviRootDir);
-      if (aviOutput.frameCount > lastFrameCount) {
-        lastFrameCount = aviOutput.frameCount;
+      let currentFrameCount: number;
+      if (cachedFrameDir) {
+        currentFrameCount = await countAviFramesAsync(cachedFrameDir);
+      } else {
+        aviOutput = discoverDemoAviOutput(aviRootDir);
+        cachedFrameDir = aviOutput.frameDir;
+        currentFrameCount = aviOutput.frameCount;
+      }
+      if (currentFrameCount > lastFrameCount) {
+        lastFrameCount = currentFrameCount;
         lastFrameProgressMs = Date.now();
       }
       const pct = Math.min(
         60,
         15 +
           Math.round(
-            (aviOutput.frameCount / Math.max(1, getTargetFrames())) * 45,
+            (lastFrameCount / Math.max(1, getTargetFrames())) * 45,
           ),
       );
       if (pct >= lastReportedPct + 5) {
@@ -1247,7 +1342,7 @@ export async function captureHeadlessClip(
         audioScratchDir,
         input.clipAssetsDir,
       );
-      await copyFile(input.demoFilePath, join(audioPrep.demosDir, demoName));
+      await linkOrCopyDemo(input.demoFilePath, join(audioPrep.demosDir, demoName));
 
       session = new HeadlessWarforkSession({
         clientDir: input.warforkClientDir,
@@ -1277,7 +1372,15 @@ export async function captureHeadlessClip(
       await session.loadDemo(demoName);
       await session.lockMultipov(povStepOffset);
 
+      await session.runCommands([], {
+        timeoutMs: 15_000,
+        label: "pre-audio-jump ping",
+        retryable: true,
+        retryIntervalMs: 1000,
+      });
+
       finalAudioPath = join(input.scratchDir, "audio_pass.wav");
+      const audioRecStartMs = Date.now();
       audioRecProc = spawn(
         ffmpegPath,
         [
@@ -1296,21 +1399,33 @@ export async function captureHeadlessClip(
           finalAudioPath,
         ],
         {
-          env: { ...process.env, ...pulse.env },
+          env: buildSanitizedChildEnv(pulse.env),
           stdio: "ignore",
         },
       );
 
-      await delay(250);
-      const audioRecStartMs = Date.now();
+      await delay(150);
       await session.jumpTo(jumpSec, 0);
       const jumpDoneMs = Date.now();
       const audioPreJumpSec = Math.max(0, (jumpDoneMs - audioRecStartMs) / 1000);
       audioLeadInSec = Math.round((actualLeadInSec + audioPreJumpSec) * 1000) / 1000;
 
       const waitMs = Math.ceil((captureDurationSec + 0.8) * 1000);
-      const audioDeadline = Date.now() + waitMs;
+      const audioDeadline =
+        input.deadlineMs !== undefined
+          ? Math.min(input.deadlineMs, Date.now() + waitMs)
+          : Date.now() + waitMs;
       while (Date.now() < audioDeadline && !session.demoCompleted) {
+        if (session.hasExited) {
+          throw new Error(
+            `Pass B warfork.x86_64 exited unexpectedly during audio capture (${session.exitReason}).`,
+          );
+        }
+        if (audioRecProc && audioRecProc.exitCode !== null) {
+          throw new Error(
+            `Pass B ffmpeg audio recorder exited early with code ${audioRecProc.exitCode}.`,
+          );
+        }
         await delay(200);
       }
 

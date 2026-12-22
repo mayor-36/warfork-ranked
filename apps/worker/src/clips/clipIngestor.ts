@@ -98,11 +98,12 @@ function resolveNamesForClip(
   let povNameClean = povParticipant?.nameClean ?? "";
 
   if (!povNameClean) {
-    const demoPlayer = Object.values(parsedDemo.players).find(
-      (p) =>
-        (p.steamId && p.steamId === clip.povSteamId) ||
-        (clip.povClientNum !== null && p.slot === clip.povClientNum),
-    );
+    const demoPlayers = Object.values(parsedDemo.players);
+    const demoPlayer =
+      demoPlayers.find((p) => p.steamId && p.steamId === clip.povSteamId) ??
+      demoPlayers.find(
+        (p) => clip.povClientNum !== null && p.slot === clip.povClientNum,
+      );
     if (demoPlayer) {
       povNameRaw = demoPlayer.rawName || demoPlayer.cleanName;
       povNameClean = demoPlayer.cleanName || demoPlayer.rawName;
@@ -209,9 +210,14 @@ export async function ingestClipsForMatch(
     },
   );
 
+  const headerDuration =
+    parsedBase.header?.duration && parsedBase.header.duration > 0
+      ? parsedBase.header.duration
+      : 0;
   const demoDurationSec = Math.max(
     0,
-    parsedBase.header?.duration ?? parsedBase.lastDemoSec ?? 0,
+    headerDuration,
+    parsedBase.lastDemoSec ?? 0,
   );
 
   const participants = await db
@@ -311,12 +317,16 @@ export async function ingestClipsForMatch(
     for (const clip of mergedClips) {
       let startSec = clip.startSec;
       let endSec = clip.endSec;
+      let autoStartSec = clip.autoStartSec;
+      let autoEndSec = clip.autoEndSec;
 
       if (endSec - startSec < 1 && demoDurationSec >= 1) {
         endSec = Math.min(demoDurationSec, startSec + 1);
         if (endSec - startSec < 1) {
           startSec = Math.max(0, endSec - 1);
         }
+        autoStartSec = startSec;
+        autoEndSec = endSec;
       }
 
       if (endSec - startSec < 0.5) {
@@ -355,8 +365,8 @@ export async function ingestClipsForMatch(
           primaryWeapon: clip.primaryWeapon,
           capturedKillsJson: clip.capturedKills,
           nearbyEventsJson: clip.nearbyEvents,
-          autoStartSec: clip.autoStartSec,
-          autoEndSec: clip.autoEndSec,
+          autoStartSec,
+          autoEndSec,
           startSec,
           endSec,
           previewStatus: "queued",
@@ -448,6 +458,51 @@ export async function ingestClipsForMatchById(
   return ingestClipsForMatch(db, match, options);
 }
 
+const MAX_SWEEP_TRANSIENT_FAILURES = 5;
+const sweepBackoffByMatchId = new Map<
+  number,
+  { failures: number; retryAfterMs: number }
+>();
+
+function isPermanentDemoIngestError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const e = err as {
+    name?: string;
+    Code?: string;
+    code?: string;
+    message?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+  if (
+    e.name === "NoSuchKey" ||
+    e.name === "NotFound" ||
+    e.Code === "NoSuchKey" ||
+    e.code === "NoSuchKey" ||
+    e.$metadata?.httpStatusCode === 404
+  ) {
+    return true;
+  }
+  if (
+    e.code === "Z_DATA_ERROR" ||
+    e.code === "Z_BUF_ERROR" ||
+    e.code === "ERR_BUFFER_TOO_LARGE"
+  ) {
+    return true;
+  }
+  const msg = typeof e.message === "string" ? e.message : "";
+  return (
+    msg.includes("exceeds max download size") ||
+    msg.includes("byte limit") ||
+    msg.includes("incorrect header check")
+  );
+}
+
+export function resetClipIngestBackoffForTest(): void {
+  sweepBackoffByMatchId.clear();
+}
+
 /**
  * Sweeps matches with unprocessed in-game clip bookmarks and an archived R2
  * demo, parsing demos and enqueuing `720p60` public preview render jobs.
@@ -458,6 +513,8 @@ export async function sweepPendingMatchClips(
 ): Promise<SweepPendingMatchClipsResult> {
   const logger = options.logger ?? defaultLogger;
   const limit = options.limit ?? 10;
+  const nowFn = options.now ?? (() => new Date());
+  const nowMs = nowFn().getTime();
 
   if (!options.r2Uploader.enabled) {
     return {
@@ -469,7 +526,7 @@ export async function sweepPendingMatchClips(
     };
   }
 
-  const pendingMatches = await db
+  const candidateMatches = await db
     .select({
       id: matches.id,
       mapName: matches.mapName,
@@ -488,7 +545,14 @@ export async function sweepPendingMatchClips(
       ),
     )
     .orderBy(asc(matches.endedAt))
-    .limit(limit);
+    .limit(Math.max(limit * 5, 50));
+
+  const pendingMatches = candidateMatches
+    .filter((m) => {
+      const state = sweepBackoffByMatchId.get(m.id);
+      return !state || state.retryAfterMs <= nowMs;
+    })
+    .slice(0, limit);
 
   let matchesProcessed = 0;
   let clipsInserted = 0;
@@ -500,8 +564,9 @@ export async function sweepPendingMatchClips(
       const result = await ingestClipsForMatch(db, match, {
         r2Uploader: options.r2Uploader,
         logger,
-        now: options.now,
+        now: nowFn,
       });
+      sweepBackoffByMatchId.delete(match.id);
       if (result.status === "processed") {
         matchesProcessed += 1;
         clipsInserted += result.clipsInserted;
@@ -509,11 +574,39 @@ export async function sweepPendingMatchClips(
       }
     } catch (err: unknown) {
       errors += 1;
-      logger.error("clip_ingest_sweep_match_error", {
-        matchId: match.id,
-        demoR2Key: match.demoR2Key,
-        error: serializeError(err),
-      });
+      const prev = sweepBackoffByMatchId.get(match.id);
+      const failures = (prev?.failures ?? 0) + 1;
+      const permanent =
+        isPermanentDemoIngestError(err) ||
+        failures >= MAX_SWEEP_TRANSIENT_FAILURES;
+
+      if (permanent) {
+        sweepBackoffByMatchId.delete(match.id);
+        logger.error("clip_ingest_demo_unrecoverable", {
+          matchId: match.id,
+          demoR2Key: match.demoR2Key,
+          failures,
+          error: serializeError(err),
+        });
+        await db
+          .update(matches)
+          .set({ clipsProcessedAt: nowFn() })
+          .where(eq(matches.id, match.id))
+          .catch(() => {});
+      } else {
+        const backoffMs = Math.min(30 * 60_000, 60_000 * 2 ** (failures - 1));
+        sweepBackoffByMatchId.set(match.id, {
+          failures,
+          retryAfterMs: nowMs + backoffMs,
+        });
+        logger.error("clip_ingest_sweep_match_error", {
+          matchId: match.id,
+          demoR2Key: match.demoR2Key,
+          failures,
+          retryInSec: Math.round(backoffMs / 1000),
+          error: serializeError(err),
+        });
+      }
     }
   }
 

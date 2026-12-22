@@ -62,6 +62,10 @@ export async function ensureAdminWebRole(
         tbl    text;
         seq    text;
       BEGIN
+        IF v_user = current_user THEN
+          RAISE EXCEPTION 'Refusing to alter current_user role %', v_user;
+        END IF;
+
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_user) THEN
           EXECUTE format(
             'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',

@@ -5,12 +5,14 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_CLIP_RENDER_PRESET_CFG } from "@warfork-ranked/shared";
 import {
   buildSafePresetCfgContent,
+  computeIntegerDemoJumpWindow,
   ConsoleLogTailer,
   detectAudioCaptureStrategy,
   discoverDemoAviOutput,
   formatDemoJumpTime,
   resolveEffectiveCaptureFps,
 } from "../src/warforkHeadless.js";
+import { buildSanitizedChildEnv } from "../src/encoder.js";
 
 describe("formatDemoJumpTime", () => {
   it("formats seconds into MM:SS", () => {
@@ -131,6 +133,35 @@ describe("discoverDemoAviOutput & ConsoleLogTailer", () => {
     } finally {
       tailer.stop();
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("computes integer demojump window preserving fractional lead-in seconds", () => {
+    expect(computeIntegerDemoJumpWindow(45.8)).toEqual({
+      jumpSec: 43,
+      actualLeadInSec: 2.8,
+    });
+    expect(computeIntegerDemoJumpWindow(1.2)).toEqual({
+      jumpSec: 0,
+      actualLeadInSec: 1.2,
+    });
+  });
+
+  it("strips DATABASE_URL and R2 secrets from sanitized child process env", () => {
+    const prevDb = process.env.DATABASE_URL;
+    const prevR2 = process.env.R2_SECRET_ACCESS_KEY;
+    process.env.DATABASE_URL = "postgres://secret";
+    process.env.R2_SECRET_ACCESS_KEY = "super-secret";
+    try {
+      const clean = buildSanitizedChildEnv({ DISPLAY: ":99" });
+      expect(clean.DATABASE_URL).toBeUndefined();
+      expect(clean.R2_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(clean.DISPLAY).toBe(":99");
+    } finally {
+      if (prevDb === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDb;
+      if (prevR2 === undefined) delete process.env.R2_SECRET_ACCESS_KEY;
+      else process.env.R2_SECRET_ACCESS_KEY = prevR2;
     }
   });
 });

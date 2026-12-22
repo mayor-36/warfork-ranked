@@ -52,12 +52,15 @@ describe("buildH264TwoPassArgs & buildHevcEncodeArgs", () => {
     expect(pass1[pass1.indexOf("-r") + 1]).toBe("60");
     expect(pass1).toContain("-ss");
     expect(pass1[pass1.indexOf("-ss") + 1]).toBe("2");
-    expect(pass1[pass1.lastIndexOf("-ss") + 1]).toBe("2.35");
+    expect(pass1).not.toContain("/tmp/audio.wav");
+    expect(pass1).toContain("-threads");
+    expect(pass1[pass1.indexOf("-threads") + 1]).toBe("2");
     expect(pass1).toContain("-t");
     expect(pass1[pass1.indexOf("-t") + 1]).toBe("18.5");
     expect(pass1).toContain("libx264");
     expect(pass1).toContain("-an");
 
+    expect(pass2[pass2.lastIndexOf("-ss") + 1]).toBe("2.35");
     expect(pass2).toContain("-b:v");
     expect(pass2[pass2.indexOf("-b:v") + 1]).toBe("4938k");
     expect(pass2).toContain("-movflags");
@@ -79,6 +82,7 @@ describe("buildH264TwoPassArgs & buildHevcEncodeArgs", () => {
     });
 
     expect(args).toContain("libx265");
+    expect(args).toContain("-x265-params");
     expect(args).toContain("-tag:v");
     expect(args[args.indexOf("-tag:v") + 1]).toBe("hvc1");
     expect(args).toContain("-crf");

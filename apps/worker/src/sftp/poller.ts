@@ -1132,7 +1132,9 @@ export async function pollServerSftp(
               demoFilename: matchedDemo.filename,
               demoR2Key,
             });
-            await triggerDemoAttachedHook(existingRecord.matchId);
+            if (parsedMatch.clips.length > 0) {
+              await triggerDemoAttachedHook(existingRecord.matchId);
+            }
           } else {
             logger.info("sftp_match_demo_backfill_expired", {
               serverSlug: server.slug,
@@ -1189,13 +1191,32 @@ export async function pollServerSftp(
             }
           } else {
             skippedDuplicates += 1;
-            logger.info("sftp_match_skipped_duplicate", {
-              serverSlug: server.slug,
-              filename,
-              matchUuid: ingestResult.matchUuid,
-              matchId: ingestResult.matchId,
-              source: "ingest",
-            });
+            if (matchedDemo !== null) {
+              await attachDemoFn(ingestResult.matchId, {
+                demoFilename: matchedDemo.filename,
+                demoSizeBytes: matchedDemo.sizeBytes ?? null,
+                demoR2Key,
+              });
+              logger.info("sftp_match_demo_backfilled_on_duplicate", {
+                serverSlug: server.slug,
+                filename,
+                matchUuid: ingestResult.matchUuid,
+                matchId: ingestResult.matchId,
+                demoFilename: matchedDemo.filename,
+                demoR2Key,
+              });
+              if (parsedMatch.clips.length > 0) {
+                await triggerDemoAttachedHook(ingestResult.matchId);
+              }
+            } else {
+              logger.info("sftp_match_skipped_duplicate", {
+                serverSlug: server.slug,
+                filename,
+                matchUuid: ingestResult.matchUuid,
+                matchId: ingestResult.matchId,
+                source: "ingest",
+              });
+            }
           }
         }
 

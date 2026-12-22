@@ -3,6 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   CLIP_PUBLIC_PREVIEW_MAX_BYTES,
+  CLIP_RENDER_TIERS,
   DEFAULT_CLIP_RENDER_PRESET_CFG,
   parseDemoEvents,
   type ClipRenderTier,
@@ -13,6 +14,7 @@ import {
   execFileAsync,
   measureAudioLoudness,
   measureAudioMeanVolumeDb,
+  RENDER_TIER_SPECS,
 } from "./encoder.js";
 import {
   isMainModule,
@@ -58,21 +60,22 @@ async function runPreflightChecks(
   results.push(await checkBinary("ffmpeg", ["-version"]));
   results.push(await checkBinary("ffprobe", ["-version"]));
 
-  // Check llvmpipe OpenGL via xvfb-run / glxinfo if available
+  // Check llvmpipe OpenGL via xvfb-run -a / glxinfo if available
   try {
     const { stdout } = await execFileAsync(
       "sh",
       [
         "-c",
-        "LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -n 88 -s '-screen 0 640x480x24 +extension GLX' glxinfo -B 2>/dev/null | grep -i -E 'OpenGL renderer|OpenGL version' || true",
+        "LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 640x480x24 +extension GLX' glxinfo -B 2>/dev/null | grep -i -E 'OpenGL renderer|OpenGL version' || true",
       ],
       { timeout: 10_000 },
     );
     const trimmed = stdout.trim();
+    const isMesaSoftware = /llvmpipe|mesa/i.test(trimmed);
     results.push({
       name: "gl:llvmpipe",
-      ok: trimmed.length > 0,
-      detail: trimmed || "glxinfo returned no renderer (check mesa-utils / Xvfb)",
+      ok: trimmed.length > 0 && isMesaSoftware,
+      detail: trimmed || "glxinfo returned no Mesa/llvmpipe renderer (check mesa-utils / Xvfb)",
     });
   } catch (err: unknown) {
     results.push({
@@ -89,6 +92,30 @@ async function runPreflightChecks(
     ok: hasWfBin,
     detail: hasWfBin ? wfBin : `Missing ${wfBin}`,
   });
+
+  if (hasWfBin) {
+    try {
+      const { stdout } = await execFileAsync("ldd", [wfBin], { timeout: 5000 });
+      const missing = stdout
+        .split(/\r?\n/)
+        .filter((l) => l.includes("not found"))
+        .map((l) => l.trim());
+      results.push({
+        name: "client:ldd_deps",
+        ok: missing.length === 0,
+        detail:
+          missing.length === 0
+            ? "all shared libraries resolved"
+            : `missing libs: ${missing.join(", ")}`,
+      });
+    } catch (err: unknown) {
+      results.push({
+        name: "client:ldd_deps",
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 
   const basewfDir = join(warforkClientDir, "basewf");
   const dataPk3s = existsSync(basewfDir)
@@ -250,6 +277,7 @@ async function runLiveSmokeTest(
         ffmpegPath: env.ffmpegPath,
       }).catch(() => null);
 
+      const tierSpec = RENDER_TIER_SPECS[tier];
       const audioOk =
         vol.meanVolumeDb !== null && vol.meanVolumeDb > -60;
       const sizeOk =
@@ -257,12 +285,23 @@ async function runLiveSmokeTest(
         encoded.videoSizeBytes <= CLIP_PUBLIC_PREVIEW_MAX_BYTES;
       const thumbOk =
         outThumb === null || existsSync(outThumb);
+      const dimsOk =
+        encoded.probe.width === tierSpec.width &&
+        encoded.probe.height === tierSpec.height;
+      const codecOk =
+        codec === "h264"
+          ? encoded.probe.videoCodec === "h264"
+          : encoded.probe.videoCodec === "hevc" &&
+            encoded.probe.videoCodecTag === "hvc1";
 
       logger.info("doctor_live_tier_result", {
         tier,
         codec: encoded.probe.videoCodec,
+        codecTag: encoded.probe.videoCodecTag,
         width: encoded.probe.width,
         height: encoded.probe.height,
+        dimsOk,
+        codecOk,
         durationSec: encoded.probe.durationSec,
         sizeBytes: encoded.videoSizeBytes,
         sizeOk,
@@ -280,6 +319,11 @@ async function runLiveSmokeTest(
       if (!encoded.probe.hasVideo || !encoded.probe.hasAudio) {
         throw new Error(
           `Tier ${tier} output missing video or audio stream (hasVideo=${encoded.probe.hasVideo}, hasAudio=${encoded.probe.hasAudio}).`,
+        );
+      }
+      if (!dimsOk || !codecOk) {
+        throw new Error(
+          `Tier ${tier} output stream mismatch (got ${encoded.probe.width}x${encoded.probe.height} ${encoded.probe.videoCodec}/${encoded.probe.videoCodecTag}).`,
         );
       }
       if (!sizeOk) {
@@ -336,12 +380,31 @@ async function main(): Promise<void> {
       throw new Error("Usage: doctor --live <sample.wfdz22> [--all-tiers] [--tier=720p60]");
     }
     const allTiers = argv.includes("--all-tiers");
-    const tierArg = argv.find((a) => a.startsWith("--tier="))?.split("=")[1] as
-      | ClipRenderTier
-      | undefined;
+    const rawTierArg = argv.find((a) => a.startsWith("--tier="))?.split("=")[1];
+    if (
+      rawTierArg !== undefined &&
+      !(CLIP_RENDER_TIERS as readonly string[]).includes(rawTierArg)
+    ) {
+      throw new Error(
+        `Invalid --tier="${rawTierArg}". Expected one of: ${CLIP_RENDER_TIERS.join(", ")}.`,
+      );
+    }
+    const tierArg = rawTierArg as ClipRenderTier | undefined;
     const startArg = argv.find((a) => a.startsWith("--start="))?.split("=")[1];
     const endArg = argv.find((a) => a.startsWith("--end="))?.split("=")[1];
     const povArg = argv.find((a) => a.startsWith("--pov="))?.split("=")[1];
+
+    const startSec = startArg !== undefined ? Number(startArg) : undefined;
+    const endSec = endArg !== undefined ? Number(endArg) : undefined;
+    if (startSec !== undefined && (!Number.isFinite(startSec) || startSec < 0)) {
+      throw new Error(`Invalid --start="${startArg}".`);
+    }
+    if (endSec !== undefined && (!Number.isFinite(endSec) || endSec <= 0)) {
+      throw new Error(`Invalid --end="${endArg}".`);
+    }
+    if (startSec !== undefined && endSec !== undefined && endSec <= startSec) {
+      throw new Error(`--end (${endSec}) must be greater than --start (${startSec}).`);
+    }
 
     const tiers: ClipRenderTier[] = allTiers
       ? ["720p60", "1080p60"]
@@ -349,8 +412,8 @@ async function main(): Promise<void> {
 
     await runLiveSmokeTest(demoPath, {
       tiers,
-      startSec: startArg !== undefined ? Number(startArg) : undefined,
-      endSec: endArg !== undefined ? Number(endArg) : undefined,
+      startSec,
+      endSec,
       povName: povArg,
     });
     console.log(JSON.stringify({ liveSmokeTestOk: true, tiers }, null, 2));

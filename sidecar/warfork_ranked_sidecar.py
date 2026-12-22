@@ -409,18 +409,24 @@ class SidecarRunner:
             headers=headers,
             method=method,
         )
+        max_resp_bytes = 16 * 1024 * 1024
         try:
             with urllib.request.urlopen(req, timeout=self.config.request_timeout_sec) as resp:
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                return resp.status, resp_headers, resp.read()
+                data = resp.read(max_resp_bytes + 1)
+                if len(data) > max_resp_bytes:
+                    raise ValueError(f"Hub HTTP response exceeded {max_resp_bytes} bytes")
+                return resp.status, resp_headers, data
         except urllib.error.HTTPError as err:
             resp_headers = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
-            return err.code, resp_headers, err.read()
+            data = err.read(max_resp_bytes)
+            return err.code, resp_headers, data
 
     def sync_ratings(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
         now_val = time.monotonic() if now_mono is None else now_mono
         headers: dict[str, str] = {}
-        if not force and rt.etag:
+        files_present = (rt.ranked_dir / "ratings.dat").exists() and (rt.ranked_dir / "ratings.ver").exists()
+        if not force and rt.etag and files_present:
             headers["If-None-Match"] = f'"{rt.etag}"'
 
         try:
@@ -452,8 +458,12 @@ class SidecarRunner:
             return False
 
         # Write ratings.dat BEFORE ratings.ver so AngelScript never reads stale data.
-        atomic_write_text(rt.ranked_dir / "ratings.dat", ratings_dat)
-        atomic_write_text(rt.ranked_dir / "ratings.ver", f"{version}\n")
+        try:
+            atomic_write_text(rt.ranked_dir / "ratings.dat", ratings_dat)
+            atomic_write_text(rt.ranked_dir / "ratings.ver", f"{version}\n")
+        except OSError as exc:
+            log.error("[%s] Failed to write ratings files: %s", rt.config.slug, exc)
+            return False
 
         rt.etag = version
         log.info("[%s] Synced ratings snapshot version=%s", rt.config.slug, rt.etag)
@@ -467,7 +477,8 @@ class SidecarRunner:
     def sync_moderation(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
         now_val = time.monotonic() if now_mono is None else now_mono
         headers: dict[str, str] = {}
-        if not force and rt.mod_etag:
+        files_present = (rt.ranked_dir / "moderation.dat").exists() and (rt.ranked_dir / "moderation.ver").exists()
+        if not force and rt.mod_etag and files_present:
             headers["If-None-Match"] = f'"{rt.mod_etag}"'
 
         try:
@@ -499,8 +510,12 @@ class SidecarRunner:
             return False
 
         # Write moderation.dat BEFORE moderation.ver so AngelScript never reads stale data.
-        atomic_write_text(rt.ranked_dir / "moderation.dat", mod_dat)
-        atomic_write_text(rt.ranked_dir / "moderation.ver", f"{version}\n")
+        try:
+            atomic_write_text(rt.ranked_dir / "moderation.dat", mod_dat)
+            atomic_write_text(rt.ranked_dir / "moderation.ver", f"{version}\n")
+        except OSError as exc:
+            log.error("[%s] Failed to write moderation files: %s", rt.config.slug, exc)
+            return False
 
         rt.mod_etag = version
         log.info("[%s] Synced moderation snapshot version=%s", rt.config.slug, rt.mod_etag)
@@ -514,7 +529,8 @@ class SidecarRunner:
     def sync_clip_perms(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
         now_val = time.monotonic() if now_mono is None else now_mono
         headers: dict[str, str] = {}
-        if not force and rt.clip_perms_etag:
+        files_present = (rt.ranked_dir / "clip_perms.dat").exists() and (rt.ranked_dir / "clip_perms.ver").exists()
+        if not force and rt.clip_perms_etag and files_present:
             headers["If-None-Match"] = f'"{rt.clip_perms_etag}"'
 
         try:
@@ -546,8 +562,12 @@ class SidecarRunner:
             return False
 
         # Write clip_perms.dat BEFORE clip_perms.ver so AngelScript never reads stale data.
-        atomic_write_text(rt.ranked_dir / "clip_perms.dat", clip_perms_dat)
-        atomic_write_text(rt.ranked_dir / "clip_perms.ver", f"{version}\n")
+        try:
+            atomic_write_text(rt.ranked_dir / "clip_perms.dat", clip_perms_dat)
+            atomic_write_text(rt.ranked_dir / "clip_perms.ver", f"{version}\n")
+        except OSError as exc:
+            log.error("[%s] Failed to write clip permissions files: %s", rt.config.slug, exc)
+            return False
 
         rt.clip_perms_etag = version
         log.info("[%s] Synced clip permissions snapshot version=%s", rt.config.slug, rt.clip_perms_etag)
@@ -845,7 +865,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Sync ratings, moderation, and poll matchlogs once, then exit.",
+        help="Sync ratings, moderation, clip permissions, and poll matchlogs once, then exit.",
     )
     args = parser.parse_args(argv)
 

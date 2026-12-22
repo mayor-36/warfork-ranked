@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   DEFAULT_CLIP_RENDER_PRESET_CFG,
   type ClipCodec,
@@ -124,85 +124,101 @@ export async function claimNextRenderJob(
     return null;
   }
 
-  const clipRows = await db
-    .select({
-      id: clips.id,
-      matchId: clips.matchId,
-      povSteamId: clips.povSteamId,
-      povNameClean: clips.povNameClean,
-      mapName: clips.mapName,
-      takeNumber: clips.takeNumber,
-      markerSec: clips.markerSec,
-      capturedKillsJson: clips.capturedKillsJson,
-    })
-    .from(clips)
-    .where(eq(clips.id, claimedId.clipId))
-    .limit(1);
-
-  const clip = clipRows[0];
-  if (!clip) {
-    throw new Error(
-      `Claimed render job #${claimedId.id} references missing clip #${claimedId.clipId}.`,
-    );
-  }
-
-  const matchRows = await db
-    .select({
-      id: matches.id,
-      demoR2Key: matches.demoR2Key,
-      demoFilename: matches.demoFilename,
-    })
-    .from(matches)
-    .where(eq(matches.id, clip.matchId))
-    .limit(1);
-
-  const match = matchRows[0];
-  if (!match) {
-    throw new Error(
-      `Clip #${clip.id} references missing match #${clip.matchId}.`,
-    );
-  }
-
-  let presetCfg = DEFAULT_CLIP_RENDER_PRESET_CFG;
-  if (claimedId.presetId !== null) {
-    const presetRows = await db
-      .select({ cfgContent: clipRenderPresets.cfgContent })
-      .from(clipRenderPresets)
-      .where(eq(clipRenderPresets.id, claimedId.presetId))
+  try {
+    const clipRows = await db
+      .select({
+        id: clips.id,
+        matchId: clips.matchId,
+        povSteamId: clips.povSteamId,
+        povNameClean: clips.povNameClean,
+        mapName: clips.mapName,
+        takeNumber: clips.takeNumber,
+        markerSec: clips.markerSec,
+        capturedKillsJson: clips.capturedKillsJson,
+      })
+      .from(clips)
+      .where(eq(clips.id, claimedId.clipId))
       .limit(1);
-    if (presetRows[0]?.cfgContent) {
-      presetCfg = presetRows[0].cfgContent;
-    }
-  }
 
-  return {
-    id: claimedId.id,
-    jobKind: claimedId.jobKind as ClipRenderJobKind,
-    clipId: claimedId.clipId,
-    exportId: claimedId.exportId,
-    presetId: claimedId.presetId,
-    tier: claimedId.tier as ClipRenderTier,
-    codec: claimedId.codec as ClipCodec,
-    targetMaxBytes: claimedId.targetMaxBytes,
-    startSec: claimedId.startSec,
-    endSec: claimedId.endSec,
-    priority: claimedId.priority,
-    attempts: claimedId.attempts,
-    clip: {
-      id: clip.id,
-      matchId: clip.matchId,
-      povSteamId: clip.povSteamId,
-      povNameClean: clip.povNameClean,
-      mapName: clip.mapName,
-      takeNumber: clip.takeNumber,
-      markerSec: clip.markerSec,
-      capturedKills: Array.isArray(clip.capturedKillsJson)
-        ? clip.capturedKillsJson
-        : [],
-    },
-    match,
-    presetCfg,
-  };
+    const clip = clipRows[0];
+    if (!clip) {
+      throw new Error(
+        `Claimed render job #${claimedId.id} references missing clip #${claimedId.clipId}.`,
+      );
+    }
+
+    const matchRows = await db
+      .select({
+        id: matches.id,
+        demoR2Key: matches.demoR2Key,
+        demoFilename: matches.demoFilename,
+      })
+      .from(matches)
+      .where(eq(matches.id, clip.matchId))
+      .limit(1);
+
+    const match = matchRows[0];
+    if (!match) {
+      throw new Error(
+        `Clip #${clip.id} references missing match #${clip.matchId}.`,
+      );
+    }
+
+    let presetCfg = DEFAULT_CLIP_RENDER_PRESET_CFG;
+    if (claimedId.presetId !== null) {
+      const presetRows = await db
+        .select({ cfgContent: clipRenderPresets.cfgContent })
+        .from(clipRenderPresets)
+        .where(eq(clipRenderPresets.id, claimedId.presetId))
+        .limit(1);
+      if (presetRows[0]?.cfgContent) {
+        presetCfg = presetRows[0].cfgContent;
+      }
+    }
+
+    return {
+      id: claimedId.id,
+      jobKind: claimedId.jobKind as ClipRenderJobKind,
+      clipId: claimedId.clipId,
+      exportId: claimedId.exportId,
+      presetId: claimedId.presetId,
+      tier: claimedId.tier as ClipRenderTier,
+      codec: claimedId.codec as ClipCodec,
+      targetMaxBytes: claimedId.targetMaxBytes,
+      startSec: claimedId.startSec,
+      endSec: claimedId.endSec,
+      priority: claimedId.priority,
+      attempts: claimedId.attempts,
+      clip: {
+        id: clip.id,
+        matchId: clip.matchId,
+        povSteamId: clip.povSteamId,
+        povNameClean: clip.povNameClean,
+        mapName: clip.mapName,
+        takeNumber: clip.takeNumber,
+        markerSec: clip.markerSec,
+        capturedKills: Array.isArray(clip.capturedKillsJson)
+          ? clip.capturedKillsJson
+          : [],
+      },
+      match,
+      presetCfg,
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await failRenderJob(
+      db,
+      {
+        id: claimedId.id,
+        jobKind: claimedId.jobKind as ClipRenderJobKind,
+        clipId: claimedId.clipId,
+        exportId: claimedId.exportId,
+      },
+      msg,
+      now,
+    ).catch(() => {});
+    throw err;
+  }
 }
 
 export async function updateJobProgress(
@@ -220,7 +236,7 @@ export async function updateJobProgress(
       stageText,
       workerHeartbeatAt: now,
     })
-    .where(eq(clipRenderJobs.id, jobId));
+    .where(and(eq(clipRenderJobs.id, jobId), eq(clipRenderJobs.status, "running")));
 }
 
 export async function touchJobHeartbeat(
@@ -231,7 +247,7 @@ export async function touchJobHeartbeat(
   await db
     .update(clipRenderJobs)
     .set({ workerHeartbeatAt: now })
-    .where(eq(clipRenderJobs.id, jobId));
+    .where(and(eq(clipRenderJobs.id, jobId), eq(clipRenderJobs.status, "running")));
 }
 
 export async function completeRenderJob(
@@ -239,9 +255,9 @@ export async function completeRenderJob(
   job: Pick<ClaimedRenderJob, "id" | "jobKind" | "clipId" | "exportId">,
   artifacts: CompletedRenderArtifacts,
   now: Date = new Date(),
-): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const updated = await tx
       .update(clipRenderJobs)
       .set({
         status: "completed",
@@ -251,7 +267,14 @@ export async function completeRenderJob(
         workerHeartbeatAt: now,
         finishedAt: now,
       })
-      .where(eq(clipRenderJobs.id, job.id));
+      .where(
+        and(eq(clipRenderJobs.id, job.id), eq(clipRenderJobs.status, "running")),
+      )
+      .returning({ id: clipRenderJobs.id });
+
+    if (updated.length === 0) {
+      return false;
+    }
 
     if (job.jobKind === "public_preview") {
       await tx
@@ -283,6 +306,7 @@ export async function completeRenderJob(
         })
         .where(eq(clipExports.id, job.exportId));
     }
+    return true;
   });
 }
 
@@ -291,10 +315,10 @@ export async function failRenderJob(
   job: Pick<ClaimedRenderJob, "id" | "jobKind" | "clipId" | "exportId">,
   errorMessage: string,
   now: Date = new Date(),
-): Promise<void> {
+): Promise<boolean> {
   const truncated = errorMessage.slice(0, 2000);
-  await db.transaction(async (tx) => {
-    await tx
+  return db.transaction(async (tx) => {
+    const updated = await tx
       .update(clipRenderJobs)
       .set({
         status: "failed",
@@ -303,7 +327,14 @@ export async function failRenderJob(
         workerHeartbeatAt: now,
         finishedAt: now,
       })
-      .where(eq(clipRenderJobs.id, job.id));
+      .where(
+        and(eq(clipRenderJobs.id, job.id), eq(clipRenderJobs.status, "running")),
+      )
+      .returning({ id: clipRenderJobs.id });
+
+    if (updated.length === 0) {
+      return false;
+    }
 
     if (job.jobKind === "public_preview") {
       await tx
@@ -313,7 +344,9 @@ export async function failRenderJob(
           lastError: truncated,
           updatedAt: now,
         })
-        .where(eq(clips.id, job.clipId));
+        .where(
+          and(eq(clips.id, job.clipId), eq(clips.previewStatus, "rendering")),
+        );
     } else if (job.exportId !== null) {
       await tx
         .update(clipExports)
@@ -321,7 +354,13 @@ export async function failRenderJob(
           status: "failed",
           errorText: truncated,
         })
-        .where(eq(clipExports.id, job.exportId));
+        .where(
+          and(
+            eq(clipExports.id, job.exportId),
+            eq(clipExports.status, "rendering"),
+          ),
+        );
     }
+    return true;
   });
 }

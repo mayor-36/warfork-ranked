@@ -1,8 +1,14 @@
 import type { APIRoute } from "astro";
-import { and, eq } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { CLIP_PUBLIC_PREVIEW_MAX_BYTES, CLIP_JOB_PRIORITIES } from "@warfork-ranked/shared";
 import { clipRenderJobs, clips } from "@warfork-ranked/db";
-import { formString } from "../../../lib/admin/pageHelpers.js";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import {
+  formString,
+  getAdminClientIp,
+  redirectWithStatus,
+} from "../../../lib/admin/pageHelpers.js";
+import { resolveAdminSession } from "../../../lib/admin/session.js";
 import {
   clipRedirect,
   getDefaultPresetId,
@@ -16,7 +22,9 @@ import {
   normalizeClipTiming,
   parseClipTimeInput,
 } from "../../../lib/clips/timing.js";
-import { redirectWithStatus } from "../../../lib/admin/pageHelpers.js";
+import { getAdminDb } from "../../../lib/db.js";
+
+const MAX_TIMING_EDITS_PER_CLIP_HOUR = 6;
 
 export const POST: APIRoute = async (context) => {
   const auth = await requirePlayerClipContext(context);
@@ -50,7 +58,50 @@ export const POST: APIRoute = async (context) => {
 
     const presetId = await getDefaultPresetId(playerDb);
     const now = new Date();
-    await playerDb.transaction(async (tx) => {
+    const editResult = await playerDb.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`clip_timing:${clip.id}`}))`,
+      );
+
+      if (!viewer.isAdmin) {
+        const runningRows = await tx
+          .select({ id: clipRenderJobs.id })
+          .from(clipRenderJobs)
+          .where(
+            and(
+              eq(clipRenderJobs.clipId, clip.id),
+              eq(clipRenderJobs.jobKind, "public_preview"),
+              eq(clipRenderJobs.status, "running"),
+            ),
+          )
+          .limit(1);
+        if (runningRows.length > 0) {
+          return {
+            ok: false as const,
+            error:
+              "This clip is currently rendering. Wait for the active render to finish before queuing another timing edit.",
+          };
+        }
+
+        const recentRows = await tx
+          .select({ n: sql<number>`count(*)::int` })
+          .from(clipRenderJobs)
+          .where(
+            and(
+              eq(clipRenderJobs.clipId, clip.id),
+              eq(clipRenderJobs.jobKind, "public_preview"),
+              gt(clipRenderJobs.createdAt, sql`now() - interval '1 hour'`),
+            ),
+          );
+        if ((recentRows[0]?.n ?? 0) >= MAX_TIMING_EDITS_PER_CLIP_HOUR) {
+          return {
+            ok: false as const,
+            error:
+              "Hourly re-render limit reached for this clip. Please try again later.",
+          };
+        }
+      }
+
       await tx
         .update(clips)
         .set({
@@ -88,7 +139,12 @@ export const POST: APIRoute = async (context) => {
           requestedBySteamId: player.steamId,
         });
       }
+      return { ok: true as const };
     });
+
+    if (!editResult.ok) {
+      return clipRedirect(clip.id, { error: editResult.error });
+    }
 
     return clipRedirect(clip.id, { notice: "Re-render queued." });
   }
@@ -100,15 +156,56 @@ export const POST: APIRoute = async (context) => {
       });
     }
     const now = new Date();
-    await playerDb
-      .update(clips)
-      .set({
-        isHidden: true,
-        hiddenBySteamId: player.steamId,
-        hiddenAt: now,
-        updatedAt: now,
-      })
-      .where(eq(clips.id, clip.id));
+    await playerDb.transaction(async (tx) => {
+      await tx
+        .update(clips)
+        .set({
+          isHidden: true,
+          hiddenBySteamId: player.steamId,
+          hiddenAt: now,
+          updatedAt: now,
+        })
+        .where(eq(clips.id, clip.id));
+
+      await tx
+        .update(clipRenderJobs)
+        .set({
+          status: "cancelled",
+          stageText: "cancelled_clip_hidden",
+          finishedAt: now,
+        })
+        .where(
+          and(
+            eq(clipRenderJobs.clipId, clip.id),
+            eq(clipRenderJobs.jobKind, "public_preview"),
+            eq(clipRenderJobs.status, "queued"),
+          ),
+        );
+    });
+
+    const isOwnerOrPov =
+      clip.creatorSteamId === viewer.steamId ||
+      clip.povSteamId === viewer.steamId;
+    if (viewer.isAdmin && !isOwnerOrPov) {
+      const adminDb = getAdminDb();
+      const adminSession = await resolveAdminSession(
+        adminDb,
+        context.request,
+        auth.ctx.env,
+      );
+      if (adminSession) {
+        await writeAuditLog(adminDb, {
+          actorSteamId: adminSession.steamId,
+          actorRole: adminSession.role,
+          action: "clip.hide",
+          targetType: "clip",
+          targetId: String(clip.id),
+          payload: { source: "public_clip_page" },
+          ipAddress: getAdminClientIp(context, auth.ctx.env),
+        });
+      }
+    }
+
     return redirectWithStatus("/clips", { notice: "Clip hidden." });
   }
 

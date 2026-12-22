@@ -447,6 +447,12 @@ class SidecarIntegrationTests(unittest.TestCase):
                 self.assertTrue(runner.sync_clip_perms(rt, force=False, now_mono=170.0))
                 self.assertEqual((rt.ranked_dir / "clip_perms.ver").read_text().strip(), "clipver2")
                 self.assertIn("ALLOW 76561198000000002", (rt.ranked_dir / "clip_perms.dat").read_text())
+
+                # 9. Self-heal if clip_perms.dat is deleted externally (does not send If-None-Match)
+                (rt.ranked_dir / "clip_perms.dat").unlink()
+                self.assertTrue(runner.sync_clip_perms(rt, force=False, now_mono=190.0))
+                self.assertIsNone(hub_state.clip_perms_requests[-1])
+                self.assertTrue((rt.ranked_dir / "clip_perms.dat").exists())
         finally:
             server.shutdown()
             server.server_close()

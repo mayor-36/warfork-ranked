@@ -9,9 +9,12 @@ import { buildSteamLoginUrl } from "../../../lib/admin/steamOpenId.js";
 import { getAdminDb, getPlayerDb } from "../../../lib/db.js";
 import { getWebEnv } from "../../../lib/env.js";
 import {
+  buildClearLoginNextCookieHeader,
   buildLoginNextCookieHeader,
+  buildLoginStateCookieHeader,
   buildPlayerHintCookieHeader,
   createPlayerSession,
+  generateLoginStateNonce,
   sanitizeNextPath,
 } from "../../../lib/playerSession.js";
 
@@ -74,13 +77,17 @@ export const GET: APIRoute = async (context) => {
     return new Response(null, { status: 303, headers });
   }
 
-  const loginUrl = buildSteamLoginUrl(env.publicSiteUrl);
+  const loginState = generateLoginStateNonce();
+  const loginUrl = buildSteamLoginUrl(env.publicSiteUrl, loginState);
   const headers = new Headers({
     Location: loginUrl,
     "Cache-Control": "no-store, private",
   });
+  headers.append("Set-Cookie", buildLoginStateCookieHeader(loginState, env));
   if (next) {
     headers.append("Set-Cookie", buildLoginNextCookieHeader(next, env));
+  } else {
+    headers.append("Set-Cookie", buildClearLoginNextCookieHeader(env));
   }
   return new Response(null, { status: 302, headers });
 };

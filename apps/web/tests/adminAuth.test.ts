@@ -226,7 +226,23 @@ describe("Audit sanitization, upload validation & map image R2 preference", () =
     expect(validateThumbnailUpload("map.png", pngBuf).ext).toBe("png");
     expect(() => validateThumbnailUpload("map.webp", pngBuf)).toThrow();
 
-    const zipBuf = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+    // Minimal valid ZIP (1 stored entry "maps/custom.bsp" + Central Directory + EOCD)
+    const entryName = Buffer.from("maps/custom.bsp", "utf8");
+    const lfh = Buffer.alloc(30 + entryName.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(entryName.length, 26);
+    entryName.copy(lfh, 30);
+    const cd = Buffer.alloc(46 + entryName.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(entryName.length, 28);
+    entryName.copy(cd, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cd.length, 12);
+    eocd.writeUInt32LE(lfh.length, 16);
+    const zipBuf = Buffer.concat([lfh, cd, eocd]);
     expect(validatePk3Upload("custom_map.pk3", zipBuf).safeFilename).toBe(
       "custom_map.pk3",
     );

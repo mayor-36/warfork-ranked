@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { createReadStream, existsSync } from "node:fs";
 import {
   mkdir,
   readdir,
-  readFile,
   rename,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -31,6 +31,29 @@ export function computeSha256Hex(data: Buffer | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex").toLowerCase();
 }
 
+const sha256Cache = new Map<
+  string,
+  { size: number; mtimeMs: number; sha256: string }
+>();
+
+async function computeFileSha256Streaming(filePath: string): Promise<string> {
+  const st = await stat(filePath);
+  const cached = sha256Cache.get(filePath);
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+    return cached.sha256;
+  }
+  const hash = createHash("sha256");
+  await new Promise<void>((resolve, reject) => {
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", resolve);
+    stream.on("error", reject);
+  });
+  const sha256 = hash.digest("hex").toLowerCase();
+  sha256Cache.set(filePath, { size: st.size, mtimeMs: st.mtimeMs, sha256 });
+  return sha256;
+}
+
 async function fileMatchesSha256(
   filePath: string,
   expectedSha256: string | null,
@@ -41,24 +64,27 @@ async function fileMatchesSha256(
   if (!expectedSha256) {
     return true;
   }
-  const bytes = await readFile(filePath);
-  return computeSha256Hex(bytes) === expectedSha256.trim().toLowerCase();
+  const actual = await computeFileSha256Streaming(filePath);
+  return actual === expectedSha256.trim().toLowerCase();
 }
 
 function resolveTargetRelativePath(asset: PersistentAssetDescriptor): string {
-  const safeName = basename(asset.filename).trim();
+  const raw = asset.filename;
   if (
-    !safeName ||
-    safeName.startsWith(".") ||
-    safeName.includes("..") ||
-    !/^[A-Za-z0-9._-]+\.(pk3|hud)$/i.test(safeName)
+    !raw ||
+    raw !== raw.trim() ||
+    raw.includes("/") ||
+    raw.includes("\\") ||
+    raw.includes("..") ||
+    raw.includes("\0") ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,123}\.(pk3|hud)$/i.test(raw)
   ) {
     throw new Error(`Unsafe persistent asset filename "${asset.filename}".`);
   }
   if (asset.kind === "hud_file") {
-    return join("huds", safeName);
+    return join("huds", raw);
   }
-  return safeName;
+  return raw;
 }
 
 /**
@@ -104,21 +130,27 @@ export async function syncAssetDescriptors(
       continue;
     }
 
-    const bytes = await r2Client.downloadObject(asset.r2Key);
-    const actualSha256 = computeSha256Hex(bytes);
+    let bytes = await r2Client.downloadObject(asset.r2Key);
+    let actualSha256 = computeSha256Hex(bytes);
     if (
       asset.expectedSha256 &&
       actualSha256 !== asset.expectedSha256.trim().toLowerCase()
     ) {
-      throw new Error(
-        `SHA-256 mismatch for asset "${asset.filename}" (${asset.r2Key}): expected ${asset.expectedSha256}, got ${actualSha256}.`,
-      );
+      // Retry once in case a concurrent HUD re-upload finished between DB read and R2 fetch
+      bytes = await r2Client.downloadObject(asset.r2Key);
+      actualSha256 = computeSha256Hex(bytes);
+      if (actualSha256 !== asset.expectedSha256.trim().toLowerCase()) {
+        throw new Error(
+          `SHA-256 mismatch for asset "${asset.filename}" (${asset.r2Key}): expected ${asset.expectedSha256}, got ${actualSha256}.`,
+        );
+      }
     }
 
     const tmpPath = `${overlayPath}.tmp_${process.pid}_${Date.now()}`;
     try {
       await writeFile(tmpPath, bytes);
       await rename(tmpPath, overlayPath);
+      sha256Cache.delete(overlayPath);
     } catch (err) {
       await rm(tmpPath, { force: true }).catch(() => {});
       throw err;
@@ -150,7 +182,7 @@ export async function syncPersistentAssetsFromDb(
     logger?: Logger;
   },
 ): Promise<SyncPersistentAssetsResult> {
-  const [mapRows, hudRows] = await Promise.all([
+  const [mapRows, hudRows, inactiveHudRows] = await Promise.all([
     db
       .select({
         pk3Filename: maps.pk3Filename,
@@ -173,7 +205,37 @@ export async function syncPersistentAssetsFromDb(
       })
       .from(clipHudAssets)
       .where(eq(clipHudAssets.isActive, true)),
+    db
+      .select({
+        filename: clipHudAssets.filename,
+      })
+      .from(clipHudAssets)
+      .where(eq(clipHudAssets.isActive, false)),
   ]);
+
+  const logger = options.logger ?? defaultLogger;
+  for (const row of inactiveHudRows) {
+    try {
+      const isHudFile = row.filename.toLowerCase().endsWith(".hud");
+      const relPath = resolveTargetRelativePath({
+        kind: isHudFile ? "hud_file" : "hud_pk3",
+        filename: row.filename,
+        r2Key: "",
+        expectedSha256: null,
+      });
+      const overlayPath = join(options.assetsBasewfDir, relPath);
+      if (existsSync(overlayPath)) {
+        await rm(overlayPath, { force: true });
+        sha256Cache.delete(overlayPath);
+        logger.info("clip_inactive_hud_pruned", {
+          filename: row.filename,
+          relPath,
+        });
+      }
+    } catch {
+      // Ignore invalid inactive filename
+    }
+  }
 
   const descriptors: PersistentAssetDescriptor[] = [];
   for (const row of mapRows) {
@@ -271,7 +333,10 @@ export async function prepareJobHomeBasewf(
   if (existsSync(assetsBasewfDir)) {
     const rootEntries = await readdir(assetsBasewfDir, { withFileTypes: true });
     for (const entry of rootEntries) {
-      if (entry.isFile() && entry.name.toLowerCase().endsWith(".pk3")) {
+      if (
+        (entry.isFile() || entry.isSymbolicLink()) &&
+        entry.name.toLowerCase().endsWith(".pk3")
+      ) {
         const dest = join(homeBasewfDir, entry.name);
         if (!existsSync(dest)) {
           await symlink(join(assetsBasewfDir, entry.name), dest);
@@ -285,7 +350,10 @@ export async function prepareJobHomeBasewf(
         withFileTypes: true,
       });
       for (const entry of hudEntries) {
-        if (entry.isFile() && entry.name.toLowerCase().endsWith(".hud")) {
+        if (
+          (entry.isFile() || entry.isSymbolicLink()) &&
+          entry.name.toLowerCase().endsWith(".hud")
+        ) {
           const dest = join(hudsDir, entry.name);
           if (!existsSync(dest)) {
             await symlink(join(persistentHudsDir, entry.name), dest);

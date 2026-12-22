@@ -620,22 +620,30 @@ export const clipPermissions = pgTable(
 );
 
 // 22. clip_render_presets
-export const clipRenderPresets = pgTable("clip_render_presets", {
-  id: serial("id").primaryKey(),
-  slug: text("slug").notNull().unique(),
-  name: text("name").notNull(),
-  description: text("description"),
-  cfgContent: text("cfg_content").notNull(),
-  isDefault: boolean("is_default").notNull().default(false),
-  isActive: boolean("is_active").notNull().default(true),
-  updatedBySteamId: varchar("updated_by_steam_id", { length: 20 }),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const clipRenderPresets = pgTable(
+  "clip_render_presets",
+  {
+    id: serial("id").primaryKey(),
+    slug: text("slug").notNull().unique(),
+    name: text("name").notNull(),
+    description: text("description"),
+    cfgContent: text("cfg_content").notNull(),
+    isDefault: boolean("is_default").notNull().default(false),
+    isActive: boolean("is_active").notNull().default(true),
+    updatedBySteamId: varchar("updated_by_steam_id", { length: 20 }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("clip_render_presets_single_default_uidx")
+      .on(table.isDefault)
+      .where(sql`${table.isDefault} = true`),
+  ],
+);
 
 // 23. clip_hud_assets
 export const clipHudAssets = pgTable("clip_hud_assets", {
@@ -721,6 +729,11 @@ export const clips = pgTable(
       table.previewStatus,
       table.createdAt,
     ),
+    index("clips_public_gallery_idx").on(
+      table.isHidden,
+      table.createdAt.desc(),
+    ),
+    index("clips_primary_weapon_idx").on(table.primaryWeapon),
   ],
 );
 
@@ -755,6 +768,11 @@ export const clipExports = pgTable(
     index("clip_exports_clip_id_idx").on(table.clipId),
     index("clip_exports_requested_by_idx").on(table.requestedBySteamId),
     index("clip_exports_expires_at_idx").on(table.expiresAt),
+    index("clip_exports_status_expires_idx").on(table.status, table.expiresAt),
+    index("clip_exports_user_created_idx").on(
+      table.requestedBySteamId,
+      table.createdAt.desc(),
+    ),
   ],
 );
 
@@ -794,6 +812,7 @@ export const clipRenderJobs = pgTable(
   },
   (table) => [
     index("clip_render_jobs_clip_id_idx").on(table.clipId),
+    index("clip_render_jobs_export_id_idx").on(table.exportId),
     index("clip_render_jobs_queue_idx").on(
       table.status,
       table.priority.desc(),

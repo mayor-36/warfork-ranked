@@ -115,8 +115,14 @@ describe("queue & R2 key helpers", () => {
     const tx = {
       update: (table: unknown) => ({
         set: (values: Record<string, unknown>) => ({
-          where: async () => {
+          where: () => {
             updates.push({ table, values });
+            const result = [{ id: 88 }];
+            const promise = Promise.resolve(result) as Promise<typeof result> & {
+              returning: () => Promise<typeof result>;
+            };
+            promise.returning = async () => result;
+            return promise;
           },
         }),
       }),
@@ -126,7 +132,7 @@ describe("queue & R2 key helpers", () => {
     } as unknown as Database;
 
     const now = new Date("2026-12-22T02:00:00Z");
-    await completeRenderJob(
+    const completed = await completeRenderJob(
       db,
       { id: 88, jobKind: "high_quality_export", clipId: 5, exportId: 12 },
       {
@@ -136,6 +142,7 @@ describe("queue & R2 key helpers", () => {
       now,
     );
 
+    expect(completed).toBe(true);
     const exportUpdate = updates.find((u) => u.table === clipExports);
     expect(exportUpdate?.values).toMatchObject({
       status: "ready",
@@ -143,5 +150,38 @@ describe("queue & R2 key helpers", () => {
       fileSizeBytes: 42_000_000,
       expiresAt: computeExportExpiresAt(now),
     });
+  });
+
+  it("does not overwrite parent clip/export if job is no longer running (cancelled)", async () => {
+    const updates: Array<{ table: unknown }> = [];
+    const tx = {
+      update: (table: unknown) => ({
+        set: () => ({
+          where: () => {
+            updates.push({ table });
+            const empty: Array<{ id: number }> = [];
+            const promise = Promise.resolve(empty) as Promise<typeof empty> & {
+              returning: () => Promise<typeof empty>;
+            };
+            promise.returning = async () => empty;
+            return promise;
+          },
+        }),
+      }),
+    };
+    const db = {
+      transaction: async <T>(fn: (t: typeof tx) => Promise<T>) => fn(tx),
+    } as unknown as Database;
+
+    const completed = await completeRenderJob(
+      db,
+      { id: 99, jobKind: "high_quality_export", clipId: 5, exportId: 12 },
+      {
+        videoR2Key: "clips/exports/2026/12/export_12_1080p60.mp4",
+        videoSizeBytes: 42_000_000,
+      },
+    );
+    expect(completed).toBe(false);
+    expect(updates.some((u) => u.table === clipExports)).toBe(false);
   });
 });

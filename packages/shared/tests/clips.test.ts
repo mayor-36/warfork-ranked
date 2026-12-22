@@ -639,6 +639,145 @@ describe("Clip render preset .cfg allowlist validator & clip schemas", () => {
     expect(isSafeHudAssetFilename("minimal.hud")).toBe(true);
     expect(isSafeHudAssetFilename("../evil.pk3")).toBe(false);
     expect(isSafeHudAssetFilename(".hidden.hud")).toBe(false);
+    expect(isSafeHudAssetFilename("-leading-dash.pk3")).toBe(false);
+    expect(isSafeHudAssetFilename("trailing_newline.pk3\n")).toBe(false);
     expect(isSafeHudAssetFilename("shell.sh")).toBe(false);
+  });
+
+  it("blocks bare CR injection, denylisted cvars, and normalizes preset cfgContent in schema", () => {
+    expect(validateClipRenderPresetCfg('set fov "105\rquit"').ok).toBe(false);
+    expect(validateClipRenderPresetCfg('set gl_driver "evil.so"').ok).toBe(false);
+    expect(validateClipRenderPresetCfg('set r_multithreading "1"').ok).toBe(false);
+    expect(validateClipRenderPresetCfg('set cg_autoaction_demo "1"').ok).toBe(false);
+    expect(validateClipRenderPresetCfg('set cg_clientHUD "../evil"').ok).toBe(false);
+    expect(validateClipRenderPresetCfg('set s_volume "99"').ok).toBe(false);
+
+    const parsed = clipRenderPresetUpsertSchema.parse({
+      slug: "clean-duel",
+      name: "Clean Duel",
+      cfgContent: "// comment ; quit\nseta fov 105\n",
+    });
+    expect(parsed.cfgContent).toBe('set fov "105"');
+  });
+
+  it("handles duration=0 fallback, warmup kill exclusion, NaN killCount, and extended nearbyEvents", () => {
+    const parsed: ParsedDemo = {
+      header: {
+        localtime: 1,
+        duration: 0,
+        mapname: "wfdm2",
+        gametype: "duel_ranked",
+        levelname: "wfdm2",
+        matchname: "",
+        matchscore: "",
+        hostname: "",
+        multipov: true,
+      },
+      players: {},
+      userEntNum: 1,
+      fightStartSec: 20,
+      matchEndSec: null,
+      lastDemoSec: 180,
+      events: [
+        // Warmup kill before fightStartSec=20 must be excluded
+        {
+          type: "user_kill",
+          demoSec: 10,
+          mod: 49,
+          weapon: "Electrobolt",
+          victim: "Bob",
+          attacker: "Alice",
+          victimEnt: 2,
+          attackerEnt: 1,
+        },
+        {
+          type: "user_kill",
+          demoSec: 50,
+          mod: 49,
+          weapon: "Electrobolt",
+          victim: "Bob",
+          attacker: "Alice",
+          victimEnt: 2,
+          attackerEnt: 1,
+        },
+        {
+          type: "award",
+          demoSec: 140,
+          text: "Impressive!",
+        },
+      ],
+    };
+
+    // Marker at 25s should NOT pick warmup kill at 10s
+    const warmupMarker = frameClipBookmark({
+      matchId: 9,
+      creatorSteamId: "76561198000000001",
+      povSteamId: "76561198000000001",
+      markerSec: 25,
+      killCount: Number.NaN,
+      parsedDemo: parsed,
+    });
+    expect(warmupMarker.source).toBe("timestamp_fallback");
+    expect(warmupMarker.killCount).toBe(1);
+    expect(warmupMarker.endSec - warmupMarker.startSec).toBeGreaterThanOrEqual(1);
+
+    // Extended lookback at 120s anchors on 50s kill and still captures 140s award (within marker+60)
+    const ext = frameClipBookmark({
+      matchId: 9,
+      creatorSteamId: "76561198000000001",
+      povSteamId: "76561198000000001",
+      markerSec: 120,
+      killCount: 1,
+      parsedDemo: parsed,
+    });
+    expect(ext.source).toBe("demo_kills_extended");
+    expect(ext.nearbyEvents.some((e) => e.type === "award" && e.demoSec === 140)).toBe(true);
+  });
+
+  it("reclassifies events across mid-match slot reconnection using attackerSteamId/victimSteamId", () => {
+    const parsed: ParsedDemo = {
+      header: null,
+      players: {
+        3: { slot: 2, entNum: 3, rawName: "Alice", cleanName: "Alice", steamId: "76561198000000001" },
+        2: { slot: 1, entNum: 2, rawName: "Bob", cleanName: "Bob", steamId: "76561198000000002" },
+      },
+      userEntNum: null,
+      fightStartSec: 5,
+      matchEndSec: null,
+      lastDemoSec: 60,
+      events: [
+        // Pre-reconnect kill when Alice was entNum 1
+        {
+          type: "other_kill",
+          demoSec: 15,
+          mod: 49,
+          weapon: "Electrobolt",
+          victim: "Bob",
+          attacker: "Alice",
+          victimEnt: 2,
+          attackerEnt: 1,
+          victimSteamId: "76561198000000002",
+          attackerSteamId: "76561198000000001",
+        },
+        // Post-reconnect kill when Alice is entNum 3
+        {
+          type: "other_kill",
+          demoSec: 45,
+          mod: 49,
+          weapon: "Electrobolt",
+          victim: "Bob",
+          attacker: "Alice",
+          victimEnt: 2,
+          attackerEnt: 3,
+          victimSteamId: "76561198000000002",
+          attackerSteamId: "76561198000000001",
+        },
+      ],
+    };
+
+    const re = reclassifyDemoEventsForPov(parsed, {
+      targetSteamId: "76561198000000001",
+    });
+    expect(re.events.filter((e) => e.type === "user_kill")).toHaveLength(2);
   });
 });

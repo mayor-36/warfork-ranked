@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { redirectWithStatus } from "../src/lib/admin/pageHelpers.js";
+import { validateHudPk3Upload } from "../src/lib/admin/uploads.js";
+import { formatBytes } from "../src/lib/format.js";
+import { extractClientIp } from "../src/lib/rateLimit.js";
 import {
   canEditClipTiming,
   canHideClip,
@@ -11,11 +15,13 @@ import {
   MAX_ACTIVE_EXPORTS_PER_USER,
 } from "../src/lib/clips/permissions.js";
 import {
+  generateLoginStateNonce,
   getPlayerSessionCookieName,
   isPlayerSessionExpired,
   PLAYER_SESSION_ABSOLUTE_TTL_MS,
   PLAYER_SESSION_IDLE_TIMEOUT_MS,
   sanitizeNextPath,
+  verifyLoginStateNonce,
 } from "../src/lib/playerSession.js";
 import {
   isPlayerClipActionPath,
@@ -217,5 +223,86 @@ describe("clip permission matrix", () => {
     expect(exportJobPriority("1440p60")).toBeGreaterThan(
       exportJobPriority("2160p60"),
     );
+  });
+});
+
+function buildMinimalZip(entryNames: string[]): Buffer {
+  const localHeaders: Buffer[] = [];
+  const centralHeaders: Buffer[] = [];
+  let offset = 0;
+  for (const name of entryNames) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const lfh = Buffer.alloc(30 + nameBuf.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(lfh, 30);
+    localHeaders.push(lfh);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+    centralHeaders.push(cd);
+
+    offset += lfh.length;
+  }
+  const cdBuf = Buffer.concat(centralHeaders);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entryNames.length, 8);
+  eocd.writeUInt16LE(entryNames.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localHeaders, cdBuf, eocd]);
+}
+
+describe("Phase 5 web hardening helpers", () => {
+  it("redirectWithStatus preserves existing query params using & instead of double ?", () => {
+    const res = redirectWithStatus("/admin/clips?tab=assets", {
+      notice: "Saved preset",
+    });
+    expect(res.headers.get("Location")).toBe(
+      "/admin/clips?tab=assets&notice=Saved+preset",
+    );
+    const plain = redirectWithStatus("/clips", { notice: "Clip hidden." });
+    expect(plain.headers.get("Location")).toBe("/clips?notice=Clip+hidden.");
+  });
+
+  it("validateHudPk3Upload rejects .cfg smuggling and ../ traversal while allowing .hud assets", () => {
+    const goodZip = buildMinimalZip(["huds/clean.hud", "gfx/crosshair.png"]);
+    expect(validateHudPk3Upload("clean_hud.pk3", goodZip).safeFilename).toBe(
+      "clean_hud.pk3",
+    );
+
+    const cfgZip = buildMinimalZip(["autoexec.cfg"]);
+    expect(() => validateHudPk3Upload("evil_hud.pk3", cfgZip)).toThrow(
+      /forbidden file/i,
+    );
+
+    const travZip = buildMinimalZip(["../escape.hud"]);
+    expect(() => validateHudPk3Upload("trav_hud.pk3", travZip)).toThrow(
+      /Unsafe path entry/i,
+    );
+  });
+
+  it("extractClientIp ignores spoofed leftmost X-Forwarded-For when clientAddress is known", () => {
+    const req = new Request("https://warforkranked.com/clips/1/export", {
+      headers: { "x-forwarded-for": "127.0.0.1, 203.0.113.55" },
+    });
+    expect(extractClientIp(req, "198.51.100.10", false)).toBe("198.51.100.10");
+    expect(extractClientIp(req, undefined, false)).toBe("203.0.113.55");
+  });
+
+  it("formatBytes formats GB cleanly for the 10 GB R2 budget meter", () => {
+    expect(formatBytes(9 * 1024 * 1024 * 1024)).toBe("9.00 GB");
+    expect(formatBytes(10 * 1024 * 1024 * 1024)).toBe("10.00 GB");
+  });
+
+  it("verifies login state nonces in constant time", () => {
+    const nonce = generateLoginStateNonce();
+    expect(verifyLoginStateNonce(nonce, nonce)).toBe(true);
+    expect(verifyLoginStateNonce(nonce, "wrong")).toBe(false);
+    expect(verifyLoginStateNonce(undefined, nonce)).toBe(false);
   });
 });

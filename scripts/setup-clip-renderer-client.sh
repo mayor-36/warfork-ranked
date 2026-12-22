@@ -97,7 +97,11 @@ if ! ls "$CLIENT_DIR/basewf"/data0_*.pk3 >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ -n "$HUD_DIR" && -d "$HUD_DIR" ]]; then
+if [[ -n "$HUD_DIR" ]]; then
+  if [[ ! -d "$HUD_DIR" ]]; then
+    echo "ERROR: --hud-dir '$HUD_DIR' does not exist or is not a directory." >&2
+    exit 1
+  fi
   echo "[3/4] Copying custom HUD .pk3 / .hud assets from $HUD_DIR..."
   find "$HUD_DIR" -maxdepth 1 -type f -iname '*.pk3' -exec cp -v {} "$ASSETS_DIR/" \;
   find "$HUD_DIR" -maxdepth 1 -type f -iname '*.hud' -exec cp -v {} "$ASSETS_DIR/huds/" \;
@@ -109,7 +113,7 @@ fi
 if [[ "$SKIP_R2_SYNC" != "true" && -f "$REPO_DIR/docker-compose.prod.yml" ]]; then
   if docker image inspect warfork-ranked-clip-renderer:latest >/dev/null 2>&1; then
     echo "[4/4] Syncing custom map .pk3s & HUD assets from Cloudflare R2 into $ASSETS_DIR..."
-    (cd "$REPO_DIR" && docker compose -f docker-compose.prod.yml run --rm --no-TTY clip-renderer sync-assets </dev/null)
+    (cd "$REPO_DIR" && docker compose -f docker-compose.prod.yml run --rm --no-TTY --no-deps clip-renderer sync-assets </dev/null)
   else
     echo "[4/4] clip-renderer Docker image not built yet; run 'docker compose -f docker-compose.prod.yml run --rm clip-renderer sync-assets' after building."
   fi

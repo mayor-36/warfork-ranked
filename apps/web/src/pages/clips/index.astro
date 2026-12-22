@@ -4,7 +4,11 @@ import ClipCard from "../../components/ClipCard.astro";
 import Pagination from "../../components/Pagination.astro";
 import { getDb } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
-import { MAX_PAGE, parseIntParam } from "../../lib/format.js";
+import {
+  MAX_PAGE,
+  parseIntParam,
+  sanitizeSearchQuery,
+} from "../../lib/format.js";
 import {
   CLIPS_PAGE_SIZE,
   getClipFilterOptions,
@@ -14,10 +18,11 @@ import {
 const env = getWebEnv();
 const params = Astro.url.searchParams;
 const page = parseIntParam(params.get("page"), 1, 1, MAX_PAGE);
-const map = (params.get("map") ?? "").trim().slice(0, 64);
-const player = (params.get("player") ?? "").trim().slice(0, 64);
-const weapon = (params.get("weapon") ?? "").trim().slice(0, 64);
-const region = (params.get("region") ?? "").trim().slice(0, 32);
+const map = sanitizeSearchQuery(params.get("map"), 64);
+const player = sanitizeSearchQuery(params.get("player"), 64);
+const weapon = sanitizeSearchQuery(params.get("weapon"), 64);
+const region = sanitizeSearchQuery(params.get("region"), 32);
+const notice = params.get("notice");
 
 const db = getDb();
 const [options, result] = await Promise.all([
@@ -45,6 +50,12 @@ const siteUrl = new URL(env.publicSiteUrl).origin;
         console command. See <a href="/docs/clips">how clips work</a>.
       </p>
     </div>
+
+    {notice && (
+      <div class="border-positive/60 bg-positive/10 text-ink border px-3 py-2 text-sm">
+        {notice}
+      </div>
+    )}
 
     <form
       method="get"

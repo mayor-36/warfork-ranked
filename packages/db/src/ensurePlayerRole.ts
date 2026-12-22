@@ -67,6 +67,10 @@ export async function ensurePlayerWebRole(
         tbl    text;
         seq    text;
       BEGIN
+        IF v_user = current_user THEN
+          RAISE EXCEPTION 'Refusing to alter current_user role %', v_user;
+        END IF;
+
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_user) THEN
           EXECUTE format(
             'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
@@ -92,13 +96,14 @@ export async function ensurePlayerWebRole(
           v_user
         );
 
-        -- Explicitly keep admin & moderation-event tables unreadable to the player role
+        -- Explicitly keep admin, moderation-event & internal R2 telemetry tables unreadable to the player role
         FOREACH tbl IN ARRAY ARRAY[
           'admin_users',
           'admin_sessions',
           'admin_audit_logs',
           'admin_jobs',
-          'moderation_events'
+          'moderation_events',
+          'r2_usage_snapshots'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
@@ -106,15 +111,28 @@ export async function ensurePlayerWebRole(
         END LOOP;
 
         -- Scoped write grants strictly for Steam player sessions & clip actions
+        IF to_regclass('public.player_sessions') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.player_sessions TO %I',
+            v_user
+          );
+        END IF;
+
+        -- Players never insert or hard-delete clips (soft-hide & timing edits use UPDATE)
+        IF to_regclass('public.clips') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, UPDATE ON TABLE public.clips TO %I',
+            v_user
+          );
+        END IF;
+
         FOREACH tbl IN ARRAY ARRAY[
-          'player_sessions',
-          'clips',
           'clip_exports',
           'clip_render_jobs'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
-              'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I',
+              'GRANT SELECT, INSERT, UPDATE ON TABLE public.%I TO %I',
               tbl,
               v_user
             );
@@ -122,7 +140,6 @@ export async function ensurePlayerWebRole(
         END LOOP;
 
         FOREACH seq IN ARRAY ARRAY[
-          'clips_id_seq',
           'clip_exports_id_seq',
           'clip_render_jobs_id_seq'
         ] LOOP

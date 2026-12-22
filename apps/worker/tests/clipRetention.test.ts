@@ -48,8 +48,14 @@ describe("expireOldClipExports", () => {
       }),
       update: (table: unknown) => ({
         set: (values: Record<string, unknown>) => ({
-          where: async () => {
+          where: () => {
             updates.push({ table, values });
+            const rows = [{ id: updates.length }];
+            const promise = Promise.resolve(rows) as Promise<typeof rows> & {
+              returning: () => Promise<typeof rows>;
+            };
+            promise.returning = async () => rows;
+            return promise;
           },
         }),
       }),
@@ -152,9 +158,12 @@ describe("prunePublicClipsForR2Budget", () => {
       }),
       update: () => ({
         set: (values: Record<string, unknown>) => ({
-          where: async () => {
-            updatedClipRows.push(values);
-          },
+          where: () => ({
+            returning: async () => {
+              updatedClipRows.push(values);
+              return [{ id: updatedClipRows.length }];
+            },
+          }),
         }),
       }),
     } as unknown as Database;
@@ -218,8 +227,14 @@ describe("recoverStaleRenderJobs", () => {
       }),
       update: (table: unknown) => ({
         set: (values: Record<string, unknown>) => ({
-          where: async () => {
+          where: () => {
             updates.push({ table, values });
+            const rows = [{ id: updates.length }];
+            const promise = Promise.resolve(rows) as Promise<typeof rows> & {
+              returning: () => Promise<typeof rows>;
+            };
+            promise.returning = async () => rows;
+            return promise;
           },
         }),
       }),
@@ -365,6 +380,6 @@ describe("sweepOrphanClipObjects", () => {
     });
 
     expect(deleted).toEqual(["clips/public/2026/12/clip_1_v1.mp4"]);
-    expect(result).toEqual({ deletedCount: 1, deletedBytes: 100, errors: 0 });
+    expect(result).toMatchObject({ deletedCount: 1, deletedBytes: 100, errors: 0 });
   });
 });

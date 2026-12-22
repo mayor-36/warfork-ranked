@@ -109,23 +109,22 @@ export type ClipNearbyEvent =
       text: string;
     };
 
-export const SAFE_HUD_ASSET_FILENAME_REGEX = /^[A-Za-z0-9._-]+\.(pk3|hud)$/i;
+export const SAFE_HUD_ASSET_FILENAME_REGEX =
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,123}\.(pk3|hud)$/i;
 
 export function isSafeHudAssetFilename(filename: string): boolean {
-  const trimmed = filename.trim();
-  if (!trimmed || trimmed.length > 128) {
+  if (!filename || filename !== filename.trim() || filename.length > 128) {
     return false;
   }
   if (
-    trimmed.startsWith(".") ||
-    trimmed.includes("..") ||
-    trimmed.includes("/") ||
-    trimmed.includes("\\") ||
-    trimmed.includes("\0")
+    filename.includes("..") ||
+    filename.includes("/") ||
+    filename.includes("\\") ||
+    filename.includes("\0")
   ) {
     return false;
   }
-  return SAFE_HUD_ASSET_FILENAME_REGEX.test(trimmed);
+  return SAFE_HUD_ASSET_FILENAME_REGEX.test(filename);
 }
 
 export const clipPermissionUpsertSchema = z

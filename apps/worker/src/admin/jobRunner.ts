@@ -326,35 +326,48 @@ export async function executeClaimedAdminJob(
         const contentType = hudFilename.toLowerCase().endsWith(".pk3")
           ? "application/zip"
           : "text/plain; charset=utf-8";
+        const existingHud = await db
+          .select({ id: clipHudAssets.id })
+          .from(clipHudAssets)
+          .where(eq(clipHudAssets.filename, hudFilename))
+          .limit(1);
+        const isNewHud = existingHud.length === 0;
         const r2Key = await deps.r2Uploader.uploadAsset(
           `assets/huds/${hudFilename}`,
           body,
           contentType,
         );
         const now = new Date();
-        await db
-          .insert(clipHudAssets)
-          .values({
-            filename: hudFilename,
-            r2Key,
-            sizeBytes: body.byteLength,
-            sha256,
-            isActive: true,
-            uploadedBySteamId: job.requestedBySteamId,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .onConflictDoUpdate({
-            target: clipHudAssets.filename,
-            set: {
+        try {
+          await db
+            .insert(clipHudAssets)
+            .values({
+              filename: hudFilename,
               r2Key,
               sizeBytes: body.byteLength,
               sha256,
               isActive: true,
               uploadedBySteamId: job.requestedBySteamId,
+              createdAt: now,
               updatedAt: now,
-            },
-          });
+            })
+            .onConflictDoUpdate({
+              target: clipHudAssets.filename,
+              set: {
+                r2Key,
+                sizeBytes: body.byteLength,
+                sha256,
+                isActive: true,
+                uploadedBySteamId: job.requestedBySteamId,
+                updatedAt: now,
+              },
+            });
+        } catch (dbErr: unknown) {
+          if (isNewHud) {
+            await deps.r2Uploader.deleteObject(r2Key).catch(() => {});
+          }
+          throw dbErr;
+        }
         result = {
           filename: hudFilename,
           r2Key,
