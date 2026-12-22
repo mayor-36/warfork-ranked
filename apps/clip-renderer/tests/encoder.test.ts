@@ -38,6 +38,7 @@ describe("buildH264TwoPassArgs & buildHevcEncodeArgs", () => {
       startNumber: 1,
       audioPath: "/tmp/audio.wav",
       actualLeadInSec: 2,
+      audioLeadInSec: 2.35,
       clipDurationSec: 18.5,
       audioFilter: "volume=4.5dB,aresample=192000,alimiter=limit=0.8414:attack=5:release=50:level=false,aresample=48000",
       outputPath: "/tmp/out.mp4",
@@ -51,6 +52,7 @@ describe("buildH264TwoPassArgs & buildHevcEncodeArgs", () => {
     expect(pass1[pass1.indexOf("-r") + 1]).toBe("60");
     expect(pass1).toContain("-ss");
     expect(pass1[pass1.indexOf("-ss") + 1]).toBe("2");
+    expect(pass1[pass1.lastIndexOf("-ss") + 1]).toBe("2.35");
     expect(pass1).toContain("-t");
     expect(pass1[pass1.indexOf("-t") + 1]).toBe("18.5");
     expect(pass1).toContain("libx264");

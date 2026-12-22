@@ -130,6 +130,7 @@ export async function executeRenderJob(
       codec: job.codec,
       targetMaxBytes: job.targetMaxBytes,
       actualLeadInSec: capture.actualLeadInSec,
+      audioLeadInSec: capture.audioLeadInSec,
       clipDurationSec: capture.clipDurationSec,
       outputVideoPath,
       outputThumbnailPath,

@@ -388,6 +388,7 @@ export interface EncodeArgsInput {
   startNumber?: number;
   audioPath: string;
   actualLeadInSec: number;
+  audioLeadInSec?: number;
   clipDurationSec: number;
   audioFilter: string | null;
   outputPath: string;
@@ -401,7 +402,10 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
   pass2: string[];
 } {
   const nullSink = process.platform === "win32" ? "NUL" : "/dev/null";
-  const leadIn = roundSec(Math.max(0, input.actualLeadInSec));
+  const videoLeadIn = roundSec(Math.max(0, input.actualLeadInSec));
+  const audioLeadIn = roundSec(
+    Math.max(0, input.audioLeadInSec ?? input.actualLeadInSec),
+  );
   const dur = roundSec(Math.max(0.5, input.clipDurationSec));
   const inFps = input.inputFps ?? input.fps;
   const outFps = input.outputFps ?? input.fps;
@@ -413,14 +417,15 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
   const commonInput = [
     "-y",
     "-hide_banner",
+    ...(videoLeadIn > 0.001 ? ["-ss", String(videoLeadIn)] : []),
     "-framerate",
     String(inFps),
     ...(startNum > 0 ? ["-start_number", String(startNum)] : []),
     "-i",
     input.videoInputPattern,
+    ...(audioLeadIn > 0.001 ? ["-ss", String(audioLeadIn)] : []),
     "-i",
     input.audioPath,
-    ...(leadIn > 0.001 ? ["-ss", String(leadIn)] : []),
     "-t",
     String(dur),
   ];
@@ -491,7 +496,10 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
 }
 
 export function buildHevcEncodeArgs(input: EncodeArgsInput): string[] {
-  const leadIn = roundSec(Math.max(0, input.actualLeadInSec));
+  const videoLeadIn = roundSec(Math.max(0, input.actualLeadInSec));
+  const audioLeadIn = roundSec(
+    Math.max(0, input.audioLeadInSec ?? input.actualLeadInSec),
+  );
   const dur = roundSec(Math.max(0.5, input.clipDurationSec));
   const inFps = input.inputFps ?? input.fps;
   const outFps = input.outputFps ?? input.fps;
@@ -501,14 +509,15 @@ export function buildHevcEncodeArgs(input: EncodeArgsInput): string[] {
   return [
     "-y",
     "-hide_banner",
+    ...(videoLeadIn > 0.001 ? ["-ss", String(videoLeadIn)] : []),
     "-framerate",
     String(inFps),
     ...(startNum > 0 ? ["-start_number", String(startNum)] : []),
     "-i",
     input.videoInputPattern,
+    ...(audioLeadIn > 0.001 ? ["-ss", String(audioLeadIn)] : []),
     "-i",
     input.audioPath,
-    ...(leadIn > 0.001 ? ["-ss", String(leadIn)] : []),
     "-t",
     String(dur),
     "-map",
@@ -547,6 +556,7 @@ export interface EncodeCapturedClipInput {
   codec: ClipCodec;
   targetMaxBytes: number | null;
   actualLeadInSec: number;
+  audioLeadInSec?: number;
   clipDurationSec: number;
   outputVideoPath: string;
   outputThumbnailPath?: string | null;
@@ -611,7 +621,7 @@ export async function encodeCapturedClip(
   try {
     const measurement = await measureAudioLoudness(input.audioPath, {
       ffmpegPath: ffmpeg,
-      startOffsetSec: input.actualLeadInSec,
+      startOffsetSec: input.audioLeadInSec ?? input.actualLeadInSec,
       durationSec: input.clipDurationSec,
       execFile: execFn,
     });
@@ -640,6 +650,7 @@ export async function encodeCapturedClip(
         startNumber: input.startNumber,
         audioPath: input.audioPath,
         actualLeadInSec: input.actualLeadInSec,
+        audioLeadInSec: input.audioLeadInSec,
         clipDurationSec: input.clipDurationSec,
         audioFilter,
         outputPath: input.outputVideoPath,
@@ -667,6 +678,7 @@ export async function encodeCapturedClip(
       startNumber: input.startNumber,
       audioPath: input.audioPath,
       actualLeadInSec: input.actualLeadInSec,
+      audioLeadInSec: input.audioLeadInSec,
       clipDurationSec: input.clipDurationSec,
       audioFilter,
       outputPath: input.outputVideoPath,

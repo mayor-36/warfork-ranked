@@ -228,6 +228,7 @@ async function runLiveSmokeTest(
         targetMaxBytes:
           tier === "720p60" ? CLIP_PUBLIC_PREVIEW_MAX_BYTES : null,
         actualLeadInSec: capture.actualLeadInSec,
+        audioLeadInSec: capture.audioLeadInSec,
         clipDurationSec: capture.clipDurationSec,
         outputVideoPath: outVideo,
         outputThumbnailPath: outThumb,

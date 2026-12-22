@@ -924,13 +924,15 @@ class HeadlessWarforkSession {
     }
   }
 
-  async jumpTo(seconds: number): Promise<void> {
+  async jumpTo(seconds: number, settleMs = 500): Promise<void> {
     const mmss = formatDemoJumpTime(seconds);
     await this.runCommands([`demojump ${mmss}`], {
       timeoutMs: 20_000,
       label: `demojump ${mmss}`,
     });
-    await delay(500);
+    if (settleMs > 0) {
+      await delay(settleMs);
+    }
   }
 
   async shutdown(): Promise<void> {
@@ -979,6 +981,7 @@ export interface HeadlessCaptureResult {
   audioStrategy: AudioCaptureStrategy;
   jumpSec: number;
   actualLeadInSec: number;
+  audioLeadInSec: number;
   clipDurationSec: number;
 }
 
@@ -1057,7 +1060,8 @@ export async function captureHeadlessClip(
     await session.runCommands(["demoavi"], {
       timeoutMs: 20_000,
       label: "start demoavi",
-      retryable: false,
+      retryable: true,
+      retryIntervalMs: 8000,
     });
 
     const passADeadline = Date.now() + spec.timeoutMs;
@@ -1120,6 +1124,7 @@ export async function captureHeadlessClip(
     });
 
     let finalAudioPath: string;
+    let audioLeadInSec = actualLeadInSec;
 
     if (audioStrategy === "native_demoavi_wav" && aviOutput.wavPath) {
       finalAudioPath = aviOutput.wavPath;
@@ -1168,12 +1173,6 @@ export async function captureHeadlessClip(
       await session.launch();
       await session.loadDemo(demoName);
       await session.lockMultipov(povStepOffset);
-      await session.runCommands(["demopause"], {
-        timeoutMs: 10_000,
-        label: "pause before jump",
-        retryable: false,
-      });
-      await session.jumpTo(jumpSec);
 
       finalAudioPath = join(input.scratchDir, "audio_pass.wav");
       audioRecProc = spawn(
@@ -1200,13 +1199,13 @@ export async function captureHeadlessClip(
       );
 
       await delay(250);
-      await session.runCommands(["demopause"], {
-        timeoutMs: 10_000,
-        label: "unpause audio capture",
-        retryable: false,
-      });
+      const audioRecStartMs = Date.now();
+      await session.jumpTo(jumpSec, 0);
+      const jumpDoneMs = Date.now();
+      const audioPreJumpSec = Math.max(0, (jumpDoneMs - audioRecStartMs) / 1000);
+      audioLeadInSec = Math.round((actualLeadInSec + audioPreJumpSec) * 1000) / 1000;
 
-      const waitMs = Math.ceil((captureDurationSec + 0.6) * 1000);
+      const waitMs = Math.ceil((captureDurationSec + 0.8) * 1000);
       const audioDeadline = Date.now() + waitMs;
       while (Date.now() < audioDeadline && !session.demoCompleted) {
         await delay(200);
@@ -1246,6 +1245,7 @@ export async function captureHeadlessClip(
       audioStrategy,
       jumpSec,
       actualLeadInSec,
+      audioLeadInSec,
       clipDurationSec,
     };
   } finally {
