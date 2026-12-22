@@ -901,7 +901,15 @@ class HeadlessWarforkSession {
       loadedAck,
     ]);
     this.demoCompleted = false;
-    await delay(400);
+    // Wait until Warfork finishes loading map/model textures and is actively
+    // accepting F8 key triggers before issuing non-retrying toggle commands.
+    await this.runCommands([], {
+      timeoutMs: 30_000,
+      label: `post-demo-load ping (${demoRelName})`,
+      retryable: true,
+      retryIntervalMs: 1000,
+    });
+    await delay(200);
   }
 
   async lockMultipov(povStepOffset: number): Promise<void> {
