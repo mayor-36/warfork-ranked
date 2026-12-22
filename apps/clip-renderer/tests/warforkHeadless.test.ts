@@ -80,9 +80,9 @@ describe("discoverDemoAviOutput & ConsoleLogTailer", () => {
     try {
       const sub = join(tmp, "clip_job");
       mkdirSync(sub, { recursive: true });
-      writeFileSync(join(sub, "000000.jpg"), "a");
-      writeFileSync(join(sub, "000001.jpg"), "b");
-      writeFileSync(join(sub, "000002.jpg"), "c");
+      writeFileSync(join(sub, "000001.jpg"), "a");
+      writeFileSync(join(sub, "000002.jpg"), "b");
+      writeFileSync(join(sub, "000003.jpg"), "c");
       writeFileSync(join(sub, "audio.wav"), "RIFF");
 
       const found = discoverDemoAviOutput(tmp);
@@ -90,6 +90,7 @@ describe("discoverDemoAviOutput & ConsoleLogTailer", () => {
       expect(found.frameExt).toBe(".jpg");
       expect(found.framePattern).toBe(join(sub, "%06d.jpg"));
       expect(found.frameCount).toBe(3);
+      expect(found.firstFrameNumber).toBe(1);
       expect(found.wavPath).toBe(join(sub, "audio.wav"));
     } finally {
       rmSync(tmp, { recursive: true, force: true });

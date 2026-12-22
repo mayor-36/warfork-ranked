@@ -29,10 +29,13 @@ describe("computePublicPreviewVideoBitrateKbps", () => {
 });
 
 describe("buildH264TwoPassArgs & buildHevcEncodeArgs", () => {
-  it("includes exact lead-in trim (-ss), duration clamp (-t), 2-pass libx264, and audio filter", () => {
+  it("includes exact lead-in trim (-ss), duration clamp (-t), adjusted inputFps/start_number, 2-pass libx264, and audio filter", () => {
     const { pass1, pass2 } = buildH264TwoPassArgs({
       videoInputPattern: "/tmp/avi/%06d.jpg",
       fps: 60,
+      inputFps: 62.5,
+      outputFps: 60,
+      startNumber: 1,
       audioPath: "/tmp/audio.wav",
       actualLeadInSec: 2,
       clipDurationSec: 18.5,
@@ -43,6 +46,9 @@ describe("buildH264TwoPassArgs & buildHevcEncodeArgs", () => {
       audioBitrateKbps: 128,
     });
 
+    expect(pass1[pass1.indexOf("-framerate") + 1]).toBe("62.5");
+    expect(pass1[pass1.indexOf("-start_number") + 1]).toBe("1");
+    expect(pass1[pass1.indexOf("-r") + 1]).toBe("60");
     expect(pass1).toContain("-ss");
     expect(pass1[pass1.indexOf("-ss") + 1]).toBe("2");
     expect(pass1).toContain("-t");

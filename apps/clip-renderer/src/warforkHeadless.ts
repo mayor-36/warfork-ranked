@@ -370,13 +370,15 @@ export interface DemoAviOutputSummary {
   frameExt: string | null;
   framePattern: string | null;
   frameCount: number;
+  firstFrameNumber: number;
   wavPath: string | null;
 }
 
 /**
  * Recursively scans `<homeBasewf>/avi/` to discover Warfork's `demoavi` frame
  * output directory, sequential image extension (`.jpg` / `.png` / `.tga`),
- * frame count, and optional native `.wav` file.
+ * frame count, first frame number (e.g. `1` for `000001.jpg`), and optional
+ * native `.wav` file.
  */
 export function discoverDemoAviOutput(aviRootDir: string): DemoAviOutputSummary {
   if (!existsSync(aviRootDir)) {
@@ -385,6 +387,7 @@ export function discoverDemoAviOutput(aviRootDir: string): DemoAviOutputSummary 
       frameExt: null,
       framePattern: null,
       frameCount: 0,
+      firstFrameNumber: 0,
       wavPath: null,
     };
   }
@@ -392,11 +395,13 @@ export function discoverDemoAviOutput(aviRootDir: string): DemoAviOutputSummary 
   let bestDir: string | null = null;
   let bestExt: string | null = null;
   let bestCount = 0;
+  let bestFirstNum = 0;
   let wavPath: string | null = null;
 
   const walk = (dir: string): void => {
     const entries = readdirSync(dir, { withFileTypes: true });
     const countByExt = new Map<string, number>();
+    const minNumByExt = new Map<string, number>();
 
     for (const entry of entries) {
       const fullPath = join(dir, entry.name);
@@ -410,8 +415,16 @@ export function discoverDemoAviOutput(aviRootDir: string): DemoAviOutputSummary 
       const lowerExt = extname(entry.name).toLowerCase();
       if (lowerExt === ".wav" && wavPath === null) {
         wavPath = fullPath;
-      } else if (IMAGE_EXTENSIONS.has(lowerExt) && /^\d+\./.test(entry.name)) {
-        countByExt.set(lowerExt, (countByExt.get(lowerExt) ?? 0) + 1);
+      } else if (IMAGE_EXTENSIONS.has(lowerExt)) {
+        const m = /^(\d+)\./.exec(entry.name);
+        if (m?.[1]) {
+          countByExt.set(lowerExt, (countByExt.get(lowerExt) ?? 0) + 1);
+          const num = Number.parseInt(m[1], 10);
+          const prevMin = minNumByExt.get(lowerExt);
+          if (prevMin === undefined || num < prevMin) {
+            minNumByExt.set(lowerExt, num);
+          }
+        }
       }
     }
 
@@ -420,6 +433,7 @@ export function discoverDemoAviOutput(aviRootDir: string): DemoAviOutputSummary 
         bestCount = count;
         bestDir = dir;
         bestExt = ext;
+        bestFirstNum = minNumByExt.get(ext) ?? 0;
       }
     }
   };
@@ -431,6 +445,7 @@ export function discoverDemoAviOutput(aviRootDir: string): DemoAviOutputSummary 
     frameExt: bestExt,
     framePattern: bestDir && bestExt ? join(bestDir, `%06d${bestExt}`) : null,
     frameCount: bestCount,
+    firstFrameNumber: bestFirstNum,
     wavPath,
   };
 }
@@ -606,6 +621,7 @@ class HeadlessWarforkSession {
   private proc: ChildProcess | null = null;
   private exitAbort = new AbortController();
   public demoCompleted = false;
+  public adjustedDemoAviFps: number | null = null;
 
   constructor(opts: WarforkSessionOptions) {
     this.opts = opts;
@@ -616,6 +632,15 @@ class HeadlessWarforkSession {
       onLine: (entry) => {
         if (/Demo completed/i.test(entry.cleanLine)) {
           this.demoCompleted = true;
+        }
+        const fpsMatch = entry.cleanLine.match(
+          /cl_demoavi_fps value has been adjusted to ([0-9.]+)/i,
+        );
+        if (fpsMatch?.[1]) {
+          const parsed = Number.parseFloat(fpsMatch[1]);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            this.adjustedDemoAviFps = parsed;
+          }
         }
       },
     });
@@ -675,6 +700,15 @@ class HeadlessWarforkSession {
       "+set",
       "cg_autoaction_demo",
       "0",
+      "+set",
+      "r_fxaa",
+      "0",
+      "+set",
+      "r_soft_particles",
+      "0",
+      "+set",
+      "r_shadows_pcf",
+      "0",
       "+exec",
       "wf_clip_preset.cfg",
       ...this.opts.extraArgs,
@@ -731,15 +765,23 @@ class HeadlessWarforkSession {
     }
 
     // Confirm F8 trigger works via xdotool
-    await this.runCommands([], 15_000, "boot ping");
+    await this.runCommands([], { timeoutMs: 15_000, label: "boot ping" });
   }
 
   async runCommands(
     lines: string[],
-    timeoutMs: number = 20_000,
-    label: string = "command",
-    abortMatchers?: ReadonlyArray<{ pattern: RegExp; message: string }>,
+    options: {
+      timeoutMs?: number;
+      label?: string;
+      abortMatchers?: ReadonlyArray<{ pattern: RegExp; message: string }>;
+      retryable?: boolean;
+      retryIntervalMs?: number;
+    } = {},
   ): Promise<void> {
+    const timeoutMs = options.timeoutMs ?? 20_000;
+    const label = options.label ?? "command";
+    const retryable = options.retryable ?? true;
+    const retryIntervalMs = options.retryIntervalMs ?? 2500;
     const token = `__WF_CLIP_ACK_${makeNonce()}__`;
     const cursor = this.tailer.getCursor();
     await writeFile(
@@ -753,7 +795,7 @@ class HeadlessWarforkSession {
       timeoutMs,
       {
         fromCursor: cursor,
-        abortMatchers,
+        abortMatchers: options.abortMatchers,
         signal: this.exitAbort.signal,
         label,
       },
@@ -771,19 +813,21 @@ class HeadlessWarforkSession {
 
     let retryCount = 0;
     await sendXdotoolKey(this.opts.display, "F8").catch(() => {});
-    const retryTimer = setInterval(() => {
-      if (settled) {
-        return;
-      }
-      retryCount += 1;
-      void (async () => {
-        if (retryCount % 3 === 0) {
-          await sendXdotoolKey(this.opts.display, "grave").catch(() => {});
-          await delay(80);
-        }
-        await sendXdotoolKey(this.opts.display, "F8").catch(() => {});
-      })();
-    }, 800);
+    const retryTimer = retryable
+      ? setInterval(() => {
+          if (settled) {
+            return;
+          }
+          retryCount += 1;
+          void (async () => {
+            if (retryCount % 3 === 0) {
+              await sendXdotoolKey(this.opts.display, "grave").catch(() => {});
+              await delay(80);
+            }
+            await sendXdotoolKey(this.opts.display, "F8").catch(() => {});
+          })();
+        }, retryIntervalMs)
+      : null;
 
     try {
       await waitPromise;
@@ -795,7 +839,9 @@ class HeadlessWarforkSession {
       );
     } finally {
       settled = true;
-      clearInterval(retryTimer);
+      if (retryTimer) {
+        clearInterval(retryTimer);
+      }
     }
   }
 
@@ -813,34 +859,35 @@ class HeadlessWarforkSession {
     );
 
     await Promise.all([
-      this.runCommands(
-        [`demo "${demoRelName}"`],
-        25_000,
-        `demo cmd (${demoRelName})`,
-        DEMO_LOAD_ERROR_MATCHERS,
-      ),
+      this.runCommands([`demo "${demoRelName}"`], {
+        timeoutMs: 25_000,
+        label: `demo cmd (${demoRelName})`,
+        abortMatchers: DEMO_LOAD_ERROR_MATCHERS,
+      }),
       loadedAck,
     ]);
     this.demoCompleted = false;
     await delay(400);
   }
 
-  async lockMultipov(povCleanName: string): Promise<void> {
-    const safeName = povCleanName.replace(/["\r\n;]/g, "").trim();
-    if (!safeName) {
-      return;
+  async lockMultipov(povStepOffset: number): Promise<void> {
+    const steps = Math.max(0, Math.floor(povStepOffset));
+    for (let i = 0; i < steps; i++) {
+      await this.runCommands(["chasenext"], {
+        timeoutMs: 10_000,
+        label: `chasenext (${i + 1}/${steps})`,
+        retryable: false,
+      });
+      await delay(150);
     }
-    await this.runCommands(
-      [`chase "${safeName}"`],
-      10_000,
-      `chase ${safeName}`,
-    );
-    await delay(250);
   }
 
   async jumpTo(seconds: number): Promise<void> {
     const mmss = formatDemoJumpTime(seconds);
-    await this.runCommands([`demojump ${mmss}`], 20_000, `demojump ${mmss}`);
+    await this.runCommands([`demojump ${mmss}`], {
+      timeoutMs: 20_000,
+      label: `demojump ${mmss}`,
+    });
     await delay(500);
   }
 
@@ -867,6 +914,7 @@ class HeadlessWarforkSession {
 export interface HeadlessCaptureInput {
   demoFilePath: string;
   povCleanName: string;
+  povStepOffset?: number;
   startSec: number;
   endSec: number;
   tier: ClipRenderTier;
@@ -883,6 +931,8 @@ export interface HeadlessCaptureInput {
 export interface HeadlessCaptureResult {
   videoInputPattern: string;
   frameCount: number;
+  firstFrameNumber: number;
+  captureFps: number;
   audioPath: string;
   audioStrategy: AudioCaptureStrategy;
   jumpSec: number;
@@ -907,7 +957,7 @@ export async function captureHeadlessClip(
   const { jumpSec, actualLeadInSec } = computeDemoJumpWindow(input.startSec);
   const clipDurationSec = Math.max(1, input.endSec - input.startSec);
   const captureDurationSec = Math.max(1, input.endSec - jumpSec);
-  const targetFrames = Math.ceil(captureDurationSec * spec.fps);
+  const povStepOffset = Math.max(0, Math.floor(input.povStepOffset ?? 0));
 
   const hasSndQfLib = existsSync(
     join(input.warforkClientDir, "libs", "libsnd_qf_x86_64.so"),
@@ -950,7 +1000,7 @@ export async function captureHeadlessClip(
         "1",
         "+set",
         "r_screenshot_format",
-        "1",
+        "2",
         ...(hasSndQfLib ? ["+set", "s_module", "1"] : []),
       ],
       extraEnv: {
@@ -960,12 +1010,19 @@ export async function captureHeadlessClip(
     });
 
     await session.launch();
+    const captureFps = session.adjustedDemoAviFps ?? spec.fps;
+    const targetFrames = Math.ceil(captureDurationSec * captureFps);
+
     await session.loadDemo(demoName);
-    await session.lockMultipov(input.povCleanName);
+    await session.lockMultipov(povStepOffset);
     await session.jumpTo(jumpSec);
 
     const aviRootDir = join(homeBasewfDir, "avi");
-    await session.runCommands(["demoavi"], 15_000, "start demoavi");
+    await session.runCommands(["demoavi"], {
+      timeoutMs: 20_000,
+      label: "start demoavi",
+      retryable: false,
+    });
 
     const passADeadline = Date.now() + spec.timeoutMs;
     let lastReportedPct = 15;
@@ -989,7 +1046,13 @@ export async function captureHeadlessClip(
       }
     }
 
-    await session.runCommands(["demoavi"], 15_000, "stop demoavi").catch(() => {});
+    await session
+      .runCommands(["demoavi"], {
+        timeoutMs: 20_000,
+        label: "stop demoavi",
+        retryable: false,
+      })
+      .catch(() => {});
     await session.shutdown();
     session = null;
 
@@ -1082,8 +1145,12 @@ export async function captureHeadlessClip(
 
       await session.launch();
       await session.loadDemo(demoName);
-      await session.lockMultipov(input.povCleanName);
-      await session.runCommands(["demopause"], 10_000, "pause before jump");
+      await session.lockMultipov(povStepOffset);
+      await session.runCommands(["demopause"], {
+        timeoutMs: 10_000,
+        label: "pause before jump",
+        retryable: false,
+      });
       await session.jumpTo(jumpSec);
 
       finalAudioPath = join(input.scratchDir, "audio_pass.wav");
@@ -1111,7 +1178,11 @@ export async function captureHeadlessClip(
       );
 
       await delay(250);
-      await session.runCommands(["demopause"], 10_000, "unpause audio capture");
+      await session.runCommands(["demopause"], {
+        timeoutMs: 10_000,
+        label: "unpause audio capture",
+        retryable: false,
+      });
 
       const waitMs = Math.ceil((captureDurationSec + 0.6) * 1000);
       const audioDeadline = Date.now() + waitMs;
@@ -1147,6 +1218,8 @@ export async function captureHeadlessClip(
     return {
       videoInputPattern: aviOutput.framePattern,
       frameCount: aviOutput.frameCount,
+      firstFrameNumber: aviOutput.firstFrameNumber,
+      captureFps,
       audioPath: finalAudioPath,
       audioStrategy,
       jumpSec,

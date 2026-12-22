@@ -1,6 +1,9 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ClipExportTier } from "@warfork-ranked/shared";
+import {
+  parseDemoEvents,
+  type ClipExportTier,
+} from "@warfork-ranked/shared";
 import type { Database } from "@warfork-ranked/db";
 import { syncPersistentAssetsFromDb } from "./assets.js";
 import { encodeCapturedClip } from "./encoder.js";
@@ -66,9 +69,28 @@ export async function executeRenderJob(
     const localDemoPath = join(jobScratchDir, "source.wfdz22");
     await writeFile(localDemoPath, demoBytes);
 
+    let povStepOffset = 0;
+    try {
+      const parsed = parseDemoEvents(demoBytes);
+      const sortedPlayers = Object.values(parsed.players).sort(
+        (a, b) => a.entNum - b.entNum,
+      );
+      const idx = sortedPlayers.findIndex(
+        (p) =>
+          (p.steamId && p.steamId === job.clip.povSteamId) ||
+          p.cleanName.toLowerCase() === job.clip.povNameClean.toLowerCase(),
+      );
+      if (idx >= 0) {
+        povStepOffset = idx;
+      }
+    } catch {
+      povStepOffset = 0;
+    }
+
     const capture = await captureHeadlessClip({
       demoFilePath: localDemoPath,
       povCleanName: job.clip.povNameClean,
+      povStepOffset,
       startSec: job.startSec,
       endSec: job.endSec,
       tier: job.tier,
@@ -101,6 +123,8 @@ export async function executeRenderJob(
 
     const encoded = await encodeCapturedClip({
       videoInputPattern: capture.videoInputPattern,
+      inputFps: capture.captureFps,
+      startNumber: capture.firstFrameNumber,
       audioPath: capture.audioPath,
       tier: job.tier,
       codec: job.codec,

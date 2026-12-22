@@ -383,6 +383,9 @@ export async function probeMediaFile(
 export interface EncodeArgsInput {
   videoInputPattern: string;
   fps: number;
+  inputFps?: number;
+  outputFps?: number;
+  startNumber?: number;
   audioPath: string;
   actualLeadInSec: number;
   clipDurationSec: number;
@@ -400,6 +403,9 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
   const nullSink = process.platform === "win32" ? "NUL" : "/dev/null";
   const leadIn = roundSec(Math.max(0, input.actualLeadInSec));
   const dur = roundSec(Math.max(0.5, input.clipDurationSec));
+  const inFps = input.inputFps ?? input.fps;
+  const outFps = input.outputFps ?? input.fps;
+  const startNum = input.startNumber ?? 0;
   const vBitrate = input.videoBitrateKbps ?? 4000;
   const aBitrate = input.audioBitrateKbps ?? 128;
   const passLog = input.passLogPrefix ?? `${input.outputPath}.x264pass`;
@@ -408,7 +414,8 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
     "-y",
     "-hide_banner",
     "-framerate",
-    String(input.fps),
+    String(inFps),
+    ...(startNum > 0 ? ["-start_number", String(startNum)] : []),
     "-i",
     input.videoInputPattern,
     "-i",
@@ -424,6 +431,8 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
     "0:v:0",
     "-c:v",
     "libx264",
+    "-r",
+    String(outFps),
     "-preset",
     "medium",
     "-b:v",
@@ -452,6 +461,8 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
     "1:a:0",
     "-c:v",
     "libx264",
+    "-r",
+    String(outFps),
     "-preset",
     "medium",
     "-b:v",
@@ -482,13 +493,17 @@ export function buildH264TwoPassArgs(input: EncodeArgsInput): {
 export function buildHevcEncodeArgs(input: EncodeArgsInput): string[] {
   const leadIn = roundSec(Math.max(0, input.actualLeadInSec));
   const dur = roundSec(Math.max(0.5, input.clipDurationSec));
+  const inFps = input.inputFps ?? input.fps;
+  const outFps = input.outputFps ?? input.fps;
+  const startNum = input.startNumber ?? 0;
   const aBitrate = input.audioBitrateKbps ?? 320;
 
   return [
     "-y",
     "-hide_banner",
     "-framerate",
-    String(input.fps),
+    String(inFps),
+    ...(startNum > 0 ? ["-start_number", String(startNum)] : []),
     "-i",
     input.videoInputPattern,
     "-i",
@@ -502,6 +517,8 @@ export function buildHevcEncodeArgs(input: EncodeArgsInput): string[] {
     "1:a:0",
     "-c:v",
     "libx265",
+    "-r",
+    String(outFps),
     "-preset",
     "fast",
     "-crf",
@@ -523,6 +540,8 @@ export function buildHevcEncodeArgs(input: EncodeArgsInput): string[] {
 
 export interface EncodeCapturedClipInput {
   videoInputPattern: string;
+  inputFps?: number;
+  startNumber?: number;
   audioPath: string;
   tier: ClipRenderTier;
   codec: ClipCodec;
@@ -616,6 +635,9 @@ export async function encodeCapturedClip(
       const { pass1, pass2 } = buildH264TwoPassArgs({
         videoInputPattern: input.videoInputPattern,
         fps: spec.fps,
+        inputFps: input.inputFps ?? spec.fps,
+        outputFps: spec.fps,
+        startNumber: input.startNumber,
         audioPath: input.audioPath,
         actualLeadInSec: input.actualLeadInSec,
         clipDurationSec: input.clipDurationSec,
@@ -640,6 +662,9 @@ export async function encodeCapturedClip(
     const args = buildHevcEncodeArgs({
       videoInputPattern: input.videoInputPattern,
       fps: spec.fps,
+      inputFps: input.inputFps ?? spec.fps,
+      outputFps: spec.fps,
+      startNumber: input.startNumber,
       audioPath: input.audioPath,
       actualLeadInSec: input.actualLeadInSec,
       clipDurationSec: input.clipDurationSec,

@@ -153,12 +153,16 @@ async function runLiveSmokeTest(
   }
 
   const parsed = parseDemoEvents(demoPath);
-  const players = Object.values(parsed.players);
-  const targetPlayer = options.povName
-    ? players.find(
+  const players = Object.values(parsed.players).sort(
+    (a, b) => a.entNum - b.entNum,
+  );
+  const targetIdx = options.povName
+    ? players.findIndex(
         (p) => p.cleanName.toLowerCase() === options.povName!.toLowerCase(),
       )
-    : players[0];
+    : 0;
+  const povStepOffset = targetIdx >= 0 ? targetIdx : 0;
+  const targetPlayer = players[povStepOffset];
   const povCleanName = options.povName ?? targetPlayer?.cleanName ?? "";
 
   const duration = Math.max(
@@ -197,6 +201,7 @@ async function runLiveSmokeTest(
       const capture = await captureHeadlessClip({
         demoFilePath: demoPath,
         povCleanName,
+        povStepOffset,
         startSec,
         endSec,
         tier,
@@ -215,6 +220,8 @@ async function runLiveSmokeTest(
 
       const encoded = await encodeCapturedClip({
         videoInputPattern: capture.videoInputPattern,
+        inputFps: capture.captureFps,
+        startNumber: capture.firstFrameNumber,
         audioPath: capture.audioPath,
         tier,
         codec,
