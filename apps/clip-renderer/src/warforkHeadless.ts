@@ -650,7 +650,7 @@ interface WarforkSessionOptions {
   width: number;
   height: number;
   presetCfgContent: string;
-  extraArgs: string[];
+  extraCvars: Record<string, string>;
   extraEnv?: Record<string, string>;
   timeoutMs: number;
 }
@@ -692,14 +692,25 @@ class HeadlessWarforkSession {
     const presetPath = join(this.opts.homeBasewfDir, "wf_clip_preset.cfg");
     await writeFile(presetPath, this.opts.presetCfgContent, "utf8");
 
-    // Warfork's stock default.cfg resets logconsole to ""; setting it in
-    // autoexec.cfg ensures console.log is opened & flushed on every boot.
+    // Warfork's stock default.cfg resets logconsole to "", and warfork.x86_64
+    // enforces a strict MAX_NUM_ARGVS (~50) CLI argument limit. Place visual,
+    // preset, and demoavi cvars in autoexec.cfg so argv stays tiny (~10 args).
+    const extraCvarLines = Object.entries(this.opts.extraCvars).map(
+      ([k, v]) => `set ${k} "${v}"`,
+    );
     const autoexecPath = join(this.opts.homeBasewfDir, "autoexec.cfg");
     await writeFile(
       autoexecPath,
       [
         'seta logconsole "console.log"',
         'seta logconsole_flush "1"',
+        'set cg_autoaction_screenshot "0"',
+        'set cg_autoaction_demo "0"',
+        'set r_fxaa "0"',
+        'set r_soft_particles "0"',
+        'set r_shadows_pcf "0"',
+        "exec wf_clip_preset.cfg",
+        ...extraCvarLines,
         'bind F8 "exec wf_clip_cmd.cfg"',
         "",
       ].join("\n"),
@@ -730,33 +741,6 @@ class HeadlessWarforkSession {
       "+set",
       "vid_height",
       String(this.opts.height),
-      "+set",
-      "logconsole",
-      "console.log",
-      "+set",
-      "logconsole_flush",
-      "1",
-      "+set",
-      "cg_autoaction_screenshot",
-      "0",
-      "+set",
-      "cg_autoaction_demo",
-      "0",
-      "+set",
-      "r_fxaa",
-      "0",
-      "+set",
-      "r_soft_particles",
-      "0",
-      "+set",
-      "r_shadows_pcf",
-      "0",
-      "+exec",
-      "wf_clip_preset.cfg",
-      ...this.opts.extraArgs,
-      "+bind",
-      "F8",
-      "exec wf_clip_cmd.cfg",
       "+toggleconsole",
       "+wait",
       "+echo",
@@ -1040,21 +1024,13 @@ export async function captureHeadlessClip(
       width: spec.width,
       height: spec.height,
       presetCfgContent: safePresetCfg,
-      extraArgs: [
-        "+set",
-        "cl_demoavi_fps",
-        String(spec.fps),
-        "+set",
-        "cl_demoavi_video",
-        "1",
-        "+set",
-        "cl_demoavi_audio",
-        "1",
-        "+set",
-        "r_screenshot_format",
-        "2",
-        ...(hasSndQfLib ? ["+set", "s_module", "1"] : []),
-      ],
+      extraCvars: {
+        cl_demoavi_fps: String(spec.fps),
+        cl_demoavi_video: "1",
+        cl_demoavi_audio: "1",
+        r_screenshot_format: "2",
+        ...(hasSndQfLib ? { s_module: "1" } : {}),
+      },
       extraEnv: {
         ALSOFT_DRIVERS: "null",
       },
@@ -1165,29 +1141,15 @@ export async function captureHeadlessClip(
         width: 320,
         height: 240,
         presetCfgContent: safePresetCfg,
-        extraArgs: [
-          "+set",
-          "r_picmip",
-          "16",
-          "+set",
-          "r_drawflat",
-          "1",
-          "+set",
-          "r_dynamiclight",
-          "0",
-          "+set",
-          "s_volume",
-          "1",
-          "+set",
-          "s_musicvolume",
-          "0",
-          "+set",
-          "cl_demoavi_video",
-          "0",
-          "+set",
-          "cl_demoavi_audio",
-          "0",
-        ],
+        extraCvars: {
+          r_picmip: "16",
+          r_drawflat: "1",
+          r_dynamiclight: "0",
+          s_volume: "1",
+          s_musicvolume: "0",
+          cl_demoavi_video: "0",
+          cl_demoavi_audio: "0",
+        },
         extraEnv: {
           ...pulse.env,
           ALSOFT_DRIVERS: "pulse",
