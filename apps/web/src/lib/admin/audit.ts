@@ -61,7 +61,12 @@ export type AuditTargetType =
   | "admin_user"
   | "player"
   | "slur_rule"
-  | "slur_allowlist";
+  | "slur_allowlist"
+  | "clip"
+  | "clip_permission"
+  | "clip_render_job"
+  | "clip_render_preset"
+  | "clip_hud_asset";
 
 export async function writeAuditLog(
   db: Database,

@@ -5,6 +5,7 @@ export interface AdminJobSummaryView {
 
 const JOB_TYPE_LABELS: Readonly<Record<string, string>> = {
   "asset.upload_map": "Map Asset Upload",
+  "asset.upload_hud": "HUD Asset Upload",
   "asset.sync_maps_r2": "R2 Map Sync",
   "rating.recalculate": "Rating Replay",
   "match.ingest_manual": "Match Import",
@@ -123,6 +124,14 @@ export function formatAdminJobSummary(job: {
       return {
         label,
         summary: `Uploaded ${uploaded.join(" + ") || "assets"} for ${slug} to R2`,
+      };
+    }
+
+    case "asset.upload_hud": {
+      const filename = typeof res.filename === "string" ? res.filename : "HUD";
+      return {
+        label,
+        summary: `Uploaded ${filename} to R2`,
       };
     }
 

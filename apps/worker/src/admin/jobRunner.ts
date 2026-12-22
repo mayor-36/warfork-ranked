@@ -5,6 +5,7 @@ import { and, eq, gt, sql } from "drizzle-orm";
 import {
   getRequiredPermissionForJob,
   hasBotParticipant,
+  isSafeHudAssetFilename,
   matchLogSchema,
   normalizeMapSlug,
   resolveEffectiveRole,
@@ -15,6 +16,7 @@ import {
   adminAuditLogs,
   adminJobs,
   adminUsers,
+  clipHudAssets,
   maps,
   matches,
   servers,
@@ -302,6 +304,63 @@ export async function executeClaimedAdminJob(
 
         await db.update(maps).set(updates).where(eq(maps.slug, slug));
         result.slug = slug;
+        break;
+      }
+
+      case "asset.upload_hud": {
+        const hudFilename =
+          typeof params.hudFilename === "string" ? params.hudFilename.trim() : "";
+        if (!isSafeHudAssetFilename(hudFilename)) {
+          throw new Error("Invalid hudFilename in asset.upload_hud.");
+        }
+        if (typeof params.hudStagedFile !== "string") {
+          throw new Error("Missing hudStagedFile for asset.upload_hud.");
+        }
+        const hudPath = resolveStagedUploadPath(
+          deps.env.adminUploadDir,
+          params.hudStagedFile,
+        );
+        stagedFilesToClean.push(hudPath);
+        const body = await readFile(hudPath);
+        const sha256 = createHash("sha256").update(body).digest("hex");
+        const contentType = hudFilename.toLowerCase().endsWith(".pk3")
+          ? "application/zip"
+          : "text/plain; charset=utf-8";
+        const r2Key = await deps.r2Uploader.uploadAsset(
+          `assets/huds/${hudFilename}`,
+          body,
+          contentType,
+        );
+        const now = new Date();
+        await db
+          .insert(clipHudAssets)
+          .values({
+            filename: hudFilename,
+            r2Key,
+            sizeBytes: body.byteLength,
+            sha256,
+            isActive: true,
+            uploadedBySteamId: job.requestedBySteamId,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: clipHudAssets.filename,
+            set: {
+              r2Key,
+              sizeBytes: body.byteLength,
+              sha256,
+              isActive: true,
+              uploadedBySteamId: job.requestedBySteamId,
+              updatedAt: now,
+            },
+          });
+        result = {
+          filename: hudFilename,
+          r2Key,
+          sizeBytes: body.byteLength,
+          sha256,
+        };
         break;
       }
 

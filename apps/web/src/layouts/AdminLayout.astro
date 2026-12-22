@@ -23,6 +23,11 @@ const navLinks = [
     visible: hasPermission(session?.role, "players:moderate"),
   },
   {
+    href: "/admin/clips",
+    label: "Clips",
+    visible: hasPermission(session?.role, "clips:manage"),
+  },
+  {
     href: "/admin/slurs",
     label: "Slur Filter",
     visible: hasPermission(session?.role, "admin:read"),
@@ -130,6 +135,7 @@ const errorMsg = Astro.url.searchParams.get("error");
                     name="_csrf"
                     value={session.csrfToken}
                   />
+                  <input type="hidden" name="return_to" value="/admin/login" />
                   <button
                     type="submit"
                     class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2 py-1 text-xs transition-colors"

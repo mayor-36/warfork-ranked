@@ -35,7 +35,7 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		reverse_proxy worker:4322
 	}
 
-	@admin_uploads path /admin/maps/upload /admin/matches/import
+	@admin_uploads path /admin/maps/upload /admin/matches/import /admin/clips/huds/upload
 	handle @admin_uploads {
 		request_body {
 			max_size 128MB
@@ -55,6 +55,18 @@ https://{$PUBLIC_SITE_DOMAIN} {
 
 		@disallowed_admin_methods not method GET HEAD POST
 		respond @disallowed_admin_methods "Method Not Allowed" 405
+
+		reverse_proxy web:4321
+	}
+
+	@player_clip_actions path_regexp player_clip_actions ^/clips/[0-9]+/(actions|export)/?$
+	handle @player_clip_actions {
+		request_body {
+			max_size 64KB
+		}
+
+		@disallowed_player_methods not method GET HEAD POST
+		respond @disallowed_player_methods "Method Not Allowed" 405
 
 		reverse_proxy web:4321
 	}

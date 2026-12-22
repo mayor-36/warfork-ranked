@@ -9,11 +9,13 @@ import {
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import AchievementBadge from "../../components/AchievementBadge.astro";
+import ClipCard from "../../components/ClipCard.astro";
 import Pagination from "../../components/Pagination.astro";
 import RatingChart from "../../components/RatingChart.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import WeaponIcon from "../../components/WeaponIcon.astro";
 import { getDb } from "../../lib/db.js";
+import { getClipsForPlayer } from "../../lib/queries/clips.js";
 import { getPlayerProfile } from "../../lib/queries/players.js";
 import {
   formatDelta,
@@ -44,6 +46,8 @@ const profile = isValidSteamId
       matchOffset: offset,
     })
   : null;
+
+const playerClips = profile ? await getClipsForPlayer(getDb(), steamId, 8) : [];
 
 if (!profile) {
   Astro.response.status = 404;
@@ -909,6 +913,29 @@ const tierClassMap = {
             ))}
           </div>
         </section>
+
+        {
+          playerClips.length > 0 && (
+            <section class="space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Recent Clips
+                </h2>
+                <a
+                  href={`/clips?player=${encodeURIComponent(steamId)}`}
+                  class="text-fork text-xs"
+                >
+                  View all &rarr;
+                </a>
+              </div>
+              <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {playerClips.map((clip) => (
+                  <ClipCard clip={clip} compact={true} />
+                ))}
+              </div>
+            </section>
+          )
+        }
       </div>
     )
   }

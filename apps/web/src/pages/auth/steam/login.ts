@@ -6,11 +6,18 @@ import { writeAuditLog } from "../../../lib/admin/audit.js";
 import { getAdminClientIp } from "../../../lib/admin/pageHelpers.js";
 import { createAdminSession } from "../../../lib/admin/session.js";
 import { buildSteamLoginUrl } from "../../../lib/admin/steamOpenId.js";
-import { getAdminDb } from "../../../lib/db.js";
+import { getAdminDb, getPlayerDb } from "../../../lib/db.js";
 import { getWebEnv } from "../../../lib/env.js";
+import {
+  buildLoginNextCookieHeader,
+  buildPlayerHintCookieHeader,
+  createPlayerSession,
+  sanitizeNextPath,
+} from "../../../lib/playerSession.js";
 
 export const GET: APIRoute = async (context) => {
   const env = getWebEnv();
+  const next = sanitizeNextPath(context.url.searchParams.get("next"));
 
   // Local development bypass only when NODE_ENV !== "production"
   if (!env.isProduction && env.adminDevBypass && env.adminDevSteamId) {
@@ -34,10 +41,17 @@ export const GET: APIRoute = async (context) => {
     }
 
     const ip = getAdminClientIp(context, env);
+    const userAgent = context.request.headers.get("user-agent");
     const session = await createAdminSession(db, {
       steamId: env.adminDevSteamId,
       ipAddress: ip,
-      userAgent: context.request.headers.get("user-agent"),
+      userAgent,
+      env,
+    });
+    const playerSession = await createPlayerSession(getPlayerDb(), {
+      steamId: env.adminDevSteamId,
+      ipAddress: ip,
+      userAgent,
       env,
     });
 
@@ -50,22 +64,23 @@ export const GET: APIRoute = async (context) => {
       ipAddress: ip,
     });
 
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location: `${new URL(env.publicSiteUrl).origin}/admin`,
-        "Set-Cookie": session.cookieHeader,
-        "Cache-Control": "no-store, private",
-      },
+    const headers = new Headers({
+      Location: `${new URL(env.publicSiteUrl).origin}${next ?? "/admin"}`,
+      "Cache-Control": "no-store, private",
     });
+    headers.append("Set-Cookie", session.cookieHeader);
+    headers.append("Set-Cookie", playerSession.cookieHeader);
+    headers.append("Set-Cookie", buildPlayerHintCookieHeader(env));
+    return new Response(null, { status: 303, headers });
   }
 
   const loginUrl = buildSteamLoginUrl(env.publicSiteUrl);
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: loginUrl,
-      "Cache-Control": "no-store, private",
-    },
+  const headers = new Headers({
+    Location: loginUrl,
+    "Cache-Control": "no-store, private",
   });
+  if (next) {
+    headers.append("Set-Cookie", buildLoginNextCookieHeader(next, env));
+  }
+  return new Response(null, { status: 302, headers });
 };

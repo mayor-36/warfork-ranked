@@ -3,6 +3,7 @@ import {
   clipExports,
   clipRenderJobs,
   clips,
+  r2UsageSnapshots,
   type Database,
 } from "@warfork-ranked/db";
 import {
@@ -11,7 +12,7 @@ import {
   DEFAULT_R2_BUCKET_TARGET_BYTES,
 } from "../env.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
-import type { R2FullUploader } from "../storage/r2.js";
+import type { R2FullUploader, R2ObjectSummary } from "../storage/r2.js";
 
 export const DEFAULT_MAX_RENDER_JOB_ATTEMPTS = 2;
 
@@ -39,6 +40,8 @@ export interface PruneR2BudgetResult {
   skipped: boolean;
   totalBytesBefore: number;
   totalBytesAfter: number;
+  objectCount: number;
+  breakdownBytes: Record<string, number>;
   prunedCount: number;
   reclaimedBytes: number;
   errors: number;
@@ -69,7 +72,35 @@ export interface ClipRetentionCycleOptions {
 export interface ClipRetentionCycleResult {
   exports: ExpireExportsResult;
   budget: PruneR2BudgetResult;
+  orphans: SweepOrphansResult;
   staleJobs: RecoverStaleJobsResult;
+}
+
+export interface SweepOrphansOptions {
+  r2Uploader: Pick<R2FullUploader, "enabled" | "listObjects" | "deleteObject">;
+  minAgeMs?: number;
+  now?: () => Date;
+  logger?: Logger;
+}
+
+export interface SweepOrphansResult {
+  deletedCount: number;
+  deletedBytes: number;
+  errors: number;
+}
+
+export const R2_USAGE_SNAPSHOT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Maps an R2 object key to a coarse usage category for the admin budget meter. */
+export function categorizeR2Key(key: string): string {
+  if (key.startsWith("demos/")) return "demos";
+  if (key.startsWith("basewf/")) return "maps";
+  if (key.startsWith("maps/")) return "map_images";
+  if (key.startsWith("clips/public/")) return "public_clips";
+  if (key.startsWith("clips/thumbs/")) return "clip_thumbnails";
+  if (key.startsWith("clips/exports/")) return "exports";
+  if (key.startsWith("assets/huds/")) return "huds";
+  return "other";
 }
 
 function isS3NotFoundError(err: unknown): boolean {
@@ -190,6 +221,8 @@ export async function prunePublicClipsForR2Budget(
       skipped: true,
       totalBytesBefore: 0,
       totalBytesAfter: 0,
+      objectCount: 0,
+      breakdownBytes: {},
       prunedCount: 0,
       reclaimedBytes: 0,
       errors: 0,
@@ -198,18 +231,24 @@ export async function prunePublicClipsForR2Budget(
 
   const allObjects = await options.r2Uploader.listObjects("");
   const sizeByKey = new Map<string, number>();
+  const breakdownBytes: Record<string, number> = {};
   let totalBytesBefore = 0;
   for (const obj of allObjects) {
     const size = Math.max(0, obj.size);
     sizeByKey.set(obj.key, size);
     totalBytesBefore += size;
+    const category = categorizeR2Key(obj.key);
+    breakdownBytes[category] = (breakdownBytes[category] ?? 0) + size;
   }
+  const objectCount = allObjects.length;
 
   if (totalBytesBefore <= softLimitBytes) {
     return {
       skipped: false,
       totalBytesBefore,
       totalBytesAfter: totalBytesBefore,
+      objectCount,
+      breakdownBytes,
       prunedCount: 0,
       reclaimedBytes: 0,
       errors: 0,
@@ -264,6 +303,10 @@ export async function prunePublicClipsForR2Budget(
         .where(eq(clips.id, clip.id));
 
       currentBytes = Math.max(0, currentBytes - objectSize);
+      breakdownBytes.public_clips = Math.max(
+        0,
+        (breakdownBytes.public_clips ?? 0) - objectSize,
+      );
       reclaimedBytes += objectSize;
       prunedCount += 1;
     } catch (err: unknown) {
@@ -290,10 +333,94 @@ export async function prunePublicClipsForR2Budget(
     skipped: false,
     totalBytesBefore,
     totalBytesAfter: currentBytes,
+    objectCount,
+    breakdownBytes,
     prunedCount,
     reclaimedBytes,
     errors,
   };
+}
+
+/**
+ * Deletes clip objects (`clips/public/`, `clips/thumbs/`, `clips/exports/`) in R2
+ * that are no longer referenced by any `clips`/`clip_exports` row (superseded
+ * re-render takes, deleted clips) and are older than `minAgeMs` (default 1 hour,
+ * so freshly uploaded-but-not-yet-committed renders are never removed).
+ */
+export async function sweepOrphanClipObjects(
+  db: Database,
+  options: SweepOrphansOptions,
+): Promise<SweepOrphansResult> {
+  const logger = options.logger ?? defaultLogger;
+  const minAgeMs = options.minAgeMs ?? 3_600_000;
+  const now = (options.now ?? (() => new Date()))();
+  const result: SweepOrphansResult = {
+    deletedCount: 0,
+    deletedBytes: 0,
+    errors: 0,
+  };
+
+  if (!options.r2Uploader.enabled) {
+    return result;
+  }
+
+  const listed: R2ObjectSummary[] = [];
+  for (const prefix of ["clips/public/", "clips/thumbs/", "clips/exports/"]) {
+    listed.push(...(await options.r2Uploader.listObjects(prefix)));
+  }
+  if (listed.length === 0) {
+    return result;
+  }
+
+  const referenced = new Set<string>();
+  const clipRows = await db
+    .select({
+      previewR2Key: clips.previewR2Key,
+      thumbnailR2Key: clips.thumbnailR2Key,
+    })
+    .from(clips);
+  for (const row of clipRows) {
+    if (row.previewR2Key) referenced.add(row.previewR2Key);
+    if (row.thumbnailR2Key) referenced.add(row.thumbnailR2Key);
+  }
+  const exportRows = await db
+    .select({ r2Key: clipExports.r2Key })
+    .from(clipExports)
+    .where(isNotNull(clipExports.r2Key));
+  for (const row of exportRows) {
+    if (row.r2Key) referenced.add(row.r2Key);
+  }
+
+  for (const obj of listed) {
+    if (referenced.has(obj.key) || !obj.lastModified) {
+      continue;
+    }
+    if (now.getTime() - obj.lastModified.getTime() < minAgeMs) {
+      continue;
+    }
+    try {
+      try {
+        await options.r2Uploader.deleteObject(obj.key);
+      } catch (err: unknown) {
+        if (!isS3NotFoundError(err)) {
+          throw err;
+        }
+      }
+      result.deletedCount += 1;
+      result.deletedBytes += Math.max(0, obj.size);
+    } catch (err: unknown) {
+      result.errors += 1;
+      logger.error("clip_orphan_sweep_error", {
+        key: obj.key,
+        error: serializeError(err),
+      });
+    }
+  }
+
+  if (result.deletedCount > 0) {
+    logger.info("clip_orphans_swept", { ...result });
+  }
+  return result;
 }
 
 /**
@@ -440,6 +567,47 @@ export async function runClipRetentionCycle(
     logger: options.logger,
   });
 
+  const logger = options.logger ?? defaultLogger;
+  const nowDate = (options.now ?? (() => new Date()))();
+
+  if (!budget.skipped) {
+    try {
+      await db.insert(r2UsageSnapshots).values({
+        measuredAt: nowDate,
+        totalBytes: budget.totalBytesAfter,
+        objectCount: budget.objectCount,
+        breakdownJson: budget.breakdownBytes,
+      });
+      await db
+        .delete(r2UsageSnapshots)
+        .where(
+          lte(
+            r2UsageSnapshots.measuredAt,
+            new Date(nowDate.getTime() - R2_USAGE_SNAPSHOT_RETENTION_MS),
+          ),
+        );
+    } catch (err: unknown) {
+      logger.error("r2_usage_snapshot_error", { error: serializeError(err) });
+    }
+  }
+
+  let orphans: SweepOrphansResult = {
+    deletedCount: 0,
+    deletedBytes: 0,
+    errors: 0,
+  };
+  if (options.r2Uploader.enabled) {
+    try {
+      orphans = await sweepOrphanClipObjects(db, {
+        r2Uploader: options.r2Uploader,
+        now: options.now,
+        logger: options.logger,
+      });
+    } catch (err: unknown) {
+      logger.error("clip_orphan_sweep_failed", { error: serializeError(err) });
+    }
+  }
+
   const staleJobs = await recoverStaleRenderJobs(db, {
     staleTimeoutMs: options.staleTimeoutMs,
     maxAttempts: options.maxAttempts,
@@ -447,5 +615,5 @@ export async function runClipRetentionCycle(
     logger: options.logger,
   });
 
-  return { exports, budget, staleJobs };
+  return { exports, budget, orphans, staleJobs };
 }

@@ -1,5 +1,6 @@
 import { relations, sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   doublePrecision,
   index,
@@ -801,6 +802,24 @@ export const clipRenderJobs = pgTable(
   ],
 );
 
+// 27. r2_usage_snapshots (worker-measured Cloudflare R2 bucket usage)
+export const r2UsageSnapshots = pgTable(
+  "r2_usage_snapshots",
+  {
+    id: serial("id").primaryKey(),
+    measuredAt: timestamp("measured_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    totalBytes: bigint("total_bytes", { mode: "number" }).notNull(),
+    objectCount: integer("object_count").notNull(),
+    breakdownJson: jsonb("breakdown_json")
+      .$type<Record<string, number>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+  },
+  (t) => [index("r2_usage_snapshots_measured_at_idx").on(t.measuredAt)],
+);
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
@@ -1037,3 +1056,5 @@ export type NewClipExport = typeof clipExports.$inferInsert;
 
 export type ClipRenderJob = typeof clipRenderJobs.$inferSelect;
 export type NewClipRenderJob = typeof clipRenderJobs.$inferInsert;
+export type R2UsageSnapshot = typeof r2UsageSnapshots.$inferSelect;
+export type NewR2UsageSnapshot = typeof r2UsageSnapshots.$inferInsert;

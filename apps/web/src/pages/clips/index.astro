@@ -1,0 +1,158 @@
+---
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import ClipCard from "../../components/ClipCard.astro";
+import Pagination from "../../components/Pagination.astro";
+import { getDb } from "../../lib/db.js";
+import { getWebEnv } from "../../lib/env.js";
+import { MAX_PAGE, parseIntParam } from "../../lib/format.js";
+import {
+  CLIPS_PAGE_SIZE,
+  getClipFilterOptions,
+  listPublicClips,
+} from "../../lib/queries/clips.js";
+
+const env = getWebEnv();
+const params = Astro.url.searchParams;
+const page = parseIntParam(params.get("page"), 1, 1, MAX_PAGE);
+const map = (params.get("map") ?? "").trim().slice(0, 64);
+const player = (params.get("player") ?? "").trim().slice(0, 64);
+const weapon = (params.get("weapon") ?? "").trim().slice(0, 64);
+const region = (params.get("region") ?? "").trim().slice(0, 32);
+
+const db = getDb();
+const [options, result] = await Promise.all([
+  getClipFilterOptions(db),
+  listPublicClips(db, {
+    page,
+    map: map || undefined,
+    player: player || undefined,
+    weapon: weapon || undefined,
+    region: region || undefined,
+  }),
+]);
+const siteUrl = new URL(env.publicSiteUrl).origin;
+---
+
+<BaseLayout
+  title="Clips"
+  description="Highlight clips from Warfork Ranked duels, rendered automatically from in-game bookmarks."
+>
+  <div class="space-y-4">
+    <div>
+      <h1 class="text-ink text-xl font-semibold">Clips</h1>
+      <p class="text-muted text-sm">
+        Highlights bookmarked in-game with the <code class="tabular-mono">clip</code>
+        console command. See <a href="/docs/clips">how clips work</a>.
+      </p>
+    </div>
+
+    <form
+      method="get"
+      action="/clips"
+      class="border-border bg-surface flex flex-wrap items-end gap-3 border p-3 text-sm"
+    >
+      <label class="flex flex-col gap-1">
+        <span class="text-muted text-xs uppercase">Map</span>
+        <select
+          name="map"
+          class="border-border bg-canvas text-ink border px-2 py-1"
+        >
+          <option value="">All</option>
+          {
+            options.maps.map((m) => (
+              <option value={m} selected={m === map}>
+                {m.toLowerCase()}
+              </option>
+            ))
+          }
+        </select>
+      </label>
+      <label class="flex flex-col gap-1">
+        <span class="text-muted text-xs uppercase">Region</span>
+        <select
+          name="region"
+          class="border-border bg-canvas text-ink border px-2 py-1"
+        >
+          <option value="">All</option>
+          {
+            options.regions.map((r) => (
+              <option value={r} selected={r === region}>
+                {r}
+              </option>
+            ))
+          }
+        </select>
+      </label>
+      <label class="flex flex-col gap-1">
+        <span class="text-muted text-xs uppercase">Weapon</span>
+        <select
+          name="weapon"
+          class="border-border bg-canvas text-ink border px-2 py-1"
+        >
+          <option value="">All</option>
+          {
+            options.weapons.map((w) => (
+              <option value={w} selected={w === weapon}>
+                {w}
+              </option>
+            ))
+          }
+        </select>
+      </label>
+      <label class="flex flex-col gap-1">
+        <span class="text-muted text-xs uppercase">Player</span>
+        <input
+          type="text"
+          name="player"
+          value={player}
+          maxlength="64"
+          placeholder="name or SteamID64"
+          class="border-border bg-canvas text-ink border px-2 py-1"
+        />
+      </label>
+      <button
+        type="submit"
+        class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1"
+      >
+        Filter
+      </button>
+      {
+        (map || player || weapon || region) && (
+          <a href="/clips" class="text-muted text-xs">
+            Reset
+          </a>
+        )
+      }
+    </form>
+
+    {
+      result.items.length === 0 ? (
+        <div class="border-border bg-surface text-muted border p-6 text-center text-sm">
+          No clips yet. Authorized players bookmark highlights in-game with the
+          <code class="tabular-mono"> clip</code> console command; they are
+          rendered automatically after the match is archived.
+        </div>
+      ) : (
+        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {result.items.map((clip) => (
+            <ClipCard clip={clip} publicSiteUrl={siteUrl} />
+          ))}
+        </div>
+      )
+    }
+
+    <Pagination
+      basePath="/clips"
+      currentPage={page}
+      totalItems={result.total}
+      pageSize={CLIPS_PAGE_SIZE}
+      queryParams={{
+        map: map || undefined,
+        region: region || undefined,
+        weapon: weapon || undefined,
+        player: player || undefined,
+      }}
+    />
+  </div>
+  <script src="/js/copy-text.js" defer></script>
+</BaseLayout>

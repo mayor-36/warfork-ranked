@@ -5,11 +5,13 @@ import {
   WEAPONS_ORDERED,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
+import ClipCard from "../../components/ClipCard.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import WeaponIcon from "../../components/WeaponIcon.astro";
 import ItemIcon from "../../components/ItemIcon.astro";
 import { getDb } from "../../lib/db.js";
 import { buildR2PublicUrl } from "../../lib/env.js";
+import { getClipsForMatch } from "../../lib/queries/clips.js";
 import { getMatchDetail } from "../../lib/queries/matches.js";
 import {
   formatBytes,
@@ -27,6 +29,8 @@ const match =
   Number.isSafeInteger(matchId) && matchId > 0
     ? await getMatchDetail(getDb(), matchId)
     : null;
+
+const matchClips = match ? await getClipsForMatch(getDb(), match.id, 12) : [];
 
 if (!match) {
   Astro.response.status = 404;
@@ -638,6 +642,26 @@ const tierClassMap = {
             </div>
           </section>
         </div>
+
+        {
+          matchClips.length > 0 && (
+            <section class="space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Clips ({matchClips.length})
+                </h2>
+                <a href="/clips" class="text-fork text-xs">
+                  All clips &rarr;
+                </a>
+              </div>
+              <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {matchClips.map((clip) => (
+                  <ClipCard clip={clip} compact={true} />
+                ))}
+              </div>
+            </section>
+          )
+        }
       </div>
     )
   }

@@ -4,10 +4,12 @@ import { ensureWebEnvLoaded, getWebEnv } from "./env.js";
 
 const GLOBAL_PUBLIC_DB_KEY = "__warfork_ranked_web_db_connection__" as const;
 const GLOBAL_ADMIN_DB_KEY = "__warfork_ranked_web_admin_db_connection__" as const;
+const GLOBAL_PLAYER_DB_KEY = "__warfork_ranked_web_player_db_connection__" as const;
 
 interface GlobalWithDb {
   [GLOBAL_PUBLIC_DB_KEY]?: DbConnection;
   [GLOBAL_ADMIN_DB_KEY]?: DbConnection;
+  [GLOBAL_PLAYER_DB_KEY]?: DbConnection;
 }
 
 const globalForDb = globalThis as unknown as GlobalWithDb;
@@ -58,6 +60,33 @@ export function getAdminDbConnection(): DbConnection {
 
 export function getAdminDb(): Database {
   return getAdminDbConnection().db;
+}
+
+/**
+ * Scoped write PostgreSQL pool (`warfork_player`).
+ * Used exclusively for Steam player sessions and player clip actions.
+ * Fails closed in production if `PLAYER_DATABASE_URL` is unset.
+ */
+export function getPlayerDbConnection(): DbConnection {
+  if (!globalForDb[GLOBAL_PLAYER_DB_KEY]) {
+    const env = getWebEnv();
+    const playerUrl = process.env.PLAYER_DATABASE_URL?.trim();
+    if (!playerUrl) {
+      if (env.isProduction) {
+        throw new Error(
+          "PLAYER_DATABASE_URL must be configured in production for Steam player sessions and clip actions.",
+        );
+      }
+      globalForDb[GLOBAL_PLAYER_DB_KEY] = createDb(process.env.DATABASE_URL);
+    } else {
+      globalForDb[GLOBAL_PLAYER_DB_KEY] = createDb(playerUrl);
+    }
+  }
+  return globalForDb[GLOBAL_PLAYER_DB_KEY];
+}
+
+export function getPlayerDb(): Database {
+  return getPlayerDbConnection().db;
 }
 
 export async function checkDatabaseHealth(): Promise<boolean> {

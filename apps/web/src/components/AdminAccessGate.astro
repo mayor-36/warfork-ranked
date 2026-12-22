@@ -18,7 +18,7 @@ const { status, reason } = Astro.props;
     {
       status === 401 ? (
         <a
-          href="/auth/steam/login"
+          href="/auth/steam/login?next=/admin"
           class="border-fork bg-fork/15 text-fork hover:bg-fork/25 inline-block border px-4 py-2 text-sm font-semibold no-underline hover:no-underline"
         >
           Sign in with Steam

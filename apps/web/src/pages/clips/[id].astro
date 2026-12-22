@@ -1,0 +1,638 @@
+---
+import { and, desc, eq } from "drizzle-orm";
+import { WEAPONS_ORDERED } from "@warfork-ranked/shared";
+import {
+  clipExports,
+  clipPermissions,
+  clipRenderPresets,
+} from "@warfork-ranked/db";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import WarforkName from "../../components/WarforkName.astro";
+import WeaponIcon from "../../components/WeaponIcon.astro";
+import { getDb, getPlayerDb } from "../../lib/db.js";
+import { buildR2PublicUrl, getWebEnv } from "../../lib/env.js";
+import { formatBytes, formatUtcTimestamp } from "../../lib/format.js";
+import { resolvePlayerSession } from "../../lib/playerSession.js";
+import { resolveClipViewer } from "../../lib/clips/actionAuth.js";
+import {
+  DEFAULT_DAILY_EXPORT_LIMIT,
+  MAX_ACTIVE_EXPORTS_PER_USER,
+  canEditClipTiming,
+  canViewClipEditor,
+  getAllowedExportTiers,
+} from "../../lib/clips/permissions.js";
+import {
+  TIMELINE_WIDTH,
+  buildTimeTicks,
+  buildTimelineMarkers,
+  computeTimelineWindow,
+  secToX,
+} from "../../lib/clips/timeline.js";
+import { formatClipTime } from "../../lib/clips/timing.js";
+import {
+  getClipDetail,
+  getClipJobStatus,
+  isClipPubliclyVisible,
+} from "../../lib/queries/clips.js";
+
+Astro.response.headers.set("Cache-Control", "no-store, private");
+
+const env = getWebEnv();
+const rawId = Astro.params.id ?? "";
+const clipId = /^\d{1,10}$/.test(rawId) ? Number.parseInt(rawId, 10) : NaN;
+const clip = Number.isSafeInteger(clipId) && clipId > 0
+  ? await getClipDetail(getDb(), clipId)
+  : null;
+
+const playerDb = getPlayerDb();
+const player = clip
+  ? await resolvePlayerSession(playerDb, Astro.request, env)
+  : null;
+const viewer = await resolveClipViewer(Astro.request, env, player);
+
+const visible = clip !== null && (isClipPubliclyVisible(clip) || viewer?.isAdmin === true);
+if (!clip || !visible) {
+  Astro.response.status = 404;
+}
+
+const siteUrl = new URL(env.publicSiteUrl).origin;
+const notice = Astro.url.searchParams.get("notice");
+const errorMsg = Astro.url.searchParams.get("error");
+
+let permission: {
+  allowedExportTiers: string[];
+  canExportAnyClip: boolean;
+  dailyExportLimit: number | null;
+} | null = null;
+let presets: Array<{ id: number; name: string; isDefault: boolean }> = [];
+let myExports: Array<{
+  id: number;
+  tier: string;
+  status: string;
+  r2Key: string | null;
+  fileSizeBytes: number | null;
+  expiresAt: Date | null;
+}> = [];
+
+if (clip && visible && player) {
+  const permRows = await playerDb
+    .select({
+      allowedExportTiers: clipPermissions.allowedExportTiers,
+      canExportAnyClip: clipPermissions.canExportAnyClip,
+      dailyExportLimit: clipPermissions.dailyExportLimit,
+    })
+    .from(clipPermissions)
+    .where(eq(clipPermissions.steamId, player.steamId))
+    .limit(1);
+  permission = permRows[0] ?? null;
+
+  presets = await playerDb
+    .select({
+      id: clipRenderPresets.id,
+      name: clipRenderPresets.name,
+      isDefault: clipRenderPresets.isDefault,
+    })
+    .from(clipRenderPresets)
+    .where(eq(clipRenderPresets.isActive, true))
+    .orderBy(desc(clipRenderPresets.isDefault), clipRenderPresets.name);
+
+  myExports = await playerDb
+    .select({
+      id: clipExports.id,
+      tier: clipExports.tier,
+      status: clipExports.status,
+      r2Key: clipExports.r2Key,
+      fileSizeBytes: clipExports.fileSizeBytes,
+      expiresAt: clipExports.expiresAt,
+    })
+    .from(clipExports)
+    .where(
+      and(
+        eq(clipExports.clipId, clip.id),
+        eq(clipExports.requestedBySteamId, player.steamId),
+      ),
+    )
+    .orderBy(desc(clipExports.id))
+    .limit(10);
+}
+
+const activeJobs = clip && visible ? await getClipJobStatus(getDb(), clip.id) : [];
+const showEditor =
+  clip !== null &&
+  visible &&
+  viewer !== null &&
+  canViewClipEditor(viewer, clip, permission);
+const canEdit =
+  clip !== null && visible && viewer !== null && canEditClipTiming(viewer, clip);
+const exportTiers =
+  clip !== null && visible
+    ? getAllowedExportTiers(viewer, clip, permission)
+    : [];
+const dailyLimit = permission?.dailyExportLimit ?? DEFAULT_DAILY_EXPORT_LIMIT;
+
+const weapon = clip?.primaryWeapon
+  ? (WEAPONS_ORDERED.find((w) => w.name === clip.primaryWeapon) ?? null)
+  : null;
+
+const win = clip
+  ? computeTimelineWindow({
+      startSec: clip.startSec,
+      endSec: clip.endSec,
+      markerSec: clip.markerSec,
+      demoDurationSec: clip.demoDurationSec,
+    })
+  : { viewStart: 0, viewEnd: 1 };
+const markers = clip && showEditor ? buildTimelineMarkers(clip) : [];
+const ticks = showEditor ? buildTimeTicks(win) : [];
+const windowX = clip ? secToX(clip.startSec, win) : 0;
+const windowW = clip ? Math.max(1, secToX(clip.endSec, win) - windowX) : 0;
+const autoX = clip ? secToX(clip.autoStartSec, win) : 0;
+const autoW = clip ? Math.max(1, secToX(clip.autoEndSec, win) - autoX) : 0;
+
+function starPoints(cx: number, cy: number, r: number): string {
+  const pts: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const radius = i % 2 === 0 ? r : r / 2.4;
+    const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+    pts.push(
+      `${(cx + radius * Math.cos(angle)).toFixed(1)},${(cy + radius * Math.sin(angle)).toFixed(1)}`,
+    );
+  }
+  return pts.join(" ");
+}
+
+function expiryText(expiresAt: Date | null): string {
+  if (!expiresAt) return "";
+  const ms = expiresAt.getTime() - Date.now();
+  if (ms <= 0) return "expired";
+  const hours = Math.floor(ms / 3_600_000);
+  const days = Math.floor(hours / 24);
+  return `expires in ${days}d ${hours % 24}h`;
+}
+
+const pageTitle = clip
+  ? `Clip: ${clip.povNameClean} on ${clip.mapName.toLowerCase()}`
+  : "Clip not found";
+const ogDescription = clip
+  ? `${clip.killCount}-kill highlight by ${clip.povNameClean} on ${clip.mapName.toLowerCase()} (${clip.region}).`
+  : "";
+---
+
+<BaseLayout title={pageTitle} description={ogDescription || undefined}>
+  <Fragment slot="head">
+    {
+      clip && visible && (
+        <>
+          <meta property="og:title" content={pageTitle} />
+          <meta property="og:description" content={ogDescription} />
+          <meta property="og:type" content="video.other" />
+          <meta property="og:url" content={`${siteUrl}/clips/${clip.id}`} />
+          {clip.thumbnailUrl && (
+            <meta property="og:image" content={clip.thumbnailUrl} />
+          )}
+          {clip.previewUrl && (
+            <>
+              <meta property="og:video" content={clip.previewUrl} />
+              <meta property="og:video:secure_url" content={clip.previewUrl} />
+              <meta property="og:video:type" content="video/mp4" />
+              <meta property="og:video:width" content="1280" />
+              <meta property="og:video:height" content="720" />
+            </>
+          )}
+          <meta name="twitter:card" content="player" />
+        </>
+      )
+    }
+  </Fragment>
+
+  {
+    !clip || !visible ? (
+      <section class="border-border bg-surface mx-auto max-w-lg border p-6">
+        <h1 class="text-ink text-lg font-semibold">Clip not found</h1>
+        <p class="text-muted mt-2 text-sm">
+          This clip does not exist or is no longer available.
+        </p>
+        <p class="mt-3 text-sm">
+          <a href="/clips">&larr; All clips</a>
+        </p>
+      </section>
+    ) : (
+      <div class="space-y-4">
+        {notice && (
+          <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+            {notice}
+          </div>
+        )}
+        {errorMsg && (
+          <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+            {errorMsg}
+          </div>
+        )}
+        {clip.isHidden && (
+          <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+            This clip is hidden from the public (visible to staff only).
+          </div>
+        )}
+
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <h1 class="text-ink text-xl font-semibold">
+            <WarforkName raw={clip.povNameRaw} />
+            <span class="text-muted text-base font-normal">
+              on {clip.mapName.toLowerCase()}
+            </span>
+          </h1>
+          <a href="/clips" class="text-muted text-sm">
+            &larr; All clips
+          </a>
+        </div>
+
+        {clip.previewStatus === "queued" && (
+          <div class="border-border bg-surface text-muted border px-4 py-2 text-sm">
+            {clip.previewUrl
+              ? "A new version of this clip is queued for rendering. The previous version is shown below."
+              : "This clip is queued for rendering. It will appear here automatically."}
+          </div>
+        )}
+        {clip.previewStatus === "rendering" && (
+          <div class="border-border bg-surface text-muted border px-4 py-2 text-sm">
+            This clip is being rendered right now.
+          </div>
+        )}
+        {clip.previewStatus === "pruned" && (
+          <div class="border-border bg-surface text-muted border px-4 py-2 text-sm">
+            The video was removed to save storage; clip metadata is kept.
+          </div>
+        )}
+        {clip.previewStatus === "failed" && (
+          <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2 text-sm">
+            Rendering failed.
+            {viewer?.isAdmin && clip.lastError ? ` ${clip.lastError}` : ""}
+          </div>
+        )}
+
+        {clip.previewUrl && (
+          <video
+            controls
+            preload="metadata"
+            playsinline
+            poster={clip.thumbnailUrl ?? undefined}
+            src={clip.previewUrl}
+            class="bg-canvas aspect-video w-full"
+          ></video>
+        )}
+
+        <div
+          class="border-border bg-surface flex flex-wrap items-center gap-x-5 gap-y-2 border p-3 text-sm"
+        >
+          <span>
+            POV:
+            <a href={`/players/${clip.povSteamId}`}>
+              <WarforkName raw={clip.povNameRaw} />
+            </a>
+          </span>
+          {clip.opponentNameRaw && (
+            <span>
+              vs <WarforkName raw={clip.opponentNameRaw} />
+            </span>
+          )}
+          <span class="text-muted">{clip.region}</span>
+          <span class="text-muted">{clip.killCount} kill{clip.killCount === 1 ? "" : "s"}</span>
+          {weapon && <WeaponIcon weaponKey={weapon.key} name={weapon.name} />}
+          <span class="text-muted tabular-mono">
+            {formatClipTime(clip.durationSec)}
+          </span>
+          <a href={`/matches/${clip.matchId}`}>Match #{clip.matchId}</a>
+          <span class="text-dim tabular-mono text-xs">
+            {formatUtcTimestamp(clip.matchEndedAt)}
+          </span>
+          <span class="ml-auto flex items-center gap-3">
+            {clip.previewUrl && (
+              <a href={clip.previewUrl} download>
+                Download MP4
+              </a>
+            )}
+            <button
+              type="button"
+              data-copy-text={`${siteUrl}/clips/${clip.id}`}
+              class="text-fork cursor-pointer"
+            >
+              Copy Link
+            </button>
+          </span>
+        </div>
+
+        {clip.capturedKillsJson.length > 0 && (
+          <section class="space-y-1">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Captured kills
+            </h2>
+            <ul class="border-border bg-surface divide-border divide-y border text-sm">
+              {clip.capturedKillsJson.map((k) => (
+                <li class="flex items-center justify-between px-3 py-1.5">
+                  <span>
+                    <WarforkName raw={k.victim} />
+                  </span>
+                  <span class="text-muted tabular-mono text-xs">
+                    {k.weapon} · {formatClipTime(k.demoSec)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        <div
+          data-clip-status
+          data-clip-id={clip.id}
+          data-active={String(activeJobs.length > 0)}
+          class="space-y-2"
+        >
+          {activeJobs.map((job) => (
+            <div
+              data-job-id={job.id}
+              class="border-border bg-surface flex flex-wrap items-center gap-3 border px-3 py-2 text-sm"
+            >
+              <span class="text-muted">
+                {job.jobKind === "public_preview" ? "720p60 render" : `${job.tier} export`}
+              </span>
+              <progress max="100" value={job.progressPct} data-job-progress></progress>
+              <span class="text-dim tabular-mono text-xs" data-job-stage>
+                {job.status === "queued"
+                  ? `#${job.queuePosition ?? 1} in queue`
+                  : (job.stageText ?? "running")}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        {myExports.length > 0 && (
+          <section class="space-y-1">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Your HEVC exports
+            </h2>
+            <ul class="border-border bg-surface divide-border divide-y border text-sm">
+              {myExports.map((ex) => {
+                const url = buildR2PublicUrl(ex.r2Key);
+                return (
+                  <li class="flex items-center justify-between gap-3 px-3 py-1.5">
+                    <span class="tabular-mono">{ex.tier}</span>
+                    <span class="text-muted text-xs">{ex.status}</span>
+                    <span class="text-dim text-xs">
+                      {ex.status === "ready" ? expiryText(ex.expiresAt) : ""}
+                      {ex.fileSizeBytes ? ` · ${formatBytes(ex.fileSizeBytes)}` : ""}
+                    </span>
+                    {ex.status === "ready" && url ? (
+                      <a href={url} download>
+                        Download
+                      </a>
+                    ) : (
+                      <span></span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
+        {!player && (
+          <p class="text-muted text-sm">
+            <a href={`/auth/steam/login?next=/clips/${clip.id}`} rel="nofollow">
+              Sign in with Steam
+            </a>{" "}
+            to edit or export clips you are part of.
+          </p>
+        )}
+
+        {showEditor && player && (
+          <section class="space-y-4">
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Timeline editor
+            </h2>
+            <div
+              id="clip-editor"
+              data-view-start={win.viewStart}
+              data-view-end={win.viewEnd}
+              data-duration={clip.demoDurationSec}
+              data-auto-start={clip.autoStartSec}
+              data-auto-end={clip.autoEndSec}
+              data-start={clip.startSec}
+              data-end={clip.endSec}
+              data-marker={clip.markerSec}
+              data-width={TIMELINE_WIDTH}
+              class="border-border bg-surface space-y-3 border p-3"
+            >
+              <svg
+                viewBox={`0 0 ${TIMELINE_WIDTH} 150`}
+                role="img"
+                aria-label="Clip timeline"
+                class="w-full"
+              >
+                <line class="clip-tl-track" x1="0" y1="90" x2={TIMELINE_WIDTH} y2="90"></line>
+                <rect class="clip-tl-auto" x={autoX} y="45" width={autoW} height="90"></rect>
+                <rect
+                  id="clip-window-rect"
+                  class="clip-tl-window"
+                  x={windowX}
+                  y="50"
+                  width={windowW}
+                  height="80"
+                ></rect>
+                {ticks.map((t) => (
+                  <>
+                    <line
+                      class="clip-tl-tick"
+                      x1={secToX(t, win)}
+                      y1="130"
+                      x2={secToX(t, win)}
+                      y2="138"
+                    ></line>
+                    <text class="clip-tl-label" x={secToX(t, win)} y="148" text-anchor="middle">
+                      {formatClipTime(t).replace(/\.0$/, "")}
+                    </text>
+                  </>
+                ))}
+                {markers.map((m) => {
+                  const x = secToX(m.sec, win);
+                  if (m.kind === "bookmark") {
+                    return (
+                      <line class="clip-tl-bookmark" x1={x} y1="38" x2={x} y2="130">
+                        <title>{m.label} {formatClipTime(m.sec)}</title>
+                      </line>
+                    );
+                  }
+                  if (m.kind === "death" || m.kind === "suicide") {
+                    return (
+                      <path
+                        class="clip-tl-death"
+                        d={`M ${x - 6} 84 L ${x + 6} 96 M ${x + 6} 84 L ${x - 6} 96`}
+                        data-sec={m.sec}
+                        tabindex="0"
+                        role="button"
+                      >
+                        <title>{m.label} {formatClipTime(m.sec)}</title>
+                      </path>
+                    );
+                  }
+                  if (m.kind === "award") {
+                    return (
+                      <polygon
+                        class="clip-tl-award"
+                        points={starPoints(x, 90, 9)}
+                        data-sec={m.sec}
+                        tabindex="0"
+                        role="button"
+                      >
+                        <title>{m.label} {formatClipTime(m.sec)}</title>
+                      </polygon>
+                    );
+                  }
+                  return (
+                    <circle
+                      class={m.kind === "captured_kill" ? "clip-tl-captured" : "clip-tl-povkill"}
+                      cx={x}
+                      cy="90"
+                      r="7"
+                      data-sec={m.sec}
+                      tabindex="0"
+                      role="button"
+                    >
+                      <title>{m.label} {formatClipTime(m.sec)}</title>
+                    </circle>
+                  );
+                })}
+              </svg>
+              <p class="text-dim text-xs">
+                Green: captured kills · Teal: other kills · Red ✕: deaths ·
+                Gold: awards · Blue: bookmark. Click an earlier kill to set the
+                start, a later kill to set the end.
+              </p>
+
+              {canEdit && (
+                <form
+                  method="post"
+                  action={`/clips/${clip.id}/actions`}
+                  class="flex flex-wrap items-end gap-3 text-sm"
+                >
+                  <input type="hidden" name="_csrf" value={player.csrfToken} />
+                  <input type="hidden" name="action" value="update_timing" />
+                  <label class="flex flex-col gap-1">
+                    <span class="text-muted text-xs uppercase">Start</span>
+                    <input
+                      id="clip-start-input"
+                      name="startTime"
+                      type="text"
+                      value={formatClipTime(clip.startSec)}
+                      class="border-border bg-canvas tabular-mono w-24 border px-2 py-1"
+                    />
+                  </label>
+                  <label class="flex flex-col gap-1">
+                    <span class="text-muted text-xs uppercase">End</span>
+                    <input
+                      id="clip-end-input"
+                      name="endTime"
+                      type="text"
+                      value={formatClipTime(clip.endSec)}
+                      class="border-border bg-canvas tabular-mono w-24 border px-2 py-1"
+                    />
+                  </label>
+                  <output id="clip-duration-output" class="text-muted tabular-mono text-xs">
+                    {formatClipTime(clip.endSec - clip.startSec)}
+                  </output>
+                  <button type="button" data-clip-shift="earlier" class="border-border cursor-pointer border px-2 py-1">
+                    -5s Earlier
+                  </button>
+                  <button type="button" data-clip-shift="longer" class="border-border cursor-pointer border px-2 py-1">
+                    +5s Longer
+                  </button>
+                  <button type="button" data-clip-reset class="border-border cursor-pointer border px-2 py-1">
+                    Reset to Auto
+                  </button>
+                  <button type="submit" class="border-fork text-fork cursor-pointer border px-3 py-1">
+                    Update Public Clip (720p60)
+                  </button>
+                </form>
+              )}
+            </div>
+
+            {exportTiers.length > 0 && (
+              <form
+                method="post"
+                action={`/clips/${clip.id}/export`}
+                class="border-border bg-surface flex flex-wrap items-end gap-3 border p-3 text-sm"
+              >
+                <input type="hidden" name="_csrf" value={player.csrfToken} />
+                <label class="flex flex-col gap-1">
+                  <span class="text-muted text-xs uppercase">HEVC tier</span>
+                  <select name="tier" class="border-border bg-canvas border px-2 py-1">
+                    {exportTiers.map((t) => (
+                      <option value={t}>{t}</option>
+                    ))}
+                  </select>
+                </label>
+                <label class="flex flex-col gap-1">
+                  <span class="text-muted text-xs uppercase">Preset</span>
+                  <select name="presetId" class="border-border bg-canvas border px-2 py-1">
+                    {presets.map((p) => (
+                      <option value={p.id}>
+                        {p.name}{p.isDefault ? " (default)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <fieldset class="flex items-center gap-3">
+                  <label class="flex items-center gap-1">
+                    <input type="radio" name="timing" value="public" checked /> Public timing
+                  </label>
+                  <label class="flex items-center gap-1">
+                    <input type="radio" name="timing" value="custom" /> Custom
+                  </label>
+                </fieldset>
+                <input
+                  id="export-start-input"
+                  name="startTime"
+                  type="text"
+                  value={formatClipTime(clip.startSec)}
+                  aria-label="Export start"
+                  class="border-border bg-canvas tabular-mono w-24 border px-2 py-1"
+                />
+                <input
+                  id="export-end-input"
+                  name="endTime"
+                  type="text"
+                  value={formatClipTime(clip.endSec)}
+                  aria-label="Export end"
+                  class="border-border bg-canvas tabular-mono w-24 border px-2 py-1"
+                />
+                <button type="submit" class="border-fork text-fork cursor-pointer border px-3 py-1">
+                  Export HEVC
+                </button>
+                <p class="text-dim w-full text-xs">
+                  Max {MAX_ACTIVE_EXPORTS_PER_USER} active exports, {viewer?.isAdmin ? "unlimited" : dailyLimit} per
+                  24 hours. Downloads expire after 7 days.
+                </p>
+              </form>
+            )}
+
+            {canEdit && (
+              <form
+                method="post"
+                action={`/clips/${clip.id}/actions`}
+                data-confirm="Hide this clip from the public gallery?"
+              >
+                <input type="hidden" name="_csrf" value={player.csrfToken} />
+                <input type="hidden" name="action" value="hide" />
+                <button type="submit" class="border-negative/60 text-negative cursor-pointer border px-3 py-1 text-sm">
+                  Hide / Delete Clip
+                </button>
+              </form>
+            )}
+          </section>
+        )}
+      </div>
+    )
+  }
+  <script src="/js/copy-text.js" defer></script>
+  {clip && visible && <script src="/js/clip-status.js" defer></script>}
+  {showEditor && <script src="/js/clip-editor.js" defer></script>}
+</BaseLayout>

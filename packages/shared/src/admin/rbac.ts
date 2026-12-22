@@ -8,6 +8,7 @@ export const ADMIN_PERMISSIONS = [
   "matches:moderate",
   "players:moderate",
   "clips:manage",
+  "clips:assets",
   "ratings:recalculate",
   "maps:write",
   "matches:import",
@@ -33,6 +34,7 @@ const MODERATOR_PERMISSIONS: readonly AdminPermission[] = [
 
 const OPERATOR_PERMISSIONS: readonly AdminPermission[] = [
   ...MODERATOR_PERMISSIONS,
+  "clips:assets",
   "maps:write",
   "matches:import",
   "moderation:slurs",
@@ -129,6 +131,7 @@ export function hasPermission(
 export const ADMIN_JOB_TYPES = [
   "asset.upload_map",
   "asset.sync_maps_r2",
+  "asset.upload_hud",
   "rating.recalculate",
   "match.ingest_manual",
   "server.test",
@@ -162,6 +165,8 @@ export function getRequiredPermissionForJob(
     case "asset.upload_map":
     case "asset.sync_maps_r2":
       return "maps:write";
+    case "asset.upload_hud":
+      return "clips:assets";
     case "rating.recalculate":
       return "ratings:recalculate";
     case "match.ingest_manual":

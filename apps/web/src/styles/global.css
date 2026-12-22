@@ -401,3 +401,16 @@
 .wf-progress::-moz-progress-bar {
   background-color: var(--color-fork);
 }
+
+/* Clip timeline editor (inline SVG, strict CSP: classes only, no inline styles) */
+.clip-tl-track { stroke: var(--color-border-strong); stroke-width: 2; }
+.clip-tl-tick { stroke: var(--color-border-strong); stroke-width: 1; }
+.clip-tl-label { fill: var(--color-dim); font-size: 11px; font-family: ui-monospace, monospace; }
+.clip-tl-auto { fill: none; stroke: var(--color-muted); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.clip-tl-window { fill: var(--color-fork); fill-opacity: 0.22; stroke: var(--color-fork); stroke-width: 1; }
+.clip-tl-captured { fill: #63c29b; stroke: #0d1015; stroke-width: 1.5; cursor: pointer; }
+.clip-tl-povkill { fill: #4fd1e8; stroke: #0d1015; stroke-width: 1.5; cursor: pointer; }
+.clip-tl-death { stroke: #e08282; stroke-width: 3; stroke-linecap: round; fill: none; cursor: pointer; }
+.clip-tl-award { fill: #e8c547; stroke: #0d1015; stroke-width: 1; cursor: pointer; }
+.clip-tl-bookmark { stroke: #5ba4e6; stroke-width: 2.5; }
+.clip-tl-captured:focus, .clip-tl-povkill:focus, .clip-tl-death:focus, .clip-tl-award:focus { outline: 2px solid var(--color-fork); }

@@ -1,0 +1,37 @@
+/**
+ * Same-origin guard for mutating requests: `Origin` (or `Referer` fallback)
+ * must match the origin of `PUBLIC_SITE_URL`.
+ */
+export function isSameOriginMutation(
+  request: Request,
+  publicSiteUrl: string,
+): boolean {
+  let expectedOrigin: string;
+  try {
+    expectedOrigin = new URL(publicSiteUrl).origin;
+  } catch {
+    return false;
+  }
+
+  const originHeader = request.headers.get("origin");
+  if (originHeader) {
+    return originHeader === expectedOrigin;
+  }
+
+  const refererHeader = request.headers.get("referer");
+  if (refererHeader) {
+    try {
+      return new URL(refererHeader).origin === expectedOrigin;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+const PLAYER_CLIP_ACTION_REGEX = /^\/clips\/\d{1,10}\/(actions|export)\/?$/;
+
+export function isPlayerClipActionPath(pathname: string): boolean {
+  return PLAYER_CLIP_ACTION_REGEX.test(pathname);
+}

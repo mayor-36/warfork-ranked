@@ -2,6 +2,10 @@ import { defineMiddleware } from "astro:middleware";
 import { getWebEnv } from "./lib/env.js";
 import { errorResponse, PUBLIC_CACHE_CONTROL } from "./lib/http.js";
 import {
+  isPlayerClipActionPath,
+  isSameOriginMutation,
+} from "./lib/requestGuards.js";
+import {
   createRateLimiter,
   extractClientIp,
   isLoopbackIp,
@@ -31,6 +35,12 @@ const adminLimiter = createRateLimiter({
   maxTrackedKeys: 10_000,
 });
 
+const clipActionLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 20,
+  maxTrackedKeys: 10_000,
+});
+
 const BLOCKED_INTERNAL_PREFIXES = ["/_image", "/_server-islands"];
 
 function isPrivilegedPath(pathname: string): boolean {
@@ -57,6 +67,7 @@ function buildCspHeader(isHttps: boolean, r2PublicBaseUrl: string | null): strin
     isDev ? "script-src 'self' 'unsafe-inline'" : "script-src 'self'",
     isDev ? "style-src 'self' 'unsafe-inline'" : "style-src 'self'",
     `img-src 'self' data:${r2Origin}`,
+    `media-src 'self'${r2Origin}`,
     "font-src 'self'",
     isDev ? "connect-src 'self' ws: wss:" : "connect-src 'self'",
     "frame-ancestors 'none'",
@@ -106,31 +117,6 @@ function applySecurityHeaders(
   });
 }
 
-function isSameOriginMutation(request: Request, publicSiteUrl: string): boolean {
-  let expectedOrigin: string;
-  try {
-    expectedOrigin = new URL(publicSiteUrl).origin;
-  } catch {
-    return false;
-  }
-
-  const originHeader = request.headers.get("origin");
-  if (originHeader) {
-    return originHeader === expectedOrigin;
-  }
-
-  const refererHeader = request.headers.get("referer");
-  if (refererHeader) {
-    try {
-      return new URL(refererHeader).origin === expectedOrigin;
-    } catch {
-      return false;
-    }
-  }
-
-  return false;
-}
-
 export const onRequest = defineMiddleware(async (context, next) => {
   const { request, url, clientAddress } = context;
   const env = getWebEnv();
@@ -138,10 +124,12 @@ export const onRequest = defineMiddleware(async (context, next) => {
   const pathname = url.pathname;
   const isApiRoute = pathname.startsWith("/api/");
   const isAuthRoute = pathname.startsWith("/auth/");
-  const isPrivileged = isPrivilegedPath(pathname);
+  const isPlayerAction = isPlayerClipActionPath(pathname);
+  const isPrivileged = isPrivilegedPath(pathname) || isPlayerAction;
+  const allowsPost = isPrivileged;
 
-  // 1. Strict HTTP method enforcement (POST allowed strictly on /auth/* and /admin/*)
-  const methodAllowed = isPrivileged
+  // 1. Strict HTTP method enforcement (POST allowed strictly on /auth/*, /admin/* and player clip actions)
+  const methodAllowed = allowsPost
     ? request.method === "GET" ||
       request.method === "HEAD" ||
       request.method === "POST"
@@ -194,7 +182,9 @@ export const onRequest = defineMiddleware(async (context, next) => {
     pathname === "/api/v1/health" && isLoopbackIp(ip);
 
   if (!isLocalHealthCheck) {
-    const limiter = isAuthRoute
+    const limiter = isPlayerAction
+      ? clipActionLimiter
+      : isAuthRoute
       ? authLimiter
       : isPrivileged
         ? adminLimiter

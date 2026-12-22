@@ -17,6 +17,7 @@ const pathname = Astro.url.pathname;
 const navItems = [
   { href: "/leaderboard", label: "Leaderboard" },
   { href: "/matches", label: "Matches" },
+  { href: "/clips", label: "Clips" },
   { href: "/servers", label: "Servers" },
   { href: "/maps", label: "Maps" },
   { href: "/achievements", label: "Achievements" },
@@ -50,6 +51,7 @@ const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="theme-color" content="#0d1015" />
     <title>{fullTitle}</title>
+    <slot name="head" />
     {
       analyticsSiteId && (
         <script
@@ -103,6 +105,26 @@ const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
             rel="noopener noreferrer"
             class="border-b-2 border-transparent px-3 py-3 text-[0.95rem] font-medium no-underline transition-opacity hover:opacity-80 hover:no-underline"
           ><span class="text-war">J</span><span class="text-fork">CA</span></a>
+          <a
+            data-nav-signed-out
+            href={`/auth/steam/login?next=${encodeURIComponent(pathname)}`}
+            class="text-muted hover:text-ink border-b-2 border-transparent px-3 py-3 text-[0.95rem] font-medium no-underline hover:no-underline"
+            rel="nofollow">Sign in</a
+          >
+          <form
+            data-nav-signed-in
+            hidden
+            method="post"
+            action="/auth/logout"
+            class="px-3"
+          >
+            <input type="hidden" name="return_to" value={pathname} />
+            <button
+              type="submit"
+              class="text-muted hover:text-ink cursor-pointer py-3 text-[0.95rem] font-medium"
+              >Sign out</button
+            >
+          </form>
         </nav>
       </div>
     </header>
@@ -129,5 +151,6 @@ const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
         </div>
       </div>
     </footer>
+    <script src="/js/nav-session.js" defer></script>
   </body>
 </html>

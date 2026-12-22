@@ -1,0 +1,110 @@
+---
+import { WEAPONS_ORDERED } from "@warfork-ranked/shared";
+import WarforkName from "./WarforkName.astro";
+import WeaponIcon from "./WeaponIcon.astro";
+import { formatClipTime } from "../lib/clips/timing.js";
+import { formatUtcDate } from "../lib/format.js";
+import type { PublicClipItem } from "../lib/queries/clips.js";
+
+interface Props {
+  clip: PublicClipItem;
+  publicSiteUrl?: string;
+  compact?: boolean;
+}
+
+const { clip, publicSiteUrl, compact = false } = Astro.props;
+const weapon = clip.primaryWeapon
+  ? (WEAPONS_ORDERED.find((w) => w.name === clip.primaryWeapon) ?? null)
+  : null;
+const statusLabel =
+  clip.previewStatus === "queued"
+    ? "Queued"
+    : clip.previewStatus === "rendering"
+      ? "Rendering"
+      : clip.previewStatus === "pruned"
+        ? "Archived"
+        : null;
+---
+
+<article class="border-border bg-surface flex flex-col border">
+  <a
+    href={`/clips/${clip.id}`}
+    class="bg-canvas relative block aspect-video w-full no-underline hover:no-underline"
+  >
+    {
+      clip.thumbnailUrl ? (
+        <img
+          src={clip.thumbnailUrl}
+          alt=""
+          width="1280"
+          height="720"
+          loading="lazy"
+          decoding="async"
+          class="h-full w-full object-cover"
+        />
+      ) : (
+        <span class="text-dim absolute inset-0 flex items-center justify-center text-xs tracking-wider uppercase">
+          {statusLabel ?? "No preview"}
+        </span>
+      )
+    }
+    <span
+      class="tabular-mono bg-canvas/80 text-ink absolute right-1.5 bottom-1.5 px-1.5 py-0.5 text-xs"
+    >
+      {formatClipTime(clip.durationSec)}
+    </span>
+    {
+      statusLabel && clip.thumbnailUrl && (
+        <span class="bg-canvas/80 text-fork absolute top-1.5 left-1.5 px-1.5 py-0.5 text-xs uppercase">
+          {statusLabel}
+        </span>
+      )
+    }
+  </a>
+  <div class="flex flex-1 flex-col gap-1.5 p-3">
+    <div class="flex items-center justify-between gap-2">
+      <a
+        href={`/players/${clip.povSteamId}`}
+        class="truncate text-sm font-semibold no-underline hover:no-underline"
+      >
+        <WarforkName raw={clip.povNameRaw} />
+      </a>
+      <span class="flex shrink-0 items-center gap-1.5">
+        {
+          weapon && (
+            <WeaponIcon weaponKey={weapon.key} name={weapon.name} />
+          )
+        }
+        <span class="tabular-mono border-border text-muted border px-1 text-xs">
+          {clip.killCount}K
+        </span>
+      </span>
+    </div>
+    <div class="text-muted tabular-mono text-xs">
+      {clip.mapName.toLowerCase()} · {clip.region} · {formatUtcDate(clip.createdAt)}
+    </div>
+    {
+      !compact && (
+        <div class="mt-auto flex items-center gap-3 pt-1 text-xs">
+          <a href={`/clips/${clip.id}`} class="text-fork">
+            Watch
+          </a>
+          {clip.previewUrl && (
+            <a href={clip.previewUrl} download class="text-fork">
+              Download MP4
+            </a>
+          )}
+          {publicSiteUrl && (
+            <button
+              type="button"
+              data-copy-text={`${publicSiteUrl}/clips/${clip.id}`}
+              class="text-muted hover:text-fork cursor-pointer"
+            >
+              Copy Link
+            </button>
+          )}
+        </div>
+      )
+    }
+  </div>
+</article>

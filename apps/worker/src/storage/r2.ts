@@ -42,6 +42,7 @@ export interface UploadMapPk3Params {
 export interface R2ObjectSummary {
   key: string;
   size: number;
+  lastModified?: Date;
 }
 
 export interface R2Uploader {
@@ -49,6 +50,11 @@ export interface R2Uploader {
   uploadDemo(params: UploadDemoParams): Promise<string | null>;
   uploadMapThumbnail?(params: UploadMapThumbnailParams): Promise<string | null>;
   uploadMapPk3?(params: UploadMapPk3Params): Promise<string | null>;
+  uploadAsset?(
+    key: string,
+    body: Buffer | Uint8Array,
+    contentType: string,
+  ): Promise<string>;
   downloadObject?(key: string): Promise<Buffer>;
   listObjects?(prefix: string): Promise<R2ObjectSummary[]>;
   deleteObject?(key: string): Promise<void>;
@@ -57,6 +63,11 @@ export interface R2Uploader {
 export interface R2FullUploader extends R2Uploader {
   uploadMapThumbnail(params: UploadMapThumbnailParams): Promise<string | null>;
   uploadMapPk3(params: UploadMapPk3Params): Promise<string | null>;
+  uploadAsset(
+    key: string,
+    body: Buffer | Uint8Array,
+    contentType: string,
+  ): Promise<string>;
   downloadObject(key: string): Promise<Buffer>;
   listObjects(prefix: string): Promise<R2ObjectSummary[]>;
   deleteObject(key: string): Promise<void>;
@@ -208,6 +219,11 @@ export function createR2Uploader(
         });
         return null;
       },
+      async uploadAsset(key: string): Promise<string> {
+        throw new Error(
+          `Cannot upload R2 object "${key}" while R2 storage is disabled/unconfigured.`,
+        );
+      },
       async downloadObject(key: string): Promise<Buffer> {
         throw new Error(
           `Cannot download R2 object "${key}" while R2 storage is disabled/unconfigured.`,
@@ -323,6 +339,27 @@ export function createR2Uploader(
       });
       return key;
     },
+    async uploadAsset(
+      key: string,
+      body: Buffer | Uint8Array,
+      contentType: string,
+    ): Promise<string> {
+      const normalizedKey = key.replace(/^\/+/, "");
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: bucketName,
+          Key: normalizedKey,
+          Body: body,
+          ContentType: contentType,
+        }),
+      );
+      logger.info("r2_asset_uploaded", {
+        bucket: bucketName,
+        key: normalizedKey,
+        sizeBytes: body.byteLength,
+      });
+      return normalizedKey;
+    },
     async downloadObject(key: string): Promise<Buffer> {
       const normalizedKey = key.replace(/^\/+/, "");
       const res = (await s3Client.send(
@@ -362,7 +399,7 @@ export function createR2Uploader(
             ContinuationToken: continuationToken,
           }),
         )) as {
-          Contents?: Array<{ Key?: string; Size?: number }>;
+          Contents?: Array<{ Key?: string; Size?: number; LastModified?: Date }>;
           IsTruncated?: boolean;
           NextContinuationToken?: string;
         };
@@ -372,6 +409,9 @@ export function createR2Uploader(
             results.push({
               key: item.Key,
               size: typeof item.Size === "number" ? item.Size : 0,
+              ...(item.LastModified instanceof Date
+                ? { lastModified: item.LastModified }
+                : {}),
             });
           }
         }

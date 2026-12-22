@@ -488,6 +488,7 @@ describe("SSH restart slug validation & R2 map sync", () => {
         enabled: true,
         uploadDemo: vi.fn(async () => null),
         uploadMapPk3: vi.fn(async () => null),
+        uploadAsset: vi.fn(async (key: string) => key),
         uploadMapThumbnail: vi.fn(async ({ slug, ext }) => `maps/thumbnails/${slug}.${ext}`),
         downloadObject: vi.fn(async () => Buffer.from("PK\x03\x04pk3bytes")),
         listObjects: vi.fn(async (prefix: string) =>

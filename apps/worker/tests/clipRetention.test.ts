@@ -6,9 +6,11 @@ import {
   type Database,
 } from "@warfork-ranked/db";
 import {
+  categorizeR2Key,
   expireOldClipExports,
   prunePublicClipsForR2Budget,
   recoverStaleRenderJobs,
+  sweepOrphanClipObjects,
 } from "../src/clips/retention.js";
 import type { Logger } from "../src/logger.js";
 import type { R2ObjectSummary } from "../src/storage/r2.js";
@@ -247,5 +249,122 @@ describe("recoverStaleRenderJobs", () => {
       table: clipExports,
       values: expect.objectContaining({ status: "failed" }),
     });
+  });
+});
+
+describe("categorizeR2Key & usage breakdown", () => {
+  it("categorizes R2 keys by prefix", () => {
+    expect(categorizeR2Key("demos/duel/2026/12/a.wfdz22")).toBe("demos");
+    expect(categorizeR2Key("basewf/map.pk3")).toBe("maps");
+    expect(categorizeR2Key("maps/thumbnails/wfdm1.webp")).toBe("map_images");
+    expect(categorizeR2Key("clips/public/2026/12/clip_1_v1.mp4")).toBe(
+      "public_clips",
+    );
+    expect(categorizeR2Key("clips/thumbs/2026/12/clip_1_v1.webp")).toBe(
+      "clip_thumbnails",
+    );
+    expect(categorizeR2Key("clips/exports/2026/12/export_1_1080p60.mp4")).toBe(
+      "exports",
+    );
+    expect(categorizeR2Key("assets/huds/x.pk3")).toBe("huds");
+    expect(categorizeR2Key("misc/file.bin")).toBe("other");
+  });
+
+  it("returns object count and per-category breakdown", async () => {
+    const result = await prunePublicClipsForR2Budget({} as unknown as Database, {
+      r2Uploader: {
+        enabled: true,
+        listObjects: async () => [
+          { key: "demos/duel/a.wfdz22", size: 1000 },
+          { key: "demos/duel/b.wfdz22", size: 500 },
+          { key: "clips/public/2026/12/clip_1_v1.mp4", size: 200 },
+        ],
+        deleteObject: async () => {},
+      },
+      softLimitBytes: 9_000_000_000,
+      logger: createTestLogger(),
+    });
+    expect(result.objectCount).toBe(3);
+    expect(result.breakdownBytes).toEqual({ demos: 1500, public_clips: 200 });
+  });
+});
+
+describe("sweepOrphanClipObjects", () => {
+  it("deletes only unreferenced objects older than minAge", async () => {
+    const now = new Date("2026-12-22T12:00:00Z");
+    const old = new Date("2026-12-22T09:00:00Z");
+    const young = new Date("2026-12-22T11:45:00Z");
+    const deleted: string[] = [];
+    let call = 0;
+    const db = {
+      select: () => ({
+        from: () => {
+          call += 1;
+          if (call === 1) {
+            return Promise.resolve([
+              {
+                previewR2Key: "clips/public/2026/12/clip_1_v2.mp4",
+                thumbnailR2Key: "clips/thumbs/2026/12/clip_1_v2.webp",
+              },
+            ]);
+          }
+          return {
+            where: async () => [
+              { r2Key: "clips/exports/2026/12/export_5_1080p60.mp4" },
+            ],
+          };
+        },
+      }),
+    } as unknown as Database;
+
+    const objectsByPrefix: Record<string, R2ObjectSummary[]> = {
+      "clips/public/": [
+        {
+          key: "clips/public/2026/12/clip_1_v1.mp4",
+          size: 100,
+          lastModified: old,
+        },
+        {
+          key: "clips/public/2026/12/clip_1_v2.mp4",
+          size: 100,
+          lastModified: old,
+        },
+        {
+          key: "clips/public/2026/12/clip_9_v1.mp4",
+          size: 50,
+          lastModified: young,
+        },
+      ],
+      "clips/thumbs/": [
+        {
+          key: "clips/thumbs/2026/12/clip_1_v2.webp",
+          size: 10,
+          lastModified: old,
+        },
+      ],
+      "clips/exports/": [
+        {
+          key: "clips/exports/2026/12/export_5_1080p60.mp4",
+          size: 900,
+          lastModified: old,
+        },
+        { key: "clips/exports/2026/12/nolm.mp4", size: 900 },
+      ],
+    };
+
+    const result = await sweepOrphanClipObjects(db, {
+      r2Uploader: {
+        enabled: true,
+        listObjects: async (prefix: string) => objectsByPrefix[prefix] ?? [],
+        deleteObject: async (key: string) => {
+          deleted.push(key);
+        },
+      },
+      now: () => now,
+      logger: createTestLogger(),
+    });
+
+    expect(deleted).toEqual(["clips/public/2026/12/clip_1_v1.mp4"]);
+    expect(result).toEqual({ deletedCount: 1, deletedBytes: 100, errors: 0 });
   });
 });

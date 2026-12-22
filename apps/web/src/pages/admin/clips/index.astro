@@ -1,0 +1,1315 @@
+---
+import { desc, eq, inArray, sql } from "drizzle-orm";
+import {
+  adminJobs,
+  clipHudAssets,
+  clipPermissions,
+  clipRenderJobs,
+  clipRenderPresets,
+  clips,
+  players,
+  r2UsageSnapshots,
+} from "@warfork-ranked/db";
+import {
+  CLIP_EXPORT_TIERS,
+  CLIP_JOB_PRIORITIES,
+  CLIP_PUBLIC_PREVIEW_MAX_BYTES,
+  clipPermissionUpsertSchema,
+  clipRenderPresetUpsertSchema,
+  hasPermission,
+} from "@warfork-ranked/shared";
+import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import { formatAdminJobSummary } from "../../../lib/admin/jobSummary.js";
+import {
+  assertValidFormCsrf,
+  formBoolean,
+  formString,
+  getAdminClientIp,
+  redirectWithStatus,
+} from "../../../lib/admin/pageHelpers.js";
+import { requireAdminAuth } from "../../../lib/admin/session.js";
+import { formatBytes, formatUtcTimestamp } from "../../../lib/format.js";
+
+const R2_SOFT_CAP_BYTES = 9_000_000_000;
+const R2_HARD_LIMIT_BYTES = 10_000_000_000;
+
+const auth = await requireAdminAuth(Astro, "clips:manage");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+const rawTab = (Astro.url.searchParams.get("tab") ?? "permissions").toLowerCase();
+const activeTab =
+  rawTab === "queue" || rawTab === "assets" ? rawTab : "permissions";
+const canEditAssets = auth.ok && hasPermission(auth.session.role, "clips:assets");
+
+if (Astro.request.method === "POST") {
+  const writeAuth = await requireAdminAuth(Astro, "clips:manage");
+  if (!writeAuth.ok) {
+    return new Response(writeAuth.reason, { status: writeAuth.status });
+  }
+
+  let redirectTab = activeTab;
+  try {
+    const formData = await Astro.request.formData();
+    assertValidFormCsrf(writeAuth.session, formData);
+    const action = formString(formData, "action");
+    const ip = getAdminClientIp(Astro, writeAuth.env);
+    const now = new Date();
+
+    if (action === "upsert_permission") {
+      redirectTab = "permissions";
+      const tiers = formData
+        .getAll("allowedExportTiers")
+        .map((v) => String(v).trim())
+        .filter(Boolean);
+      const limitRaw = formString(formData, "dailyExportLimit");
+      const parsedLimit =
+        limitRaw.length > 0 ? Number.parseInt(limitRaw, 10) : null;
+      if (limitRaw.length > 0 && !Number.isFinite(parsedLimit)) {
+        throw new Error("Daily export limit must be a whole number.");
+      }
+
+      const parsed = clipPermissionUpsertSchema.parse({
+        steamId: formString(formData, "steamId"),
+        canIngameClip: formBoolean(formData, "canIngameClip"),
+        allowedExportTiers: tiers,
+        canExportAnyClip: formBoolean(formData, "canExportAnyClip"),
+        dailyExportLimit: parsedLimit,
+        note: formString(formData, "note") || null,
+      });
+
+      await writeAuth.db
+        .insert(clipPermissions)
+        .values({
+          steamId: parsed.steamId,
+          canIngameClip: parsed.canIngameClip,
+          allowedExportTiers: parsed.allowedExportTiers,
+          canExportAnyClip: parsed.canExportAnyClip,
+          dailyExportLimit: parsed.dailyExportLimit,
+          note: parsed.note,
+          updatedBySteamId: writeAuth.session.steamId,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: clipPermissions.steamId,
+          set: {
+            canIngameClip: parsed.canIngameClip,
+            allowedExportTiers: parsed.allowedExportTiers,
+            canExportAnyClip: parsed.canExportAnyClip,
+            dailyExportLimit: parsed.dailyExportLimit,
+            note: parsed.note,
+            updatedBySteamId: writeAuth.session.steamId,
+            updatedAt: now,
+          },
+        });
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "clip_permission.upsert",
+        targetType: "clip_permission",
+        targetId: parsed.steamId,
+        payload: {
+          canIngameClip: parsed.canIngameClip,
+          allowedExportTiers: parsed.allowedExportTiers,
+          canExportAnyClip: parsed.canExportAnyClip,
+          dailyExportLimit: parsed.dailyExportLimit,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/clips?tab=permissions", {
+        notice: `Saved clip permissions for ${parsed.steamId}.`,
+      });
+    }
+
+    if (action === "delete_permission") {
+      redirectTab = "permissions";
+      const steamId = formString(formData, "steamId");
+      if (!steamId) {
+        throw new Error("Missing SteamID64.");
+      }
+      await writeAuth.db
+        .delete(clipPermissions)
+        .where(eq(clipPermissions.steamId, steamId));
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "clip_permission.delete",
+        targetType: "clip_permission",
+        targetId: steamId,
+        payload: {},
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/clips?tab=permissions", {
+        notice: `Removed clip permissions for ${steamId}.`,
+      });
+    }
+
+    if (action === "retry_job") {
+      redirectTab = "queue";
+      const jobId = Number.parseInt(formString(formData, "jobId"), 10);
+      if (!Number.isSafeInteger(jobId) || jobId <= 0) {
+        throw new Error("Invalid render job ID.");
+      }
+      await writeAuth.db
+        .update(clipRenderJobs)
+        .set({
+          status: "queued",
+          attempts: 0,
+          progressPct: 0,
+          stageText: "requeued_by_admin",
+          errorText: null,
+          workerHeartbeatAt: null,
+          startedAt: null,
+          finishedAt: null,
+        })
+        .where(eq(clipRenderJobs.id, jobId));
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "clip_job.retry",
+        targetType: "clip_render_job",
+        targetId: String(jobId),
+        payload: {},
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/clips?tab=queue", {
+        notice: `Requeued render job #${jobId}.`,
+      });
+    }
+
+    if (action === "cancel_job") {
+      redirectTab = "queue";
+      const jobId = Number.parseInt(formString(formData, "jobId"), 10);
+      if (!Number.isSafeInteger(jobId) || jobId <= 0) {
+        throw new Error("Invalid render job ID.");
+      }
+      await writeAuth.db
+        .update(clipRenderJobs)
+        .set({
+          status: "cancelled",
+          stageText: "cancelled_by_admin",
+          finishedAt: now,
+        })
+        .where(
+          eq(clipRenderJobs.id, jobId),
+        );
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "clip_job.cancel",
+        targetType: "clip_render_job",
+        targetId: String(jobId),
+        payload: {},
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/clips?tab=queue", {
+        notice: `Cancelled render job #${jobId}.`,
+      });
+    }
+
+    if (action === "toggle_clip_hidden") {
+      redirectTab = "queue";
+      const clipId = Number.parseInt(formString(formData, "clipId"), 10);
+      const nextHidden = formString(formData, "hidden") === "true";
+      if (!Number.isSafeInteger(clipId) || clipId <= 0) {
+        throw new Error("Invalid clip ID.");
+      }
+      await writeAuth.db
+        .update(clips)
+        .set({
+          isHidden: nextHidden,
+          hiddenBySteamId: nextHidden ? writeAuth.session.steamId : null,
+          hiddenAt: nextHidden ? now : null,
+          updatedAt: now,
+        })
+        .where(eq(clips.id, clipId));
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: nextHidden ? "clip.hide" : "clip.unhide",
+        targetType: "clip",
+        targetId: String(clipId),
+        payload: { isHidden: nextHidden },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/clips?tab=queue", {
+        notice: `Clip #${clipId} is now ${nextHidden ? "hidden" : "visible"}.`,
+      });
+    }
+
+    if (action === "rerender_clip") {
+      redirectTab = "queue";
+      const clipId = Number.parseInt(formString(formData, "clipId"), 10);
+      if (!Number.isSafeInteger(clipId) || clipId <= 0) {
+        throw new Error("Invalid clip ID.");
+      }
+      const rows = await writeAuth.db
+        .select({
+          id: clips.id,
+          startSec: clips.startSec,
+          endSec: clips.endSec,
+        })
+        .from(clips)
+        .where(eq(clips.id, clipId))
+        .limit(1);
+      const clip = rows[0];
+      if (!clip) {
+        throw new Error(`Clip #${clipId} not found.`);
+      }
+
+      const defaultPresetRows = await writeAuth.db
+        .select({ id: clipRenderPresets.id })
+        .from(clipRenderPresets)
+        .where(eq(clipRenderPresets.isDefault, true))
+        .limit(1);
+
+      const [job] = await writeAuth.db
+        .insert(clipRenderJobs)
+        .values({
+          jobKind: "public_preview",
+          clipId: clip.id,
+          presetId: defaultPresetRows[0]?.id ?? null,
+          tier: "720p60",
+          codec: "h264",
+          targetMaxBytes: CLIP_PUBLIC_PREVIEW_MAX_BYTES,
+          startSec: clip.startSec,
+          endSec: clip.endSec,
+          priority: CLIP_JOB_PRIORITIES.publicPreview,
+          status: "queued",
+          requestedBySteamId: writeAuth.session.steamId,
+        })
+        .returning({ id: clipRenderJobs.id });
+
+      await writeAuth.db
+        .update(clips)
+        .set({ previewStatus: "queued", lastError: null, updatedAt: now })
+        .where(eq(clips.id, clip.id));
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "clip.rerender",
+        targetType: "clip",
+        targetId: String(clip.id),
+        payload: { jobId: job?.id },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/clips?tab=queue", {
+        notice: `Queued priority re-render job #${job?.id} for clip #${clip.id}.`,
+      });
+    }
+
+    if (
+      action === "upsert_preset" ||
+      action === "set_default_preset" ||
+      action === "toggle_hud_active"
+    ) {
+      redirectTab = "assets";
+      const assetAuth = await requireAdminAuth(Astro, "clips:assets");
+      if (!assetAuth.ok) {
+        return new Response(assetAuth.reason, { status: assetAuth.status });
+      }
+
+      if (action === "upsert_preset") {
+        const parsed = clipRenderPresetUpsertSchema.parse({
+          slug: formString(formData, "slug"),
+          name: formString(formData, "name"),
+          description: formString(formData, "description") || null,
+          cfgContent: formString(formData, "cfgContent"),
+          isDefault: formBoolean(formData, "isDefault"),
+          isActive: formBoolean(formData, "isActive"),
+        });
+
+        await assetAuth.db.transaction(async (tx) => {
+          if (parsed.isDefault) {
+            await tx
+              .update(clipRenderPresets)
+              .set({ isDefault: false, updatedAt: now });
+          }
+          await tx
+            .insert(clipRenderPresets)
+            .values({
+              slug: parsed.slug,
+              name: parsed.name,
+              description: parsed.description,
+              cfgContent: parsed.cfgContent,
+              isDefault: parsed.isDefault,
+              isActive: parsed.isActive,
+              updatedBySteamId: assetAuth.session.steamId,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: clipRenderPresets.slug,
+              set: {
+                name: parsed.name,
+                description: parsed.description,
+                cfgContent: parsed.cfgContent,
+                isDefault: parsed.isDefault,
+                isActive: parsed.isActive,
+                updatedBySteamId: assetAuth.session.steamId,
+                updatedAt: now,
+              },
+            });
+        });
+
+        await writeAuditLog(assetAuth.db, {
+          actorSteamId: assetAuth.session.steamId,
+          actorRole: assetAuth.session.role,
+          action: "clip_preset.upsert",
+          targetType: "clip_render_preset",
+          targetId: parsed.slug,
+          payload: { isDefault: parsed.isDefault, isActive: parsed.isActive },
+          ipAddress: ip,
+        });
+
+        return redirectWithStatus("/admin/clips?tab=assets", {
+          notice: `Saved render preset "${parsed.slug}".`,
+        });
+      }
+
+      if (action === "set_default_preset") {
+        const presetId = Number.parseInt(formString(formData, "presetId"), 10);
+        if (!Number.isSafeInteger(presetId) || presetId <= 0) {
+          throw new Error("Invalid preset ID.");
+        }
+        await assetAuth.db.transaction(async (tx) => {
+          await tx
+            .update(clipRenderPresets)
+            .set({ isDefault: false, updatedAt: now });
+          await tx
+            .update(clipRenderPresets)
+            .set({
+              isDefault: true,
+              isActive: true,
+              updatedBySteamId: assetAuth.session.steamId,
+              updatedAt: now,
+            })
+            .where(eq(clipRenderPresets.id, presetId));
+        });
+
+        await writeAuditLog(assetAuth.db, {
+          actorSteamId: assetAuth.session.steamId,
+          actorRole: assetAuth.session.role,
+          action: "clip_preset.set_default",
+          targetType: "clip_render_preset",
+          targetId: String(presetId),
+          payload: {},
+          ipAddress: ip,
+        });
+
+        return redirectWithStatus("/admin/clips?tab=assets", {
+          notice: `Set preset #${presetId} as default.`,
+        });
+      }
+
+      if (action === "toggle_hud_active") {
+        const hudId = Number.parseInt(formString(formData, "hudId"), 10);
+        const nextActive = formString(formData, "isActive") === "true";
+        if (!Number.isSafeInteger(hudId) || hudId <= 0) {
+          throw new Error("Invalid HUD asset ID.");
+        }
+        await assetAuth.db
+          .update(clipHudAssets)
+          .set({ isActive: nextActive, updatedAt: now })
+          .where(eq(clipHudAssets.id, hudId));
+
+        await writeAuditLog(assetAuth.db, {
+          actorSteamId: assetAuth.session.steamId,
+          actorRole: assetAuth.session.role,
+          action: nextActive ? "clip_hud.enable" : "clip_hud.disable",
+          targetType: "clip_hud_asset",
+          targetId: String(hudId),
+          payload: { isActive: nextActive },
+          ipAddress: ip,
+        });
+
+        return redirectWithStatus("/admin/clips?tab=assets", {
+          notice: `HUD asset #${hudId} ${nextActive ? "enabled" : "disabled"}.`,
+        });
+      }
+    }
+
+    throw new Error(`Unknown action "${action}".`);
+  } catch (err: unknown) {
+    return redirectWithStatus(`/admin/clips?tab=${redirectTab}`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+const searchQuery = (Astro.url.searchParams.get("q") ?? "").trim();
+
+const permissionRows = auth.ok
+  ? await auth.db
+      .select({
+        steamId: clipPermissions.steamId,
+        canIngameClip: clipPermissions.canIngameClip,
+        allowedExportTiers: clipPermissions.allowedExportTiers,
+        canExportAnyClip: clipPermissions.canExportAnyClip,
+        dailyExportLimit: clipPermissions.dailyExportLimit,
+        note: clipPermissions.note,
+        updatedAt: clipPermissions.updatedAt,
+        latestName: players.latestName,
+      })
+      .from(clipPermissions)
+      .leftJoin(players, eq(players.steamId, clipPermissions.steamId))
+      .orderBy(desc(clipPermissions.updatedAt))
+  : [];
+
+const filteredPermissions = searchQuery
+  ? permissionRows.filter(
+      (r) =>
+        r.steamId.includes(searchQuery) ||
+        (r.latestName ?? "").toLowerCase().includes(searchQuery.toLowerCase()),
+    )
+  : permissionRows;
+
+const r2SnapshotRows = auth.ok
+  ? await auth.db
+      .select()
+      .from(r2UsageSnapshots)
+      .orderBy(desc(r2UsageSnapshots.measuredAt))
+      .limit(1)
+  : [];
+const latestR2 = r2SnapshotRows[0] ?? null;
+
+const renderJobRows = auth.ok
+  ? await auth.db
+      .select()
+      .from(clipRenderJobs)
+      .orderBy(
+        sql`CASE ${clipRenderJobs.status} WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END`,
+        desc(clipRenderJobs.priority),
+        desc(clipRenderJobs.createdAt),
+      )
+      .limit(40)
+  : [];
+
+const recentClipRows = auth.ok
+  ? await auth.db
+      .select()
+      .from(clips)
+      .orderBy(desc(clips.createdAt), desc(clips.id))
+      .limit(40)
+  : [];
+
+const presetRows = auth.ok
+  ? await auth.db
+      .select()
+      .from(clipRenderPresets)
+      .orderBy(desc(clipRenderPresets.isDefault), clipRenderPresets.slug)
+  : [];
+
+const hudRows = auth.ok
+  ? await auth.db
+      .select()
+      .from(clipHudAssets)
+      .orderBy(desc(clipHudAssets.updatedAt))
+  : [];
+
+const recentHudJobs = auth.ok
+  ? await auth.db
+      .select()
+      .from(adminJobs)
+      .where(inArray(adminJobs.type, ["asset.upload_hud"]))
+      .orderBy(desc(adminJobs.createdAt))
+      .limit(10)
+  : [];
+
+const r2Pct = latestR2
+  ? Math.min(100, Math.round((latestR2.totalBytes / R2_HARD_LIMIT_BYTES) * 100))
+  : 0;
+const r2BreakdownEntries = latestR2
+  ? Object.entries(latestR2.breakdownJson ?? {}).sort((a, b) => b[1] - a[1])
+  : [];
+---
+
+<AdminLayout title="Clips" session={auth.ok ? auth.session : null}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : (
+      <div class="space-y-6">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 class="text-ink text-xl font-semibold">Clips Management</h1>
+            <p class="text-muted text-sm">
+              In-game clip permissions, export tiers, render queue, R2 budget,
+              render presets, and custom HUD assets.
+            </p>
+          </div>
+          <a href="/clips" class="text-fork text-sm">
+            View public gallery &rarr;
+          </a>
+        </div>
+
+        <nav
+          aria-label="Clips admin sections"
+          class="border-border flex flex-wrap gap-1 border-b"
+        >
+          <a
+            href="/admin/clips?tab=permissions"
+            class:list={[
+              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
+              activeTab === "permissions"
+                ? "border-fork text-ink"
+                : "text-muted hover:text-ink border-transparent",
+            ]}
+          >
+            Permissions ({permissionRows.length})
+          </a>
+          <a
+            href="/admin/clips?tab=queue"
+            class:list={[
+              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
+              activeTab === "queue"
+                ? "border-fork text-ink"
+                : "text-muted hover:text-ink border-transparent",
+            ]}
+          >
+            Queue, Clips &amp; R2 Budget
+          </a>
+          <a
+            href="/admin/clips?tab=assets"
+            class:list={[
+              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
+              activeTab === "assets"
+                ? "border-fork text-ink"
+                : "text-muted hover:text-ink border-transparent",
+            ]}
+          >
+            Presets &amp; HUD Assets
+          </a>
+        </nav>
+
+        {activeTab === "permissions" && (
+          <div class="space-y-6">
+            <section class="border-border bg-surface border p-4">
+              <h2 class="text-ink mb-3 text-sm font-semibold tracking-wider uppercase">
+                Add or Update Player Permissions
+              </h2>
+              <form method="post" class="grid gap-3 md:grid-cols-2">
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="upsert_permission" />
+                <label class="block text-xs">
+                  <span class="text-muted">SteamID64</span>
+                  <input
+                    name="steamId"
+                    required
+                    pattern="7656119[0-9]{10}"
+                    placeholder="76561198000000001"
+                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </label>
+                <label class="block text-xs">
+                  <span class="text-muted">Daily export limit override (default 10)</span>
+                  <input
+                    name="dailyExportLimit"
+                    type="number"
+                    min="1"
+                    max="100"
+                    placeholder="10"
+                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </label>
+                <div class="flex flex-wrap items-center gap-4 text-xs md:col-span-2">
+                  <label class="flex items-center gap-1.5">
+                    <input type="checkbox" name="canIngameClip" value="true" />
+                    <span>In-game <code>clip</code> command</span>
+                  </label>
+                  <label class="flex items-center gap-1.5">
+                    <input type="checkbox" name="canExportAnyClip" value="true" />
+                    <span>Can export any public clip</span>
+                  </label>
+                  {CLIP_EXPORT_TIERS.map((tier) => (
+                    <label class="flex items-center gap-1.5">
+                      <input type="checkbox" name="allowedExportTiers" value={tier} />
+                      <span class="tabular-mono">{tier}</span>
+                    </label>
+                  ))}
+                </div>
+                <label class="block text-xs md:col-span-2">
+                  <span class="text-muted">Note (optional)</span>
+                  <input
+                    name="note"
+                    maxlength="500"
+                    placeholder="Reason or player context"
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </label>
+                <div class="md:col-span-2">
+                  <button
+                    type="submit"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                  >
+                    Save Permissions
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section class="border-border bg-surface border">
+              <div class="border-border flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Granted Permissions ({filteredPermissions.length})
+                </h2>
+                <form method="get" class="flex items-center gap-2">
+                  <input type="hidden" name="tab" value="permissions" />
+                  <input
+                    name="q"
+                    value={searchQuery}
+                    placeholder="Filter SteamID or alias"
+                    class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    class="border-border bg-surface-alt text-muted hover:text-ink cursor-pointer border px-2 py-1 text-xs"
+                  >
+                    Filter
+                  </button>
+                </form>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="wf-table w-full text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th>Player / SteamID64</th>
+                      <th>In-Game</th>
+                      <th>Export Tiers</th>
+                      <th>Any Clip</th>
+                      <th>Daily Limit</th>
+                      <th>Note</th>
+                      <th>Updated</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredPermissions.length === 0 ? (
+                      <tr>
+                        <td colspan="8" class="text-dim py-6 text-center">
+                          No clip permissions configured.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredPermissions.map((row) => (
+                        <tr>
+                          <td class="tabular-mono">
+                            <a href={`/players/${row.steamId}`} class="text-fork">
+                              {row.latestName || row.steamId}
+                            </a>
+                            <div class="text-dim text-[11px]">{row.steamId}</div>
+                          </td>
+                          <td>
+                            {row.canIngameClip ? (
+                              <span class="text-positive font-semibold">Yes</span>
+                            ) : (
+                              <span class="text-dim">No</span>
+                            )}
+                          </td>
+                          <td class="tabular-mono">
+                            {row.allowedExportTiers.length > 0
+                              ? row.allowedExportTiers.join(", ")
+                              : "—"}
+                          </td>
+                          <td>{row.canExportAnyClip ? "Yes" : "No"}</td>
+                          <td class="tabular-mono">{row.dailyExportLimit ?? "10"}</td>
+                          <td class="text-muted max-w-48 truncate">{row.note ?? "—"}</td>
+                          <td class="tabular-mono text-dim">
+                            {formatUtcTimestamp(row.updatedAt)}
+                          </td>
+                          <td>
+                            <form method="post">
+                              <input
+                                type="hidden"
+                                name="_csrf"
+                                value={auth.session.csrfToken}
+                              />
+                              <input
+                                type="hidden"
+                                name="action"
+                                value="delete_permission"
+                              />
+                              <input
+                                type="hidden"
+                                name="steamId"
+                                value={row.steamId}
+                              />
+                              <button
+                                type="submit"
+                                class="border-border text-negative hover:border-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                              >
+                                Remove
+                              </button>
+                            </form>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {activeTab === "queue" && (
+          <div class="space-y-6">
+            <section class="border-border bg-surface border p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Cloudflare R2 Storage Budget
+                </h2>
+                <span class="text-dim tabular-mono text-xs">
+                  {latestR2
+                    ? `Measured ${formatUtcTimestamp(latestR2.measuredAt)} (${latestR2.objectCount.toLocaleString("en-US")} objects)`
+                    : "No snapshot recorded yet"}
+                </span>
+              </div>
+              {latestR2 ? (
+                <div class="mt-3 space-y-2">
+                  <div class="flex items-baseline justify-between text-xs">
+                    <span class="tabular-mono text-ink font-semibold">
+                      {formatBytes(latestR2.totalBytes)} / {formatBytes(R2_HARD_LIMIT_BYTES)} ({r2Pct}%)
+                    </span>
+                    <span
+                      class:list={[
+                        "tabular-mono",
+                        latestR2.totalBytes >= R2_SOFT_CAP_BYTES
+                          ? "text-war font-semibold"
+                          : "text-muted",
+                      ]}
+                    >
+                      Soft cap: {formatBytes(R2_SOFT_CAP_BYTES)}
+                    </span>
+                  </div>
+                  <progress
+                    class="wf-progress"
+                    value={Math.min(latestR2.totalBytes, R2_HARD_LIMIT_BYTES)}
+                    max={R2_HARD_LIMIT_BYTES}
+                  />
+                  {r2BreakdownEntries.length > 0 && (
+                    <div class="flex flex-wrap gap-3 pt-1 text-xs">
+                      {r2BreakdownEntries.map(([prefix, bytes]) => (
+                        <span class="border-border bg-canvas tabular-mono border px-2 py-0.5">
+                          <span class="text-muted">{prefix}:</span>{" "}
+                          <span class="text-ink">{formatBytes(bytes)}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p class="text-muted mt-2 text-xs">
+                  The worker records R2 usage snapshots every 15 minutes during
+                  retention sweeps.
+                </p>
+              )}
+            </section>
+
+            <section class="border-border bg-surface border">
+              <div class="border-border border-b px-4 py-2.5">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Render Queue ({renderJobRows.length})
+                </h2>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="wf-table w-full text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th>Job</th>
+                      <th>Clip</th>
+                      <th>Kind / Tier</th>
+                      <th>Status</th>
+                      <th>Progress</th>
+                      <th>Priority</th>
+                      <th>Attempts</th>
+                      <th>Error</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {renderJobRows.length === 0 ? (
+                      <tr>
+                        <td colspan="9" class="text-dim py-6 text-center">
+                          No render jobs yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      renderJobRows.map((job) => (
+                        <tr>
+                          <td class="tabular-mono">#{job.id}</td>
+                          <td class="tabular-mono">
+                            <a href={`/clips/${job.clipId}`} class="text-fork">
+                              #{job.clipId}
+                            </a>
+                          </td>
+                          <td class="tabular-mono">
+                            {job.jobKind} · {job.tier} ({job.codec})
+                          </td>
+                          <td class="tabular-mono uppercase">{job.status}</td>
+                          <td class="tabular-mono">
+                            {job.progressPct}%
+                            {job.stageText ? ` (${job.stageText})` : ""}
+                          </td>
+                          <td class="tabular-mono">{job.priority}</td>
+                          <td class="tabular-mono">{job.attempts}</td>
+                          <td class="text-negative max-w-48 truncate">
+                            {job.errorText ?? "—"}
+                          </td>
+                          <td>
+                            <div class="flex gap-1.5">
+                              {(job.status === "failed" ||
+                                job.status === "cancelled") && (
+                                <form method="post">
+                                  <input
+                                    type="hidden"
+                                    name="_csrf"
+                                    value={auth.session.csrfToken}
+                                  />
+                                  <input
+                                    type="hidden"
+                                    name="action"
+                                    value="retry_job"
+                                  />
+                                  <input
+                                    type="hidden"
+                                    name="jobId"
+                                    value={job.id}
+                                  />
+                                  <button
+                                    type="submit"
+                                    class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                  >
+                                    Retry
+                                  </button>
+                                </form>
+                              )}
+                              {(job.status === "queued" ||
+                                job.status === "running") && (
+                                <form method="post">
+                                  <input
+                                    type="hidden"
+                                    name="_csrf"
+                                    value={auth.session.csrfToken}
+                                  />
+                                  <input
+                                    type="hidden"
+                                    name="action"
+                                    value="cancel_job"
+                                  />
+                                  <input
+                                    type="hidden"
+                                    name="jobId"
+                                    value={job.id}
+                                  />
+                                  <button
+                                    type="submit"
+                                    class="border-border text-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                                  >
+                                    Cancel
+                                  </button>
+                                </form>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="border-border bg-surface border">
+              <div class="border-border border-b px-4 py-2.5">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Recent Clips ({recentClipRows.length})
+                </h2>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="wf-table w-full text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>POV</th>
+                      <th>Map</th>
+                      <th>Status</th>
+                      <th>Size</th>
+                      <th>Hidden</th>
+                      <th>Created</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {recentClipRows.length === 0 ? (
+                      <tr>
+                        <td colspan="8" class="text-dim py-6 text-center">
+                          No clips recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      recentClipRows.map((clip) => (
+                        <tr>
+                          <td class="tabular-mono">
+                            <a href={`/clips/${clip.id}`} class="text-fork">
+                              #{clip.id}
+                            </a>
+                          </td>
+                          <td>{clip.povNameClean}</td>
+                          <td class="tabular-mono">{clip.mapName}</td>
+                          <td class="tabular-mono uppercase">{clip.previewStatus}</td>
+                          <td class="tabular-mono">
+                            {clip.previewSizeBytes
+                              ? formatBytes(clip.previewSizeBytes)
+                              : "—"}
+                          </td>
+                          <td>{clip.isHidden ? "Hidden" : "Public"}</td>
+                          <td class="tabular-mono text-dim">
+                            {formatUtcTimestamp(clip.createdAt)}
+                          </td>
+                          <td>
+                            <div class="flex gap-1.5">
+                              <form method="post">
+                                <input
+                                  type="hidden"
+                                  name="_csrf"
+                                  value={auth.session.csrfToken}
+                                />
+                                <input
+                                  type="hidden"
+                                  name="action"
+                                  value="toggle_clip_hidden"
+                                />
+                                <input
+                                  type="hidden"
+                                  name="clipId"
+                                  value={clip.id}
+                                />
+                                <input
+                                  type="hidden"
+                                  name="hidden"
+                                  value={clip.isHidden ? "false" : "true"}
+                                />
+                                <button
+                                  type="submit"
+                                  class="border-border text-muted hover:text-ink cursor-pointer border px-2 py-0.5 text-[11px]"
+                                >
+                                  {clip.isHidden ? "Unhide" : "Hide"}
+                                </button>
+                              </form>
+                              <form method="post">
+                                <input
+                                  type="hidden"
+                                  name="_csrf"
+                                  value={auth.session.csrfToken}
+                                />
+                                <input
+                                  type="hidden"
+                                  name="action"
+                                  value="rerender_clip"
+                                />
+                                <input
+                                  type="hidden"
+                                  name="clipId"
+                                  value={clip.id}
+                                />
+                                <button
+                                  type="submit"
+                                  class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                >
+                                  Re-render
+                                </button>
+                              </form>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {activeTab === "assets" && (
+          <div class="space-y-6">
+            {canEditAssets && (
+              <section class="border-border bg-surface border p-4">
+                <h2 class="text-ink mb-3 text-sm font-semibold tracking-wider uppercase">
+                  Create or Update Render Preset
+                </h2>
+                <form method="post" class="grid gap-3 md:grid-cols-2">
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <input type="hidden" name="action" value="upsert_preset" />
+                  <label class="block text-xs">
+                    <span class="text-muted">Slug (lowercase, hyphens)</span>
+                    <input
+                      name="slug"
+                      required
+                      pattern="[a-z0-9][a-z0-9-]{0,63}"
+                      placeholder="clean-broadcast"
+                      class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </label>
+                  <label class="block text-xs">
+                    <span class="text-muted">Display Name</span>
+                    <input
+                      name="name"
+                      required
+                      maxlength="120"
+                      placeholder="Clean Broadcast"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </label>
+                  <label class="block text-xs md:col-span-2">
+                    <span class="text-muted">Description</span>
+                    <input
+                      name="description"
+                      maxlength="500"
+                      placeholder="Optional description"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </label>
+                  <label class="block text-xs md:col-span-2">
+                    <span class="text-muted">
+                      Allowlisted Warfork .cfg (validated against safe cvar allowlist)
+                    </span>
+                    <textarea
+                      name="cfgContent"
+                      required
+                      rows="6"
+                      placeholder="seta fov 105&#10;seta cg_hudFiles 1&#10;seta s_volume 1"
+                      class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
+                    />
+                  </label>
+                  <div class="flex flex-wrap items-center gap-4 text-xs md:col-span-2">
+                    <label class="flex items-center gap-1.5">
+                      <input type="checkbox" name="isDefault" value="true" />
+                      <span>Set as default preset</span>
+                    </label>
+                    <label class="flex items-center gap-1.5">
+                      <input type="checkbox" name="isActive" value="true" checked />
+                      <span>Active</span>
+                    </label>
+                  </div>
+                  <div class="md:col-span-2">
+                    <button
+                      type="submit"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                    >
+                      Save Preset
+                    </button>
+                  </div>
+                </form>
+              </section>
+            )}
+
+            <section class="border-border bg-surface border">
+              <div class="border-border border-b px-4 py-2.5">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Render Presets ({presetRows.length})
+                </h2>
+              </div>
+              <div class="divide-border divide-y">
+                {presetRows.map((preset) => (
+                  <div class="space-y-2 p-4 text-xs">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span class="text-ink font-semibold">{preset.name}</span>
+                        <span class="text-dim tabular-mono ml-2">({preset.slug})</span>
+                        {preset.isDefault && (
+                          <span class="border-fork text-fork ml-2 border px-1.5 py-0.5 text-[10px] uppercase">
+                            Default
+                          </span>
+                        )}
+                        {!preset.isActive && (
+                          <span class="border-border text-dim ml-2 border px-1.5 py-0.5 text-[10px] uppercase">
+                            Inactive
+                          </span>
+                        )}
+                      </div>
+                      {canEditAssets && !preset.isDefault && (
+                        <form method="post">
+                          <input
+                            type="hidden"
+                            name="_csrf"
+                            value={auth.session.csrfToken}
+                          />
+                          <input
+                            type="hidden"
+                            name="action"
+                            value="set_default_preset"
+                          />
+                          <input
+                            type="hidden"
+                            name="presetId"
+                            value={preset.id}
+                          />
+                          <button
+                            type="submit"
+                            class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                          >
+                            Set Default
+                          </button>
+                        </form>
+                      )}
+                    </div>
+                    {preset.description && (
+                      <p class="text-muted">{preset.description}</p>
+                    )}
+                    <pre class="border-border bg-canvas text-muted tabular-mono overflow-x-auto border p-2 text-[11px]">
+                      {preset.cfgContent}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section class="border-border bg-surface border p-4">
+              <h2 class="text-ink mb-3 text-sm font-semibold tracking-wider uppercase">
+                Custom HUD Assets (.pk3 / .hud)
+              </h2>
+              {canEditAssets && (
+                <form
+                  method="post"
+                  action="/admin/clips/huds/upload"
+                  enctype="multipart/form-data"
+                  class="mb-4 flex flex-wrap items-end gap-3"
+                >
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <label class="block text-xs">
+                    <span class="text-muted">Upload .pk3 (max 120 MB) or .hud (max 2 MB)</span>
+                    <input
+                      type="file"
+                      name="hud"
+                      accept=".pk3,.hud"
+                      required
+                      class="border-border bg-canvas text-ink mt-1 block border px-2 py-1 text-xs"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                  >
+                    Upload HUD
+                  </button>
+                </form>
+              )}
+
+              <div class="overflow-x-auto">
+                <table class="wf-table w-full text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th>Filename</th>
+                      <th>R2 Key</th>
+                      <th>Size</th>
+                      <th>SHA-256</th>
+                      <th>Status</th>
+                      <th>Updated</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {hudRows.length === 0 ? (
+                      <tr>
+                        <td colspan="7" class="text-dim py-6 text-center">
+                          No custom HUD assets uploaded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      hudRows.map((hud) => (
+                        <tr>
+                          <td class="tabular-mono text-ink">{hud.filename}</td>
+                          <td class="tabular-mono text-muted">{hud.r2Key}</td>
+                          <td class="tabular-mono">{formatBytes(hud.sizeBytes)}</td>
+                          <td class="tabular-mono text-dim">
+                            {hud.sha256.slice(0, 12)}…
+                          </td>
+                          <td>
+                            {hud.isActive ? (
+                              <span class="text-positive">Active</span>
+                            ) : (
+                              <span class="text-dim">Disabled</span>
+                            )}
+                          </td>
+                          <td class="tabular-mono text-dim">
+                            {formatUtcTimestamp(hud.updatedAt)}
+                          </td>
+                          <td>
+                            {canEditAssets && (
+                              <form method="post">
+                                <input
+                                  type="hidden"
+                                  name="_csrf"
+                                  value={auth.session.csrfToken}
+                                />
+                                <input
+                                  type="hidden"
+                                  name="action"
+                                  value="toggle_hud_active"
+                                />
+                                <input
+                                  type="hidden"
+                                  name="hudId"
+                                  value={hud.id}
+                                />
+                                <input
+                                  type="hidden"
+                                  name="isActive"
+                                  value={hud.isActive ? "false" : "true"}
+                                />
+                                <button
+                                  type="submit"
+                                  class="border-border text-muted hover:text-ink cursor-pointer border px-2 py-0.5 text-[11px]"
+                                >
+                                  {hud.isActive ? "Disable" : "Enable"}
+                                </button>
+                              </form>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {recentHudJobs.length > 0 && (
+                <div class="mt-4 space-y-1 text-xs">
+                  <div class="text-muted font-semibold uppercase">
+                    Recent HUD Upload Jobs
+                  </div>
+                  {recentHudJobs.map((job) => (
+                    <div class="border-border bg-canvas tabular-mono flex flex-wrap justify-between gap-2 border px-2.5 py-1.5">
+                      <span>
+                        #{job.id} · {job.status} · {formatAdminJobSummary(job)}
+                      </span>
+                      <span class="text-dim">{formatUtcTimestamp(job.createdAt)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </div>
+    )
+  }
+</AdminLayout>

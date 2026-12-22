@@ -3,52 +3,63 @@ import { writeAuditLog } from "../../lib/admin/audit.js";
 import { getAdminClientIp } from "../../lib/admin/pageHelpers.js";
 import {
   buildClearSessionCookieHeader,
+  hashSessionToken,
+  parseCookies,
   resolveAdminSession,
   revokeSessionByHash,
-  verifyCsrfToken,
 } from "../../lib/admin/session.js";
-import { getAdminDb } from "../../lib/db.js";
+import { getAdminDb, getPlayerDb } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
+import {
+  buildClearPlayerHintCookieHeader,
+  buildClearPlayerSessionCookieHeader,
+  getPlayerSessionCookieName,
+  revokePlayerSessionByHash,
+  sanitizeNextPath,
+} from "../../lib/playerSession.js";
 
 export const POST: APIRoute = async (context) => {
   const env = getWebEnv();
-  const db = getAdminDb();
+  const adminDb = getAdminDb();
   const ip = getAdminClientIp(context, env);
 
-  const session = await resolveAdminSession(db, context.request, env);
-  if (!session) {
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location: `${new URL(env.publicSiteUrl).origin}/admin/login`,
-        "Set-Cookie": buildClearSessionCookieHeader(env),
-        "Cache-Control": "no-store, private",
-      },
+  let returnTo: string | null = null;
+  try {
+    const formData = await context.request.formData();
+    const raw = formData.get("return_to");
+    returnTo = sanitizeNextPath(typeof raw === "string" ? raw : null);
+  } catch {
+    returnTo = null;
+  }
+
+  const cookies = parseCookies(context.request.headers.get("cookie"));
+  const playerToken = cookies[getPlayerSessionCookieName(env.publicSiteUrl)];
+  if (playerToken && playerToken.length >= 32) {
+    await revokePlayerSessionByHash(
+      getPlayerDb(),
+      hashSessionToken(playerToken),
+    );
+  }
+
+  const adminSession = await resolveAdminSession(adminDb, context.request, env);
+  if (adminSession) {
+    await revokeSessionByHash(adminDb, adminSession.tokenHash);
+    await writeAuditLog(adminDb, {
+      actorSteamId: adminSession.steamId,
+      actorRole: adminSession.role,
+      action: "auth.logout",
+      targetType: "auth",
+      targetId: adminSession.steamId,
+      ipAddress: ip,
     });
   }
 
-  const formData = await context.request.formData();
-  const csrf = formData.get("_csrf");
-  if (!verifyCsrfToken(session, typeof csrf === "string" ? csrf : null)) {
-    return new Response("Forbidden: Invalid CSRF token", { status: 403 });
-  }
-
-  await revokeSessionByHash(db, session.tokenHash);
-  await writeAuditLog(db, {
-    actorSteamId: session.steamId,
-    actorRole: session.role,
-    action: "auth.logout",
-    targetType: "auth",
-    targetId: session.steamId,
-    ipAddress: ip,
+  const headers = new Headers({
+    Location: `${new URL(env.publicSiteUrl).origin}${returnTo ?? "/clips"}`,
+    "Cache-Control": "no-store, private",
   });
-
-  return new Response(null, {
-    status: 303,
-    headers: {
-      Location: `${new URL(env.publicSiteUrl).origin}/admin/login`,
-      "Set-Cookie": buildClearSessionCookieHeader(env),
-      "Cache-Control": "no-store, private",
-    },
-  });
+  headers.append("Set-Cookie", buildClearPlayerSessionCookieHeader(env));
+  headers.append("Set-Cookie", buildClearPlayerHintCookieHeader(env));
+  headers.append("Set-Cookie", buildClearSessionCookieHeader(env));
+  return new Response(null, { status: 303, headers });
 };

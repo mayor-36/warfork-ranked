@@ -44,6 +44,16 @@ describe("Admin RBAC & permissions", () => {
     expect(getPermissionsForRole(null)).toEqual([]);
   });
 
+  it("gates clip asset management to operator/owner and clip moderation to all staff", () => {
+    for (const role of ["moderator", "operator", "owner"] as const) {
+      expect(hasPermission(role, "clips:manage")).toBe(true);
+    }
+    expect(hasPermission("moderator", "clips:assets")).toBe(false);
+    expect(hasPermission("operator", "clips:assets")).toBe(true);
+    expect(hasPermission("owner", "clips:assets")).toBe(true);
+    expect(getRequiredPermissionForJob("asset.upload_hud")).toBe("clips:assets");
+  });
+
   it("parses ADMIN_OWNER_STEAM_IDS and protects owners from demotion/deactivation", () => {
     const owners = parseOwnerSteamIds(
       "76561198139745024, invalid_id , 76561198000000001",

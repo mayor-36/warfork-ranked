@@ -1039,7 +1039,7 @@ export async function captureHeadlessClip(
         cl_demoavi_fps: String(spec.fps),
         cl_demoavi_video: "1",
         cl_demoavi_audio: "1",
-        r_screenshot_format: "2",
+        r_screenshot_format: "1",
         ...(hasSndQfLib ? { s_module: "1" } : {}),
       },
       extraEnv: {
