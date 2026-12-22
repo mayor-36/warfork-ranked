@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-time idempotent Hub VPS setup script for the Phase 5 headless clip-renderer.
-# Installs the Linux Warfork client (Steam App 671610) into /opt/warfork-client,
+# Installs the Linux Warfork client (Steam App 1136510) into /opt/warfork-client,
 # provisions persistent custom map/HUD & scratch directories owned by UID 1000
 # (matching `USER node` inside docker/clip-renderer.Dockerfile), optionally copies
 # custom HUD .pk3/.hud files, and syncs custom map .pk3s from R2.
@@ -67,7 +67,7 @@ if [[ "$SKIP_CLIENT" != "true" ]]; then
   elif [[ -x "$CLIENT_DIR/warfork.x86_64" ]] && ls "$CLIENT_DIR/basewf"/data0_*.pk3 >/dev/null 2>&1; then
     echo "[2/4] Linux Warfork client already present in $CLIENT_DIR (skipping SteamCMD download)."
   else
-    echo "[2/4] Installing Linux Warfork client (Steam App 671610) via SteamCMD..."
+    echo "[2/4] Installing Linux Warfork client (Steam App 1136510) via SteamCMD..."
     STEAMCMD_BIN=""
     if command -v steamcmd >/dev/null 2>&1; then
       STEAMCMD_BIN="$(command -v steamcmd)"
@@ -83,7 +83,7 @@ if [[ "$SKIP_CLIENT" != "true" ]]; then
       STEAMCMD_BIN="/opt/steamcmd/steamcmd.sh"
     fi
 
-    "$STEAMCMD_BIN" +force_install_dir "$CLIENT_DIR" +login anonymous +app_update 671610 validate +quit
+    "$STEAMCMD_BIN" +force_install_dir "$CLIENT_DIR" +login anonymous +app_update 1136510 validate +quit
   fi
 fi
 
