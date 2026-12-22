@@ -92,8 +92,8 @@ export async function ensureReadOnlyWebRole(
           v_user
         );
 
-        -- Keep admin auth/session/audit/job/moderation-event tables unreadable to the public web role
-        FOREACH tbl IN ARRAY ARRAY['admin_users', 'admin_sessions', 'admin_audit_logs', 'admin_jobs', 'moderation_events'] LOOP
+        -- Keep admin auth/session/audit/job/moderation-event and player session tables unreadable to the public web role
+        FOREACH tbl IN ARRAY ARRAY['admin_users', 'admin_sessions', 'admin_audit_logs', 'admin_jobs', 'moderation_events', 'player_sessions'] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
           END IF;

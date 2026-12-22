@@ -51,6 +51,11 @@ const KIT_FILES = [
     mode: 0o644,
   },
   {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_clips.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_clips.as",
+    mode: 0o644,
+  },
+  {
     src: path.join(repoRoot, "sidecar", "warfork_ranked_sidecar.py"),
     dest: "warfork-ranked-community-kit/sidecar/warfork_ranked_sidecar.py",
     mode: 0o755,

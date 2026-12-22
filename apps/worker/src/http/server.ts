@@ -13,6 +13,10 @@ import {
 import type { Database } from "@warfork-ranked/db";
 import type { UnlockedMatchAchievement } from "../ingest/achievements.js";
 import {
+  getClipPermissionsSnapshot,
+  type ClipPermissionsSnapshot,
+} from "../clips/permissions.js";
+import {
   getModerationSnapshot,
   recordModerationEvents,
   redactMatchIngestNames,
@@ -54,6 +58,7 @@ export interface InternalApiDependencies {
     options?: IngestMatchOptions,
   ) => Promise<IngestMatchResult>;
   getModerationSnapshotFn?: () => Promise<ModerationSnapshot>;
+  getClipPermissionsSnapshotFn?: () => Promise<ClipPermissionsSnapshot>;
   recordModerationEventsFn?: (
     serverId: number,
     events: readonly InternalModerationEvent[],
@@ -191,6 +196,15 @@ export function createInternalApiServer(
       return getModerationSnapshot(deps.db);
     });
 
+  const getClipPermsSnapshot =
+    deps.getClipPermissionsSnapshotFn ??
+    (() => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for clip permissions snapshot.");
+      }
+      return getClipPermissionsSnapshot(deps.db);
+    });
+
   const saveModEvents =
     deps.recordModerationEventsFn ??
     ((serverId: number, events: readonly InternalModerationEvent[]) => {
@@ -280,6 +294,35 @@ export function createInternalApiServer(
         }
 
         const snapshot = await getModSnapshot();
+        const etag = `"${snapshot.version}"`;
+
+        if (matchesIfNoneMatch(req.headers["if-none-match"], snapshot.version)) {
+          res.writeHead(304, {
+            ETag: etag,
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+
+        sendJson(res, 200, snapshot, { ETag: etag });
+        return;
+      }
+
+      if (pathname === "/api/internal/clips/permissions") {
+        if (method !== "GET") {
+          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
+          return;
+        }
+
+        const token = extractBearerToken(req.headers.authorization);
+        const auth = await authenticateServerToken(token, lookupServer);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error });
+          return;
+        }
+
+        const snapshot = await getClipPermsSnapshot();
         const etag = `"${snapshot.version}"`;
 
         if (matchesIfNoneMatch(req.headers["if-none-match"], snapshot.version)) {

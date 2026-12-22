@@ -586,6 +586,7 @@ void WF_Ranked_ResetState()
     g_wfRankedSegmentLevelStart = 0;
     g_wfRankedEndServerTimeValid = false;
     g_wfRankedEndServerTime = 0;
+    WF_Ranked_Clips_ResetMatch();
 }
 
 // Refreshes the pause-adjusted start of the current play segment. Called every
@@ -610,6 +611,22 @@ void WF_Ranked_OnPlayTimeExtended()
     g_wfRankedClockAccumMs += int64( segmentMs );
     g_wfRankedClockSegmentStart = newStart;
     g_wfRankedSegmentLevelStart = int64( levelTime );
+}
+
+// Pause-adjusted elapsed match play time in milliseconds (regulation + overtime).
+int64 WF_Ranked_GetElapsedPlayMs()
+{
+    if ( !g_wfRankedMatchActive )
+        return 0;
+    if ( g_wfRankedClockValid )
+    {
+        int64 segMs = int64( levelTime ) - g_wfRankedSegmentLevelStart;
+        if ( segMs < 0 )
+            segMs = 0;
+        return g_wfRankedClockAccumMs + segMs;
+    }
+    int64 fallbackMs = int64( levelTime ) - g_wfRankedStartLevelTime;
+    return fallbackMs > 0 ? fallbackMs : 0;
 }
 
 // Remaining time on the current regulation/overtime clock in milliseconds, or -1
@@ -819,7 +836,7 @@ void WF_Ranked_WriteMatchLog()
     json += ",\"forfeit\":" + ( g_wfRankedForfeit ? "true" : "false" );
     json += ",\"forfeitWinnerTeam\":" + forfeitWinnerJson;
     json += ",\"demoFilename\":null";
-    json += ",\"clips\":[]";
+    json += ",\"clips\":" + WF_Ranked_Clips_SerializeJson();
     json += ",\"teams\":" + teamsJson;
     json += "}\n";
 

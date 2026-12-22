@@ -137,6 +137,44 @@ describe("matchLogSchema", () => {
 
     const result = matchLogSchema.safeParse(payload);
     expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.clips[0]?.killCount).toBe(1);
+    }
+  });
+
+  it("validates Phase 5 clip bookmarks with targetSteamId, targetClientNum, and killCount 1..5", () => {
+    const payload = createValidDuelPayload();
+    payload.clips = [
+      {
+        timestampSeconds: 142.5,
+        steamId: "76561198000000099",
+        clientNum: 2,
+        targetSteamId: "76561198000000001",
+        targetClientNum: 0,
+        killCount: 3,
+      },
+    ];
+
+    const ok = matchLogSchema.safeParse(payload);
+    expect(ok.success).toBe(true);
+    if (ok.success) {
+      expect(ok.data.clips[0]).toEqual({
+        timestampSeconds: 142.5,
+        steamId: "76561198000000099",
+        clientNum: 2,
+        targetSteamId: "76561198000000001",
+        targetClientNum: 0,
+        killCount: 3,
+      });
+    }
+
+    const badLow = createValidDuelPayload();
+    badLow.clips = [{ timestampSeconds: 10, killCount: 0 }];
+    expect(matchLogSchema.safeParse(badLow).success).toBe(false);
+
+    const badHigh = createValidDuelPayload();
+    badHigh.clips = [{ timestampSeconds: 10, killCount: 6 }];
+    expect(matchLogSchema.safeParse(badHigh).success).toBe(false);
   });
 
   it("accepts optional player highlights telemetry", () => {

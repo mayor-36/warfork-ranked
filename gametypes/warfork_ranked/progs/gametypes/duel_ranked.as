@@ -172,6 +172,11 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
     {
         return WF_Ranked_Moderation_OnChatCommand( @client, cmdString, argsString );
     }
+    else if ( cmdString == "clip" )
+    {
+        WF_Ranked_Clips_OnCommand( @client );
+        return true;
+    }
     // --- WARFORK RANKED HOOK END ---
 
     return false;
@@ -352,6 +357,7 @@ void GT_ThinkRules()
     // --- WARFORK RANKED HOOK START ---
     WF_Ranked_Moderation_OnThink();
     WF_Ranked_Ratings_OnThink();
+    WF_Ranked_Clips_OnThink();
     // --- WARFORK RANKED HOOK END ---
 
     if ( match.getState() >= MATCH_STATE_POSTMATCH )
@@ -585,5 +591,6 @@ void GT_InitGametype()
     WF_Ranked_Init();
     WF_Ranked_Ratings_Init();
     WF_Ranked_Moderation_Init();
+    WF_Ranked_Clips_Init();
     // --- WARFORK RANKED HOOK END ---
 }

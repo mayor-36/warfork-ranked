@@ -99,7 +99,14 @@ export async function ensureAdminWebRole(
           'player_moderation',
           'slur_rules',
           'slur_allowlist',
-          'moderation_events'
+          'moderation_events',
+          'clip_permissions',
+          'clip_render_presets',
+          'clip_hud_assets',
+          'clips',
+          'clip_exports',
+          'clip_render_jobs',
+          'player_sessions'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -118,7 +125,12 @@ export async function ensureAdminWebRole(
           'player_bans_id_seq',
           'slur_rules_id_seq',
           'slur_allowlist_id_seq',
-          'moderation_events_id_seq'
+          'moderation_events_id_seq',
+          'clip_render_presets_id_seq',
+          'clip_hud_assets_id_seq',
+          'clips_id_seq',
+          'clip_exports_id_seq',
+          'clip_render_jobs_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(

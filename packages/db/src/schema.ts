@@ -14,6 +14,9 @@ import {
   varchar,
 } from "drizzle-orm/pg-core";
 import type {
+  ClipCapturedKill,
+  ClipMarkerEntry,
+  ClipNearbyEvent,
   MatchClip,
   MatchLog,
   PlayerHighlights,
@@ -125,6 +128,7 @@ export const matches = pgTable(
       .$type<MatchClip[]>()
       .notNull()
       .default(sql`'[]'::jsonb`),
+    clipsProcessedAt: timestamp("clips_processed_at", { withTimezone: true }),
     rawJson: jsonb("raw_json").$type<MatchLog>().notNull(),
     ingestedAt: timestamp("ingested_at", { withTimezone: true })
       .notNull()
@@ -137,6 +141,7 @@ export const matches = pgTable(
     index("matches_map_name_idx").on(table.mapName),
     index("matches_ended_at_idx").on(table.endedAt),
     index("matches_is_hidden_idx").on(table.isHidden),
+    index("matches_clips_processed_at_idx").on(table.clipsProcessedAt),
   ],
 );
 
@@ -564,6 +569,238 @@ export const moderationEvents = pgTable(
   ],
 );
 
+// 20. player_sessions (Phase 5 isolated Steam player sessions)
+export const playerSessions = pgTable(
+  "player_sessions",
+  {
+    tokenHash: varchar("token_hash", { length: 64 }).primaryKey(),
+    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    csrfToken: varchar("csrf_token", { length: 64 }).notNull(),
+    ipAddress: text("ip_address"),
+    userAgent: text("user_agent"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    index("player_sessions_steam_id_idx").on(table.steamId),
+    index("player_sessions_expires_at_idx").on(table.expiresAt),
+  ],
+);
+
+// 21. clip_permissions
+export const clipPermissions = pgTable(
+  "clip_permissions",
+  {
+    steamId: varchar("steam_id", { length: 20 }).primaryKey(),
+    canIngameClip: boolean("can_ingame_clip").notNull().default(false),
+    allowedExportTiers: text("allowed_export_tiers")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    canExportAnyClip: boolean("can_export_any_clip").notNull().default(false),
+    dailyExportLimit: integer("daily_export_limit"),
+    note: text("note"),
+    updatedBySteamId: varchar("updated_by_steam_id", { length: 20 }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("clip_permissions_can_ingame_clip_idx").on(table.canIngameClip),
+  ],
+);
+
+// 22. clip_render_presets
+export const clipRenderPresets = pgTable("clip_render_presets", {
+  id: serial("id").primaryKey(),
+  slug: text("slug").notNull().unique(),
+  name: text("name").notNull(),
+  description: text("description"),
+  cfgContent: text("cfg_content").notNull(),
+  isDefault: boolean("is_default").notNull().default(false),
+  isActive: boolean("is_active").notNull().default(true),
+  updatedBySteamId: varchar("updated_by_steam_id", { length: 20 }),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+// 23. clip_hud_assets
+export const clipHudAssets = pgTable("clip_hud_assets", {
+  id: serial("id").primaryKey(),
+  filename: text("filename").notNull().unique(),
+  r2Key: text("r2_key").notNull(),
+  sizeBytes: integer("size_bytes").notNull(),
+  sha256: text("sha256").notNull(),
+  isActive: boolean("is_active").notNull().default(true),
+  uploadedBySteamId: varchar("uploaded_by_steam_id", { length: 20 }),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+// 24. clips
+export const clips = pgTable(
+  "clips",
+  {
+    id: serial("id").primaryKey(),
+    matchId: integer("match_id")
+      .notNull()
+      .references(() => matches.id, { onDelete: "cascade" }),
+    clipKey: text("clip_key").notNull().unique(),
+    creatorSteamId: varchar("creator_steam_id", { length: 20 }).notNull(),
+    povSteamId: varchar("pov_steam_id", { length: 20 }).notNull(),
+    povNameRaw: text("pov_name_raw").notNull(),
+    povNameClean: text("pov_name_clean").notNull(),
+    opponentNameRaw: text("opponent_name_raw"),
+    opponentNameClean: text("opponent_name_clean"),
+    mapName: text("map_name").notNull(),
+    region: text("region").notNull(),
+    gametype: text("gametype").notNull(),
+    demoDurationSec: doublePrecision("demo_duration_sec").notNull(),
+    fightStartSec: doublePrecision("fight_start_sec"),
+    markerSec: doublePrecision("marker_sec").notNull(),
+    killCount: integer("kill_count").notNull().default(1),
+    markersJson: jsonb("markers_json")
+      .$type<ClipMarkerEntry[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    source: text("source").notNull(),
+    primaryWeapon: text("primary_weapon"),
+    capturedKillsJson: jsonb("captured_kills_json")
+      .$type<ClipCapturedKill[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    nearbyEventsJson: jsonb("nearby_events_json")
+      .$type<ClipNearbyEvent[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    autoStartSec: doublePrecision("auto_start_sec").notNull(),
+    autoEndSec: doublePrecision("auto_end_sec").notNull(),
+    startSec: doublePrecision("start_sec").notNull(),
+    endSec: doublePrecision("end_sec").notNull(),
+    previewStatus: text("preview_status").notNull().default("queued"),
+    previewR2Key: text("preview_r2_key"),
+    previewSizeBytes: integer("preview_size_bytes"),
+    thumbnailR2Key: text("thumbnail_r2_key"),
+    takeNumber: integer("take_number").notNull().default(0),
+    isHidden: boolean("is_hidden").notNull().default(false),
+    hiddenBySteamId: varchar("hidden_by_steam_id", { length: 20 }),
+    hiddenAt: timestamp("hidden_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("clips_match_id_idx").on(table.matchId),
+    index("clips_creator_steam_id_idx").on(table.creatorSteamId),
+    index("clips_pov_steam_id_idx").on(table.povSteamId),
+    index("clips_map_name_idx").on(table.mapName),
+    index("clips_region_idx").on(table.region),
+    index("clips_created_at_idx").on(table.createdAt),
+    index("clips_preview_status_created_idx").on(
+      table.previewStatus,
+      table.createdAt,
+    ),
+  ],
+);
+
+// 25. clip_exports
+export const clipExports = pgTable(
+  "clip_exports",
+  {
+    id: serial("id").primaryKey(),
+    clipId: integer("clip_id")
+      .notNull()
+      .references(() => clips.id, { onDelete: "cascade" }),
+    requestedBySteamId: varchar("requested_by_steam_id", {
+      length: 20,
+    }).notNull(),
+    tier: text("tier").notNull(),
+    presetId: integer("preset_id").references(() => clipRenderPresets.id, {
+      onDelete: "set null",
+    }),
+    startSec: doublePrecision("start_sec").notNull(),
+    endSec: doublePrecision("end_sec").notNull(),
+    status: text("status").notNull().default("queued"),
+    r2Key: text("r2_key"),
+    fileSizeBytes: integer("file_size_bytes"),
+    errorText: text("error_text"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("clip_exports_clip_id_idx").on(table.clipId),
+    index("clip_exports_requested_by_idx").on(table.requestedBySteamId),
+    index("clip_exports_expires_at_idx").on(table.expiresAt),
+  ],
+);
+
+// 26. clip_render_jobs
+export const clipRenderJobs = pgTable(
+  "clip_render_jobs",
+  {
+    id: serial("id").primaryKey(),
+    jobKind: text("job_kind").notNull(),
+    clipId: integer("clip_id")
+      .notNull()
+      .references(() => clips.id, { onDelete: "cascade" }),
+    exportId: integer("export_id").references(() => clipExports.id, {
+      onDelete: "cascade",
+    }),
+    presetId: integer("preset_id").references(() => clipRenderPresets.id, {
+      onDelete: "set null",
+    }),
+    tier: text("tier").notNull(),
+    codec: text("codec").notNull(),
+    targetMaxBytes: integer("target_max_bytes"),
+    startSec: doublePrecision("start_sec").notNull(),
+    endSec: doublePrecision("end_sec").notNull(),
+    priority: integer("priority").notNull(),
+    status: text("status").notNull().default("queued"),
+    progressPct: integer("progress_pct").notNull().default(0),
+    stageText: text("stage_text"),
+    requestedBySteamId: varchar("requested_by_steam_id", { length: 20 }),
+    attempts: integer("attempts").notNull().default(0),
+    errorText: text("error_text"),
+    workerHeartbeatAt: timestamp("worker_heartbeat_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("clip_render_jobs_clip_id_idx").on(table.clipId),
+    index("clip_render_jobs_queue_idx").on(
+      table.status,
+      table.priority.desc(),
+      table.createdAt.asc(),
+    ),
+  ],
+);
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
@@ -619,7 +856,52 @@ export const matchesRelations = relations(matches, ({ one, many }) => ({
   participants: many(matchParticipants),
   ratingHistory: many(ratingHistory),
   achievements: many(playerAchievements),
+  clips: many(clips),
 }));
+
+export const clipsRelations = relations(clips, ({ one, many }) => ({
+  match: one(matches, {
+    fields: [clips.matchId],
+    references: [matches.id],
+  }),
+  exports: many(clipExports),
+  renderJobs: many(clipRenderJobs),
+}));
+
+export const clipExportsRelations = relations(clipExports, ({ one, many }) => ({
+  clip: one(clips, {
+    fields: [clipExports.clipId],
+    references: [clips.id],
+  }),
+  preset: one(clipRenderPresets, {
+    fields: [clipExports.presetId],
+    references: [clipRenderPresets.id],
+  }),
+  renderJobs: many(clipRenderJobs),
+}));
+
+export const clipRenderJobsRelations = relations(clipRenderJobs, ({ one }) => ({
+  clip: one(clips, {
+    fields: [clipRenderJobs.clipId],
+    references: [clips.id],
+  }),
+  exportRecord: one(clipExports, {
+    fields: [clipRenderJobs.exportId],
+    references: [clipExports.id],
+  }),
+  preset: one(clipRenderPresets, {
+    fields: [clipRenderJobs.presetId],
+    references: [clipRenderPresets.id],
+  }),
+}));
+
+export const clipRenderPresetsRelations = relations(
+  clipRenderPresets,
+  ({ many }) => ({
+    exports: many(clipExports),
+    renderJobs: many(clipRenderJobs),
+  }),
+);
 
 export const playerAchievementsRelations = relations(
   playerAchievements,
@@ -734,3 +1016,24 @@ export type NewSlurAllowlistEntry = typeof slurAllowlist.$inferInsert;
 
 export type ModerationEvent = typeof moderationEvents.$inferSelect;
 export type NewModerationEvent = typeof moderationEvents.$inferInsert;
+
+export type PlayerSession = typeof playerSessions.$inferSelect;
+export type NewPlayerSession = typeof playerSessions.$inferInsert;
+
+export type ClipPermission = typeof clipPermissions.$inferSelect;
+export type NewClipPermission = typeof clipPermissions.$inferInsert;
+
+export type ClipRenderPreset = typeof clipRenderPresets.$inferSelect;
+export type NewClipRenderPreset = typeof clipRenderPresets.$inferInsert;
+
+export type ClipHudAsset = typeof clipHudAssets.$inferSelect;
+export type NewClipHudAsset = typeof clipHudAssets.$inferInsert;
+
+export type Clip = typeof clips.$inferSelect;
+export type NewClip = typeof clips.$inferInsert;
+
+export type ClipExport = typeof clipExports.$inferSelect;
+export type NewClipExport = typeof clipExports.$inferInsert;
+
+export type ClipRenderJob = typeof clipRenderJobs.$inferSelect;
+export type NewClipRenderJob = typeof clipRenderJobs.$inferInsert;

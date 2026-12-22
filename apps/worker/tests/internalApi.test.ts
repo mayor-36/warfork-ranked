@@ -14,6 +14,7 @@ import {
   startInternalApiServer,
   stopInternalApiServer,
 } from "../src/http/server.js";
+import type { ClipPermissionsSnapshot } from "../src/clips/permissions.js";
 import type { IngestMatchResult } from "../src/ingest/processor.js";
 import type { ModerationSnapshot } from "../src/ingest/moderation.js";
 import type { RegionRatingsSnapshot } from "../src/ingest/ranks.js";
@@ -223,9 +224,16 @@ describe("Worker internal HTTP API", () => {
     allowlist: ["safeword"],
   };
 
+  const sampleClipPermsSnapshot: ClipPermissionsSnapshot = {
+    version: "1122334455667788",
+    generatedAt: "2026-12-22T01:00:00.000Z",
+    allowedSteamIds: ["76561198000000001", "76561198000000002"],
+  };
+
   const ingestSpy = vi.fn(async () => nextIngestResult);
   const getSnapshotSpy = vi.fn(async () => sampleSnapshot);
   const getModSnapshotSpy = vi.fn(async () => sampleModerationSnapshot);
+  const getClipPermsSnapshotSpy = vi.fn(async () => sampleClipPermsSnapshot);
   const recordModEventsSpy = vi.fn(async (_serverId: number, events: readonly unknown[]) => events.length);
 
   let server: Server;
@@ -241,6 +249,7 @@ describe("Worker internal HTTP API", () => {
       getSnapshotFn: getSnapshotSpy,
       ingestMatchFn: ingestSpy,
       getModerationSnapshotFn: getModSnapshotSpy,
+      getClipPermissionsSnapshotFn: getClipPermsSnapshotSpy,
       recordModerationEventsFn: recordModEventsSpy,
     });
     const port = await startInternalApiServer(server, "127.0.0.1", 0);
@@ -498,5 +507,39 @@ describe("Worker internal HTTP API", () => {
         }),
       ]),
     );
+  });
+
+  it("serves /api/internal/clips/permissions with Bearer auth, 405, ETag, and 304", async () => {
+    const unauth = await fetch(`${baseUrl}/api/internal/clips/permissions`);
+    expect(unauth.status).toBe(401);
+
+    const badMethod = await fetch(`${baseUrl}/api/internal/clips/permissions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${activeToken}` },
+    });
+    expect(badMethod.status).toBe(405);
+
+    const res = await fetch(`${baseUrl}/api/internal/clips/permissions`, {
+      headers: { Authorization: `Bearer ${activeToken}` },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("etag")).toBe(`"${sampleClipPermsSnapshot.version}"`);
+    expect(await res.json()).toEqual(sampleClipPermsSnapshot);
+
+    const res304 = await fetch(`${baseUrl}/api/internal/clips/permissions`, {
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "If-None-Match": `"${sampleClipPermsSnapshot.version}"`,
+      },
+    });
+    expect(res304.status).toBe(304);
+
+    const res304WeakGzip = await fetch(`${baseUrl}/api/internal/clips/permissions`, {
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "If-None-Match": `W/"${sampleClipPermsSnapshot.version}-gzip"`,
+      },
+    });
+    expect(res304WeakGzip.status).toBe(304);
   });
 });

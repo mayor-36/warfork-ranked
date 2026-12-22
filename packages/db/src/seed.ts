@@ -1,8 +1,15 @@
 import { eq, sql } from "drizzle-orm";
-import { normalizeRegionSlug } from "@warfork-ranked/shared";
+import {
+  DEFAULT_CLIP_RENDER_PRESET_CFG,
+  DEFAULT_CLIP_RENDER_PRESET_DESCRIPTION,
+  DEFAULT_CLIP_RENDER_PRESET_NAME,
+  DEFAULT_CLIP_RENDER_PRESET_SLUG,
+  normalizeRegionSlug,
+} from "@warfork-ranked/shared";
 import { createDb } from "./client.js";
 import { isMainModule, loadWorkspaceEnv } from "./env.js";
 import {
+  clipRenderPresets,
   maps,
   servers,
   slurAllowlist,
@@ -203,6 +210,21 @@ export async function seedDatabase(databaseUrl?: string): Promise<void> {
           target: slurAllowlist.normalizedTerm,
         });
     }
+
+    // Idempotently seed default Phase 5 clip render preset (never overwriting admin edits)
+    await db
+      .insert(clipRenderPresets)
+      .values({
+        slug: DEFAULT_CLIP_RENDER_PRESET_SLUG,
+        name: DEFAULT_CLIP_RENDER_PRESET_NAME,
+        description: DEFAULT_CLIP_RENDER_PRESET_DESCRIPTION,
+        cfgContent: DEFAULT_CLIP_RENDER_PRESET_CFG,
+        isDefault: true,
+        isActive: true,
+      })
+      .onConflictDoNothing({
+        target: clipRenderPresets.slug,
+      });
   } finally {
     await close();
   }

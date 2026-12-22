@@ -17,6 +17,7 @@ describe("Admin RBAC & permissions", () => {
     expect(hasPermission("moderator", "admin:read")).toBe(true);
     expect(hasPermission("moderator", "matches:moderate")).toBe(true);
     expect(hasPermission("moderator", "players:moderate")).toBe(true);
+    expect(hasPermission("moderator", "clips:manage")).toBe(true);
     expect(hasPermission("moderator", "ratings:recalculate")).toBe(true);
     expect(hasPermission("moderator", "moderation:slurs")).toBe(false);
     expect(hasPermission("moderator", "maps:write")).toBe(false);

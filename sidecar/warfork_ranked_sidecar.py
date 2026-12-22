@@ -237,6 +237,27 @@ def format_moderation_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
     return version, "\n".join(lines) + "\n"
 
 
+def format_clip_perms_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
+    """Formats `/api/internal/clips/permissions` JSON into `(version, clip_perms_dat_text)`."""
+    version = sanitize_token(snapshot.get("version"), "0")
+    lines: list[str] = [f"VERSION {version}"]
+
+    raw_allowed = snapshot.get("allowedSteamIds") or []
+    if isinstance(raw_allowed, list):
+        cleaned_ids = sorted(
+            {
+                sanitize_token(sid, "")
+                for sid in raw_allowed
+                if isinstance(sid, str) and sid.strip()
+            }
+        )
+        for steam_id in cleaned_ids:
+            if steam_id:
+                lines.append(f"ALLOW {steam_id}")
+
+    return version, "\n".join(lines) + "\n"
+
+
 @dataclass
 class RetryState:
     attempts: int = 0
@@ -258,6 +279,8 @@ class InstanceRuntime:
     last_sync_ts: float = 0.0
     mod_etag: str | None = None
     last_mod_sync_ts: float = 0.0
+    clip_perms_etag: str | None = None
+    last_clip_perms_sync_ts: float = 0.0
     mod_event_retry: RetryState = field(default_factory=RetryState)
     sent_files: list[str] = field(default_factory=list)
     sent_set: set[str] = field(default_factory=set)
@@ -318,6 +341,7 @@ class SidecarConfig:
     request_timeout_sec: float
     instances: list[InstanceConfig]
     sync_moderation_interval_sec: float = 15.0
+    sync_clip_perms_interval_sec: float = 15.0
 
 
 def load_config(path: Path) -> SidecarConfig:
@@ -326,6 +350,7 @@ def load_config(path: Path) -> SidecarConfig:
     poll_ms = max(50, int(raw.get("pollMatchIntervalMs", 250)))
     sync_sec = max(5.0, float(raw.get("syncRatingsIntervalSec", 30.0)))
     sync_mod_sec = max(5.0, float(raw.get("syncModerationIntervalSec", 15.0)))
+    sync_clip_sec = max(5.0, float(raw.get("syncClipPermsIntervalSec", 15.0)))
     timeout_sec = max(1.0, float(raw.get("requestTimeoutSec", 5.0)))
 
     instances: list[InstanceConfig] = []
@@ -346,6 +371,7 @@ def load_config(path: Path) -> SidecarConfig:
         poll_match_interval_ms=poll_ms,
         sync_ratings_interval_sec=sync_sec,
         sync_moderation_interval_sec=sync_mod_sec,
+        sync_clip_perms_interval_sec=sync_clip_sec,
         request_timeout_sec=timeout_sec,
         instances=instances,
     )
@@ -484,6 +510,53 @@ class SidecarRunner:
         now_mono = time.monotonic()
         for rt in self.runtimes:
             self.sync_moderation(rt, force=force, now_mono=now_mono)
+
+    def sync_clip_perms(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
+        now_val = time.monotonic() if now_mono is None else now_mono
+        headers: dict[str, str] = {}
+        if not force and rt.clip_perms_etag:
+            headers["If-None-Match"] = f'"{rt.clip_perms_etag}"'
+
+        try:
+            status, _, raw_body = self._http_request(
+                "GET",
+                "/api/internal/clips/permissions",
+                rt.config.api_token,
+                extra_headers=headers,
+            )
+        except Exception as exc:
+            rt.last_clip_perms_sync_ts = now_val
+            log.warning("[%s] Clip permissions sync failed: %s", rt.config.slug, exc)
+            return False
+
+        rt.last_clip_perms_sync_ts = now_val
+
+        if status == 304:
+            return True
+
+        if status != 200:
+            log.warning("[%s] Clip permissions sync returned HTTP %d", rt.config.slug, status)
+            return False
+
+        try:
+            snapshot = json.loads(raw_body.decode("utf-8"))
+            version, clip_perms_dat = format_clip_perms_dat(snapshot)
+        except Exception as exc:
+            log.error("[%s] Failed to parse clip permissions snapshot: %s", rt.config.slug, exc)
+            return False
+
+        # Write clip_perms.dat BEFORE clip_perms.ver so AngelScript never reads stale data.
+        atomic_write_text(rt.ranked_dir / "clip_perms.dat", clip_perms_dat)
+        atomic_write_text(rt.ranked_dir / "clip_perms.ver", f"{version}\n")
+
+        rt.clip_perms_etag = version
+        log.info("[%s] Synced clip permissions snapshot version=%s", rt.config.slug, rt.clip_perms_etag)
+        return True
+
+    def sync_all_clip_perms(self, force: bool = False) -> None:
+        now_mono = time.monotonic()
+        for rt in self.runtimes:
+            self.sync_clip_perms(rt, force=force, now_mono=now_mono)
 
     def flush_moderation_events(
         self,
@@ -735,6 +808,8 @@ class SidecarRunner:
                 self.sync_ratings(rt, force=False, now_mono=now_mono)
             if now_mono - rt.last_mod_sync_ts >= self.config.sync_moderation_interval_sec:
                 self.sync_moderation(rt, force=False, now_mono=now_mono)
+            if now_mono - rt.last_clip_perms_sync_ts >= self.config.sync_clip_perms_interval_sec:
+                self.sync_clip_perms(rt, force=False, now_mono=now_mono)
 
     def run_forever(self) -> None:
         stop_requested = False
@@ -749,6 +824,7 @@ class SidecarRunner:
 
         self.sync_all_ratings(force=True)
         self.sync_all_moderation(force=True)
+        self.sync_all_clip_perms(force=True)
         interval_sec = self.config.poll_match_interval_ms / 1000.0
 
         while not stop_requested:
@@ -784,6 +860,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.once:
         runner.sync_all_ratings(force=True)
         runner.sync_all_moderation(force=True)
+        runner.sync_all_clip_perms(force=True)
         runner.tick()
         return 0
 

@@ -21,3 +21,9 @@ export {
   type EnsureAdminRoleOptions,
   type EnsureAdminRoleResult,
 } from "./ensureAdminRole.js";
+export {
+  ensurePlayerWebRole,
+  DEFAULT_PLAYER_DB_USER,
+  type EnsurePlayerRoleOptions,
+  type EnsurePlayerRoleResult,
+} from "./ensurePlayerRole.js";

@@ -10,6 +10,7 @@ from sidecar.warfork_ranked_sidecar import (
     SidecarConfig,
     SidecarRunner,
     atomic_write_text,
+    format_clip_perms_dat,
     format_match_result_dat,
     format_moderation_dat,
     format_ratings_dat,
@@ -180,13 +181,36 @@ class SidecarFormattingTests(unittest.TestCase):
         self.assertEqual(lines[5], 'SLUR 1 substring "badwordtest"')
         self.assertEqual(lines[6], 'SLUR 5 word "kys"')
 
+    def test_format_clip_perms_dat_sorted_and_deduped(self) -> None:
+        snapshot = {
+            "version": "1122334455667788",
+            "allowedSteamIds": [
+                "76561198000000002",
+                "76561198000000001",
+                "76561198000000002",
+            ],
+        }
+        ver, text = format_clip_perms_dat(snapshot)
+        self.assertEqual(ver, "1122334455667788")
+        lines = text.strip().splitlines()
+        self.assertEqual(lines[0], "VERSION 1122334455667788")
+        self.assertEqual(lines[1], "ALLOW 76561198000000001")
+        self.assertEqual(lines[2], "ALLOW 76561198000000002")
+        self.assertEqual(len(lines), 3)
+
 
 class MockHubState:
     def __init__(self) -> None:
         self.ratings_requests: list[str | None] = []
         self.moderation_requests: list[str | None] = []
+        self.clip_perms_requests: list[str | None] = []
         self.moderation_events: list[dict] = []
         self.ingest_requests: list[dict] = []
+        self.clip_perms_snapshot = {
+            "version": "clipver1",
+            "generatedAt": "2026-12-22T01:00:00Z",
+            "allowedSteamIds": ["76561198000000001"],
+        }
         self.mod_snapshot = {
             "version": "modver1",
             "generatedAt": "2026-12-21T19:00:00Z",
@@ -225,7 +249,11 @@ def make_handler(state: MockHubState):
             return
 
         def do_GET(self) -> None:
-            if self.path not in ("/api/internal/ratings", "/api/internal/moderation"):
+            if self.path not in (
+                "/api/internal/ratings",
+                "/api/internal/moderation",
+                "/api/internal/clips/permissions",
+            ):
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -243,6 +271,15 @@ def make_handler(state: MockHubState):
                     self.end_headers()
                     return
                 body = json.dumps(state.mod_snapshot).encode("utf-8")
+            elif self.path == "/api/internal/clips/permissions":
+                state.clip_perms_requests.append(inm)
+                etag = f'"{state.clip_perms_snapshot["version"]}"'
+                if inm == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                body = json.dumps(state.clip_perms_snapshot).encode("utf-8")
             else:
                 state.ratings_requests.append(inm)
                 etag = f'"{state.snapshot["version"]}"'
@@ -393,6 +430,23 @@ class SidecarIntegrationTests(unittest.TestCase):
                 self.assertEqual(runner.flush_moderation_events(rt, now_mono=135.0), 1)
                 self.assertFalse(evt_file.exists())
                 self.assertEqual(len(hub_state.moderation_events), 2)
+
+                # 8. Clip permissions sync writes clip_perms.dat/ver, respects 304, and updates on version change
+                self.assertTrue(runner.sync_clip_perms(rt, force=True, now_mono=140.0))
+                self.assertEqual((rt.ranked_dir / "clip_perms.ver").read_text().strip(), "clipver1")
+                self.assertIn("ALLOW 76561198000000001", (rt.ranked_dir / "clip_perms.dat").read_text())
+
+                self.assertTrue(runner.sync_clip_perms(rt, force=False, now_mono=155.0))
+                self.assertEqual(hub_state.clip_perms_requests[-1], '"clipver1"')
+
+                hub_state.clip_perms_snapshot = {
+                    "version": "clipver2",
+                    "generatedAt": "2026-12-22T01:05:00Z",
+                    "allowedSteamIds": ["76561198000000001", "76561198000000002"],
+                }
+                self.assertTrue(runner.sync_clip_perms(rt, force=False, now_mono=170.0))
+                self.assertEqual((rt.ranked_dir / "clip_perms.ver").read_text().strip(), "clipver2")
+                self.assertIn("ALLOW 76561198000000002", (rt.ranked_dir / "clip_perms.dat").read_text())
         finally:
             server.shutdown()
             server.server_close()

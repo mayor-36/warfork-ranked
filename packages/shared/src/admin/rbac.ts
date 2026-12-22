@@ -7,6 +7,7 @@ export const ADMIN_PERMISSIONS = [
   "admin:read",
   "matches:moderate",
   "players:moderate",
+  "clips:manage",
   "ratings:recalculate",
   "maps:write",
   "matches:import",
@@ -26,6 +27,7 @@ const MODERATOR_PERMISSIONS: readonly AdminPermission[] = [
   "admin:read",
   "matches:moderate",
   "players:moderate",
+  "clips:manage",
   "ratings:recalculate",
 ];
 

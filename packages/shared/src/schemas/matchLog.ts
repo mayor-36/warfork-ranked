@@ -61,6 +61,9 @@ export const matchClipSchema = z
     timestampSeconds: z.number().nonnegative(),
     steamId: steamId64Schema.nullable().optional(),
     clientNum: z.number().int().nonnegative().optional(),
+    targetSteamId: steamId64Schema.nullable().optional(),
+    targetClientNum: z.number().int().nonnegative().optional(),
+    killCount: z.number().int().min(1).max(5).optional().default(1),
     label: z.string().max(200).optional(),
   })
   .strict();
@@ -159,6 +162,7 @@ export type PlayerWeapons = z.infer<typeof playerWeaponsSchema>;
 export type PlayerItems = z.infer<typeof playerItemsSchema>;
 export type PlayerHighlights = z.infer<typeof playerHighlightsSchema>;
 export type MatchClip = z.infer<typeof matchClipSchema>;
+export type MatchClipInput = z.input<typeof matchClipSchema>;
 export type MatchPlayer = z.infer<typeof matchPlayerSchema>;
 export type MatchTeam = z.infer<typeof matchTeamSchema>;
 export type MatchLog = z.infer<typeof matchLogSchema>;

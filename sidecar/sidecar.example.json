@@ -3,6 +3,7 @@
   "pollMatchIntervalMs": 250,
   "syncRatingsIntervalSec": 30,
   "syncModerationIntervalSec": 15,
+  "syncClipPermsIntervalSec": 15,
   "requestTimeoutSec": 5,
   "instances": [
     {
