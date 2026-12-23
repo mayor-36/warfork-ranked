@@ -724,6 +724,40 @@ async function sendXdotoolKey(display: string, key: string): Promise<void> {
   });
 }
 
+export const HIGH_PLUS_GRAPHICS_PROFILE_LINES: readonly string[] = [
+  'set r_picmip "0"',
+  'set r_skymip "0"',
+  'set r_fastsky "0"',
+  'set r_texturemode "GL_LINEAR_MIPMAP_LINEAR"',
+  'set r_texturefilter "16"',
+  'set r_texturecompression "0"',
+  'set r_detailtextures "1"',
+  'set r_portalmaps "1"',
+  'set r_portalmaps_maxtexsize "2048"',
+  'set r_lodbias "0"',
+  'set r_subdivisions "4"',
+  'set r_texturebits "0"',
+  'set r_colorbits "0"',
+  'set r_dynamiclight "1"',
+  'set r_lighting_vertexlight "0"',
+  'set r_lighting_deluxemapping "1"',
+  'set r_lighting_specular "1"',
+  'set r_lighting_maxglsldlights "16"',
+  'set r_offsetmapping "3"',
+  'set r_offsetmapping_reliefmapping "1"',
+  'set r_shadows_pcf "1"',
+  'set r_shadows_maxtexsize "256"',
+  'set r_fxaa "1"',
+  'set r_soft_particles "1"',
+  'set cg_colorCorrection "1"',
+  'set cg_shadows "2"',
+  'set cg_outlineModels "1"',
+  'set cg_outlineWorld "0"',
+  'set cg_outlinePlayers "1"',
+  'set cg_simpleItems "0"',
+  'set cg_weaponflashes "2"',
+];
+
 interface WarforkSessionOptions {
   clientDir: string;
   homeDir: string;
@@ -784,18 +818,9 @@ class HeadlessWarforkSession {
     await writeFile(
       autoexecPath,
       [
-        // Fast software-rendering (llvmpipe) defaults before preset so admin
+        // In-game high+ graphics profile defaults before preset so admin
         // presets retain authority over cosmetic visual settings.
-        'set r_fxaa "0"',
-        'set r_soft_particles "0"',
-        'set r_shadows "0"',
-        'set r_shadows_pcf "0"',
-        'set r_offsetmapping "0"',
-        'set r_lighting_deluxemapping "0"',
-        'set r_lighting_specular "0"',
-        'set r_detailtextures "0"',
-        'set r_lighting_maxglsldlights "2"',
-        'set r_outlines_world "0"',
+        ...HIGH_PLUS_GRAPHICS_PROFILE_LINES,
         "exec wf_clip_preset.cfg",
         // Safety-critical engine & logging cvars enforced AFTER preset
         'seta logconsole "console.log"',
@@ -1354,8 +1379,24 @@ export async function captureHeadlessClip(
         presetCfgContent: safePresetCfg,
         extraCvars: {
           r_picmip: "16",
+          r_skymip: "16",
+          r_fastsky: "1",
           r_drawflat: "1",
           r_dynamiclight: "0",
+          r_detailtextures: "0",
+          r_portalmaps: "0",
+          r_lighting_deluxemapping: "0",
+          r_lighting_specular: "0",
+          r_lighting_maxglsldlights: "0",
+          r_offsetmapping: "0",
+          r_offsetmapping_reliefmapping: "0",
+          r_shadows: "0",
+          r_shadows_pcf: "0",
+          r_fxaa: "0",
+          r_soft_particles: "0",
+          cg_shadows: "0",
+          cg_outlineModels: "0",
+          cg_outlinePlayers: "0",
           s_volume: "1",
           s_musicvolume: "0",
           cl_demoavi_video: "0",

@@ -253,7 +253,7 @@ services:
     ports:
       - "443:443"
     volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy:/etc/caddy:ro
       - ./secrets/cf-origin.pem:/run/secrets/cf-origin.pem:ro
       - ./secrets/cf-origin.key:/run/secrets/cf-origin.key:ro
       - caddy_data:/data

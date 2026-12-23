@@ -262,7 +262,7 @@ const ogDescription = clip
 
         <div class="flex flex-wrap items-baseline justify-between gap-2">
           <h1 class="text-ink text-xl font-semibold">
-            <WarforkName raw={clip.povNameRaw} />
+            <WarforkName raw={clip.povNameRaw} />{" "}
             <span class="text-muted text-base font-normal">
               on {clip.mapName.toLowerCase()}
             </span>
@@ -311,7 +311,7 @@ const ogDescription = clip
           class="border-border bg-surface flex flex-wrap items-center gap-x-5 gap-y-2 border p-3 text-sm"
         >
           <span>
-            POV:
+            POV:{" "}
             <a href={`/players/${clip.povSteamId}`}>
               <WarforkName raw={clip.povNameRaw} />
             </a>

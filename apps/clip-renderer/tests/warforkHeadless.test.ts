@@ -10,6 +10,7 @@ import {
   detectAudioCaptureStrategy,
   discoverDemoAviOutput,
   formatDemoJumpTime,
+  HIGH_PLUS_GRAPHICS_PROFILE_LINES,
   resolveEffectiveCaptureFps,
 } from "../src/warforkHeadless.js";
 import { buildSanitizedChildEnv } from "../src/encoder.js";
@@ -71,6 +72,24 @@ describe("detectAudioCaptureStrategy", () => {
         nativeWavMeanDb: null,
       }),
     ).toBe("pulseaudio_null_sink");
+  });
+});
+
+describe("HIGH_PLUS_GRAPHICS_PROFILE_LINES", () => {
+  it("includes Warfork high+ graphics profile defaults and stock lighting cvars", () => {
+    expect(HIGH_PLUS_GRAPHICS_PROFILE_LINES).toEqual(
+      expect.arrayContaining([
+        'set r_offsetmapping "3"',
+        'set r_offsetmapping_reliefmapping "1"',
+        'set r_shadows_pcf "1"',
+        'set r_shadows_maxtexsize "256"',
+        'set r_fxaa "1"',
+        'set r_soft_particles "1"',
+        'set cg_shadows "2"',
+        'set r_lighting_specular "1"',
+        'set r_lighting_maxglsldlights "16"',
+      ]),
+    );
   });
 });
 
