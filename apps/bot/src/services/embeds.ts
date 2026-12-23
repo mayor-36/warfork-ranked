@@ -11,9 +11,11 @@ import {
   ENABLED_REGIONS,
   escapeDiscordMarkdown,
   formatRatingBadge,
+  formatRatingDelta,
   getRegionLabel,
 } from "@warfork-ranked/shared";
 import type { BotEnv } from "../env.js";
+import type { MatchResultView } from "./matchCorrelation.js";
 import {
   resolveMapThumbnailUrl,
   type ResolvedPlayerContext,
@@ -442,4 +444,101 @@ export function buildWhoEmbed(params: {
   }
 
   return embed;
+}
+
+export function formatDurationMmSs(seconds: number): string {
+  const safe = Math.max(0, Math.round(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function buildMatchResultEmbed(params: {
+  result: MatchResultView;
+  pickup?: Pick<PickupMatch, "id" | "region" | "mappoolSlug"> | null;
+}): MessageCreateOptions {
+  const { result, pickup } = params;
+  const p0 = result.participants[0];
+  const p1 = result.participants[1];
+
+  const title = pickup
+    ? `Pickup #${pickup.id} — Match Result (${formatQueueLabel(pickup.region, pickup.mappoolSlug)})`
+    : result.isRanked
+      ? `Ranked Duel Result — ${getRegionLabel(result.region)}`
+      : `Duel Result — ${getRegionLabel(result.region)}`;
+
+  const headline =
+    p0 && p1
+      ? result.winnerTeam !== null
+        ? `🏆 **${p0.escapedDisplayName}** ${p0.score} – ${p1.score} **${p1.escapedDisplayName}**`
+        : `🤝 **${p0.escapedDisplayName}** ${p0.score} – ${p1.score} **${p1.escapedDisplayName}** (Draw)`
+      : `Match #${result.matchId} completed`;
+
+  const badges: string[] = [];
+  if (result.overtimeSeconds > 0) {
+    badges.push(`+${formatDurationMmSs(result.overtimeSeconds)} OT`);
+  }
+  if (result.forfeit) {
+    badges.push("Forfeit");
+  }
+  if (!result.isRanked) {
+    badges.push("Unranked");
+  }
+
+  const metaLine = [
+    `🗺️ **${escapeDiscordMarkdown(result.mapDisplayName)}** (\`${result.mapSlug}\`)`,
+    `⏱️ ${formatDurationMmSs(result.durationSeconds)}`,
+    ...(badges.length > 0 ? [`🏷️ ${badges.join(" · ")}`] : []),
+    `🖥️ ${escapeDiscordMarkdown(result.serverName)}`,
+  ].join(" · ");
+
+  const playerLines = result.participants.map((p) => {
+    const ratingText =
+      p.ratingBefore !== null &&
+      p.ratingAfter !== null &&
+      p.ratingDelta !== null
+        ? formatRatingDelta(p.ratingBefore, p.ratingAfter, p.ratingDelta)
+        : result.isRanked
+          ? "Unranked"
+          : "Unranked match";
+    const rankText = p.rankSummary ? ` · ${p.rankSummary.label}` : "";
+    const statsText = `${p.frags}F/${p.deaths}D · ${p.damageGiven.toLocaleString("en-US")} dmg`;
+    return `• **${p.escapedDisplayName}** (${p.score}) — **${ratingText}**${rankText}\n  ${statsText}`;
+  });
+
+  const links = [`[Match Details](${result.matchUrl})`];
+  if (result.demoUrl) {
+    links.push(`[Download Demo](${result.demoUrl})`);
+  }
+
+  const embed = new EmbedBuilder()
+    .setColor(result.isRanked ? COLOR_ACTIVE : COLOR_ENDED)
+    .setTitle(title.slice(0, 256))
+    .setURL(result.matchUrl)
+    .setDescription([headline, metaLine].join("\n").slice(0, 4096))
+    .addFields(
+      {
+        name: "Players & Rating Changes",
+        value:
+          playerLines.length > 0
+            ? playerLines.join("\n").slice(0, 1024)
+            : "_No player stats recorded._",
+        inline: false,
+      },
+      {
+        name: "Links",
+        value: links.join(" · "),
+        inline: false,
+      },
+    )
+    .setThumbnail(result.mapThumbnailUrl)
+    .setFooter({
+      text: `Match #${result.matchId} · Warfork Ranked`,
+    })
+    .setTimestamp(result.endedAt);
+
+  return {
+    embeds: [embed],
+    allowedMentions: NO_MENTIONS,
+  };
 }

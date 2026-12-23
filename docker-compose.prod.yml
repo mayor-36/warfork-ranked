@@ -191,6 +191,46 @@ services:
     networks:
       - internal
 
+  bot:
+    build:
+      context: .
+      dockerfile: docker/bot.Dockerfile
+    image: warfork-ranked-bot:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      web:
+        condition: service_started
+      worker:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_BOT_USER:-warfork_bot}:${POSTGRES_BOT_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
+      WEB_INTERNAL_BASE_URL: ${WEB_INTERNAL_BASE_URL:-http://web:4321}
+      WORKER_INTERNAL_BASE_URL: ${WORKER_INTERNAL_BASE_URL:-http://worker:4322}
+      BOT_INTERNAL_API_TOKEN: ${BOT_INTERNAL_API_TOKEN:-}
+      PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-https://example.com}
+      R2_PUBLIC_BASE_URL: ${R2_PUBLIC_BASE_URL:-https://files.example.com}
+      ADMIN_OWNER_STEAM_IDS: ${ADMIN_OWNER_STEAM_IDS:-}
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 64
+    logging: *default-logging
+    networks:
+      - internal
+
   clip-renderer:
     build:
       context: .

@@ -103,6 +103,142 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     .setDescription("Vote to mutually cancel your active pickup match")
     .setContexts(InteractionContextType.Guild);
 
+  const promoteCmd = new SlashCommandBuilder()
+    .setName("promote")
+    .setDescription("Ping the server's pickup role to fill a Duel queue (cooldown enforced)")
+    .setContexts(InteractionContextType.Guild)
+    .addStringOption((opt) =>
+      opt
+        .setName("region")
+        .setDescription("Queue region (e.g. eu, na)")
+        .setRequired(false)
+        .setAutocomplete(true),
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName("pool")
+        .setDescription("Optional cup mappool modifier")
+        .setRequired(false)
+        .setAutocomplete(true),
+    );
+
+  const topCmd = new SlashCommandBuilder()
+    .setName("top")
+    .setDescription("Show the Warfork Ranked Duel leaderboard")
+    .addStringOption((opt) =>
+      opt
+        .setName("region")
+        .setDescription("Region (e.g. eu, na)")
+        .setRequired(false)
+        .setAutocomplete(true),
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName("map")
+        .setDescription("Optional Duel map slug (or 'all')")
+        .setRequired(false)
+        .setAutocomplete(true),
+    )
+    .addIntegerOption((opt) =>
+      opt
+        .setName("page")
+        .setDescription("Leaderboard page number (1-20)")
+        .setRequired(false)
+        .setMinValue(1)
+        .setMaxValue(20),
+    );
+
+  const statsCmd = new SlashCommandBuilder()
+    .setName("stats")
+    .setDescription("Show a player's Warfork Ranked Duel ratings and stats")
+    .addStringOption((opt) =>
+      opt
+        .setName("player")
+        .setDescription("Player name, @mention, or SteamID64 (defaults to yourself)")
+        .setRequired(false)
+        .setMaxLength(64),
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName("region")
+        .setDescription("Region (e.g. eu, na)")
+        .setRequired(false)
+        .setAutocomplete(true),
+    );
+
+  const lastgamesCmd = new SlashCommandBuilder()
+    .setName("lastgames")
+    .setDescription("Show recent Warfork Ranked Duel matches")
+    .addStringOption((opt) =>
+      opt
+        .setName("player")
+        .setDescription("Optional player name, @mention, or SteamID64")
+        .setRequired(false)
+        .setMaxLength(64),
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName("region")
+        .setDescription("Filter by region")
+        .setRequired(false)
+        .setAutocomplete(true),
+    )
+    .addIntegerOption((opt) =>
+      opt
+        .setName("count")
+        .setDescription("Number of matches to show (1-10, default 5)")
+        .setRequired(false)
+        .setMinValue(1)
+        .setMaxValue(10),
+    );
+
+  const h2hCmd = new SlashCommandBuilder()
+    .setName("h2h")
+    .setDescription("Show head-to-head Duel history between two players")
+    .addStringOption((opt) =>
+      opt
+        .setName("player1")
+        .setDescription("First player name, @mention, or SteamID64")
+        .setRequired(true)
+        .setMaxLength(64),
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName("player2")
+        .setDescription("Second player (defaults to yourself if linked)")
+        .setRequired(false)
+        .setMaxLength(64),
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName("region")
+        .setDescription("Optional region filter")
+        .setRequired(false)
+        .setAutocomplete(true),
+    );
+
+  const serversCmd = new SlashCommandBuilder()
+    .setName("servers")
+    .setDescription("Show live Warfork Ranked game servers and connect addresses")
+    .addStringOption((opt) =>
+      opt
+        .setName("region")
+        .setDescription("Optional region filter")
+        .setRequired(false)
+        .setAutocomplete(true),
+    );
+
+  const mapsCmd = new SlashCommandBuilder()
+    .setName("maps")
+    .setDescription("List active Duel maps and global cup mappools")
+    .addStringOption((opt) =>
+      opt
+        .setName("pool")
+        .setDescription("Optional cup mappool slug")
+        .setRequired(false)
+        .setAutocomplete(true),
+    );
+
   const setupCmd = new SlashCommandBuilder()
     .setName("setup")
     .setDescription("Configure Warfork Ranked pickup channels, feeds, and sticky panels")
@@ -320,6 +456,13 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     expireCmd.toJSON(),
     autoReadyCmd.toJSON(),
     cancelCmd.toJSON(),
+    promoteCmd.toJSON(),
+    topCmd.toJSON(),
+    statsCmd.toJSON(),
+    lastgamesCmd.toJSON(),
+    h2hCmd.toJSON(),
+    serversCmd.toJSON(),
+    mapsCmd.toJSON(),
     setupCmd.toJSON(),
     mappoolCmd.toJSON(),
     pickupCmd.toJSON(),

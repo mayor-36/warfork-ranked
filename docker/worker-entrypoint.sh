@@ -22,6 +22,10 @@ case "${1:-}" in
     shift
     exec node packages/db/dist/ensurePlayerRole.js "$@"
     ;;
+  db:ensure-bot-role)
+    shift
+    exec node packages/db/dist/ensureBotRole.js "$@"
+    ;;
   rating:recalculate)
     shift
     exec node apps/worker/dist/cli/recalculate.js "$@"

@@ -458,4 +458,43 @@ describePg("Pickup engine PostgreSQL integration", () => {
     // Keep confirmCheckInReady imported & verified
     expect(typeof confirmCheckInReady).toBe("function");
   });
+
+  it("prevents double-pop under concurrent queue joins via advisory transaction lock", async () => {
+    const t0 = new Date("2026-12-23T07:00:00Z");
+
+    const [resA, resB] = await Promise.all([
+      joinQueue(db, {
+        discordUserId: DISCORD_A,
+        guildId: GUILD_1,
+        channelId: CHANNEL_1,
+        poolScope: "global",
+        region: "na-east",
+        mappoolSlug: null,
+        now: t0,
+      }),
+      joinQueue(db, {
+        discordUserId: DISCORD_B,
+        guildId: GUILD_1,
+        channelId: CHANNEL_2,
+        poolScope: "global",
+        region: "na-east",
+        mappoolSlug: null,
+        now: t0,
+      }),
+    ]);
+
+    expect(resA.ok).toBe(true);
+    expect(resB.ok).toBe(true);
+    if (!resA.ok || !resB.ok) return;
+
+    const outcomes = [resA.outcome, resB.outcome].sort();
+    expect(outcomes).toEqual(["queued", "started"]);
+
+    const startedRes = resA.outcome === "started" ? resA : resB;
+    if (startedRes.outcome === "started") {
+      await db
+        .delete(pickupMatches)
+        .where(eq(pickupMatches.id, startedRes.pickup.id));
+    }
+  });
 });

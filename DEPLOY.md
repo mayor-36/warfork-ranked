@@ -289,6 +289,27 @@ docker compose -f docker-compose.prod.yml build --pull
 docker compose -f docker-compose.prod.yml up -d
 ```
 
+### Phase 4 Discord Pickup, Queue & Stats Bot (`bot`)
+
+`docker-compose.prod.yml` includes the hardened `bot` service (`warfork-ranked-bot:latest`, `read_only: true`, `cap_drop: [ALL]`, `mem_limit: 256m`, `warfork_bot` least-privilege PostgreSQL role, zero exposed host ports).
+
+1. Add the bot credentials to `.env`:
+   - `POSTGRES_BOT_USER=warfork_bot`
+   - `POSTGRES_BOT_PASSWORD=$(openssl rand -hex 24)`
+   - `BOT_INTERNAL_API_TOKEN=$(openssl rand -hex 32)` (shared only between `worker` and `bot`)
+   - `DISCORD_BOT_TOKEN=<your-discord-bot-token>`
+   - `DISCORD_CLIENT_ID=<your-discord-application-client-id>`
+2. Register global slash commands (or set `DISCORD_GUILD_ID` for instant single-server dev registration):
+   ```bash
+   docker compose -f docker-compose.prod.yml run --rm --no-TTY bot node apps/bot/dist/registerCommands.js </dev/null
+   ```
+3. Start or update the stack:
+   ```bash
+   docker compose -f docker-compose.prod.yml build --pull
+   docker compose -f docker-compose.prod.yml up -d
+   docker compose -f docker-compose.prod.yml logs --tail=30 bot
+   ```
+
 ### Optional First-Party Analytics (Bearlytics)
 
 `docker-compose.prod.yml` includes an optional `bearlytics` service under the `analytics` profile (`ghcr.io/hermanmartinus/bearlytics:latest`), proxied first-party by Caddy under `/analytics/*` (`/analytics/admin/*` blocked).

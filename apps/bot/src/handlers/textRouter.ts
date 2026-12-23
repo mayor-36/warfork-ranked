@@ -11,6 +11,15 @@ import {
   updateUserExpireMinutes,
 } from "../services/pickupEngine.js";
 import { loadScopeSnapshot } from "../services/stickyPanel.js";
+import {
+  executeH2hAction,
+  executeLastGamesAction,
+  executeMapsAction,
+  executePromoteAction,
+  executeServersAction,
+  executeStatsAction,
+  executeTopAction,
+} from "./communityCommands.js";
 import type { BotRuntimeContext } from "./context.js";
 import {
   executeCancelAction,
@@ -23,7 +32,15 @@ export type ParsedTextCommand =
   | { type: "remove"; args: string }
   | { type: "who"; args: string }
   | { type: "expire"; args: string }
-  | { type: "cancel" };
+  | { type: "cancel" }
+  | { type: "top"; args: string }
+  | { type: "stats"; args: string }
+  | { type: "lastgame"; args: string }
+  | { type: "lastgames"; args: string }
+  | { type: "h2h"; args: string }
+  | { type: "servers"; args: string }
+  | { type: "maps"; args: string }
+  | { type: "promote"; args: string };
 
 export interface TextRouterConfig {
   textPrefix: string;
@@ -106,6 +123,22 @@ export function parseTextPickupCommand(
       return { type: "expire", args };
     case "cancel":
       return { type: "cancel" };
+    case "top":
+      return { type: "top", args };
+    case "stats":
+      return { type: "stats", args };
+    case "lastgame":
+      return { type: "lastgame", args };
+    case "lastgames":
+      return { type: "lastgames", args };
+    case "h2h":
+      return { type: "h2h", args };
+    case "servers":
+      return { type: "servers", args };
+    case "maps":
+      return { type: "maps", args };
+    case "promote":
+      return { type: "promote", args };
     default:
       // Silently ignore unknown commands for PUBobot2 coexistence
       return null;
@@ -259,6 +292,123 @@ export async function handleTextMessage(
       await message.reply({
         content: res.replyText,
         allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    if (parsed.type === "top") {
+      const tokens = parsed.args.split(/\s+/).filter(Boolean);
+      const first = tokens[0];
+      const second = tokens[1];
+      let rawRegion: string | null = null;
+      let rawMap: string | null = null;
+      if (first) {
+        if (normalizeRegionSlug(first)) {
+          rawRegion = first;
+          rawMap = second ?? null;
+        } else {
+          rawMap = first;
+        }
+      }
+      const res = await executeTopAction(ctx, {
+        discordUserId: message.author.id,
+        guildId: message.guildId,
+        rawRegion,
+        rawMap,
+      });
+      await message.reply({
+        content: res.content,
+        embeds: res.embeds,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    if (parsed.type === "stats") {
+      const res = await executeStatsAction(ctx, {
+        discordUserId: message.author.id,
+        guildId: message.guildId,
+        rawPlayer: parsed.args || null,
+      });
+      await message.reply({
+        content: res.content,
+        embeds: res.embeds,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    if (parsed.type === "lastgame" || parsed.type === "lastgames") {
+      const res = await executeLastGamesAction(ctx, {
+        discordUserId: message.author.id,
+        rawPlayer: parsed.args || null,
+        count: parsed.type === "lastgame" ? 1 : 5,
+      });
+      await message.reply({
+        content: res.content,
+        embeds: res.embeds,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    if (parsed.type === "h2h") {
+      const tokens = parsed.args.split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) {
+        await message.reply({
+          content: `Usage: \`${cfg.textPrefix}h2h <player1> [player2]\``,
+          allowedMentions: NO_MENTIONS,
+        });
+        return;
+      }
+      const res = await executeH2hAction(ctx, {
+        discordUserId: message.author.id,
+        rawPlayer1: tokens[0]!,
+        rawPlayer2: tokens[1] ?? null,
+      });
+      await message.reply({
+        content: res.content,
+        embeds: res.embeds,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    if (parsed.type === "servers") {
+      const res = await executeServersAction(ctx, {
+        rawRegion: parsed.args || null,
+      });
+      await message.reply({
+        content: res.content,
+        embeds: res.embeds,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    if (parsed.type === "maps") {
+      const res = await executeMapsAction(ctx, {
+        rawPool: parsed.args || null,
+      });
+      await message.reply({
+        content: res.content,
+        embeds: res.embeds,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    if (parsed.type === "promote") {
+      const res = await executePromoteAction(ctx, {
+        discordUserId: message.author.id,
+        guildId: message.guildId,
+        channelId: message.channelId,
+        rawQueueInput: parsed.args,
+      });
+      await message.reply({
+        content: res.content,
+        embeds: res.embeds,
+        allowedMentions: res.allowedMentions ?? NO_MENTIONS,
       });
     }
   } catch (err: unknown) {

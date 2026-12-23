@@ -74,6 +74,41 @@ describe("parseTextPickupCommand (PUBobot2-safe text router)", () => {
     });
   });
 
+  it("parses Milestone 4.5 community stats, servers, maps, and promote aliases", () => {
+    expect(parseTextPickupCommand("!top eu wfdm12", defaultCfg)).toEqual({
+      type: "top",
+      args: "eu wfdm12",
+    });
+    expect(parseTextPickupCommand("!stats Alice", defaultCfg)).toEqual({
+      type: "stats",
+      args: "Alice",
+    });
+    expect(parseTextPickupCommand("!lastgame", defaultCfg)).toEqual({
+      type: "lastgame",
+      args: "",
+    });
+    expect(parseTextPickupCommand("!lastgames Bob", defaultCfg)).toEqual({
+      type: "lastgames",
+      args: "Bob",
+    });
+    expect(parseTextPickupCommand("!h2h Alice Bob", defaultCfg)).toEqual({
+      type: "h2h",
+      args: "Alice Bob",
+    });
+    expect(parseTextPickupCommand("!servers eu", defaultCfg)).toEqual({
+      type: "servers",
+      args: "eu",
+    });
+    expect(parseTextPickupCommand("!maps wintercup", defaultCfg)).toEqual({
+      type: "maps",
+      args: "wintercup",
+    });
+    expect(parseTextPickupCommand("!promote eu", defaultCfg)).toEqual({
+      type: "promote",
+      args: "eu",
+    });
+  });
+
   it("silently ignores unrecognized prefixed commands (PUBobot2 coexistence)", () => {
     expect(parseTextPickupCommand("!pubobot", defaultCfg)).toBeNull();
     expect(parseTextPickupCommand("!help", defaultCfg)).toBeNull();

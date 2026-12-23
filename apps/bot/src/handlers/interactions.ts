@@ -1,14 +1,23 @@
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   MessageFlags,
   type AutocompleteInteraction,
   type Interaction,
 } from "discord.js";
-import { pickupMappools, pickupMatches } from "@warfork-ranked/db";
+import { maps, pickupMappools, pickupMatches } from "@warfork-ranked/db";
 import { ENABLED_REGIONS, getRegionLabel } from "@warfork-ranked/shared";
 import { serializeError } from "../logger.js";
 import { NO_MENTIONS } from "../services/embeds.js";
 import { resolveChannelContext } from "../services/pickupEngine.js";
+import {
+  handleH2hCommand,
+  handleLastGamesCommand,
+  handleMapsCommand,
+  handlePromoteCommand,
+  handleServersCommand,
+  handleStatsCommand,
+  handleTopCommand,
+} from "./communityCommands.js";
 import type { BotRuntimeContext } from "./context.js";
 import {
   handleLinkCommand,
@@ -106,6 +115,37 @@ async function handleAutocomplete(
     return;
   }
 
+  if (focused.name === "map") {
+    const rows = await ctx.db
+      .select({
+        slug: maps.slug,
+        displayName: maps.displayName,
+      })
+      .from(maps)
+      .where(and(eq(maps.isActive, true), sql`'duel' = ANY(${maps.gametypes})`))
+      .orderBy(asc(maps.slug));
+
+    const allOptions = [
+      { name: "All Maps (Overall)", value: "all" },
+      ...rows.map((r) => ({
+        name: `${r.displayName} (${r.slug})`.slice(0, 100),
+        value: r.slug,
+      })),
+    ];
+
+    const choices = allOptions
+      .filter(
+        (c) =>
+          query.length === 0 ||
+          c.name.toLowerCase().includes(query) ||
+          c.value.toLowerCase().includes(query),
+      )
+      .slice(0, 25);
+
+    await interaction.respond(choices);
+    return;
+  }
+
   if (focused.name === "pickup_id") {
     const rows = await ctx.db
       .select({
@@ -187,6 +227,27 @@ export async function handleInteraction(
         return;
       case "cancel":
         await handleCancelCommand(interaction, ctx);
+        return;
+      case "promote":
+        await handlePromoteCommand(interaction, ctx);
+        return;
+      case "top":
+        await handleTopCommand(interaction, ctx);
+        return;
+      case "stats":
+        await handleStatsCommand(interaction, ctx);
+        return;
+      case "lastgames":
+        await handleLastGamesCommand(interaction, ctx);
+        return;
+      case "h2h":
+        await handleH2hCommand(interaction, ctx);
+        return;
+      case "servers":
+        await handleServersCommand(interaction, ctx);
+        return;
+      case "maps":
+        await handleMapsCommand(interaction, ctx);
         return;
       case "setup":
         await handleSetupCommand(interaction, ctx);

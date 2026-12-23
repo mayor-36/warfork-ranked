@@ -5,8 +5,10 @@ import type { BotRuntimeContext } from "./handlers/context.js";
 import { handleInteraction } from "./handlers/interactions.js";
 import { handleTextMessage } from "./handlers/textRouter.js";
 import { defaultLogger, serializeError } from "./logger.js";
+import { MatchIngestListener } from "./services/matchListener.js";
 import { StickyPanelManager } from "./services/stickyPanel.js";
 import { PickupSweeper } from "./services/sweeper.js";
+import { createWebApiClient } from "./services/webClient.js";
 import { createWorkerBotClient } from "./services/workerClient.js";
 
 export async function startBot(): Promise<void> {
@@ -24,6 +26,10 @@ export async function startBot(): Promise<void> {
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.MessageContent,
     ],
+  });
+
+  const webClient = createWebApiClient({
+    baseUrl: env.webInternalBaseUrl,
   });
 
   const workerClient = createWorkerBotClient({
@@ -46,10 +52,19 @@ export async function startBot(): Promise<void> {
     defaultLogger,
   );
 
+  const matchListener = new MatchIngestListener(
+    dbConn.db,
+    client,
+    stickyPanels,
+    env,
+    defaultLogger,
+  );
+
   const ctx: BotRuntimeContext = {
     db: dbConn.db,
     client,
     env,
+    webClient,
     workerClient,
     stickyPanels,
     logger: defaultLogger,
@@ -61,6 +76,7 @@ export async function startBot(): Promise<void> {
       guildCount: readyClient.guilds.cache.size,
     });
     sweeper.start();
+    matchListener.start();
   });
 
   client.on(Events.InteractionCreate, (interaction) => {
@@ -85,6 +101,7 @@ export async function startBot(): Promise<void> {
     shuttingDown = true;
     defaultLogger.info("discord_bot_shutting_down", { signal });
     sweeper.stop();
+    await matchListener.stop().catch(() => {});
     stickyPanels.shutdown();
     client.destroy();
     await dbConn.close().catch(() => {});
