@@ -41,7 +41,10 @@ const DEMO_LOAD_ERROR_MATCHERS: ReadonlyArray<{
 ];
 
 const DEMO_LOADED_RE =
-  /^(?:cam:\s*demos\/|={10,}|CL_GameModule_Init:|Playing demo|Loading map)/i;
+  /^(?:cam:\s*demos\/|CL_GameModule_Init:|Playing demo)/i;
+
+export const PATCHED_SND_OPENAL_PATH =
+  "/usr/local/lib/warfork-clip/libsnd_openal_x86_64.so";
 
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".tga"]);
 
@@ -377,7 +380,7 @@ export class ConsoleLogTailer {
 export type AudioCaptureStrategy = "native_demoavi_wav" | "pulseaudio_null_sink";
 
 export interface AudioStrategyInput {
-  hasSndQfLib: boolean;
+  hasNativeAviAudio: boolean;
   nativeWavPath: string | null;
   nativeWavSizeBytes: number;
   nativeWavMeanDb: number | null;
@@ -385,14 +388,14 @@ export interface AudioStrategyInput {
 
 /**
  * Decides whether the native `demoavi` `.wav` output is valid & non-silent
- * (when `libsnd_qf_x86_64.so` is present) or whether to run the automatic
- * `320×240` PulseAudio null-sink OpenAL audio pass.
+ * (via OpenAL Soft `ALC_SOFT_loopback` or `libsnd_qf_x86_64.so`) or whether
+ * to fall back to the `320×240` PulseAudio null-sink OpenAL audio pass.
  */
 export function detectAudioCaptureStrategy(
   input: AudioStrategyInput,
 ): AudioCaptureStrategy {
   if (
-    input.hasSndQfLib &&
+    input.hasNativeAviAudio &&
     input.nativeWavPath !== null &&
     input.nativeWavSizeBytes > 44 &&
     input.nativeWavMeanDb !== null &&
@@ -401,6 +404,69 @@ export function detectAudioCaptureStrategy(
     return "native_demoavi_wav";
   }
   return "pulseaudio_null_sink";
+}
+
+/**
+ * Creates a lightweight per-job symlink overlay of `warforkClientDir` inside
+ * `scratchDir` replacing only `libs/libsnd_openal_x86_64.so` with the
+ * loopback-patched `.so`, leaving read-only `/opt/warfork-client` untouched.
+ */
+export async function preparePatchedClientDir(
+  warforkClientDir: string,
+  scratchDir: string,
+  patchedSndOpenAlPath: string = PATCHED_SND_OPENAL_PATH,
+): Promise<{ clientDir: string; hasOpenAlLoopback: boolean }> {
+  if (!existsSync(patchedSndOpenAlPath)) {
+    return { clientDir: warforkClientDir, hasOpenAlLoopback: false };
+  }
+
+  const overlayDir = join(scratchDir, "wf-client");
+  const overlayLibsDir = join(overlayDir, "libs");
+  await rm(overlayDir, { recursive: true, force: true });
+  await mkdir(overlayLibsDir, { recursive: true });
+
+  const makeLink = async (src: string, dest: string): Promise<void> => {
+    if (process.platform === "win32") {
+      const isDir = statSync(src).isDirectory();
+      try {
+        await symlink(src, dest, isDir ? "junction" : "file");
+      } catch {
+        if (!isDir) {
+          await copyFile(src, dest);
+        } else {
+          throw new Error(`Failed to link directory "${src}" -> "${dest}"`);
+        }
+      }
+    } else {
+      await symlink(src, dest);
+    }
+  };
+
+  const rootEntries = await readdir(warforkClientDir);
+  for (const name of rootEntries) {
+    if (name === "libs") {
+      continue;
+    }
+    await makeLink(join(warforkClientDir, name), join(overlayDir, name));
+  }
+
+  const srcLibsDir = join(warforkClientDir, "libs");
+  if (existsSync(srcLibsDir)) {
+    const libEntries = await readdir(srcLibsDir);
+    for (const name of libEntries) {
+      if (name === "libsnd_openal_x86_64.so") {
+        continue;
+      }
+      await makeLink(join(srcLibsDir, name), join(overlayLibsDir, name));
+    }
+  }
+
+  await makeLink(
+    patchedSndOpenAlPath,
+    join(overlayLibsDir, "libsnd_openal_x86_64.so"),
+  );
+
+  return { clientDir: overlayDir, hasOpenAlLoopback: true };
 }
 
 /**
@@ -767,6 +833,7 @@ interface WarforkSessionOptions {
   height: number;
   presetCfgContent: string;
   extraCvars: Record<string, string>;
+  extraCliArgs?: string[];
   extraEnv?: Record<string, string>;
   timeoutMs: number;
 }
@@ -863,6 +930,7 @@ class HeadlessWarforkSession {
       "+set",
       "r_multithreading",
       "0",
+      ...(this.opts.extraCliArgs ?? []),
       "+toggleconsole",
       "+wait",
       "+echo",
@@ -919,8 +987,12 @@ class HeadlessWarforkSession {
       );
     }
 
-    // Confirm F8 trigger works via xdotool
-    await this.runCommands([], { timeoutMs: 15_000, label: "boot ping" });
+    // Confirm F8 trigger works via xdotool (allow toggling console only on initial boot ping)
+    await this.runCommands([], {
+      timeoutMs: 15_000,
+      label: "boot ping",
+      allowConsoleToggle: true,
+    });
   }
 
   async runCommands(
@@ -931,12 +1003,14 @@ class HeadlessWarforkSession {
       abortMatchers?: ReadonlyArray<{ pattern: RegExp; message: string }>;
       retryable?: boolean;
       retryIntervalMs?: number;
+      allowConsoleToggle?: boolean;
     } = {},
   ): Promise<void> {
     const timeoutMs = options.timeoutMs ?? 20_000;
     const label = options.label ?? "command";
     const retryable = options.retryable ?? true;
     const retryIntervalMs = options.retryIntervalMs ?? 2500;
+    const allowConsoleToggle = options.allowConsoleToggle ?? false;
     const token = `__WF_CLIP_ACK_${makeNonce()}__`;
     const cursor = this.tailer.getCursor();
     await writeFile(
@@ -975,7 +1049,7 @@ class HeadlessWarforkSession {
           }
           retryCount += 1;
           void (async () => {
-            if (retryCount % 3 === 0) {
+            if (allowConsoleToggle && retryCount % 3 === 0) {
               await sendXdotoolKey(this.opts.display, "grave").catch(() => {});
               await delay(80);
             }
@@ -1163,6 +1237,9 @@ export async function captureHeadlessClip(
   const hasSndQfLib = existsSync(
     join(input.warforkClientDir, "libs", "libsnd_qf_x86_64.so"),
   );
+  const { clientDir: passAClientDir, hasOpenAlLoopback } =
+    await preparePatchedClientDir(input.warforkClientDir, input.scratchDir);
+  const hasNativeAviAudio = hasOpenAlLoopback || hasSndQfLib;
 
   const { homeDir, homeBasewfDir, demosDir } = await prepareJobHomeBasewf(
     input.scratchDir,
@@ -1182,25 +1259,32 @@ export async function captureHeadlessClip(
     xvfbProc = xvfb.proc;
     const activeDisplay = xvfb.display;
 
-    // Pass A: Offline demoavi video capture (zero dropped frames)
+    // Pass A: Offline demoavi video capture (and native loopback audio when available)
     session = new HeadlessWarforkSession({
-      clientDir: input.warforkClientDir,
+      clientDir: passAClientDir,
       homeDir,
       homeBasewfDir,
       display: activeDisplay,
       width: spec.width,
       height: spec.height,
       presetCfgContent: safePresetCfg,
+      extraCliArgs: hasOpenAlLoopback
+        ? ["+set", "s_openAL_loopback", "1"]
+        : [],
       extraCvars: {
         cl_demoavi_fps: String(spec.fps),
         cl_demoavi_video: "1",
-        cl_demoavi_audio: hasSndQfLib ? "1" : "0",
+        cl_demoavi_audio: hasNativeAviAudio ? "1" : "0",
         r_screenshot_format: "2",
-        ...(hasSndQfLib ? { s_module: "1" } : {}),
+        ...(hasOpenAlLoopback ? { s_openAL_loopback: "1" } : {}),
+        ...(hasNativeAviAudio ? { s_volume: "1", s_musicvolume: "0" } : {}),
+        ...(hasSndQfLib && !hasOpenAlLoopback ? { s_module: "1" } : {}),
       },
-      extraEnv: {
-        ALSOFT_DRIVERS: "null",
-      },
+      extraEnv: hasOpenAlLoopback
+        ? {}
+        : {
+            ALSOFT_DRIVERS: "null",
+          },
       timeoutMs: spec.timeoutMs,
     });
 
@@ -1210,8 +1294,8 @@ export async function captureHeadlessClip(
     await session.lockMultipov(povStepOffset);
 
     // Confirm Warfork is actively accepting F8 triggers BEFORE issuing the
-    // atomic `demojump + demoavi` sequence so video frame 0 aligns exactly
-    // with `jumpSec` (zero post-jump settle/ping drift).
+    // `demojump + wait + demoavi` sequence so CL_LatchedDemoJump completes
+    // before frame 1 and audio sample 0 start recording.
     await session.runCommands([], {
       timeoutMs: 15_000,
       label: "pre-demoavi ping",
@@ -1222,9 +1306,9 @@ export async function captureHeadlessClip(
     const aviRootDir = join(homeBasewfDir, "avi");
     const passAStartMs = Date.now();
     const jumpMmss = formatDemoJumpTime(jumpSec);
-    await session.runCommands([`demojump ${jumpMmss}`, "demoavi"], {
+    await session.runCommands([`demojump ${jumpMmss}`, "wait", "demoavi"], {
       timeoutMs: 25_000,
-      label: `demojump ${jumpMmss} + start demoavi`,
+      label: `demojump ${jumpMmss} + wait + start demoavi`,
       retryable: false,
     });
 
@@ -1340,7 +1424,7 @@ export async function captureHeadlessClip(
     }
 
     const audioStrategy = detectAudioCaptureStrategy({
-      hasSndQfLib,
+      hasNativeAviAudio,
       nativeWavPath: aviOutput.wavPath,
       nativeWavSizeBytes,
       nativeWavMeanDb,
@@ -1399,6 +1483,7 @@ export async function captureHeadlessClip(
           cg_outlinePlayers: "0",
           s_volume: "1",
           s_musicvolume: "0",
+          s_openAL_loopback: "0",
           cl_demoavi_video: "0",
           cl_demoavi_audio: "0",
         },

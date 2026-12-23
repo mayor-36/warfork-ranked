@@ -1,0 +1,596 @@
+diff --git a/source/snd_openal/qal.c b/source/snd_openal/qal.c
+index 80e93e5..aca0d98 100644
+--- a/source/snd_openal/qal.c
++++ b/source/snd_openal/qal.c
+@@ -25,6 +25,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ 
+ #include "snd_local.h"
+ 
++LPALCLOOPBACKOPENDEVICESOFT qalcLoopbackOpenDeviceSOFT = NULL;
++LPALCISRENDERFORMATSUPPORTEDSOFT qalcIsRenderFormatSupportedSOFT = NULL;
++LPALCRENDERSAMPLESSOFT qalcRenderSamplesSOFT = NULL;
++
+ #ifdef OPENAL_RUNTIME
+ 
+ /*#if USE_SDL_VIDEO
+@@ -350,6 +354,8 @@ void QAL_Shutdown( void )
+ 	qalcGetEnumValue = NULL;
+ 	qalcGetString = NULL;
+ 	qalcGetIntegerv = NULL;
++
++	QAL_ShutdownLoopback();
+ }
+ #else
+ bool QAL_Init( const char *libname, bool verbose )
+@@ -358,5 +364,42 @@ bool QAL_Init( const char *libname, bool verbose )
+ }
+ void QAL_Shutdown( void )
+ {
++	QAL_ShutdownLoopback();
+ }
+ #endif
++
++/*
++* QAL_InitLoopback
++*/
++bool QAL_InitLoopback( void )
++{
++#ifdef OPENAL_RUNTIME
++	if( !qalcIsExtensionPresent || !qalcGetProcAddress )
++		return false;
++#endif
++
++	if( qalcIsExtensionPresent( NULL, "ALC_SOFT_loopback" ) != ALC_TRUE )
++		return false;
++
++	qalcLoopbackOpenDeviceSOFT = (LPALCLOOPBACKOPENDEVICESOFT)qalcGetProcAddress( NULL, "alcLoopbackOpenDeviceSOFT" );
++	qalcIsRenderFormatSupportedSOFT = (LPALCISRENDERFORMATSUPPORTEDSOFT)qalcGetProcAddress( NULL, "alcIsRenderFormatSupportedSOFT" );
++	qalcRenderSamplesSOFT = (LPALCRENDERSAMPLESSOFT)qalcGetProcAddress( NULL, "alcRenderSamplesSOFT" );
++
++	if( !qalcLoopbackOpenDeviceSOFT || !qalcIsRenderFormatSupportedSOFT || !qalcRenderSamplesSOFT )
++	{
++		QAL_ShutdownLoopback();
++		return false;
++	}
++
++	return true;
++}
++
++/*
++* QAL_ShutdownLoopback
++*/
++void QAL_ShutdownLoopback( void )
++{
++	qalcLoopbackOpenDeviceSOFT = NULL;
++	qalcIsRenderFormatSupportedSOFT = NULL;
++	qalcRenderSamplesSOFT = NULL;
++}
+diff --git a/source/snd_openal/qal.h b/source/snd_openal/qal.h
+index 7c028b6..aa13d00 100644
+--- a/source/snd_openal/qal.h
++++ b/source/snd_openal/qal.h
+@@ -40,6 +40,17 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ #include <AL/alc.h>
+ #endif
+ 
++#ifndef ALC_SOFT_loopback
++#define ALC_SOFT_loopback 1
++#define ALC_FORMAT_CHANNELS_SOFT 0x1990
++#define ALC_FORMAT_TYPE_SOFT     0x1991
++#define ALC_STEREO_SOFT          0x1501
++#define ALC_SHORT_SOFT           0x1402
++typedef ALCdevice *(ALC_APIENTRY *LPALCLOOPBACKOPENDEVICESOFT)(const ALCchar *deviceName);
++typedef ALCboolean (ALC_APIENTRY *LPALCISRENDERFORMATSUPPORTEDSOFT)(ALCdevice *device, ALCsizei freq, ALCenum channels, ALCenum type);
++typedef void (ALC_APIENTRY *LPALCRENDERSAMPLESSOFT)(ALCdevice *device, ALCvoid *buffer, ALCsizei samples);
++#endif
++
+ #ifdef OPENAL_RUNTIME
+ extern LPALENABLE qalEnable;
+ extern LPALDISABLE qalDisable;
+@@ -232,7 +243,13 @@ extern LPALCCAPTURESAMPLES qalcCaptureSamples;
+ #define qalcCaptureSamples alcCaptureSamples
+ #endif
+ 
++extern LPALCLOOPBACKOPENDEVICESOFT qalcLoopbackOpenDeviceSOFT;
++extern LPALCISRENDERFORMATSUPPORTEDSOFT qalcIsRenderFormatSupportedSOFT;
++extern LPALCRENDERSAMPLESSOFT qalcRenderSamplesSOFT;
++
+ bool QAL_Init( const char *libname, bool verbose );
+ void QAL_Shutdown( void );
++bool QAL_InitLoopback( void );
++void QAL_ShutdownLoopback( void );
+ 
+ #endif  // __QAL_H__
+diff --git a/source/snd_openal/snd_al.c b/source/snd_openal/snd_al.c
+index 3185a50..d9b7d28 100644
+--- a/source/snd_openal/snd_al.c
++++ b/source/snd_openal/snd_al.c
+@@ -33,6 +33,100 @@ float s_attenuation_refdistance = 0;
+ 
+ static bool snd_shutdown_bug = false;
+ 
++static bool s_loopback_active = false;
++static int s_loopback_rate = 48000;
++static bool s_avi_active = false;
++static int s_avi_file = 0;
++static uint32_t s_avi_bytes_written = 0;
++static double s_avi_sample_remainder = 0.0;
++
++void S_BeginAviDemo( void );
++void S_StopAviDemo( void );
++
++static void S_AviWriteLE16( uint8_t *dst, uint16_t val )
++{
++	dst[0] = (uint8_t)( val & 0xff );
++	dst[1] = (uint8_t)( ( val >> 8 ) & 0xff );
++}
++
++static void S_AviWriteLE32( uint8_t *dst, uint32_t val )
++{
++	dst[0] = (uint8_t)( val & 0xff );
++	dst[1] = (uint8_t)( ( val >> 8 ) & 0xff );
++	dst[2] = (uint8_t)( ( val >> 16 ) & 0xff );
++	dst[3] = (uint8_t)( ( val >> 24 ) & 0xff );
++}
++
++static void S_AviWriteWavHeader( int file, uint32_t sampleRate, uint32_t dataBytes )
++{
++	uint8_t hdr[44];
++	const uint16_t channels = 2;
++	const uint16_t bitsPerSample = 16;
++	const uint16_t blockAlign = channels * ( bitsPerSample / 8 );
++	const uint32_t byteRate = sampleRate * blockAlign;
++	const uint32_t riffSize = 36u + dataBytes;
++
++	memcpy( hdr + 0, "RIFF", 4 );
++	S_AviWriteLE32( hdr + 4, riffSize );
++	memcpy( hdr + 8, "WAVE", 4 );
++	memcpy( hdr + 12, "fmt ", 4 );
++	S_AviWriteLE32( hdr + 16, 16u );
++	S_AviWriteLE16( hdr + 20, 1u ); // PCM
++	S_AviWriteLE16( hdr + 22, channels );
++	S_AviWriteLE32( hdr + 24, sampleRate );
++	S_AviWriteLE32( hdr + 28, byteRate );
++	S_AviWriteLE16( hdr + 32, blockAlign );
++	S_AviWriteLE16( hdr + 34, bitsPerSample );
++	memcpy( hdr + 36, "data", 4 );
++	S_AviWriteLE32( hdr + 40, dataBytes );
++
++	trap_FS_Write( hdr, sizeof( hdr ), file );
++}
++
++static void S_AviRenderFrame( void )
++{
++	int aviFpsInt;
++	double timescale;
++	int gamemsec;
++	int samplesToRender;
++	int16_t pcmBuf[1024 * 2];
++
++	if( !s_avi_active || !s_loopback_active || !alDevice || !qalcRenderSamplesSOFT || !s_avi_file )
++		return;
++
++	aviFpsInt = (int)trap_Cvar_Value( "cl_demoavi_fps" );
++	if( aviFpsInt < 1 )
++		aviFpsInt = 60;
++
++	timescale = (double)trap_Cvar_Value( "timescale" );
++	if( timescale <= 0.0 )
++		timescale = 1.0;
++
++	gamemsec = (int)( ( 1000.0 / (double)aviFpsInt ) * timescale );
++	if( gamemsec < 1 )
++		gamemsec = 1;
++
++	s_avi_sample_remainder += ( (double)s_loopback_rate * (double)gamemsec ) / 1000.0;
++	samplesToRender = (int)floor( s_avi_sample_remainder );
++	s_avi_sample_remainder -= (double)samplesToRender;
++
++	while( samplesToRender > 0 )
++	{
++		int chunk = samplesToRender > 1024 ? 1024 : samplesToRender;
++		uint32_t bytes = (uint32_t)( chunk * 2 * sizeof( int16_t ) );
++
++		qalcRenderSamplesSOFT( alDevice, pcmBuf, chunk );
++
++		if( s_avi_bytes_written <= 0xFFFFFFFFu - 36u - bytes )
++		{
++			trap_FS_Write( pcmBuf, bytes, s_avi_file );
++			s_avi_bytes_written += bytes;
++		}
++
++		samplesToRender -= chunk;
++	}
++}
++
+ /*
+ * Commands
+ */
+@@ -50,16 +144,19 @@ static void S_ListDevices_f( void )
+ 	curDevice = ( char * )qalcGetString( alDevice, ALC_DEVICE_SPECIFIER );
+ 	device = ( char * )qalcGetString( NULL, ALC_DEVICE_SPECIFIER );
+ 
+-	for( ; *device; device += strlen( device ) + 1 )
++	if( device )
+ 	{
+-		if( defaultDevice && !strcmp( device, defaultDevice ) )
+-			Com_Printf( "(def) : " );
+-		else if( curDevice && !strcmp( device, curDevice ) )
+-			Com_Printf( "(cur) : " );
+-		else
+-			Com_Printf( "      : " );
+-
+-		Com_Printf( "%s\n", device );
++		for( ; *device; device += strlen( device ) + 1 )
++		{
++			if( defaultDevice && !strcmp( device, defaultDevice ) )
++				Com_Printf( "(def) : " );
++			else if( curDevice && !strcmp( device, curDevice ) )
++				Com_Printf( "(cur) : " );
++			else
++				Com_Printf( "      : " );
++
++			Com_Printf( "%s\n", device );
++		}
+ 	}
+ }
+ 
+@@ -136,76 +233,130 @@ const char *S_ErrorMessage( ALenum error )
+ */
+ static bool S_Init( void *hwnd, int maxEntities, bool verbose )
+ {
+-	int numDevices;
++	int numDevices = 0;
+ 	int userDeviceNum = -1;
+-	char *devices, *defaultDevice;
++	char *devices = NULL, *defaultDevice = NULL;
+ 	cvar_t *s_openAL_device;
+ 
+ 	alDevice = NULL;
+ 	alContext = NULL;
+ 
+ 	s_last_update_time = 0;
+-
+-	// get system default device identifier
+-	defaultDevice = ( char * )qalcGetString( NULL, ALC_DEFAULT_DEVICE_SPECIFIER );
+-	if( !defaultDevice )
++	s_loopback_active = false;
++	s_loopback_rate = 48000;
++	s_avi_active = false;
++	s_avi_file = 0;
++	s_avi_bytes_written = 0;
++	s_avi_sample_remainder = 0.0;
++
++	if( s_openAL_loopback && s_openAL_loopback->integer != 0 )
+ 	{
+-		Com_Printf( "Failed to get openAL default device\n" );
+-		return false;
+-	}
+-
+-	s_openAL_device = trap_Cvar_Get( "s_openAL_device", ALDEVICE_DEFAULT ? ALDEVICE_DEFAULT : defaultDevice, CVAR_ARCHIVE|CVAR_LATCH_SOUND );
+-
+-	devices = ( char * )qalcGetString( NULL, ALC_DEVICE_SPECIFIER );
+-	for( numDevices = 0; *devices; devices += strlen( devices ) + 1, numDevices++ )
+-	{
+-		if( !Q_stricmp( s_openAL_device->string, devices ) )
++		if( QAL_InitLoopback() )
+ 		{
+-			userDeviceNum = numDevices;
+-
+-			// force case sensitive
+-			if( strcmp( s_openAL_device->string, devices ) )
+-				trap_Cvar_ForceSet( "s_openAL_device", devices );
++			alDevice = qalcLoopbackOpenDeviceSOFT( NULL );
++			if( alDevice )
++			{
++				int rate = 48000;
++				if( !qalcIsRenderFormatSupportedSOFT( alDevice, rate, ALC_STEREO_SOFT, ALC_SHORT_SOFT ) )
++					rate = 44100;
++
++				if( qalcIsRenderFormatSupportedSOFT( alDevice, rate, ALC_STEREO_SOFT, ALC_SHORT_SOFT ) )
++				{
++					ALCint attrs[] = {
++						ALC_FORMAT_CHANNELS_SOFT, ALC_STEREO_SOFT,
++						ALC_FORMAT_TYPE_SOFT, ALC_SHORT_SOFT,
++						ALC_FREQUENCY, rate,
++						0
++					};
++					alContext = qalcCreateContext( alDevice, attrs );
++					if( alContext )
++					{
++						s_loopback_active = true;
++						s_loopback_rate = rate;
++					}
++				}
++
++				if( !s_loopback_active )
++				{
++					qalcCloseDevice( alDevice );
++					alDevice = NULL;
++					Com_Printf( "OpenAL ALC_SOFT_loopback failed to create loopback context; falling back to normal device.\n" );
++				}
++			}
++			else
++			{
++				Com_Printf( "OpenAL ALC_SOFT_loopback failed to open loopback device; falling back to normal device.\n" );
++			}
++		}
++		else
++		{
++			Com_Printf( "OpenAL ALC_SOFT_loopback extension is not available; cl_demoavi_audio disabled.\n" );
+ 		}
+ 	}
+ 
+-	if( !numDevices )
+-	{
+-		Com_Printf( "Failed to get openAL devices\n" );
+-		return false;
+-	}
+-
+-	// the device assigned by the user is not available
+-	if( userDeviceNum == -1 )
++	if( !s_loopback_active )
+ 	{
+-		Com_Printf( "'s_openAL_device': incorrect device name, resetting to default\n" );
++		// get system default device identifier
++		defaultDevice = ( char * )qalcGetString( NULL, ALC_DEFAULT_DEVICE_SPECIFIER );
++		if( !defaultDevice )
++		{
++			Com_Printf( "Failed to get openAL default device\n" );
++			return false;
++		}
+ 
+-		trap_Cvar_ForceSet( "s_openAL_device", ALDEVICE_DEFAULT ? ALDEVICE_DEFAULT : defaultDevice );
++		s_openAL_device = trap_Cvar_Get( "s_openAL_device", ALDEVICE_DEFAULT ? ALDEVICE_DEFAULT : defaultDevice, CVAR_ARCHIVE|CVAR_LATCH_SOUND );
+ 
+ 		devices = ( char * )qalcGetString( NULL, ALC_DEVICE_SPECIFIER );
+ 		for( numDevices = 0; *devices; devices += strlen( devices ) + 1, numDevices++ )
+ 		{
+ 			if( !Q_stricmp( s_openAL_device->string, devices ) )
++			{
+ 				userDeviceNum = numDevices;
++
++				// force case sensitive
++				if( strcmp( s_openAL_device->string, devices ) )
++					trap_Cvar_ForceSet( "s_openAL_device", devices );
++			}
++		}
++
++		if( !numDevices )
++		{
++			Com_Printf( "Failed to get openAL devices\n" );
++			return false;
+ 		}
+ 
++		// the device assigned by the user is not available
+ 		if( userDeviceNum == -1 )
+-			trap_Cvar_ForceSet( "s_openAL_device", defaultDevice );
+-	}
++		{
++			Com_Printf( "'s_openAL_device': incorrect device name, resetting to default\n" );
+ 
+-	alDevice = qalcOpenDevice( (const ALchar *)s_openAL_device->string );
+-	if( !alDevice )
+-	{
+-		Com_Printf( "Failed to open device\n" );
+-		return false;
+-	}
++			trap_Cvar_ForceSet( "s_openAL_device", ALDEVICE_DEFAULT ? ALDEVICE_DEFAULT : defaultDevice );
+ 
+-	// Create context
+-	alContext = qalcCreateContext( alDevice, NULL );
+-	if( !alContext )
+-	{
+-		Com_Printf( "Failed to create context\n" );
+-		return false;
++			devices = ( char * )qalcGetString( NULL, ALC_DEVICE_SPECIFIER );
++			for( numDevices = 0; *devices; devices += strlen( devices ) + 1, numDevices++ )
++			{
++				if( !Q_stricmp( s_openAL_device->string, devices ) )
++					userDeviceNum = numDevices;
++			}
++
++			if( userDeviceNum == -1 )
++				trap_Cvar_ForceSet( "s_openAL_device", defaultDevice );
++		}
++
++		alDevice = qalcOpenDevice( (const ALchar *)s_openAL_device->string );
++		if( !alDevice )
++		{
++			Com_Printf( "Failed to open device\n" );
++			return false;
++		}
++
++		// Create context
++		alContext = qalcCreateContext( alDevice, NULL );
++		if( !alContext )
++		{
++			Com_Printf( "Failed to create context\n" );
++			return false;
++		}
+ 	}
+ 	qalcMakeContextCurrent( alContext );
+ 
+@@ -213,24 +364,32 @@ static bool S_Init( void *hwnd, int maxEntities, bool verbose )
+ 	{
+ 		Com_Printf( "OpenAL initialized\n" );
+ 
+-		if( numDevices )
++		if( s_loopback_active )
+ 		{
+-			int i;
++			Com_Printf( "  Device:     OpenAL Soft Loopback (%i Hz, stereo, 16-bit)\n", s_loopback_rate );
++		}
++		else
++		{
++			if( numDevices )
++			{
++				int i;
+ 
+-			Com_Printf( "  Devices:    " );
++				Com_Printf( "  Devices:    " );
+ 
+-			devices = ( char * )qalcGetString( NULL, ALC_DEVICE_SPECIFIER );
+-			for( i = 0; *devices; devices += strlen( devices ) + 1, i++ )
+-				Com_Printf( "%s%s", devices, ( i < numDevices - 1 ) ? ", " : "" );
+-			Com_Printf( "\n" );
++				devices = ( char * )qalcGetString( NULL, ALC_DEVICE_SPECIFIER );
++				for( i = 0; *devices; devices += strlen( devices ) + 1, i++ )
++					Com_Printf( "%s%s", devices, ( i < numDevices - 1 ) ? ", " : "" );
++				Com_Printf( "\n" );
++
++				if( defaultDevice && *defaultDevice )
++					Com_Printf( "  Default system device: %s\n", defaultDevice );
+ 
+-			if( defaultDevice && *defaultDevice )
+-				Com_Printf( "  Default system device: %s\n", defaultDevice );
++				Com_Printf( "\n" );
++			}
+ 
+-			Com_Printf( "\n" );
++			Com_Printf( "  Device:     %s\n", qalcGetString( alDevice, ALC_DEVICE_SPECIFIER ) );
+ 		}
+ 
+-		Com_Printf( "  Device:     %s\n", qalcGetString( alDevice, ALC_DEVICE_SPECIFIER ) );
+ 		Com_Printf( "  Vendor:     %s\n", qalGetString( AL_VENDOR ) );
+ 		Com_Printf( "  Version:    %s\n", qalGetString( AL_VERSION ) );
+ 		Com_Printf( "  Renderer:   %s\n", qalGetString( AL_RENDERER ) );
+@@ -271,6 +430,8 @@ static bool S_Init( void *hwnd, int maxEntities, bool verbose )
+ */
+ static void S_Shutdown( bool verbose )
+ {
++	S_StopAviDemo();
++
+ 	S_StopStreams();
+ 	S_LockBackgroundTrack( false );
+ 	S_StopBackgroundTrack();
+@@ -292,6 +453,9 @@ static void S_Shutdown( bool verbose )
+ 		qalcCloseDevice( alDevice );
+ 		alDevice = NULL;
+ 	}
++
++	s_loopback_active = false;
++	QAL_ShutdownLoopback();
+ }
+ 
+ /*
+@@ -407,6 +571,26 @@ void S_Activate( bool activate )
+ */
+ void S_BeginAviDemo( void )
+ {
++	if( s_avi_active )
++		return;
++
++	if( !s_loopback_active || !alDevice || !qalcRenderSamplesSOFT )
++	{
++		Com_Printf( "OpenAL demoavi audio requires s_openAL_loopback 1 (followed by s_restart).\n" );
++		return;
++	}
++
++	if( trap_FS_FOpenFile( "avi/avi.wav", &s_avi_file, FS_WRITE ) == -1 || !s_avi_file )
++	{
++		Com_Printf( "S_BeginAviDemo: failed to open avi/avi.wav for writing\n" );
++		s_avi_file = 0;
++		return;
++	}
++
++	s_avi_bytes_written = 0;
++	s_avi_sample_remainder = 0.0;
++	S_AviWriteWavHeader( s_avi_file, (uint32_t)s_loopback_rate, 0 );
++	s_avi_active = true;
+ }
+ 
+ /*
+@@ -414,6 +598,22 @@ void S_BeginAviDemo( void )
+ */
+ void S_StopAviDemo( void )
+ {
++	if( !s_avi_active )
++		return;
++
++	if( s_avi_file )
++	{
++		trap_FS_Flush( s_avi_file );
++		if( trap_FS_Seek( s_avi_file, 0, FS_SEEK_SET ) == 0 )
++			S_AviWriteWavHeader( s_avi_file, (uint32_t)s_loopback_rate, s_avi_bytes_written );
++		trap_FS_Flush( s_avi_file );
++		trap_FS_FCloseFile( s_avi_file );
++		s_avi_file = 0;
++	}
++
++	s_avi_active = false;
++	s_avi_bytes_written = 0;
++	s_avi_sample_remainder = 0.0;
+ }
+ 
+ // =====================================================================
+@@ -506,6 +706,11 @@ static unsigned S_HandleSetListernerCmd( const sndCmdSetListener_t *cmd )
+ 	//Com_Printf("S_HandleSetListernerCmd\n");
+ 	S_SetListener( cmd->origin, cmd->velocity, cmd->axis );
+ 	S_UpdateSources();
++	if( s_avi_active && cmd->avidump )
++	{
++		S_Update();
++		S_AviRenderFrame();
++	}
+ 	return sizeof( *cmd );
+ }
+ 
+@@ -754,9 +959,16 @@ static int S_EnqueuedCmdsWaiter( sndCmdPipe_t *queue, pipeCmdHandler_t *cmdHandl
+ 		return read;
+ 	}
+ 
+-	if( timeout || now >= s_last_update_time + UPDATE_MSEC ) {
++	if( !s_avi_active && ( timeout || now >= s_last_update_time + UPDATE_MSEC ) ) {
+ 		s_last_update_time = now;
+ 		S_Update();
++		if( s_loopback_active && alDevice && qalcRenderSamplesSOFT ) {
++			int16_t discard[480 * 2];
++			ALCsizei n = ( s_loopback_rate * UPDATE_MSEC ) / 1000;
++			if( n > 480 )
++				n = 480;
++			qalcRenderSamplesSOFT( alDevice, discard, n );
++		}
+ 	}
+ 
+ 	return read;
+diff --git a/source/snd_openal/snd_local.h b/source/snd_openal/snd_local.h
+index d1dca6b..83e9ec2 100644
+--- a/source/snd_openal/snd_local.h
++++ b/source/snd_openal/snd_local.h
+@@ -85,6 +85,7 @@ extern cvar_t *s_doppler;
+ extern cvar_t *s_sound_velocity;
+ 
+ extern cvar_t *s_globalfocus;
++extern cvar_t *s_openAL_loopback;
+ 
+ extern int s_attenuation_model;
+ extern float s_attenuation_maxdistance;
+diff --git a/source/snd_openal/snd_main.c b/source/snd_openal/snd_main.c
+index 49103a0..b2bf946 100644
+--- a/source/snd_openal/snd_main.c
++++ b/source/snd_openal/snd_main.c
+@@ -30,6 +30,7 @@ struct mempool_s *soundpool;
+ cvar_t *s_volume;
+ cvar_t *s_musicvolume;
+ cvar_t *s_openAL_device;
++cvar_t *s_openAL_loopback;
+ 
+ cvar_t *s_doppler;
+ cvar_t *s_sound_velocity;
+@@ -135,6 +136,7 @@ bool SF_Init( void *hwnd, int maxEntities, bool verbose )
+ 	s_sound_velocity = trap_Cvar_Get( "s_sound_velocity", "10976", CVAR_DEVELOPER );
+ 	s_stereo2mono = trap_Cvar_Get ( "s_stereo2mono", "0", CVAR_ARCHIVE );
+ 	s_globalfocus = trap_Cvar_Get( "s_globalfocus", "0", CVAR_ARCHIVE );
++	s_openAL_loopback = trap_Cvar_Get( "s_openAL_loopback", "0", CVAR_ARCHIVE | CVAR_LATCH_SOUND );
+ 
+ #ifdef ENABLE_PLAY
+ 	trap_Cmd_AddCommand( "play", SF_Play_f );
+@@ -368,6 +370,7 @@ void SF_BeginAviDemo( void )
+ void SF_StopAviDemo( void )
+ {
+ 	S_IssueAviDemoCmd( s_cmdPipe, false );
++	S_FinishSoundCmdPipe( s_cmdPipe );
+ }
+ 
+ /*

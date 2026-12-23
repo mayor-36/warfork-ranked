@@ -23,7 +23,10 @@ import {
 } from "./env.js";
 import { createJsonLogger, serializeError } from "./logger.js";
 import { createClipR2Client } from "./r2.js";
-import { captureHeadlessClip } from "./warforkHeadless.js";
+import {
+  captureHeadlessClip,
+  PATCHED_SND_OPENAL_PATH,
+} from "./warforkHeadless.js";
 
 interface CheckResult {
   name: string;
@@ -133,13 +136,14 @@ async function runPreflightChecks(
   const hasOpenAl = existsSync(
     join(warforkClientDir, "libs", "libsnd_openal_x86_64.so"),
   );
+  const hasOpenAlLoopback = existsSync(PATCHED_SND_OPENAL_PATH);
   const hasSndQf = existsSync(
     join(warforkClientDir, "libs", "libsnd_qf_x86_64.so"),
   );
   results.push({
     name: "client:sound_libs",
     ok: hasOpenAl || hasSndQf,
-    detail: `openal=${hasOpenAl}, snd_qf=${hasSndQf} (audioMode=${hasSndQf ? "native_or_pulse" : "pulseaudio_null_sink"})`,
+    detail: `openal=${hasOpenAl}, openalLoopback=${hasOpenAlLoopback}, snd_qf=${hasSndQf} (audioMode=${hasOpenAlLoopback || hasSndQf ? "native_or_pulse" : "pulseaudio_null_sink"})`,
   });
 
   for (const [label, dir] of [

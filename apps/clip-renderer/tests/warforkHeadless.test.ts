@@ -1,4 +1,12 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -11,6 +19,7 @@ import {
   discoverDemoAviOutput,
   formatDemoJumpTime,
   HIGH_PLUS_GRAPHICS_PROFILE_LINES,
+  preparePatchedClientDir,
   resolveEffectiveCaptureFps,
 } from "../src/warforkHeadless.js";
 import { buildSanitizedChildEnv } from "../src/encoder.js";
@@ -34,22 +43,22 @@ describe("resolveEffectiveCaptureFps", () => {
 });
 
 describe("detectAudioCaptureStrategy", () => {
-  it("selects native_demoavi_wav only when snd_qf is present and WAV is non-silent", () => {
+  it("selects native_demoavi_wav when native AVI audio is enabled and WAV is non-silent", () => {
     expect(
       detectAudioCaptureStrategy({
-        hasSndQfLib: true,
-        nativeWavPath: "/tmp/avi/000.wav",
+        hasNativeAviAudio: true,
+        nativeWavPath: "/tmp/avi/avi.wav",
         nativeWavSizeBytes: 500_000,
         nativeWavMeanDb: -22.5,
       }),
     ).toBe("native_demoavi_wav");
   });
 
-  it("falls back to pulseaudio_null_sink when snd_qf is absent or native WAV is silent", () => {
+  it("falls back to pulseaudio_null_sink when native AVI audio is disabled or WAV is silent/missing", () => {
     expect(
       detectAudioCaptureStrategy({
-        hasSndQfLib: false,
-        nativeWavPath: "/tmp/avi/000.wav",
+        hasNativeAviAudio: false,
+        nativeWavPath: "/tmp/avi/avi.wav",
         nativeWavSizeBytes: 500_000,
         nativeWavMeanDb: -20,
       }),
@@ -57,8 +66,8 @@ describe("detectAudioCaptureStrategy", () => {
 
     expect(
       detectAudioCaptureStrategy({
-        hasSndQfLib: true,
-        nativeWavPath: "/tmp/avi/000.wav",
+        hasNativeAviAudio: true,
+        nativeWavPath: "/tmp/avi/avi.wav",
         nativeWavSizeBytes: 500_000,
         nativeWavMeanDb: -75,
       }),
@@ -66,12 +75,86 @@ describe("detectAudioCaptureStrategy", () => {
 
     expect(
       detectAudioCaptureStrategy({
-        hasSndQfLib: true,
+        hasNativeAviAudio: true,
         nativeWavPath: null,
         nativeWavSizeBytes: 0,
         nativeWavMeanDb: null,
       }),
     ).toBe("pulseaudio_null_sink");
+  });
+});
+
+describe("preparePatchedClientDir", () => {
+  it("returns original clientDir when patched OpenAL library does not exist", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "wf-client-nopatch-"));
+    try {
+      const clientDir = join(tmp, "client");
+      const scratchDir = join(tmp, "scratch");
+      mkdirSync(join(clientDir, "libs"), { recursive: true });
+      mkdirSync(scratchDir, { recursive: true });
+
+      const result = await preparePatchedClientDir(
+        clientDir,
+        scratchDir,
+        join(tmp, "missing_libsnd_openal_x86_64.so"),
+      );
+      expect(result).toEqual({
+        clientDir,
+        hasOpenAlLoopback: false,
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("builds a symlink overlay replacing only libs/libsnd_openal_x86_64.so", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "wf-client-overlay-"));
+    try {
+      const clientDir = join(tmp, "client");
+      const scratchDir = join(tmp, "scratch");
+      const patchedSo = join(tmp, "patched_libsnd_openal_x86_64.so");
+      mkdirSync(join(clientDir, "libs"), { recursive: true });
+      mkdirSync(join(clientDir, "basewf"), { recursive: true });
+      mkdirSync(scratchDir, { recursive: true });
+      writeFileSync(join(clientDir, "warfork.x86_64"), "bin");
+      writeFileSync(join(clientDir, "libs", "libsnd_openal_x86_64.so"), "stock");
+      writeFileSync(join(clientDir, "libs", "libref_gl_x86_64.so"), "refgl");
+      writeFileSync(patchedSo, "patched");
+
+      const result = await preparePatchedClientDir(
+        clientDir,
+        scratchDir,
+        patchedSo,
+      );
+      expect(result.hasOpenAlLoopback).toBe(true);
+      expect(result.clientDir).toBe(join(scratchDir, "wf-client"));
+
+      const overlaidOpenAl = join(
+        result.clientDir,
+        "libs",
+        "libsnd_openal_x86_64.so",
+      );
+      const overlaidRefGl = join(
+        result.clientDir,
+        "libs",
+        "libref_gl_x86_64.so",
+      );
+      expect(readFileSync(overlaidOpenAl, "utf8")).toBe("patched");
+      expect(readFileSync(overlaidRefGl, "utf8")).toBe("refgl");
+      expect(
+        readFileSync(join(clientDir, "libs", "libsnd_openal_x86_64.so"), "utf8"),
+      ).toBe("stock");
+      if (process.platform !== "win32") {
+        expect(lstatSync(overlaidOpenAl).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(overlaidOpenAl)).toBe(patchedSo);
+        expect(lstatSync(overlaidRefGl).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(overlaidRefGl)).toBe(
+          join(clientDir, "libs", "libref_gl_x86_64.so"),
+        );
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 
