@@ -1,0 +1,363 @@
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import {
+  adminUsers,
+  discordLinks,
+  playerBans,
+  playerModeration,
+  playerProfiles,
+  playerRatings,
+  players,
+  slurAllowlist,
+  slurRules,
+  type Database,
+  type GameMap,
+} from "@warfork-ranked/db";
+import {
+  escapeDiscordMarkdown,
+  formatRatingBadge,
+  hasPermission,
+  resolveEffectiveRole,
+  resolvePublicPlayerName,
+  sanitizeRconAnnouncementName,
+  type AdminPermission,
+  type AdminRole,
+  type SlurRuleLike,
+} from "@warfork-ranked/shared";
+import type { BotEnv } from "../env.js";
+
+const SLUR_CACHE_TTL_MS = 60_000;
+
+export const BANNED_PLAYER_NOTICE =
+  "Your Warfork Ranked account is currently banned and cannot join pickup queues.";
+
+interface CachedSlurContext {
+  rules: SlurRuleLike[];
+  allowlist: string[];
+  loadedAt: number;
+}
+
+let cachedSlurContext: CachedSlurContext | null = null;
+
+export function clearSlurContextCache(): void {
+  cachedSlurContext = null;
+}
+
+export async function loadSlurContext(
+  db: Database,
+  nowMs = Date.now(),
+): Promise<{ rules: SlurRuleLike[]; allowlist: string[] }> {
+  if (
+    cachedSlurContext &&
+    nowMs - cachedSlurContext.loadedAt < SLUR_CACHE_TTL_MS
+  ) {
+    return {
+      rules: cachedSlurContext.rules,
+      allowlist: cachedSlurContext.allowlist,
+    };
+  }
+
+  const [ruleRows, allowRows] = await Promise.all([
+    db
+      .select({
+        id: slurRules.id,
+        term: slurRules.term,
+        normalizedTerm: slurRules.normalizedTerm,
+        matchMode: slurRules.matchMode,
+        category: slurRules.category,
+        isActive: slurRules.isActive,
+      })
+      .from(slurRules)
+      .where(eq(slurRules.isActive, true)),
+    db
+      .select({ normalizedTerm: slurAllowlist.normalizedTerm })
+      .from(slurAllowlist),
+  ]);
+
+  const rules: SlurRuleLike[] = ruleRows.map((row) => ({
+    id: row.id,
+    term: row.term,
+    normalizedTerm: row.normalizedTerm,
+    matchMode: row.matchMode === "word" ? "word" : "substring",
+    category: row.category,
+    isActive: row.isActive,
+  }));
+  const allowlist = allowRows.map((row) => row.normalizedTerm);
+
+  cachedSlurContext = { rules, allowlist, loadedAt: nowMs };
+  return { rules, allowlist };
+}
+
+export async function isSteamIdBanned(
+  db: Pick<Database, "select">,
+  steamId: string,
+  now: Date = new Date(),
+): Promise<boolean> {
+  const rows = await db
+    .select({ id: playerBans.id })
+    .from(playerBans)
+    .where(
+      and(
+        eq(playerBans.steamId, steamId),
+        isNull(playerBans.revokedAt),
+        or(
+          isNull(playerBans.expiresAt),
+          sql`${playerBans.expiresAt} > ${now}`,
+        ),
+      ),
+    )
+    .limit(1);
+
+  return rows.length > 0;
+}
+
+export interface ResolvedPlayerContext {
+  steamId: string;
+  displayName: string;
+  escapedDisplayName: string;
+  rconName: string;
+  defaultRegion: string | null;
+  regionalRating: number | null;
+  isProvisional: boolean | null;
+  regionalBadge: string;
+  mapRating: number | null;
+  mapIsProvisional: boolean | null;
+  mapBadge: string | null;
+}
+
+/**
+ * Pure helper resolving a single player's public display name, markdown-safe
+ * name, and RCON announcement name (including 0-match unplayed fallback).
+ */
+export function resolveBotPlayerNames(params: {
+  player?: { latestNameRaw: string; latestName: string } | null;
+  profile?: {
+    preferredNameRaw: string | null;
+    preferredNameClean: string | null;
+  } | null;
+  moderation?: {
+    obscureName: boolean;
+    displayNameOverride: string | null;
+  } | null;
+  discordUsername?: string | null;
+  slurRules: readonly SlurRuleLike[];
+  slurAllowlist: readonly string[];
+}): { displayName: string; escapedDisplayName: string; rconName: string } {
+  const fallbackRaw =
+    params.player?.latestNameRaw ??
+    (params.discordUsername?.trim() || "Player");
+  const fallbackClean =
+    params.player?.latestName ?? (params.discordUsername?.trim() || "Player");
+
+  const resolved = resolvePublicPlayerName({
+    rawName: fallbackRaw,
+    cleanName: fallbackClean,
+    preferredNameRaw: params.profile?.preferredNameRaw ?? null,
+    preferredNameClean: params.profile?.preferredNameClean ?? null,
+    moderation: params.moderation ?? null,
+    slurRules: params.slurRules,
+    slurAllowlist: params.slurAllowlist,
+  });
+
+  return {
+    displayName: resolved.nameClean,
+    escapedDisplayName: escapeDiscordMarkdown(resolved.nameClean),
+    rconName: sanitizeRconAnnouncementName(resolved.nameClean),
+  };
+}
+
+export async function resolvePlayerContexts(
+  db: Database,
+  steamIds: readonly string[],
+  options: {
+    region?: string;
+    mapSlug?: string | null;
+    discordUsernames?: ReadonlyMap<string, string | null>;
+  } = {},
+): Promise<Map<string, ResolvedPlayerContext>> {
+  const uniqueIds = Array.from(new Set(steamIds.filter(Boolean)));
+  const result = new Map<string, ResolvedPlayerContext>();
+  if (uniqueIds.length === 0) {
+    return result;
+  }
+
+  const mapFilterValues = options.mapSlug ? ["all", options.mapSlug] : ["all"];
+
+  const [slurCtx, playerRows, profileRows, modRows, ratingRows] =
+    await Promise.all([
+      loadSlurContext(db),
+      db
+        .select({
+          steamId: players.steamId,
+          latestName: players.latestName,
+          latestNameRaw: players.latestNameRaw,
+        })
+        .from(players)
+        .where(inArray(players.steamId, uniqueIds)),
+      db
+        .select({
+          steamId: playerProfiles.steamId,
+          preferredNameRaw: playerProfiles.preferredNameRaw,
+          preferredNameClean: playerProfiles.preferredNameClean,
+          defaultRegion: playerProfiles.defaultRegion,
+        })
+        .from(playerProfiles)
+        .where(inArray(playerProfiles.steamId, uniqueIds)),
+      db
+        .select({
+          steamId: playerModeration.steamId,
+          obscureName: playerModeration.obscureName,
+          displayNameOverride: playerModeration.displayNameOverride,
+        })
+        .from(playerModeration)
+        .where(inArray(playerModeration.steamId, uniqueIds)),
+      options.region
+        ? db
+            .select({
+              steamId: playerRatings.steamId,
+              mapName: playerRatings.mapName,
+              displayRating: playerRatings.displayRating,
+              isProvisional: playerRatings.isProvisional,
+            })
+            .from(playerRatings)
+            .where(
+              and(
+                inArray(playerRatings.steamId, uniqueIds),
+                eq(playerRatings.gametype, "duel"),
+                eq(playerRatings.seasonId, "all-time"),
+                eq(playerRatings.region, options.region),
+                inArray(playerRatings.mapName, mapFilterValues),
+              ),
+            )
+        : Promise.resolve([]),
+    ]);
+
+  const playerMap = new Map(playerRows.map((row) => [row.steamId, row]));
+  const profileMap = new Map(profileRows.map((row) => [row.steamId, row]));
+  const modMap = new Map(modRows.map((row) => [row.steamId, row]));
+
+  const regionalRatingMap = new Map<
+    string,
+    { displayRating: number; isProvisional: boolean }
+  >();
+  const mapRatingMap = new Map<
+    string,
+    { displayRating: number; isProvisional: boolean }
+  >();
+
+  for (const row of ratingRows) {
+    if (row.mapName === "all") {
+      regionalRatingMap.set(row.steamId, {
+        displayRating: row.displayRating,
+        isProvisional: row.isProvisional,
+      });
+    } else if (options.mapSlug && row.mapName === options.mapSlug) {
+      mapRatingMap.set(row.steamId, {
+        displayRating: row.displayRating,
+        isProvisional: row.isProvisional,
+      });
+    }
+  }
+
+  for (const steamId of uniqueIds) {
+    const pRow = playerMap.get(steamId) ?? null;
+    const profRow = profileMap.get(steamId) ?? null;
+    const mRow = modMap.get(steamId) ?? null;
+
+    const names = resolveBotPlayerNames({
+      player: pRow,
+      profile: profRow,
+      moderation: mRow,
+      discordUsername: options.discordUsernames?.get(steamId) ?? null,
+      slurRules: slurCtx.rules,
+      slurAllowlist: slurCtx.allowlist,
+    });
+
+    const reg = regionalRatingMap.get(steamId);
+    const mapR = mapRatingMap.get(steamId);
+
+    result.set(steamId, {
+      steamId,
+      displayName: names.displayName,
+      escapedDisplayName: names.escapedDisplayName,
+      rconName: names.rconName,
+      defaultRegion: profRow?.defaultRegion ?? null,
+      regionalRating: reg?.displayRating ?? null,
+      isProvisional: reg?.isProvisional ?? null,
+      regionalBadge: formatRatingBadge(
+        reg?.displayRating ?? null,
+        reg?.isProvisional ?? null,
+      ),
+      mapRating: mapR?.displayRating ?? null,
+      mapIsProvisional: mapR?.isProvisional ?? null,
+      mapBadge: mapR
+        ? formatRatingBadge(mapR.displayRating, mapR.isProvisional)
+        : null,
+    });
+  }
+
+  return result;
+}
+
+export type StaffAuthResult =
+  | { ok: true; steamId: string; role: AdminRole }
+  | { ok: false; error: string };
+
+export async function resolveDiscordStaffActor(
+  db: Database,
+  discordUserId: string,
+  ownerSteamIds: ReadonlySet<string>,
+  requiredPermission: AdminPermission,
+  now: Date = new Date(),
+): Promise<StaffAuthResult> {
+  const linkRows = await db
+    .select({ steamId: discordLinks.steamId })
+    .from(discordLinks)
+    .where(eq(discordLinks.discordUserId, discordUserId))
+    .limit(1);
+
+  const link = linkRows[0];
+  if (!link) {
+    return {
+      ok: false,
+      error:
+        "You must link your Warfork Ranked Steam account with `/link` before using staff commands.",
+    };
+  }
+
+  if (await isSteamIdBanned(db, link.steamId, now)) {
+    return {
+      ok: false,
+      error: "Your Warfork Ranked account is currently banned.",
+    };
+  }
+
+  const adminRows = await db
+    .select({
+      role: adminUsers.role,
+      isActive: adminUsers.isActive,
+    })
+    .from(adminUsers)
+    .where(eq(adminUsers.steamId, link.steamId))
+    .limit(1);
+
+  const role = resolveEffectiveRole(link.steamId, adminRows[0], ownerSteamIds);
+  if (!role || !hasPermission(role, requiredPermission)) {
+    return {
+      ok: false,
+      error: `Missing required Warfork Ranked staff permission (\`${requiredPermission}\`).`,
+    };
+  }
+
+  return { ok: true, steamId: link.steamId, role };
+}
+
+export function resolveMapThumbnailUrl(
+  mapRow: Pick<GameMap, "slug" | "thumbnailR2Key">,
+  env: Pick<BotEnv, "publicSiteUrl" | "r2PublicBaseUrl">,
+): string {
+  if (mapRow.thumbnailR2Key && env.r2PublicBaseUrl) {
+    const cleanKey = mapRow.thumbnailR2Key.replace(/^\/+/, "");
+    return `${env.r2PublicBaseUrl}/${cleanKey}`;
+  }
+  return `${env.publicSiteUrl}/maps/${mapRow.slug}.webp`;
+}

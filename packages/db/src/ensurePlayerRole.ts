@@ -96,14 +96,22 @@ export async function ensurePlayerWebRole(
           v_user
         );
 
-        -- Explicitly keep admin, moderation-event & internal R2 telemetry tables unreadable to the player role
+        -- Explicitly keep admin, moderation-event, internal R2 telemetry,
+        -- and Discord/pickup operational tables unreadable to the player role
         FOREACH tbl IN ARRAY ARRAY[
           'admin_users',
           'admin_sessions',
           'admin_audit_logs',
           'admin_jobs',
           'moderation_events',
-          'r2_usage_snapshots'
+          'r2_usage_snapshots',
+          'discord_server_configs',
+          'discord_channel_configs',
+          'pickup_user_prefs',
+          'pickup_queue_entries',
+          'pickup_matches',
+          'pickup_match_players',
+          'discord_feed_deliveries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);

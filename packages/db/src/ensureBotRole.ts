@@ -1,0 +1,213 @@
+import { createPool } from "./client.js";
+import { validatePgRoleName } from "./ensureReadOnlyRole.js";
+import { isMainModule, loadWorkspaceEnv } from "./env.js";
+
+export const DEFAULT_BOT_DB_USER = "warfork_bot";
+
+export interface EnsureBotRoleOptions {
+  databaseUrl?: string;
+  botUser?: string;
+  botPassword?: string;
+}
+
+export interface EnsureBotRoleResult {
+  status: "skipped" | "configured";
+  role: string;
+}
+
+/**
+ * Idempotently provisions a dedicated least-privilege PostgreSQL role (`warfork_bot`)
+ * used exclusively by `apps/bot` (Phase 4 Discord pickup, queue & stats bot).
+ *
+ * Grants strictly allowlisted `SELECT` on shared read tables, CRUD on bot-owned &
+ * link tables, `SELECT, UPDATE` on `discord_link_tokens`, and `INSERT` on
+ * `admin_audit_logs`. Explicitly revokes all access to session, moderation event,
+ * R2 telemetry, clip, match review flag, and admin job tables.
+ * Skips cleanly when `POSTGRES_BOT_PASSWORD` is unset (e.g. local dev).
+ */
+export async function ensureBotRole(
+  options: EnsureBotRoleOptions = {},
+): Promise<EnsureBotRoleResult> {
+  loadWorkspaceEnv();
+
+  const role = validatePgRoleName(
+    options.botUser ?? process.env.POSTGRES_BOT_USER ?? DEFAULT_BOT_DB_USER,
+  );
+  const password = (
+    options.botPassword ?? process.env.POSTGRES_BOT_PASSWORD ?? ""
+  ).trim();
+
+  if (password.length === 0) {
+    console.log(
+      `[db] POSTGRES_BOT_PASSWORD is not set; skipping bot role "${role}" provisioning.`,
+    );
+    return { status: "skipped", role };
+  }
+
+  const pool = createPool(options.databaseUrl, { statement_timeout: 30_000 });
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      "SELECT set_config('warfork.bot_user', $1, true), set_config('warfork.bot_pass', $2, true)",
+      [role, password],
+    );
+
+    await client.query(`
+      DO $$
+      DECLARE
+        v_user text := current_setting('warfork.bot_user');
+        v_pass text := current_setting('warfork.bot_pass');
+        v_db   text := current_database();
+        tbl    text;
+        seq    text;
+      BEGIN
+        IF v_user = current_user THEN
+          RAISE EXCEPTION 'Refusing to alter current_user role %', v_user;
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_user) THEN
+          EXECUTE format(
+            'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
+            v_user,
+            v_pass
+          );
+        ELSE
+          EXECUTE format(
+            'ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
+            v_user,
+            v_pass
+          );
+        END IF;
+
+        REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', v_db, v_user);
+        EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', v_user);
+        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', v_user);
+        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
+
+        -- Public & shared read-only tables
+        FOREACH tbl IN ARRAY ARRAY[
+          'servers',
+          'live_server_snapshots',
+          'players',
+          'player_aliases',
+          'player_profiles',
+          'matches',
+          'match_participants',
+          'player_ratings',
+          'rating_history',
+          'player_achievements',
+          'maps',
+          'player_bans',
+          'player_moderation',
+          'slur_rules',
+          'slur_allowlist',
+          'admin_users'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
+          END IF;
+        END LOOP;
+
+        -- Bot-owned & Discord link tables (full CRUD)
+        FOREACH tbl IN ARRAY ARRAY[
+          'discord_links',
+          'pickup_mappools',
+          'discord_server_configs',
+          'discord_channel_configs',
+          'pickup_user_prefs',
+          'pickup_queue_entries',
+          'pickup_matches',
+          'pickup_match_players',
+          'discord_feed_deliveries'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format(
+              'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I',
+              tbl,
+              v_user
+            );
+          END IF;
+        END LOOP;
+
+        -- Atomic Discord link token redemption only (never INSERT or DELETE)
+        IF to_regclass('public.discord_link_tokens') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, UPDATE ON TABLE public.discord_link_tokens TO %I',
+            v_user
+          );
+        END IF;
+
+        -- Append-only audit logging for Discord-triggered staff actions
+        IF to_regclass('public.admin_audit_logs') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT INSERT ON TABLE public.admin_audit_logs TO %I',
+            v_user
+          );
+        END IF;
+
+        -- Sequences strictly for tables the bot inserts into
+        FOREACH seq IN ARRAY ARRAY[
+          'pickup_mappools_id_seq',
+          'pickup_queue_entries_id_seq',
+          'pickup_matches_id_seq',
+          'admin_audit_logs_id_seq'
+        ] LOOP
+          IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
+            EXECUTE format(
+              'GRANT USAGE, SELECT ON SEQUENCE public.%I TO %I',
+              seq,
+              v_user
+            );
+          END IF;
+        END LOOP;
+
+        -- Defense-in-depth explicit REVOKE ALL on sensitive/unrelated tables
+        FOREACH tbl IN ARRAY ARRAY[
+          'admin_sessions',
+          'player_sessions',
+          'moderation_events',
+          'r2_usage_snapshots',
+          'clip_permissions',
+          'clip_render_presets',
+          'clip_hud_assets',
+          'clips',
+          'clip_exports',
+          'clip_render_jobs',
+          'match_review_flags',
+          'admin_jobs'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
+          END IF;
+        END LOOP;
+      END
+      $$;
+    `);
+
+    await client.query("COMMIT");
+    console.log(
+      `[db] Bot role "${role}" ensured with least-privilege Discord pickup access.`,
+    );
+    return { status: "configured", role };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+    await pool.end();
+  }
+}
+
+if (isMainModule(import.meta.url)) {
+  ensureBotRole()
+    .then(() => {
+      process.exit(0);
+    })
+    .catch((err: unknown) => {
+      console.error("Failed to ensure bot database role:", err);
+      process.exit(1);
+    });
+}

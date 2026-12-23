@@ -114,7 +114,8 @@ export async function ensureAdminWebRole(
           'player_profiles',
           'match_review_flags',
           'discord_link_tokens',
-          'discord_links'
+          'discord_links',
+          'pickup_mappools'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -140,7 +141,8 @@ export async function ensureAdminWebRole(
           'clip_exports_id_seq',
           'clip_render_jobs_id_seq',
           'match_review_flags_id_seq',
-          'discord_link_tokens_id_seq'
+          'discord_link_tokens_id_seq',
+          'pickup_mappools_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(

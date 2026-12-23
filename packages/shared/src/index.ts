@@ -5,6 +5,7 @@ export * from "./admin/schemas.js";
 export * from "./clips/index.js";
 export * from "./discord/linking.js";
 export * from "./moderation/slurs.js";
+export * from "./pickup/index.js";
 export * from "./profiles/index.js";
 export * from "./schemas/matchLog.js";
 export * from "./schemas/servers.js";

@@ -28,6 +28,12 @@ export {
   type EnsurePlayerRoleResult,
 } from "./ensurePlayerRole.js";
 export {
+  ensureBotRole,
+  DEFAULT_BOT_DB_USER,
+  type EnsureBotRoleOptions,
+  type EnsureBotRoleResult,
+} from "./ensureBotRole.js";
+export {
   redeemDiscordLinkToken,
   unlinkDiscordAccountByDiscordId,
   type RedeemDiscordLinkTokenFailureReason,

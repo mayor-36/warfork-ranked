@@ -39,10 +39,11 @@ export interface WorkerEnv {
   udpPollIntervalMs: number;
   gameServerRconPassword?: string;
 
-  // Internal HTTP API for game-node sidecars
+  // Internal HTTP API for game-node sidecars & Docker-private bot endpoints
   internalApiEnabled: boolean;
   internalApiHost: string;
   internalApiPort: number;
+  botInternalApiToken?: string;
 
   // Optional Cloudflare R2
   r2AccountId?: string;
@@ -224,6 +225,7 @@ export function parseWorkerEnv(
       DEFAULT_INTERNAL_API_PORT,
       65_535,
     ),
+    botInternalApiToken: readOptionalString(source, "BOT_INTERNAL_API_TOKEN"),
 
     r2AccountId: readOptionalString(source, "R2_ACCOUNT_ID"),
     r2AccessKeyId: readOptionalString(source, "R2_ACCESS_KEY_ID"),

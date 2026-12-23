@@ -39,7 +39,9 @@
     "maps:optimize": "node scripts/optimize-map-images.mjs",
     "maps:sync-r2": "pnpm --filter @warfork-ranked/worker maps:sync-r2",
     "clip-renderer:start": "pnpm --filter @warfork-ranked/clip-renderer start",
-    "clip-renderer:doctor": "pnpm --filter @warfork-ranked/clip-renderer doctor"
+    "clip-renderer:doctor": "pnpm --filter @warfork-ranked/clip-renderer doctor",
+    "bot:start": "pnpm --filter @warfork-ranked/bot start",
+    "bot:register-commands": "pnpm --filter @warfork-ranked/bot register:commands"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

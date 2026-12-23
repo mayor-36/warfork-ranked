@@ -8,6 +8,7 @@ services:
     environment:
       POSTGRES_ADMIN_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-smoke_admin}
       POSTGRES_PLAYER_PASSWORD: ${POSTGRES_PLAYER_PASSWORD:-smoke_player}
+      POSTGRES_BOT_PASSWORD: ${POSTGRES_BOT_PASSWORD:-smoke_bot}
 
   web:
     ports:

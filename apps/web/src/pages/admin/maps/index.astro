@@ -1,7 +1,11 @@
 ---
 import { asc, desc, eq, inArray } from "drizzle-orm";
-import { adminJobs, maps } from "@warfork-ranked/db";
-import { hasPermission, mapUpsertSchema } from "@warfork-ranked/shared";
+import { adminJobs, maps, pickupMappools } from "@warfork-ranked/db";
+import {
+  hasPermission,
+  mapUpsertSchema,
+  pickupMappoolUpsertSchema,
+} from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
@@ -150,6 +154,160 @@ if (Astro.request.method === "POST") {
       });
     }
 
+    if (action === "mappool_upsert") {
+      const selectedMapSlugs = formData
+        .getAll("mapSlugs")
+        .filter((v): v is string => typeof v === "string");
+
+      const parsed = pickupMappoolUpsertSchema.parse({
+        slug: formString(formData, "slug"),
+        displayName: formString(formData, "displayName"),
+        gametype: "duel",
+        mapSlugs: selectedMapSlugs,
+        isActive: formBoolean(formData, "isActive"),
+      });
+
+      const activeMapRows = await writeAuth.db
+        .select({ slug: maps.slug, gametypes: maps.gametypes })
+        .from(maps)
+        .where(eq(maps.isActive, true));
+      const activeDuelSlugSet = new Set(
+        activeMapRows
+          .filter((m) => m.gametypes.includes("duel"))
+          .map((m) => m.slug.toLowerCase()),
+      );
+      const invalidSlugs = parsed.mapSlugs.filter(
+        (slug) => !activeDuelSlugSet.has(slug),
+      );
+      if (invalidSlugs.length > 0) {
+        throw new Error(
+          `Mappool contains unregistered or inactive Duel map(s): ${invalidSlugs.join(", ")}.`,
+        );
+      }
+
+      const existing = await writeAuth.db
+        .select({ id: pickupMappools.id })
+        .from(pickupMappools)
+        .where(eq(pickupMappools.slug, parsed.slug))
+        .limit(1);
+      const isCreate = existing.length === 0;
+      const now = new Date();
+
+      if (isCreate) {
+        await writeAuth.db.insert(pickupMappools).values({
+          slug: parsed.slug,
+          displayName: parsed.displayName,
+          gametype: parsed.gametype,
+          mapSlugs: parsed.mapSlugs,
+          isActive: parsed.isActive,
+          createdBySteamId: writeAuth.session.steamId,
+          updatedBySteamId: writeAuth.session.steamId,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } else {
+        await writeAuth.db
+          .update(pickupMappools)
+          .set({
+            displayName: parsed.displayName,
+            gametype: parsed.gametype,
+            mapSlugs: parsed.mapSlugs,
+            isActive: parsed.isActive,
+            updatedBySteamId: writeAuth.session.steamId,
+            updatedAt: now,
+          })
+          .where(eq(pickupMappools.slug, parsed.slug));
+      }
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: isCreate ? "mappool.create" : "mappool.update",
+        targetType: "pickup_mappool",
+        targetId: parsed.slug,
+        payload: parsed,
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/maps", {
+        notice: `${isCreate ? "Created" : "Updated"} pickup mappool "${parsed.slug}" (${parsed.mapSlugs.length} maps).`,
+      });
+    }
+
+    if (action === "mappool_toggle_active") {
+      const slug = formString(formData, "slug").toLowerCase();
+      const nextActive = formBoolean(formData, "nextActive");
+      if (!slug) {
+        throw new Error("Missing mappool slug.");
+      }
+
+      const updated = await writeAuth.db
+        .update(pickupMappools)
+        .set({
+          isActive: nextActive,
+          updatedBySteamId: writeAuth.session.steamId,
+          updatedAt: new Date(),
+        })
+        .where(eq(pickupMappools.slug, slug))
+        .returning({ slug: pickupMappools.slug });
+
+      if (updated.length === 0) {
+        throw new Error(`Pickup mappool "${slug}" not found.`);
+      }
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "mappool.update",
+        targetType: "pickup_mappool",
+        targetId: slug,
+        payload: { isActive: nextActive },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/maps", {
+        notice: `Pickup mappool "${slug}" marked ${nextActive ? "active" : "disabled"}.`,
+      });
+    }
+
+    if (action === "mappool_delete") {
+      const slug = formString(formData, "slug").toLowerCase();
+      if (!slug) {
+        throw new Error("Missing mappool slug.");
+      }
+
+      const deleted = await writeAuth.db
+        .delete(pickupMappools)
+        .where(eq(pickupMappools.slug, slug))
+        .returning({
+          slug: pickupMappools.slug,
+          displayName: pickupMappools.displayName,
+          mapSlugs: pickupMappools.mapSlugs,
+        });
+
+      const removed = deleted[0];
+      if (!removed) {
+        throw new Error(`Pickup mappool "${slug}" not found.`);
+      }
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "mappool.delete",
+        targetType: "pickup_mappool",
+        targetId: removed.slug,
+        payload: {
+          displayName: removed.displayName,
+          mapSlugs: removed.mapSlugs,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/maps", {
+        notice: `Deleted pickup mappool "${removed.slug}".`,
+      });
+    }
+
     throw new Error(`Unknown action "${action}".`);
   } catch (err: unknown) {
     return redirectWithStatus("/admin/maps", {
@@ -160,10 +318,13 @@ if (Astro.request.method === "POST") {
 
 const canWrite = auth.ok && hasPermission(auth.session.role, "maps:write");
 const editSlug = Astro.url.searchParams.get("edit")?.trim().toLowerCase() ?? "";
+const editPoolSlug =
+  Astro.url.searchParams.get("editPool")?.trim().toLowerCase() ?? "";
 
-const [mapRows, uploadJobs] = auth.ok
+const [mapRows, mappoolRows, uploadJobs] = auth.ok
   ? await Promise.all([
       auth.db.select().from(maps).orderBy(asc(maps.slug)),
+      auth.db.select().from(pickupMappools).orderBy(asc(pickupMappools.slug)),
       auth.db
         .select()
         .from(adminJobs)
@@ -171,11 +332,18 @@ const [mapRows, uploadJobs] = auth.ok
         .orderBy(desc(adminJobs.createdAt))
         .limit(10),
     ])
-  : [[], []];
+  : [[], [], []];
 
 const editingMap = editSlug
   ? (mapRows.find((m) => m.slug === editSlug) ?? null)
   : null;
+const editingPool = editPoolSlug
+  ? (mappoolRows.find((p) => p.slug === editPoolSlug) ?? null)
+  : null;
+const activeDuelMaps = mapRows.filter(
+  (m) => m.isActive && m.gametypes.includes("duel"),
+);
+const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
 ---
 
 <AdminLayout title="Maps" session={auth.session}>
@@ -576,6 +744,264 @@ const editingMap = editSlug
             </div>
           </section>
         )}
+
+        <section id="pickup-mappools" class="space-y-4">
+          <div class="border-border flex flex-wrap items-baseline justify-between gap-2 border-b pb-2">
+            <div>
+              <h2 class="text-ink text-base font-semibold tracking-tight">
+                Pickup Mappools (Discord Cup Modifiers)
+              </h2>
+              <p class="text-muted mt-0.5 text-xs">
+                Global named mappools selectable in Discord queues (e.g. <code>duel eu wintercup</code>). Maps are restricted to active Duel maps.
+              </p>
+            </div>
+            <span class="tabular-mono text-dim text-xs">
+              {mappoolRows.length} pools ({mappoolRows.filter((p) => p.isActive).length} active)
+            </span>
+          </div>
+
+          <div class="border-border bg-surface overflow-hidden border">
+            <div class="overflow-x-auto">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-left">Pool</th>
+                    <th class="text-left">Status</th>
+                    <th class="text-left">Active Maps</th>
+                    <th class="text-left">Maps</th>
+                    <th class="text-right">Updated</th>
+                    <th class="text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {mappoolRows.length === 0 ? (
+                    <tr>
+                      <td colspan="6" class="text-dim py-6 text-center text-xs">
+                        No custom pickup mappools configured yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    mappoolRows.map((pool) => {
+                      const activeCount = pool.mapSlugs.filter((s) =>
+                        activeDuelSlugSet.has(s),
+                      ).length;
+                      return (
+                        <tr>
+                          <td>
+                            <div class="tabular-mono text-ink font-semibold">
+                              {pool.slug}
+                            </div>
+                            <div class="text-muted text-xs">{pool.displayName}</div>
+                          </td>
+                          <td class="tabular-mono text-xs">
+                            {pool.isActive ? (
+                              <span class="text-positive">ACTIVE</span>
+                            ) : (
+                              <span class="text-negative">DISABLED</span>
+                            )}
+                          </td>
+                          <td class="tabular-mono text-xs whitespace-nowrap">
+                            <span
+                              class={
+                                activeCount === pool.mapSlugs.length
+                                  ? "text-ink"
+                                  : "text-war"
+                              }
+                            >
+                              {activeCount}/{pool.mapSlugs.length}
+                            </span>
+                          </td>
+                          <td>
+                            <div class="flex flex-wrap gap-1">
+                              {pool.mapSlugs.map((slug) => {
+                                const isActiveMap = activeDuelSlugSet.has(slug);
+                                return (
+                                  <span
+                                    class:list={[
+                                      "tabular-mono border px-1.5 py-0.5 text-[11px]",
+                                      isActiveMap
+                                        ? "border-border bg-canvas text-ink"
+                                        : "border-war/50 bg-war/10 text-war",
+                                    ]}
+                                    title={
+                                      isActiveMap
+                                        ? slug
+                                        : `${slug} is currently disabled or not a Duel map`
+                                    }
+                                  >
+                                    {slug}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          </td>
+                          <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                            {formatUtcTimestamp(pool.updatedAt)}
+                          </td>
+                          <td class="text-right whitespace-nowrap">
+                            {canWrite && (
+                              <div class="flex justify-end gap-1.5">
+                                <a
+                                  href={`/admin/maps?editPool=${encodeURIComponent(pool.slug)}#mappool-editor`}
+                                  class="border-border bg-surface-alt text-ink hover:border-fork border px-2.5 py-1 text-xs no-underline hover:no-underline"
+                                >
+                                  Edit
+                                </a>
+                                <form method="post" action="/admin/maps" class="inline">
+                                  <input
+                                    type="hidden"
+                                    name="_csrf"
+                                    value={auth.session.csrfToken}
+                                  />
+                                  <input
+                                    type="hidden"
+                                    name="action"
+                                    value="mappool_toggle_active"
+                                  />
+                                  <input type="hidden" name="slug" value={pool.slug} />
+                                  <input
+                                    type="hidden"
+                                    name="nextActive"
+                                    value={pool.isActive ? "false" : "true"}
+                                  />
+                                  <button
+                                    type="submit"
+                                    class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs"
+                                  >
+                                    {pool.isActive ? "Disable" : "Enable"}
+                                  </button>
+                                </form>
+                                <form method="post" action="/admin/maps" class="inline">
+                                  <input
+                                    type="hidden"
+                                    name="_csrf"
+                                    value={auth.session.csrfToken}
+                                  />
+                                  <input
+                                    type="hidden"
+                                    name="action"
+                                    value="mappool_delete"
+                                  />
+                                  <input type="hidden" name="slug" value={pool.slug} />
+                                  <button
+                                    type="submit"
+                                    class="border-border bg-surface-alt text-negative hover:border-negative cursor-pointer border px-2.5 py-1 text-xs"
+                                  >
+                                    Delete
+                                  </button>
+                                </form>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {canWrite && (
+            <section
+              id="mappool-editor"
+              class="border-border bg-surface border p-4"
+            >
+              <div class="flex items-baseline justify-between gap-2">
+                <h3 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  {editingPool
+                    ? `Edit Pickup Mappool: ${editingPool.slug}`
+                    : "Create Pickup Mappool"}
+                </h3>
+                {editingPool && (
+                  <a
+                    href="/admin/maps#pickup-mappools"
+                    class="text-muted hover:text-fork text-xs underline"
+                  >
+                    Clear selection
+                  </a>
+                )}
+              </div>
+              <form method="post" action="/admin/maps" class="mt-3 space-y-3">
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="mappool_upsert" />
+                <div class="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label for="pool-slug" class="text-muted block text-xs">
+                      Mappool Slug (e.g. wintercup)
+                    </label>
+                    <input
+                      id="pool-slug"
+                      name="slug"
+                      required
+                      maxlength={32}
+                      readonly={Boolean(editingPool)}
+                      value={editingPool?.slug ?? ""}
+                      placeholder="wintercup"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm read-only:opacity-75"
+                    />
+                  </div>
+                  <div>
+                    <label for="pool-display" class="text-muted block text-xs">
+                      Display Name
+                    </label>
+                    <input
+                      id="pool-display"
+                      name="displayName"
+                      required
+                      maxlength={64}
+                      value={editingPool?.displayName ?? ""}
+                      placeholder="Winter Cup 2026"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <span class="text-muted block text-xs">
+                    Select Active Duel Maps ({activeDuelMaps.length} available)
+                  </span>
+                  <div class="mt-1.5 grid gap-1.5 sm:grid-cols-3 lg:grid-cols-4">
+                    {activeDuelMaps.map((m) => (
+                      <label class="border-border bg-canvas text-ink hover:border-fork flex cursor-pointer items-center gap-2 border px-2.5 py-1.5 text-xs">
+                        <input
+                          type="checkbox"
+                          name="mapSlugs"
+                          value={m.slug}
+                          checked={
+                            editingPool
+                              ? editingPool.mapSlugs.includes(m.slug)
+                              : false
+                          }
+                          class="accent-fork"
+                        />
+                        <span class="tabular-mono font-medium">{m.slug}</span>
+                        <span class="text-dim truncate">{m.displayName}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <label class="text-muted flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      name="isActive"
+                      value="true"
+                      checked={editingPool ? editingPool.isActive : true}
+                      class="accent-fork"
+                    />
+                    <span>Active in Discord queues</span>
+                  </label>
+                  <button
+                    type="submit"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                  >
+                    {editingPool ? "Update Mappool" : "Create Mappool"}
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+        </section>
       </div>
     )
   }

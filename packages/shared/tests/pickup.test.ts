@@ -1,0 +1,274 @@
+import { describe, expect, it } from "vitest";
+import {
+  botInternalProvisionSchema,
+  botInternalRerollSchema,
+  escapeDiscordMarkdown,
+  formatRatingBadge,
+  formatRatingDelta,
+  parseQueueSpec,
+  pickupMappoolUpsertSchema,
+  RESERVED_MAPPOOL_SLUGS,
+  sanitizeRconAnnouncementName,
+} from "../src/index.js";
+
+describe("Pickup validation schemas", () => {
+  it("validates and normalizes pickupMappoolUpsertSchema with deduplication", () => {
+    const parsed = pickupMappoolUpsertSchema.parse({
+      slug: "  WinterCup_2026 ",
+      displayName: "  Winter Cup 2026  ",
+      mapSlugs: ["WFDM12", "wfdm2", "wfdm12", " 36dm22 "],
+    });
+
+    expect(parsed).toEqual({
+      slug: "wintercup_2026",
+      displayName: "Winter Cup 2026",
+      gametype: "duel",
+      mapSlugs: ["wfdm12", "wfdm2", "36dm22"],
+      isActive: true,
+    });
+  });
+
+  it("rejects reserved mappool slugs, control chars, empty pools, and unknown keys", () => {
+    for (const reserved of RESERVED_MAPPOOL_SLUGS) {
+      expect(
+        pickupMappoolUpsertSchema.safeParse({
+          slug: reserved,
+          displayName: "Test",
+          mapSlugs: ["wfdm12"],
+        }).success,
+      ).toBe(false);
+    }
+
+    expect(
+      pickupMappoolUpsertSchema.safeParse({
+        slug: "a",
+        displayName: "Too short slug",
+        mapSlugs: ["wfdm12"],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      pickupMappoolUpsertSchema.safeParse({
+        slug: "wintercup",
+        displayName: "Bad\nName",
+        mapSlugs: ["wfdm12"],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      pickupMappoolUpsertSchema.safeParse({
+        slug: "wintercup",
+        displayName: "Empty",
+        mapSlugs: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      pickupMappoolUpsertSchema.safeParse({
+        slug: "wintercup",
+        displayName: "Extra",
+        mapSlugs: ["wfdm12"],
+        extraField: true,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates botInternalProvisionSchema and botInternalRerollSchema strictly", () => {
+    const prov = botInternalProvisionSchema.parse({
+      pickupId: 42,
+      region: "EU",
+      mapSlug: "WFDM12",
+      playerNames: ["Alice", "Bob"],
+    });
+    expect(prov).toEqual({
+      pickupId: 42,
+      region: "eu-west",
+      mapSlug: "wfdm12",
+      playerNames: ["Alice", "Bob"],
+      reservedServerIds: [],
+    });
+
+    expect(
+      botInternalProvisionSchema.safeParse({
+        pickupId: 42,
+        region: "eu-west",
+        mapSlug: "wfdm12",
+        playerNames: ["Alice", "Bob"],
+        command: "kick",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      botInternalProvisionSchema.safeParse({
+        pickupId: 42,
+        region: "mars",
+        mapSlug: "wfdm12",
+        playerNames: ["Alice", "Bob"],
+      }).success,
+    ).toBe(false);
+
+    const reroll = botInternalRerollSchema.parse({
+      pickupId: 42,
+      serverId: 7,
+      mapSlug: "wfdm2",
+      playerNames: ["Alice", "Bob"],
+    });
+    expect(reroll).toEqual({
+      pickupId: 42,
+      serverId: 7,
+      mapSlug: "wfdm2",
+      playerNames: ["Alice", "Bob"],
+    });
+  });
+});
+
+describe("parseQueueSpec", () => {
+  it("parses all standard duel, region, alias, and mappool syntaxes", () => {
+    expect(parseQueueSpec("duel eu")).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+    expect(parseQueueSpec("duel eu wintercup")).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: "wintercup" },
+    });
+    expect(parseQueueSpec("eu wintercup")).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: "wintercup" },
+    });
+    expect(parseQueueSpec("eu")).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+    expect(parseQueueSpec("na")).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "na-east", mappoolSlug: null },
+    });
+    expect(parseQueueSpec("na-east wintercup")).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "na-east", mappoolSlug: "wintercup" },
+    });
+    expect(parseQueueSpec("duel")).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "na-east", mappoolSlug: null },
+    });
+    expect(parseQueueSpec("")).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "na-east", mappoolSlug: null },
+    });
+    expect(parseQueueSpec("wintercup", { playerDefaultRegion: "eu-west" })).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: "wintercup" },
+    });
+  });
+
+  it("resolves omitted region in precedence order player -> server -> DEFAULT_REGION", () => {
+    expect(
+      parseQueueSpec("", {
+        playerDefaultRegion: "eu-west",
+        serverDefaultRegion: "na-east",
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+
+    expect(
+      parseQueueSpec("", {
+        playerDefaultRegion: null,
+        serverDefaultRegion: "eu-west",
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+
+    expect(
+      parseQueueSpec("", {
+        playerDefaultRegion: "eu-east", // disabled
+        serverDefaultRegion: "eu-west",
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+  });
+
+  it("enforces enabledRegions and channel allowedRegions", () => {
+    const disabled = parseQueueSpec("eu-east");
+    expect(disabled.ok).toBe(false);
+    if (!disabled.ok) {
+      expect(disabled.code).toBe("region_not_enabled");
+    }
+
+    const disallowed = parseQueueSpec("na", { allowedRegions: ["eu-west"] });
+    expect(disallowed.ok).toBe(false);
+    if (!disallowed.ok) {
+      expect(disallowed.code).toBe("region_not_allowed");
+    }
+
+    // Omitted region falls back to channel's allowed region
+    expect(
+      parseQueueSpec("", {
+        playerDefaultRegion: "na-east",
+        allowedRegions: ["eu-west"],
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+  });
+
+  it("rejects unsupported gametypes, invalid regions, reserved pools, and excess tokens", () => {
+    const tdm = parseQueueSpec("tdm eu");
+    expect(tdm.ok).toBe(false);
+    if (!tdm.ok) expect(tdm.code).toBe("unsupported_gametype");
+
+    const tdm3 = parseQueueSpec("ca eu wintercup");
+    expect(tdm3.ok).toBe(false);
+    if (!tdm3.ok) expect(tdm3.code).toBe("unsupported_gametype");
+
+    const badRegion = parseQueueSpec("asia wintercup");
+    expect(badRegion.ok).toBe(false);
+    if (!badRegion.ok) expect(badRegion.code).toBe("invalid_region");
+
+    const reservedPool = parseQueueSpec("eu default");
+    expect(reservedPool.ok).toBe(false);
+    if (!reservedPool.ok) expect(reservedPool.code).toBe("invalid_mappool_slug");
+
+    const tooMany = parseQueueSpec("duel eu wintercup extra");
+    expect(tooMany.ok).toBe(false);
+    if (!tooMany.ok) expect(tooMany.code).toBe("too_many_arguments");
+  });
+});
+
+describe("Pickup rating & text formatters", () => {
+  it("formats rating badges and deltas", () => {
+    expect(formatRatingBadge(1540, false)).toBe("1540");
+    expect(formatRatingBadge(1480.4, true)).toBe("1480 (P)");
+    expect(formatRatingBadge(null, false)).toBe("Unranked");
+    expect(formatRatingBadge(undefined)).toBe("Unranked");
+    expect(formatRatingBadge(Number.NaN)).toBe("Unranked");
+
+    expect(formatRatingDelta(1540, 1562, 22)).toBe("1540 → 1562 (+22)");
+    expect(formatRatingDelta(1540, 1522, -18)).toBe("1540 → 1522 (-18)");
+    expect(formatRatingDelta(1500, 1500)).toBe("1500 → 1500 (+0)");
+  });
+
+  it("strips Warfork colors and escapes Discord markdown characters", () => {
+    expect(escapeDiscordMarkdown("^1*evil*_~`|>\\^7name")).toBe(
+      "\\*evil\\*\\_\\~\\`\\|\\>\\\\name",
+    );
+    expect(escapeDiscordMarkdown("^2Normal Name")).toBe("Normal Name");
+  });
+
+  it("sanitizes player names for RCON say announcements", () => {
+    expect(
+      sanitizeRconAnnouncementName('^1Alice; quit\n$HOME "bad"'),
+    ).toBe("Alice quitHOME bad");
+    expect(
+      sanitizeRconAnnouncementName("A".repeat(40)),
+    ).toHaveLength(24);
+    expect(sanitizeRconAnnouncementName(';;;$$$"""\r\n')).toBe("Player");
+  });
+});

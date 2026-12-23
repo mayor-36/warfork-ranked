@@ -5,6 +5,8 @@ import {
   type ServerResponse,
 } from "node:http";
 import {
+  botInternalProvisionSchema,
+  botInternalRerollSchema,
   getRegionLabel,
   internalModerationEventsBatchSchema,
   matchLogSchema,
@@ -40,6 +42,13 @@ import {
   findServerByTokenHash,
   type AuthenticatedServer,
 } from "./auth.js";
+import {
+  isAllowedBotSourceIp,
+  provisionPickupServer,
+  rerollPickupServer,
+  verifyBotInternalToken,
+  type BotInternalDeps,
+} from "./botInternal.js";
 
 export const MAX_INTERNAL_BODY_BYTES = 256 * 1024;
 
@@ -70,6 +79,11 @@ export interface InternalApiDependencies {
     players: PlayerMatchRatingDelta[];
     achievements: UnlockedMatchAchievement[];
   }>;
+  botInternalApiToken?: string;
+  rconEncKey?: string;
+  allowPublicRcon?: boolean;
+  getRemoteAddressFn?: (req: IncomingMessage) => string | undefined;
+  botInternalDeps?: Partial<BotInternalDeps>;
   logger?: Logger;
 }
 
@@ -514,6 +528,112 @@ export function createInternalApiServer(
           players: redacted.players,
           achievements: redacted.achievements,
         });
+        return;
+      }
+
+      if (
+        pathname === "/api/bot-internal/servers/provision" ||
+        pathname === "/api/bot-internal/servers/reroll"
+      ) {
+        if (method !== "POST") {
+          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+          return;
+        }
+
+        const remoteIp = deps.getRemoteAddressFn
+          ? deps.getRemoteAddressFn(req)
+          : req.socket.remoteAddress;
+        if (!isAllowedBotSourceIp(remoteIp)) {
+          logger.warn("bot_internal_api_non_private_source", {
+            pathname,
+            remoteIp: remoteIp ?? null,
+          });
+          sendJson(res, 403, {
+            error: "Forbidden: private network source required.",
+          });
+          return;
+        }
+
+        const botAuth = verifyBotInternalToken(
+          req.headers.authorization,
+          deps.botInternalApiToken,
+        );
+        if (!botAuth.ok) {
+          sendJson(res, botAuth.status, { error: botAuth.error });
+          return;
+        }
+
+        let rawPayload: unknown;
+        try {
+          rawPayload = await readJsonBody(req);
+        } catch (err: unknown) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(res, 413, { error: err.message });
+            return;
+          }
+          if (err instanceof InvalidJsonError) {
+            sendJson(res, 400, { error: err.message });
+            return;
+          }
+          throw err;
+        }
+
+        const botDeps: BotInternalDeps = {
+          db: deps.db,
+          rconEncKey: deps.rconEncKey,
+          allowPublicRcon: deps.allowPublicRcon,
+          ...deps.botInternalDeps,
+        };
+
+        if (pathname === "/api/bot-internal/servers/provision") {
+          const validation = botInternalProvisionSchema.safeParse(rawPayload);
+          if (!validation.success) {
+            sendJson(res, 400, {
+              error: "Invalid server provision payload.",
+              issues: validation.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+            return;
+          }
+
+          const outcome = await provisionPickupServer(validation.data, botDeps);
+          logger.info("bot_internal_server_provision", {
+            pickupId: validation.data.pickupId,
+            region: validation.data.region,
+            mapSlug: validation.data.mapSlug,
+            status: outcome.status,
+            serverSlug:
+              outcome.status === 200 ? outcome.body.server?.slug ?? null : null,
+            mapSwitched:
+              outcome.status === 200 ? outcome.body.mapSwitched : false,
+          });
+          sendJson(res, outcome.status, outcome.body);
+          return;
+        }
+
+        const validation = botInternalRerollSchema.safeParse(rawPayload);
+        if (!validation.success) {
+          sendJson(res, 400, {
+            error: "Invalid server reroll payload.",
+            issues: validation.error.issues.map((issue) => ({
+              path: issue.path.join("."),
+              message: issue.message,
+            })),
+          });
+          return;
+        }
+
+        const outcome = await rerollPickupServer(validation.data, botDeps);
+        logger.info("bot_internal_server_reroll", {
+          pickupId: validation.data.pickupId,
+          serverId: validation.data.serverId,
+          mapSlug: validation.data.mapSlug,
+          status: outcome.status,
+          mapSwitched: outcome.status === 200 ? outcome.body.mapSwitched : false,
+        });
+        sendJson(res, outcome.status, outcome.body);
         return;
       }
 

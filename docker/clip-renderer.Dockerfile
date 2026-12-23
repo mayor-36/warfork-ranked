@@ -12,6 +12,7 @@ COPY packages/shared/package.json ./packages/shared/
 COPY packages/db/package.json ./packages/db/
 COPY apps/web/package.json ./apps/web/
 COPY apps/worker/package.json ./apps/worker/
+COPY apps/bot/package.json ./apps/bot/
 COPY apps/clip-renderer/package.json ./apps/clip-renderer/
 
 RUN pnpm install --frozen-lockfile
@@ -30,6 +31,7 @@ COPY packages/shared/package.json ./packages/shared/
 COPY packages/db/package.json ./packages/db/
 COPY apps/web/package.json ./apps/web/
 COPY apps/worker/package.json ./apps/worker/
+COPY apps/bot/package.json ./apps/bot/
 COPY apps/clip-renderer/package.json ./apps/clip-renderer/
 
 RUN pnpm install --frozen-lockfile --prod --filter @warfork-ranked/clip-renderer...

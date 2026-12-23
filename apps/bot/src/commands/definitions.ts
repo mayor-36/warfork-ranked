@@ -1,0 +1,327 @@
+import {
+  InteractionContextType,
+  PermissionFlagsBits,
+  SlashCommandBuilder,
+  type RESTPostAPIChatInputApplicationCommandsJSONBody,
+} from "discord.js";
+
+export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationCommandsJSONBody[] {
+  const linkCmd = new SlashCommandBuilder()
+    .setName("link")
+    .setDescription("Link your Warfork Ranked Steam account using a verification code")
+    .addStringOption((opt) =>
+      opt
+        .setName("code")
+        .setDescription("Verification code from your Warfork Ranked profile (WFR-XXXX-XXXX)")
+        .setRequired(true)
+        .setMinLength(8)
+        .setMaxLength(24),
+    );
+
+  const unlinkCmd = new SlashCommandBuilder()
+    .setName("unlink")
+    .setDescription("Unlink your Warfork Ranked Steam account from Discord");
+
+  const whoamiCmd = new SlashCommandBuilder()
+    .setName("whoami")
+    .setDescription("Show your linked Warfork Ranked account, Duel ratings, and pickup settings");
+
+  const addCmd = new SlashCommandBuilder()
+    .setName("add")
+    .setDescription("Join a Warfork Ranked 1v1 Duel pickup queue")
+    .setContexts(InteractionContextType.Guild)
+    .addStringOption((opt) =>
+      opt
+        .setName("region")
+        .setDescription("Queue region (e.g. eu, na)")
+        .setRequired(false)
+        .setAutocomplete(true),
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName("pool")
+        .setDescription("Optional global cup mappool modifier (e.g. wintercup)")
+        .setRequired(false)
+        .setAutocomplete(true),
+    );
+
+  const removeCmd = new SlashCommandBuilder()
+    .setName("remove")
+    .setDescription("Leave one or all Warfork Ranked pickup queues")
+    .setContexts(InteractionContextType.Guild)
+    .addStringOption((opt) =>
+      opt
+        .setName("region")
+        .setDescription("Region to leave (omit to leave all queues)")
+        .setRequired(false)
+        .setAutocomplete(true),
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName("pool")
+        .setDescription("Optional cup mappool to leave")
+        .setRequired(false)
+        .setAutocomplete(true),
+    );
+
+  const whoCmd = new SlashCommandBuilder()
+    .setName("who")
+    .setDescription("Show players currently queued and ongoing pickup matches")
+    .setContexts(InteractionContextType.Guild)
+    .addStringOption((opt) =>
+      opt
+        .setName("region")
+        .setDescription("Filter by region")
+        .setRequired(false)
+        .setAutocomplete(true),
+    );
+
+  const expireCmd = new SlashCommandBuilder()
+    .setName("expire")
+    .setDescription("Set your automatic queue expiration time (10-240 minutes)")
+    .addIntegerOption((opt) =>
+      opt
+        .setName("minutes")
+        .setDescription("Minutes before you automatically leave queues (10-240)")
+        .setRequired(true)
+        .setMinValue(10)
+        .setMaxValue(240),
+    );
+
+  const autoReadyCmd = new SlashCommandBuilder()
+    .setName("auto_ready")
+    .setDescription("Toggle automatic ready check-in when a pickup pops")
+    .addBooleanOption((opt) =>
+      opt
+        .setName("enabled")
+        .setDescription("Enable or disable auto-ready")
+        .setRequired(true),
+    );
+
+  const cancelCmd = new SlashCommandBuilder()
+    .setName("cancel")
+    .setDescription("Vote to mutually cancel your active pickup match")
+    .setContexts(InteractionContextType.Guild);
+
+  const setupCmd = new SlashCommandBuilder()
+    .setName("setup")
+    .setDescription("Configure Warfork Ranked pickup channels, feeds, and sticky panels")
+    .setContexts(InteractionContextType.Guild)
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addSubcommand((sub) =>
+      sub
+        .setName("channel")
+        .setDescription("Configure this channel for Warfork Ranked pickups and/or match feeds")
+        .addStringOption((opt) =>
+          opt
+            .setName("mode")
+            .setDescription("Channel mode")
+            .setRequired(true)
+            .addChoices(
+              { name: "Pickup Queue", value: "pickup" },
+              { name: "Ranked Match Feed", value: "feed" },
+              { name: "Both (Pickup + Feed)", value: "both" },
+            ),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("scope")
+            .setDescription("Queue pool scope")
+            .setRequired(false)
+            .addChoices(
+              { name: "Shared Global Pool (default)", value: "global" },
+              { name: "Private Server-Only Pool", value: "private" },
+            ),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("regions")
+            .setDescription('Allowed regions (e.g. "all", "eu", "na", or "eu, na")')
+            .setRequired(false),
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName("text_commands")
+            .setDescription("Enable classic text commands (!add, ++, --) in this channel")
+            .setRequired(false),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("prefix")
+            .setDescription("Text command prefix when text_commands is enabled (default: !)")
+            .setRequired(false)
+            .setMinLength(1)
+            .setMaxLength(8),
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName("shorthand")
+            .setDescription("Enable ++ / -- / +eu shorthand when text_commands is enabled")
+            .setRequired(false),
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName("sticky_panel")
+            .setDescription("Maintain a Live Sticky Queue Panel in this channel")
+            .setRequired(false),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("promote-role")
+        .setDescription("Configure the Discord role pinged by /promote and its cooldown")
+        .addRoleOption((opt) =>
+          opt
+            .setName("role")
+            .setDescription("Role to mention when promoting a pickup")
+            .setRequired(true),
+        )
+        .addIntegerOption((opt) =>
+          opt
+            .setName("cooldown_minutes")
+            .setDescription("Cooldown between /promote pings (5-60 minutes, default 15)")
+            .setRequired(false)
+            .setMinValue(5)
+            .setMaxValue(60),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("feed")
+        .setDescription("Configure Ranked Match Feed regional subscriptions for this channel")
+        .addStringOption((opt) =>
+          opt
+            .setName("regions")
+            .setDescription('Regions to subscribe to (e.g. "eu, na", "all", or "off")')
+            .setRequired(true),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("panel-refresh")
+        .setDescription("Repost the Live Sticky Queue Panel at the bottom of this channel"),
+    );
+
+  const mappoolCmd = new SlashCommandBuilder()
+    .setName("mappool")
+    .setDescription("Warfork Ranked staff: manage global pickup cup mappools")
+    .addSubcommand((sub) =>
+      sub.setName("list").setDescription("List all configured global pickup mappools"),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("create")
+        .setDescription("Create a new global pickup cup mappool")
+        .addStringOption((opt) =>
+          opt
+            .setName("slug")
+            .setDescription("Short lowercase slug (e.g. wintercup)")
+            .setRequired(true)
+            .setMinLength(2)
+            .setMaxLength(32),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("display_name")
+            .setDescription("Human-readable mappool name")
+            .setRequired(true)
+            .setMinLength(1)
+            .setMaxLength(64),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("maps")
+            .setDescription("Comma or space-separated active Duel map slugs")
+            .setRequired(true),
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName("active")
+            .setDescription("Whether this mappool is active (default: true)")
+            .setRequired(false),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("edit")
+        .setDescription("Edit an existing global pickup cup mappool")
+        .addStringOption((opt) =>
+          opt
+            .setName("slug")
+            .setDescription("Existing mappool slug")
+            .setRequired(true)
+            .setAutocomplete(true),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("display_name")
+            .setDescription("Updated display name")
+            .setRequired(false)
+            .setMinLength(1)
+            .setMaxLength(64),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("maps")
+            .setDescription("Updated comma or space-separated active Duel map slugs")
+            .setRequired(false),
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName("active")
+            .setDescription("Set active/inactive")
+            .setRequired(false),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("delete")
+        .setDescription("Delete a global pickup cup mappool")
+        .addStringOption((opt) =>
+          opt
+            .setName("slug")
+            .setDescription("Mappool slug to delete")
+            .setRequired(true)
+            .setAutocomplete(true),
+        ),
+    );
+
+  const pickupCmd = new SlashCommandBuilder()
+    .setName("pickup")
+    .setDescription("Warfork Ranked staff: pickup moderation commands")
+    .addSubcommand((sub) =>
+      sub
+        .setName("force-cancel")
+        .setDescription("Force-cancel an active or check-in pickup match")
+        .addIntegerOption((opt) =>
+          opt
+            .setName("pickup_id")
+            .setDescription("Pickup match ID")
+            .setRequired(true)
+            .setMinValue(1)
+            .setAutocomplete(true),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("reason")
+            .setDescription("Optional reason recorded in the audit log")
+            .setRequired(false)
+            .setMaxLength(200),
+        ),
+    );
+
+  return [
+    linkCmd.toJSON(),
+    unlinkCmd.toJSON(),
+    whoamiCmd.toJSON(),
+    addCmd.toJSON(),
+    removeCmd.toJSON(),
+    whoCmd.toJSON(),
+    expireCmd.toJSON(),
+    autoReadyCmd.toJSON(),
+    cancelCmd.toJSON(),
+    setupCmd.toJSON(),
+    mappoolCmd.toJSON(),
+    pickupCmd.toJSON(),
+  ];
+}

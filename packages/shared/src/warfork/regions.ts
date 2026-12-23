@@ -43,6 +43,7 @@ const ENABLED_REGION_SET: ReadonlySet<string> = new Set(ENABLED_REGIONS);
 
 const LEGACY_REGION_ALIASES: Readonly<Record<string, RegionSlug>> = {
   eu: "eu-west",
+  na: "na-east",
 };
 
 /**

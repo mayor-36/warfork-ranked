@@ -60,6 +60,8 @@ describe("Warfork region definitions", () => {
     expect(normalizeRegionSlug("na_central")).toBe("na-central");
     expect(normalizeRegionSlug("EU")).toBe("eu-west");
     expect(normalizeRegionSlug("eu")).toBe("eu-west");
+    expect(normalizeRegionSlug("NA")).toBe("na-east");
+    expect(normalizeRegionSlug("na")).toBe("na-east");
 
     expect(normalizeRegionSlug("global")).toBeNull();
     expect(normalizeRegionSlug("asia")).toBeNull();

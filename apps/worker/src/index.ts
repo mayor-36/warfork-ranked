@@ -113,7 +113,13 @@ export async function startWorkerDaemon(
 
   const internalApiServer =
     !cliArgs.dryRun && env.internalApiEnabled
-      ? createInternalApiServer({ db, logger })
+      ? createInternalApiServer({
+          db,
+          logger,
+          botInternalApiToken: env.botInternalApiToken,
+          rconEncKey: env.adminRconEncKey,
+          allowPublicRcon: env.allowPublicRcon,
+        })
       : null;
 
   if (internalApiServer) {

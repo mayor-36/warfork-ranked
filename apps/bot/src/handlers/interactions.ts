@@ -1,0 +1,233 @@
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import {
+  MessageFlags,
+  type AutocompleteInteraction,
+  type Interaction,
+} from "discord.js";
+import { pickupMappools, pickupMatches } from "@warfork-ranked/db";
+import { ENABLED_REGIONS, getRegionLabel } from "@warfork-ranked/shared";
+import { serializeError } from "../logger.js";
+import { NO_MENTIONS } from "../services/embeds.js";
+import { resolveChannelContext } from "../services/pickupEngine.js";
+import type { BotRuntimeContext } from "./context.js";
+import {
+  handleLinkCommand,
+  handleUnlinkCommand,
+  handleWhoamiCommand,
+} from "./linkCommands.js";
+import {
+  handleAddCommand,
+  handleAutoReadyCommand,
+  handleCancelCommand,
+  handleExpireCommand,
+  handlePickupButtonInteraction,
+  handleRemoveCommand,
+  handleWhoCommand,
+} from "./pickupCommands.js";
+import { handleSetupCommand } from "./setupCommands.js";
+import {
+  handleMappoolCommand,
+  handlePickupStaffCommand,
+} from "./staffCommands.js";
+
+async function handleAutocomplete(
+  interaction: AutocompleteInteraction,
+  ctx: BotRuntimeContext,
+): Promise<void> {
+  const focused = interaction.options.getFocused(true);
+  const query = String(focused.value ?? "").trim().toLowerCase();
+
+  if (focused.name === "region") {
+    let regions: readonly string[] = ENABLED_REGIONS;
+    if (interaction.guildId) {
+      const chCtx = await resolveChannelContext(
+        ctx.db,
+        interaction.guildId,
+        interaction.channelId,
+      );
+      if (chCtx.allowedRegions && chCtx.allowedRegions.length > 0) {
+        regions = chCtx.allowedRegions;
+      }
+    }
+
+    const choices = regions
+      .map((r) => ({
+        name: `${getRegionLabel(r)} (${r})`,
+        value: r,
+      }))
+      .filter(
+        (c) =>
+          query.length === 0 ||
+          c.name.toLowerCase().includes(query) ||
+          c.value.toLowerCase().includes(query),
+      )
+      .slice(0, 25);
+
+    await interaction.respond(choices);
+    return;
+  }
+
+  if (focused.name === "pool" || focused.name === "slug") {
+    const activeOnly = focused.name === "pool";
+    const rows = await ctx.db
+      .select({
+        slug: pickupMappools.slug,
+        displayName: pickupMappools.displayName,
+        isActive: pickupMappools.isActive,
+      })
+      .from(pickupMappools)
+      .where(
+        activeOnly
+          ? and(
+              eq(pickupMappools.gametype, "duel"),
+              eq(pickupMappools.isActive, true),
+            )
+          : eq(pickupMappools.gametype, "duel"),
+      )
+      .orderBy(asc(pickupMappools.slug));
+
+    const choices = rows
+      .filter(
+        (r) =>
+          query.length === 0 ||
+          r.slug.toLowerCase().includes(query) ||
+          r.displayName.toLowerCase().includes(query),
+      )
+      .slice(0, 25)
+      .map((r) => ({
+        name: `${r.slug} — ${r.displayName}${r.isActive ? "" : " (inactive)"}`.slice(
+          0,
+          100,
+        ),
+        value: r.slug,
+      }));
+
+    await interaction.respond(choices);
+    return;
+  }
+
+  if (focused.name === "pickup_id") {
+    const rows = await ctx.db
+      .select({
+        id: pickupMatches.id,
+        region: pickupMatches.region,
+        mappoolSlug: pickupMatches.mappoolSlug,
+        status: pickupMatches.status,
+      })
+      .from(pickupMatches)
+      .where(inArray(pickupMatches.status, ["check_in", "active"]))
+      .orderBy(desc(pickupMatches.id))
+      .limit(25);
+
+    const choices = rows
+      .filter(
+        (r) =>
+          query.length === 0 ||
+          String(r.id).includes(query) ||
+          r.region.includes(query),
+      )
+      .map((r) => ({
+        name: `#${r.id} — ${getRegionLabel(r.region)}${r.mappoolSlug ? ` ${r.mappoolSlug}` : ""} (${r.status})`.slice(
+          0,
+          100,
+        ),
+        value: r.id,
+      }));
+
+    await interaction.respond(choices);
+    return;
+  }
+
+  await interaction.respond([]);
+}
+
+export async function handleInteraction(
+  interaction: Interaction,
+  ctx: BotRuntimeContext,
+): Promise<void> {
+  try {
+    if (interaction.isAutocomplete()) {
+      await handleAutocomplete(interaction, ctx);
+      return;
+    }
+
+    if (interaction.isButton()) {
+      await handlePickupButtonInteraction(interaction, ctx);
+      return;
+    }
+
+    if (!interaction.isChatInputCommand()) {
+      return;
+    }
+
+    switch (interaction.commandName) {
+      case "link":
+        await handleLinkCommand(interaction, ctx);
+        return;
+      case "unlink":
+        await handleUnlinkCommand(interaction, ctx);
+        return;
+      case "whoami":
+        await handleWhoamiCommand(interaction, ctx);
+        return;
+      case "add":
+        await handleAddCommand(interaction, ctx);
+        return;
+      case "remove":
+        await handleRemoveCommand(interaction, ctx);
+        return;
+      case "who":
+        await handleWhoCommand(interaction, ctx);
+        return;
+      case "expire":
+        await handleExpireCommand(interaction, ctx);
+        return;
+      case "auto_ready":
+        await handleAutoReadyCommand(interaction, ctx);
+        return;
+      case "cancel":
+        await handleCancelCommand(interaction, ctx);
+        return;
+      case "setup":
+        await handleSetupCommand(interaction, ctx);
+        return;
+      case "mappool":
+        await handleMappoolCommand(interaction, ctx);
+        return;
+      case "pickup":
+        await handlePickupStaffCommand(interaction, ctx);
+        return;
+      default:
+        return;
+    }
+  } catch (err: unknown) {
+    ctx.logger.error("interaction_handler_error", {
+      interactionType: interaction.type,
+      commandName: interaction.isChatInputCommand()
+        ? interaction.commandName
+        : undefined,
+      customId: interaction.isButton() ? interaction.customId : undefined,
+      error: serializeError(err),
+    });
+
+    if (interaction.isRepliable()) {
+      const payload = {
+        content: "Something went wrong while processing that action. Please try again.",
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: NO_MENTIONS,
+      } as const;
+      try {
+        if (interaction.deferred || interaction.replied) {
+          await interaction.editReply({
+            content: payload.content,
+            allowedMentions: NO_MENTIONS,
+          });
+        } else {
+          await interaction.reply(payload);
+        }
+      } catch {
+        // Ignore expired interaction token
+      }
+    }
+  }
+}

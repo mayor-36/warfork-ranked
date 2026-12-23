@@ -36,6 +36,8 @@ import {
   type UnlockedMatchAchievement,
 } from "./achievements.js";
 
+export const MATCH_INGESTED_NOTIFY_CHANNEL = "warfork_match_ingested";
+
 export interface IngestMatchOptions {
   demoFilename?: string | null;
   demoSizeBytes?: number | null;
@@ -512,6 +514,15 @@ export async function ingestMatch(
         ];
       }
     }
+
+    const notifyPayload = JSON.stringify({
+      matchId: insertedMatch.id,
+      region: matchRegion,
+      gametype: match.gametype,
+    });
+    await tx.execute(
+      sql`SELECT pg_notify(${MATCH_INGESTED_NOTIFY_CHANNEL}, ${notifyPayload})`,
+    );
 
     return {
       status: "ingested",

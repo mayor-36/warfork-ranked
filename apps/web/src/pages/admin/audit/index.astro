@@ -112,7 +112,17 @@ const logRows = auth.ok
               class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
             >
               <option value="">All</option>
-              {["auth", "map", "match", "server", "rating", "job", "admin_user"].map(
+              {[
+                "auth",
+                "map",
+                "pickup_mappool",
+                "pickup_match",
+                "match",
+                "server",
+                "rating",
+                "job",
+                "admin_user",
+              ].map(
                 (t) => (
                   <option value={t} selected={t === targetTypeFilter}>
                     {t}

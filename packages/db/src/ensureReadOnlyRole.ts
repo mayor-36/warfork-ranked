@@ -111,7 +111,14 @@ export async function ensureReadOnlyWebRole(
           'clip_exports',
           'match_review_flags',
           'discord_link_tokens',
-          'discord_links'
+          'discord_links',
+          'discord_server_configs',
+          'discord_channel_configs',
+          'pickup_user_prefs',
+          'pickup_queue_entries',
+          'pickup_matches',
+          'pickup_match_players',
+          'discord_feed_deliveries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);

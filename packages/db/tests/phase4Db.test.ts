@@ -1,0 +1,277 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Pool } from "pg";
+import { eq } from "drizzle-orm";
+import {
+  createDb,
+  ensureAdminWebRole,
+  ensureBotRole,
+  ensurePlayerWebRole,
+  ensureReadOnlyWebRole,
+  pickupQueueEntries,
+  runMigrations,
+  servers,
+  type Database,
+} from "../src/index.js";
+
+const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL?.trim() ?? "";
+const describePg = TEST_DATABASE_URL ? describe : describe.skip;
+
+function buildRoleUrl(baseUrl: string, user: string, pass: string): string {
+  const u = new URL(baseUrl);
+  u.username = user;
+  u.password = pass;
+  return u.toString();
+}
+
+describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
+  let ownerPool: Pool;
+  let ownerDb: Database;
+  let webPool: Pool;
+  let playerPool: Pool;
+  let adminPool: Pool;
+  let botPool: Pool;
+
+  const STEAM_1 = "76561198200000001";
+  const DISCORD_1 = "323456789012345678";
+  const SERVER_DISCORD = "423456789012345678";
+  const CHANNEL_DISCORD = "523456789012345678";
+
+  beforeAll(async () => {
+    await runMigrations(TEST_DATABASE_URL);
+    await ensureReadOnlyWebRole({
+      databaseUrl: TEST_DATABASE_URL,
+      webUser: "warfork_web",
+      webPassword: "test_web_password_123",
+    });
+    await ensurePlayerWebRole({
+      databaseUrl: TEST_DATABASE_URL,
+      playerUser: "warfork_player",
+      playerPassword: "test_player_password_123",
+    });
+    await ensureAdminWebRole({
+      databaseUrl: TEST_DATABASE_URL,
+      adminUser: "warfork_admin",
+      adminPassword: "test_admin_password_123",
+    });
+    await ensureBotRole({
+      databaseUrl: TEST_DATABASE_URL,
+      botUser: "warfork_bot",
+      botPassword: "test_bot_password_123",
+    });
+
+    const ownerClient = createDb(TEST_DATABASE_URL);
+    ownerPool = ownerClient.pool;
+    ownerDb = ownerClient.db;
+
+    webPool = new Pool({
+      connectionString: buildRoleUrl(
+        TEST_DATABASE_URL,
+        "warfork_web",
+        "test_web_password_123",
+      ),
+    });
+    playerPool = new Pool({
+      connectionString: buildRoleUrl(
+        TEST_DATABASE_URL,
+        "warfork_player",
+        "test_player_password_123",
+      ),
+    });
+    adminPool = new Pool({
+      connectionString: buildRoleUrl(
+        TEST_DATABASE_URL,
+        "warfork_admin",
+        "test_admin_password_123",
+      ),
+    });
+    botPool = new Pool({
+      connectionString: buildRoleUrl(
+        TEST_DATABASE_URL,
+        "warfork_bot",
+        "test_bot_password_123",
+      ),
+    });
+
+    await ownerDb
+      .insert(servers)
+      .values({
+        slug: "test-p4-eu-1",
+        name: "Test Phase 4 EU 1",
+        host: "127.0.0.1",
+        region: "eu-west",
+      })
+      .onConflictDoNothing();
+  }, 30_000);
+
+  afterAll(async () => {
+    await ownerDb
+      .delete(pickupQueueEntries)
+      .where(eq(pickupQueueEntries.discordUserId, DISCORD_1))
+      .catch(() => {});
+    await Promise.all([
+      webPool?.end(),
+      playerPool?.end(),
+      adminPool?.end(),
+      botPool?.end(),
+      ownerPool?.end(),
+    ]);
+  });
+
+  it("enforces pickup_queue_entries_unique_member_uidx with NULL mappool_slug and allows multi-queue", async () => {
+    const expiresAt = new Date(Date.now() + 60 * 60_000);
+
+    await ownerDb.insert(pickupQueueEntries).values({
+      poolScope: "global",
+      gametype: "duel",
+      region: "eu-west",
+      mappoolSlug: null,
+      discordUserId: DISCORD_1,
+      steamId: STEAM_1,
+      originServerId: SERVER_DISCORD,
+      originChannelId: CHANNEL_DISCORD,
+      expiresAt,
+    });
+
+    // Duplicate NULL mappool_slug for same user/bucket must fail
+    await expect(
+      ownerDb.insert(pickupQueueEntries).values({
+        poolScope: "global",
+        gametype: "duel",
+        region: "eu-west",
+        mappoolSlug: null,
+        discordUserId: DISCORD_1,
+        steamId: STEAM_1,
+        originServerId: SERVER_DISCORD,
+        originChannelId: CHANNEL_DISCORD,
+        expiresAt,
+      }),
+    ).rejects.toThrow();
+
+    // Simultaneous queue in a named cup mappool must succeed
+    await expect(
+      ownerDb.insert(pickupQueueEntries).values({
+        poolScope: "global",
+        gametype: "duel",
+        region: "eu-west",
+        mappoolSlug: "wintercup",
+        discordUserId: DISCORD_1,
+        steamId: STEAM_1,
+        originServerId: SERVER_DISCORD,
+        originChannelId: CHANNEL_DISCORD,
+        expiresAt,
+      }),
+    ).resolves.toBeDefined();
+  });
+
+  it("enforces four-tier PostgreSQL role boundaries on Phase 4 tables", async () => {
+    const operationalTables = [
+      "discord_server_configs",
+      "discord_channel_configs",
+      "pickup_user_prefs",
+      "pickup_queue_entries",
+      "pickup_matches",
+      "pickup_match_players",
+      "discord_feed_deliveries",
+    ];
+
+    // 1. warfork_web: SELECT pickup_mappools allowed; operational tables & writes denied
+    await expect(
+      webPool.query("SELECT * FROM pickup_mappools LIMIT 1"),
+    ).resolves.toBeDefined();
+    await expect(
+      webPool.query(
+        "INSERT INTO pickup_mappools (slug, display_name, map_slugs) VALUES ('webtest', 'Web', ARRAY['wfdm12'])",
+      ),
+    ).rejects.toThrow(/permission denied/i);
+    for (const tbl of operationalTables) {
+      await expect(
+        webPool.query(`SELECT * FROM ${tbl} LIMIT 1`),
+      ).rejects.toThrow(/permission denied/i);
+    }
+
+    // 2. warfork_player: SELECT pickup_mappools allowed; operational tables & writes denied
+    await expect(
+      playerPool.query("SELECT * FROM pickup_mappools LIMIT 1"),
+    ).resolves.toBeDefined();
+    for (const tbl of operationalTables) {
+      await expect(
+        playerPool.query(`SELECT * FROM ${tbl} LIMIT 1`),
+      ).rejects.toThrow(/permission denied/i);
+    }
+
+    // 3. warfork_admin: CRUD on pickup_mappools allowed
+    await expect(
+      adminPool.query(
+        "INSERT INTO pickup_mappools (slug, display_name, map_slugs) VALUES ('admintest', 'Admin Cup', ARRAY['wfdm12']) ON CONFLICT (slug) DO UPDATE SET display_name = 'Admin Cup 2'",
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      adminPool.query("DELETE FROM pickup_mappools WHERE slug = 'admintest'"),
+    ).resolves.toBeDefined();
+
+    // 4. warfork_bot: allowed reads, bot CRUD, audit INSERT; denied sensitive tables & worker writes
+    await expect(
+      botPool.query("SELECT * FROM players LIMIT 1"),
+    ).resolves.toBeDefined();
+    await expect(
+      botPool.query("SELECT * FROM admin_users LIMIT 1"),
+    ).resolves.toBeDefined();
+    await expect(
+      botPool.query("SELECT * FROM discord_link_tokens LIMIT 1"),
+    ).resolves.toBeDefined();
+    await expect(
+      botPool.query(
+        "INSERT INTO discord_server_configs (discord_server_id) VALUES ($1) ON CONFLICT (discord_server_id) DO UPDATE SET default_scope = 'global'",
+        [SERVER_DISCORD],
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      botPool.query(
+        "DELETE FROM discord_server_configs WHERE discord_server_id = $1",
+        [SERVER_DISCORD],
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      botPool.query(
+        "INSERT INTO admin_audit_logs (actor_steam_id, actor_role, action, target_type, target_id) VALUES ($1, 'admin', 'mappool.create', 'pickup_mappool', 'test')",
+        [STEAM_1],
+      ),
+    ).resolves.toBeDefined();
+
+    // warfork_bot denied on restricted tables
+    const botDeniedSelectTables = [
+      "admin_sessions",
+      "player_sessions",
+      "moderation_events",
+      "r2_usage_snapshots",
+      "clip_permissions",
+      "clips",
+      "match_review_flags",
+      "admin_jobs",
+    ];
+    for (const tbl of botDeniedSelectTables) {
+      await expect(
+        botPool.query(`SELECT * FROM ${tbl} LIMIT 1`),
+      ).rejects.toThrow(/permission denied/i);
+    }
+
+    // warfork_bot denied INSERT on discord_link_tokens & UPDATE on worker-owned tables
+    await expect(
+      botPool.query(
+        "INSERT INTO discord_link_tokens (token_hash, steam_id, expires_at) VALUES ('a', $1, NOW())",
+        [STEAM_1],
+      ),
+    ).rejects.toThrow(/permission denied/i);
+    await expect(
+      botPool.query(
+        "UPDATE servers SET name = 'hacked' WHERE slug = 'test-p4-eu-1'",
+      ),
+    ).rejects.toThrow(/permission denied/i);
+    await expect(
+      botPool.query(
+        "UPDATE players SET latest_name = 'hacked' WHERE steam_id = $1",
+        [STEAM_1],
+      ),
+    ).rejects.toThrow(/permission denied/i);
+  });
+});

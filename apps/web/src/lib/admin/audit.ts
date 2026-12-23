@@ -67,7 +67,9 @@ export type AuditTargetType =
   | "clip_permission"
   | "clip_render_job"
   | "clip_render_preset"
-  | "clip_hud_asset";
+  | "clip_hud_asset"
+  | "pickup_mappool"
+  | "pickup_match";
 
 export async function writeAuditLog(
   db: Database,
