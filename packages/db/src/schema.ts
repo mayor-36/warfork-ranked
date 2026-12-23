@@ -839,6 +839,99 @@ export const r2UsageSnapshots = pgTable(
   (t) => [index("r2_usage_snapshots_measured_at_idx").on(t.measuredAt)],
 );
 
+// 28. player_profiles (Phase 3 player-editable preferences, isolated from worker-owned players)
+export const playerProfiles = pgTable("player_profiles", {
+  steamId: varchar("steam_id", { length: 20 }).primaryKey(),
+  countryCode: varchar("country_code", { length: 2 }),
+  preferredNameRaw: text("preferred_name_raw"),
+  preferredNameClean: text("preferred_name_clean"),
+  twitchHandle: text("twitch_handle"),
+  youtubeUrl: text("youtube_url"),
+  defaultRegion: text("default_region"),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+// 29. match_review_flags (Phase 3 private player-submitted match review reports)
+export const matchReviewFlags = pgTable(
+  "match_review_flags",
+  {
+    id: serial("id").primaryKey(),
+    matchId: integer("match_id")
+      .notNull()
+      .references(() => matches.id, { onDelete: "cascade" }),
+    reporterSteamId: varchar("reporter_steam_id", { length: 20 }).notNull(),
+    isParticipant: boolean("is_participant").notNull().default(false),
+    reason: text("reason").notNull(),
+    details: text("details"),
+    status: text("status").notNull().default("open"),
+    resolvedBySteamId: varchar("resolved_by_steam_id", { length: 20 }),
+    resolutionNote: text("resolution_note"),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("match_review_flags_match_reporter_uidx").on(
+      table.matchId,
+      table.reporterSteamId,
+    ),
+    index("match_review_flags_status_created_idx").on(
+      table.status,
+      table.createdAt.desc(),
+    ),
+    index("match_review_flags_reporter_created_idx").on(
+      table.reporterSteamId,
+      table.createdAt.desc(),
+    ),
+    index("match_review_flags_match_id_idx").on(table.matchId),
+  ],
+);
+
+// 30. discord_link_tokens (Phase 3 short-lived single-use SteamID64 ownership proof codes)
+export const discordLinkTokens = pgTable(
+  "discord_link_tokens",
+  {
+    id: serial("id").primaryKey(),
+    tokenHash: varchar("token_hash", { length: 64 }).notNull().unique(),
+    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    consumedByDiscordId: varchar("consumed_by_discord_id", { length: 32 }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("discord_link_tokens_steam_created_idx").on(
+      table.steamId,
+      table.createdAt.desc(),
+    ),
+    index("discord_link_tokens_expires_at_idx").on(table.expiresAt),
+  ],
+);
+
+// 31. discord_links (Phase 3 private 1:1 SteamID64 <-> Discord account bindings)
+export const discordLinks = pgTable("discord_links", {
+  steamId: varchar("steam_id", { length: 20 }).primaryKey(),
+  discordUserId: varchar("discord_user_id", { length: 32 }).notNull().unique(),
+  discordUsername: text("discord_username"),
+  linkedAt: timestamp("linked_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
@@ -895,7 +988,18 @@ export const matchesRelations = relations(matches, ({ one, many }) => ({
   ratingHistory: many(ratingHistory),
   achievements: many(playerAchievements),
   clips: many(clips),
+  reviewFlags: many(matchReviewFlags),
 }));
+
+export const matchReviewFlagsRelations = relations(
+  matchReviewFlags,
+  ({ one }) => ({
+    match: one(matches, {
+      fields: [matchReviewFlags.matchId],
+      references: [matches.id],
+    }),
+  }),
+);
 
 export const clipsRelations = relations(clips, ({ one, many }) => ({
   match: one(matches, {
@@ -1077,3 +1181,15 @@ export type ClipRenderJob = typeof clipRenderJobs.$inferSelect;
 export type NewClipRenderJob = typeof clipRenderJobs.$inferInsert;
 export type R2UsageSnapshot = typeof r2UsageSnapshots.$inferSelect;
 export type NewR2UsageSnapshot = typeof r2UsageSnapshots.$inferInsert;
+
+export type PlayerProfile = typeof playerProfiles.$inferSelect;
+export type NewPlayerProfile = typeof playerProfiles.$inferInsert;
+
+export type MatchReviewFlag = typeof matchReviewFlags.$inferSelect;
+export type NewMatchReviewFlag = typeof matchReviewFlags.$inferInsert;
+
+export type DiscordLinkToken = typeof discordLinkTokens.$inferSelect;
+export type NewDiscordLinkToken = typeof discordLinkTokens.$inferInsert;
+
+export type DiscordLink = typeof discordLinks.$inferSelect;
+export type NewDiscordLink = typeof discordLinks.$inferInsert;

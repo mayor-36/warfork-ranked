@@ -17,6 +17,7 @@ import {
   matches,
   matchParticipants,
   playerAliases,
+  playerProfiles,
   players,
   ratingHistory,
   servers,
@@ -25,6 +26,7 @@ import {
 import {
   ALL_MAPS_SCOPE,
   isEnabledRegion,
+  normalizeCountryCode,
   normalizeMapSlug,
   type PlayerItems,
   type PlayerWeapons,
@@ -114,6 +116,7 @@ export interface MatchListResult {
 }
 
 export interface MatchDetailParticipant extends MatchParticipantSummary {
+  countryCode: string | null;
   damageGiven: number;
   damageTaken: number;
   healthTaken: number;
@@ -217,6 +220,10 @@ export async function getMatches(
           .select({ one: sql`1` })
           .from(matchParticipants)
           .leftJoin(players, eq(matchParticipants.steamId, players.steamId))
+          .leftJoin(
+            playerProfiles,
+            eq(matchParticipants.steamId, playerProfiles.steamId),
+          )
           .where(
             and(
               eq(matchParticipants.matchId, matches.id),
@@ -232,6 +239,7 @@ export async function getMatches(
                   or(
                     ilike(matchParticipants.nameClean, pattern),
                     ilike(players.latestName, pattern),
+                    ilike(playerProfiles.preferredNameClean, pattern),
                     exists(
                       db
                         .select({ one: sql`1` })
@@ -562,19 +570,40 @@ export async function getMatchDetail(
     }
   }
 
-  const detailModCtx = await loadPublicModerationContext(
-    db,
-    participantRows.map((p) => p.steamId),
+  const participantSteamIds = participantRows
+    .map((p) => p.steamId)
+    .filter((id): id is string => id !== null);
+
+  const [detailModCtx, playerCountryRows] = await Promise.all([
+    loadPublicModerationContext(db, participantSteamIds),
+    participantSteamIds.length > 0
+      ? db
+          .select({
+            steamId: players.steamId,
+            countryCode: players.countryCode,
+          })
+          .from(players)
+          .where(inArray(players.steamId, participantSteamIds))
+      : Promise.resolve([]),
+  ]);
+
+  const fallbackCountryBySteam = new Map(
+    playerCountryRows.map((r) => [r.steamId, r.countryCode] as const),
   );
 
   const participants: MatchDetailParticipant[] = participantRows.map((p) => {
     const resolved = detailModCtx.resolveName(p.steamId, p.nameRaw, p.nameClean);
+    const profileCountry = detailModCtx.getProfile(p.steamId)?.countryCode ?? null;
+    const fallbackCountry = p.steamId
+      ? (fallbackCountryBySteam.get(p.steamId) ?? null)
+      : null;
     return {
       id: p.id,
       steamId: p.steamId,
       teamIndex: p.teamIndex,
       nameClean: resolved.nameClean,
       nameRaw: resolved.nameRaw,
+      countryCode: normalizeCountryCode(profileCountry ?? fallbackCountry),
       isBot: p.isBot,
       profileHidden: detailModCtx.isProfileHidden(p.steamId),
       score: p.score,

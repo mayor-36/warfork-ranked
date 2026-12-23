@@ -10,13 +10,17 @@ import {
 } from "@warfork-ranked/db";
 import {
   ALL_MAPS_SCOPE,
+  buildTwitchUrl,
   calculateAccuracy,
   DEFAULT_REGION,
+  extractYoutubeSlurCheckText,
   getProvisionalMatchThreshold,
   isEnabledRegion,
+  normalizeCountryCode,
   normalizeMapSlug,
   STEAM_ID_64_REGEX,
   WEAPONS_ORDERED,
+  type EnabledRegionSlug,
   type WeaponKey,
 } from "@warfork-ranked/shared";
 import { DEFAULT_GAMETYPE, DEFAULT_SEASON_ID } from "./leaderboard.js";
@@ -123,6 +127,10 @@ export interface PlayerProfile {
     latestName: string;
     latestNameRaw: string;
     countryCode: string | null;
+    twitchHandle: string | null;
+    twitchUrl: string | null;
+    youtubeUrl: string | null;
+    defaultRegion: EnabledRegionSlug | null;
     firstSeenAt: Date;
     lastSeenAt: Date;
   };
@@ -287,10 +295,16 @@ export async function getPlayerProfile(
     lastMatchAt: row.lastMatchAt,
   }));
 
+  const selfProfile = selfModCtx.getProfile(trimmedSteamId);
+  const profileDefaultRegion: EnabledRegionSlug | null =
+    selfProfile?.defaultRegion && isEnabledRegion(selfProfile.defaultRegion)
+      ? selfProfile.defaultRegion
+      : null;
+
   const activeRegion: string =
     requestedRegion.length > 0 && isEnabledRegion(requestedRegion)
       ? requestedRegion
-      : (regionalRatings[0]?.region ?? DEFAULT_REGION);
+      : (profileDefaultRegion ?? regionalRatings[0]?.region ?? DEFAULT_REGION);
 
   const registeredMapSet = new Set(registeredMaps.map((m) => m.slug));
   const activeMap: string =
@@ -612,11 +626,21 @@ export async function getPlayerProfile(
     };
   });
 
-  const resolvedSelf = selfModCtx.resolveName(
+  const resolvedSelf = selfModCtx.resolveIdentityName(
     playerRow.steamId,
     playerRow.latestNameRaw,
     playerRow.latestName,
   );
+
+  const safeTwitchHandle =
+    selfProfile?.twitchHandle && !selfModCtx.isTextSlur(selfProfile.twitchHandle)
+      ? selfProfile.twitchHandle
+      : null;
+  const safeYoutubeUrl =
+    selfProfile?.youtubeUrl &&
+    !selfModCtx.isTextSlur(extractYoutubeSlurCheckText(selfProfile.youtubeUrl))
+      ? selfProfile.youtubeUrl
+      : null;
 
   const sanitizedAliases = resolvedSelf.isObscured
     ? []
@@ -635,7 +659,13 @@ export async function getPlayerProfile(
       steamId: playerRow.steamId,
       latestName: resolvedSelf.nameClean,
       latestNameRaw: resolvedSelf.nameRaw,
-      countryCode: playerRow.countryCode,
+      countryCode: normalizeCountryCode(
+        selfProfile?.countryCode ?? playerRow.countryCode,
+      ),
+      twitchHandle: safeTwitchHandle,
+      twitchUrl: buildTwitchUrl(safeTwitchHandle),
+      youtubeUrl: safeYoutubeUrl,
+      defaultRegion: profileDefaultRegion,
       firstSeenAt: playerRow.firstSeenAt,
       lastSeenAt: playerRow.lastSeenAt,
     },

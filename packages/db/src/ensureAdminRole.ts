@@ -110,7 +110,11 @@ export async function ensureAdminWebRole(
           'clips',
           'clip_exports',
           'clip_render_jobs',
-          'player_sessions'
+          'player_sessions',
+          'player_profiles',
+          'match_review_flags',
+          'discord_link_tokens',
+          'discord_links'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -134,7 +138,9 @@ export async function ensureAdminWebRole(
           'clip_hud_assets_id_seq',
           'clips_id_seq',
           'clip_exports_id_seq',
-          'clip_render_jobs_id_seq'
+          'clip_render_jobs_id_seq',
+          'match_review_flags_id_seq',
+          'discord_link_tokens_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(

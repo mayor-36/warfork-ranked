@@ -1,6 +1,11 @@
 import type { APIRoute } from "astro";
-import { and, desc, ilike, inArray, isNull, or, sql } from "drizzle-orm";
-import { playerBans, playerModeration, players } from "@warfork-ranked/db";
+import { and, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
+import {
+  playerBans,
+  playerModeration,
+  playerProfiles,
+  players,
+} from "@warfork-ranked/db";
 import { requireAdminAuth } from "../../../lib/admin/session.js";
 import { escapeLikePattern, sanitizeSearchQuery } from "../../../lib/format.js";
 
@@ -32,10 +37,18 @@ export const GET: APIRoute = async (context) => {
     .select({
       steamId: players.steamId,
       latestName: players.latestName,
+      preferredNameClean: playerProfiles.preferredNameClean,
       lastSeenAt: players.lastSeenAt,
     })
     .from(players)
-    .where(or(ilike(players.latestName, pattern), ilike(players.steamId, pattern)))
+    .leftJoin(playerProfiles, eq(players.steamId, playerProfiles.steamId))
+    .where(
+      or(
+        ilike(players.latestName, pattern),
+        ilike(players.steamId, pattern),
+        ilike(playerProfiles.preferredNameClean, pattern),
+      ),
+    )
     .orderBy(desc(players.lastSeenAt))
     .limit(15);
 

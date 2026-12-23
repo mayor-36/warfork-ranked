@@ -1,0 +1,333 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildTwitchUrl,
+  COUNTRY_CODES,
+  DISCORD_LINK_ALPHABET,
+  extractYoutubeSlurCheckText,
+  generateDiscordLinkCode,
+  getCountryName,
+  hashDiscordLinkCode,
+  isValidCountryCode,
+  matchReviewFlagCreateSchema,
+  matchReviewFlagTriageSchema,
+  normalizeCountryCode,
+  normalizeDiscordLinkCode,
+  normalizeTwitchInput,
+  normalizeYoutubeInput,
+  playerProfileUpdateSchema,
+  REDACTED_NAME,
+  resolvePublicPlayerName,
+  type SlurRuleLike,
+} from "../src/index.js";
+
+describe("ISO 3166-1 alpha-2 country catalog", () => {
+  it("validates and normalizes known country codes and rejects invalid ones", () => {
+    expect(COUNTRY_CODES.length).toBeGreaterThanOrEqual(240);
+    expect(isValidCountryCode("US")).toBe(true);
+    expect(isValidCountryCode("us")).toBe(false);
+    expect(normalizeCountryCode(" us ")).toBe("US");
+    expect(normalizeCountryCode("de")).toBe("DE");
+    expect(getCountryName("gb")).toBe("United Kingdom");
+
+    expect(isValidCountryCode("XX")).toBe(false);
+    expect(normalizeCountryCode("XX")).toBeNull();
+    expect(normalizeCountryCode("USA")).toBeNull();
+    expect(normalizeCountryCode("12")).toBeNull();
+    expect(normalizeCountryCode("")).toBeNull();
+    expect(normalizeCountryCode(null)).toBeNull();
+  });
+});
+
+describe("Twitch & YouTube canonicalizers", () => {
+  it("normalizes valid Twitch handles and URLs and rejects malicious or malformed inputs", () => {
+    expect(normalizeTwitchInput("")).toBeNull();
+    expect(normalizeTwitchInput("   ")).toBeNull();
+    expect(normalizeTwitchInput(null)).toBeNull();
+
+    expect(normalizeTwitchInput("Warfork_Pro")).toBe("warfork_pro");
+    expect(normalizeTwitchInput("https://twitch.tv/Warfork_Pro")).toBe(
+      "warfork_pro",
+    );
+    expect(normalizeTwitchInput("https://www.twitch.tv/Warfork_Pro/")).toBe(
+      "warfork_pro",
+    );
+    expect(normalizeTwitchInput("https://m.twitch.tv/abc_123")).toBe("abc_123");
+    expect(buildTwitchUrl("warfork_pro")).toBe(
+      "https://www.twitch.tv/warfork_pro",
+    );
+
+    // Rejections
+    expect(() => normalizeTwitchInput("ab")).toThrow();
+    expect(() => normalizeTwitchInput("a".repeat(26))).toThrow();
+    expect(() => normalizeTwitchInput("bad-handle")).toThrow();
+    expect(() => normalizeTwitchInput("https://twitch.tv/foo/videos")).toThrow();
+    expect(() => normalizeTwitchInput("https://twitch.tv/foo?ref=1")).toThrow();
+    expect(() => normalizeTwitchInput("https://twitch.tv/foo?")).toThrow();
+    expect(() => normalizeTwitchInput("https://twitch.tv/foo#top")).toThrow();
+    expect(() => normalizeTwitchInput("https://evil-twitch.tv/foo")).toThrow();
+    expect(() => normalizeTwitchInput("https://example.com/foo")).toThrow();
+    expect(() => normalizeTwitchInput("javascript:alert(1)")).toThrow();
+    expect(() => normalizeTwitchInput("ftp://twitch.tv/foo")).toThrow();
+    expect(() =>
+      normalizeTwitchInput("https://user:pass@twitch.tv/foo"),
+    ).toThrow();
+    expect(() => normalizeTwitchInput("https://twitch.tv:8080/foo")).toThrow();
+  });
+
+  it("normalizes valid YouTube handles and channel URLs and rejects non-channel or foreign URLs", () => {
+    expect(normalizeYoutubeInput("")).toBeNull();
+    expect(normalizeYoutubeInput("   ")).toBeNull();
+    expect(normalizeYoutubeInput(null)).toBeNull();
+
+    expect(normalizeYoutubeInput("@WarforkDuel")).toBe(
+      "https://www.youtube.com/@WarforkDuel",
+    );
+    expect(normalizeYoutubeInput("https://youtube.com/@WarforkDuel/")).toBe(
+      "https://www.youtube.com/@WarforkDuel",
+    );
+    expect(
+      normalizeYoutubeInput(
+        "https://www.youtube.com/channel/UC1234567890abcdefghijkl",
+      ),
+    ).toBe("https://www.youtube.com/channel/UC1234567890abcdefghijkl");
+    expect(normalizeYoutubeInput("https://m.youtube.com/c/WarforkTV")).toBe(
+      "https://www.youtube.com/c/WarforkTV",
+    );
+    expect(normalizeYoutubeInput("https://www.youtube.com/user/QuakeVet")).toBe(
+      "https://www.youtube.com/user/QuakeVet",
+    );
+    expect(
+      extractYoutubeSlurCheckText("https://www.youtube.com/@WarforkDuel"),
+    ).toBe("WarforkDuel");
+
+    // Rejections
+    expect(() => normalizeYoutubeInput("https://youtu.be/dQw4w9WgXcQ")).toThrow();
+    expect(() =>
+      normalizeYoutubeInput("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+    ).toThrow();
+    expect(() =>
+      normalizeYoutubeInput("https://www.youtube.com/@WarforkDuel?sub=1"),
+    ).toThrow();
+    expect(() =>
+      normalizeYoutubeInput("https://www.youtube.com/@WarforkDuel#bio"),
+    ).toThrow();
+    expect(() =>
+      normalizeYoutubeInput("https://www.youtube.com/shorts/abc123"),
+    ).toThrow();
+    expect(() => normalizeYoutubeInput("https://evil.com/@WarforkDuel")).toThrow();
+    expect(() => normalizeYoutubeInput("javascript:alert(1)")).toThrow();
+    expect(() => normalizeYoutubeInput("plainhandle")).toThrow();
+  });
+});
+
+describe("playerProfileUpdateSchema & preferred display name validation", () => {
+  it("accepts valid color-coded names and profile fields", () => {
+    const parsed = playerProfileUpdateSchema.parse({
+      countryCode: "us",
+      preferredNameRaw: "^1War^4Fork^7Player",
+      twitchInput: "https://twitch.tv/MyChannel",
+      youtubeInput: "@MyChannel",
+      defaultRegion: "eu-west",
+    });
+
+    expect(parsed.countryCode).toBe("US");
+    expect(parsed.preferredNameRaw).toBe("^1War^4Fork^7Player");
+    expect(parsed.preferredNameClean).toBe("WarForkPlayer");
+    expect(parsed.twitchHandle).toBe("mychannel");
+    expect(parsed.youtubeUrl).toBe("https://www.youtube.com/@MyChannel");
+    expect(parsed.defaultRegion).toBe("eu-west");
+  });
+
+  it("rejects empty visible names, overly long names, control/bidi chars, and disabled regions", () => {
+    // Color-only string has 0 visible chars
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "^1^2   " }),
+    ).toThrow();
+
+    // > 32 visible characters
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "a".repeat(33) }),
+    ).toThrow();
+
+    // > 64 raw characters
+    expect(() =>
+      playerProfileUpdateSchema.parse({
+        preferredNameRaw: "^1a".repeat(22), // 66 raw chars, 22 visible
+      }),
+    ).toThrow();
+
+    // Disallowed control / zero-width / bidi characters
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "Bad\u0000Name" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "Bad\u200bName" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "Bad\u202eName" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "Bad\ufeffName" }),
+    ).toThrow();
+
+    // Disabled / unknown region
+    expect(() =>
+      playerProfileUpdateSchema.parse({ defaultRegion: "na-west" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ countryCode: "ZZ" }),
+    ).toThrow();
+  });
+});
+
+describe("resolvePublicPlayerName precedence", () => {
+  const rules: SlurRuleLike[] = [
+    { id: 1, normalizedTerm: "badword", matchMode: "substring" },
+  ];
+
+  it("enforces obscure_name > clean preferred_name > latest_name > [Redacted]", () => {
+    // 1. obscure_name always wins over preferred_name and latest_name
+    expect(
+      resolvePublicPlayerName({
+        rawName: "IngestedName",
+        preferredNameRaw: "^2Preferred",
+        moderation: { obscureName: true, displayNameOverride: "Player 1" },
+        slurRules: rules,
+      }),
+    ).toEqual({
+      nameRaw: "Player 1",
+      nameClean: "Player 1",
+      isObscured: true,
+      isSlurRedacted: false,
+    });
+
+    // 2. Clean preferred_name overrides ingested name
+    expect(
+      resolvePublicPlayerName({
+        rawName: "IngestedName",
+        preferredNameRaw: "^2Preferred",
+        slurRules: rules,
+      }),
+    ).toEqual({
+      nameRaw: "^2Preferred",
+      nameClean: "Preferred",
+      isObscured: false,
+      isSlurRedacted: false,
+    });
+
+    // 3. Preferred name later caught by a slur rule falls back to clean ingested name
+    expect(
+      resolvePublicPlayerName({
+        rawName: "CleanIngested",
+        preferredNameRaw: "^1badword",
+        slurRules: rules,
+      }),
+    ).toEqual({
+      nameRaw: "CleanIngested",
+      nameClean: "CleanIngested",
+      isObscured: false,
+      isSlurRedacted: false,
+    });
+
+    // 4. Both preferred and ingested match slur rule -> [Redacted]
+    expect(
+      resolvePublicPlayerName({
+        rawName: "badword_old",
+        preferredNameRaw: "badword_new",
+        slurRules: rules,
+      }),
+    ).toEqual({
+      nameRaw: REDACTED_NAME,
+      nameClean: REDACTED_NAME,
+      isObscured: false,
+      isSlurRedacted: true,
+    });
+
+    // 5. Omitting preferredNameRaw preserves match-time in-game name
+    expect(
+      resolvePublicPlayerName({
+        rawName: "^3MatchTime",
+        slurRules: rules,
+      }),
+    ).toEqual({
+      nameRaw: "^3MatchTime",
+      nameClean: "MatchTime",
+      isObscured: false,
+      isSlurRedacted: false,
+    });
+  });
+});
+
+describe("Discord link verification codes", () => {
+  it("generates unambiguous WFR-XXXX-XXXX codes, normalizes flexibly, and hashes deterministically", () => {
+    for (let i = 0; i < 25; i++) {
+      const code = generateDiscordLinkCode();
+      expect(code).toMatch(/^WFR-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+      const payload = code.slice(4).replace("-", "");
+      for (const ch of payload) {
+        expect(DISCORD_LINK_ALPHABET.includes(ch)).toBe(true);
+      }
+      expect(payload).not.toMatch(/[0O1I]/);
+    }
+
+    expect(normalizeDiscordLinkCode("wfr-abcd-ef23")).toBe("WFR-ABCD-EF23");
+    expect(normalizeDiscordLinkCode("  wfr abcd ef23  ")).toBe("WFR-ABCD-EF23");
+    expect(normalizeDiscordLinkCode("ABCDEF23")).toBe("WFR-ABCD-EF23");
+
+    expect(normalizeDiscordLinkCode("WFR-ABCD-EF01")).toBeNull(); // 0 and 1 forbidden
+    expect(normalizeDiscordLinkCode("WFR-ABCD-EFOI")).toBeNull(); // O and I forbidden
+    expect(normalizeDiscordLinkCode("WFR-ABC")).toBeNull();
+    expect(normalizeDiscordLinkCode("")).toBeNull();
+
+    const h1 = hashDiscordLinkCode("WFR-ABCD-EF23");
+    const h2 = hashDiscordLinkCode("wfr abcd ef23");
+    const h3 = hashDiscordLinkCode("abcdef23");
+    expect(h1).toMatch(/^[0-9a-f]{64}$/);
+    expect(h1).toBe(h2);
+    expect(h1).toBe(h3);
+    expect(() => hashDiscordLinkCode("INVALID")).toThrow();
+  });
+});
+
+describe("Match review flag schemas", () => {
+  it("validates flag creation and triage inputs", () => {
+    expect(
+      matchReviewFlagCreateSchema.parse({
+        reason: "suspected_cheating",
+        details: "  Suspicious rail shots at 04:12  ",
+      }),
+    ).toEqual({
+      reason: "suspected_cheating",
+      details: "Suspicious rail shots at 04:12",
+    });
+
+    expect(() =>
+      matchReviewFlagCreateSchema.parse({
+        reason: "not_a_reason",
+      }),
+    ).toThrow();
+
+    expect(() =>
+      matchReviewFlagCreateSchema.parse({
+        reason: "other",
+        details: "x".repeat(501),
+      }),
+    ).toThrow();
+
+    expect(
+      matchReviewFlagTriageSchema.parse({
+        action: "void_and_resolve",
+        resolutionNote: "Confirmed aimbot in demo.",
+      }),
+    ).toEqual({
+      action: "void_and_resolve",
+      resolutionNote: "Confirmed aimbot in demo.",
+    });
+
+    expect(() =>
+      matchReviewFlagTriageSchema.parse({
+        action: "delete_all",
+      }),
+    ).toThrow();
+  });
+});

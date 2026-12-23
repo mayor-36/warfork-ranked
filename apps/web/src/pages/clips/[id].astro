@@ -13,8 +13,7 @@ import { getDb, getPlayerDb } from "../../lib/db.js";
 import { buildR2PublicUrl, getWebEnv } from "../../lib/env.js";
 import { formatBytes, formatUtcTimestamp } from "../../lib/format.js";
 import {
-  buildClearPlayerHintCookieHeader,
-  buildClearPlayerSessionCookieHeader,
+  appendClearPlayerCookies,
   hasPlayerSessionCookie,
   resolvePlayerSession,
 } from "../../lib/playerSession.js";
@@ -56,14 +55,7 @@ const player =
     ? await resolvePlayerSession(playerDb, Astro.request, env)
     : null;
 if (clip && hasPlayerCookie && !player) {
-  Astro.response.headers.append(
-    "Set-Cookie",
-    buildClearPlayerSessionCookieHeader(env),
-  );
-  Astro.response.headers.append(
-    "Set-Cookie",
-    buildClearPlayerHintCookieHeader(env),
-  );
+  appendClearPlayerCookies(Astro.response.headers, env);
 }
 const viewer = await resolveClipViewer(Astro.request, env, player);
 

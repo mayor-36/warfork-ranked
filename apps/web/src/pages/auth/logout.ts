@@ -11,8 +11,7 @@ import {
 import { getAdminDb, getPlayerDb } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
 import {
-  buildClearPlayerHintCookieHeader,
-  buildClearPlayerSessionCookieHeader,
+  appendClearPlayerCookies,
   getPlayerSessionCookieName,
   revokePlayerSessionByHash,
   sanitizeNextPath,
@@ -54,12 +53,19 @@ export const POST: APIRoute = async (context) => {
     });
   }
 
+  const safeReturnTo =
+    returnTo &&
+    returnTo !== "/profile" &&
+    !returnTo.startsWith("/profile/") &&
+    !returnTo.startsWith("/profile?")
+      ? returnTo
+      : "/leaderboard";
+
   const headers = new Headers({
-    Location: `${new URL(env.publicSiteUrl).origin}${returnTo ?? "/clips"}`,
+    Location: `${new URL(env.publicSiteUrl).origin}${safeReturnTo}`,
     "Cache-Control": "no-store, private",
   });
-  headers.append("Set-Cookie", buildClearPlayerSessionCookieHeader(env));
-  headers.append("Set-Cookie", buildClearPlayerHintCookieHeader(env));
+  appendClearPlayerCookies(headers, env);
   headers.append("Set-Cookie", buildClearSessionCookieHeader(env));
   return new Response(null, { status: 303, headers });
 };

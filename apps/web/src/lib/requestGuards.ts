@@ -31,7 +31,24 @@ export function isSameOriginMutation(
 }
 
 const PLAYER_CLIP_ACTION_REGEX = /^\/clips\/\d{1,10}\/(actions|export)\/?$/;
+const PLAYER_MATCH_FLAG_REGEX = /^\/matches\/\d{1,10}\/flag\/?$/;
 
 export function isPlayerClipActionPath(pathname: string): boolean {
   return PLAYER_CLIP_ACTION_REGEX.test(pathname);
+}
+
+export function isPlayerProfilePath(pathname: string): boolean {
+  return pathname === "/profile" || pathname.startsWith("/profile/");
+}
+
+export function isPlayerMatchFlagPath(pathname: string): boolean {
+  return PLAYER_MATCH_FLAG_REGEX.test(pathname);
+}
+
+export function isPlayerActionPath(pathname: string): boolean {
+  return (
+    isPlayerClipActionPath(pathname) ||
+    isPlayerProfilePath(pathname) ||
+    isPlayerMatchFlagPath(pathname)
+  );
 }

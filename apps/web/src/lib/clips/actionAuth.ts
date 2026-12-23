@@ -11,8 +11,7 @@ import {
 import { getAdminDb, getDb, getPlayerDb } from "../db.js";
 import { getWebEnv, type WebEnv } from "../env.js";
 import {
-  buildClearPlayerHintCookieHeader,
-  buildClearPlayerSessionCookieHeader,
+  appendClearPlayerCookies,
   hasPlayerSessionCookie,
   resolvePlayerSession,
   verifyPlayerCsrfToken,
@@ -98,8 +97,7 @@ export async function requirePlayerClipContext(
   const player = await resolvePlayerSession(playerDb, context.request, env);
   if (!player) {
     const headers = new Headers({ "Cache-Control": "no-store, private" });
-    headers.append("Set-Cookie", buildClearPlayerSessionCookieHeader(env));
-    headers.append("Set-Cookie", buildClearPlayerHintCookieHeader(env));
+    appendClearPlayerCookies(headers, env);
     return {
       ok: false,
       response: new Response("Sign in with Steam first.", {

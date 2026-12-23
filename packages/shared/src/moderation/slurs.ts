@@ -1368,11 +1368,15 @@ export function containsSlur(
 /**
  * Resolves a player's publicly displayed name, applying:
  * 1. Manual per-player obscuring (`player_moderation.obscure_name = true`),
- * 2. Automatic slur-rule redaction (`[Redacted]`).
+ * 2. Optional player-selected preferred display name (`player_profiles.preferred_name_raw`)
+ *    when non-empty and clean against active slur rules,
+ * 3. Ingested in-game name with automatic slur-rule redaction (`[Redacted]`).
  */
 export function resolvePublicPlayerName(params: {
   rawName: string;
   cleanName?: string;
+  preferredNameRaw?: string | null;
+  preferredNameClean?: string | null;
   moderation?: PlayerModerationOverride | null;
   slurRules: readonly SlurRuleLike[];
   slurAllowlist?: readonly string[];
@@ -1391,6 +1395,27 @@ export function resolvePublicPlayerName(params: {
   }
 
   const allowlist = params.slurAllowlist ?? [];
+
+  const preferredRaw = params.preferredNameRaw?.trim() ?? "";
+  if (preferredRaw.length > 0) {
+    const preferredClean = (
+      params.preferredNameClean ?? stripWarforkColors(preferredRaw)
+    ).trim();
+    if (
+      preferredClean.length > 0 &&
+      !containsSlur(preferredRaw, params.slurRules, allowlist) &&
+      (preferredClean === preferredRaw ||
+        !containsSlur(preferredClean, params.slurRules, allowlist))
+    ) {
+      return {
+        nameRaw: preferredRaw,
+        nameClean: preferredClean,
+        isObscured: false,
+        isSlurRedacted: false,
+      };
+    }
+  }
+
   if (
     containsSlur(params.rawName, params.slurRules, allowlist) ||
     (cleanName !== params.rawName &&

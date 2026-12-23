@@ -27,3 +27,9 @@ export {
   type EnsurePlayerRoleOptions,
   type EnsurePlayerRoleResult,
 } from "./ensurePlayerRole.js";
+export {
+  redeemDiscordLinkToken,
+  unlinkDiscordAccountByDiscordId,
+  type RedeemDiscordLinkTokenFailureReason,
+  type RedeemDiscordLinkTokenResult,
+} from "./discordLink.js";

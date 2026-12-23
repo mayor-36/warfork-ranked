@@ -1,6 +1,13 @@
 ---
 import { and, count, desc, eq, isNull, or, sql } from "drizzle-orm";
-import { adminJobs, maps, matches, playerBans, servers } from "@warfork-ranked/db";
+import {
+  adminJobs,
+  maps,
+  matches,
+  matchReviewFlags,
+  playerBans,
+  servers,
+} from "@warfork-ranked/db";
 import { hasPermission } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../components/AdminAccessGate.astro";
 import AdminLayout from "../../layouts/AdminLayout.astro";
@@ -15,7 +22,7 @@ if (!auth.ok) {
 
 const session = auth.ok ? auth.session : auth.session;
 
-const [serverStats, mapStats, matchStats, activeBanStats, recentJobs] = auth.ok
+const [serverStats, mapStats, matchStats, openFlagStats, activeBanStats, recentJobs] = auth.ok
   ? await Promise.all([
       auth.db
         .select({
@@ -35,6 +42,12 @@ const [serverStats, mapStats, matchStats, activeBanStats, recentJobs] = auth.ok
         })
         .from(matches)
         .where(eq(matches.isHidden, false)),
+      auth.db
+        .select({
+          total: count(),
+        })
+        .from(matchReviewFlags)
+        .where(eq(matchReviewFlags.status, "open")),
       auth.db
         .select({
           total: count(),
@@ -63,7 +76,9 @@ const [serverStats, mapStats, matchStats, activeBanStats, recentJobs] = auth.ok
         .orderBy(desc(adminJobs.createdAt), desc(adminJobs.id))
         .limit(20),
     ])
-  : [[{ total: 0 }], [{ total: 0 }], [{ total: 0 }], [{ total: 0 }], []];
+  : [[{ total: 0 }], [{ total: 0 }], [{ total: 0 }], [{ total: 0 }], [{ total: 0 }], []];
+
+const openFlagCount = Number(openFlagStats[0]?.total ?? 0);
 
 const canViewAllJobs =
   auth.ok && hasPermission(auth.session.role, "admin:audit_read");
@@ -141,17 +156,24 @@ const visibleJobs = auth.ok
             </div>
           </a>
           <a
-            href="/admin/matches"
+            href={openFlagCount > 0 ? "/admin/matches?tab=flags" : "/admin/matches"}
             class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
           >
-            <div class="text-muted text-xs font-semibold uppercase tracking-wider">
-              Visible Matches
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-muted text-xs font-semibold uppercase tracking-wider">
+                Visible Matches
+              </span>
+              {openFlagCount > 0 && (
+                <span class="border-war/70 bg-war/15 text-war tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                  {openFlagCount} open {openFlagCount === 1 ? "flag" : "flags"}
+                </span>
+              )}
             </div>
             <div class="tabular-mono text-ink mt-1 text-2xl font-bold">
               {Number(matchStats[0]?.total ?? 0)}
             </div>
             <div class="text-dim mt-1 text-xs">
-              Void, hide, import, or replay ratings &rarr;
+              Void, hide, triage flags, or replay ratings &rarr;
             </div>
           </a>
           <a

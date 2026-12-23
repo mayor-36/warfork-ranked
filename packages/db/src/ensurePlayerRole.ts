@@ -128,7 +128,8 @@ export async function ensurePlayerWebRole(
 
         FOREACH tbl IN ARRAY ARRAY[
           'clip_exports',
-          'clip_render_jobs'
+          'clip_render_jobs',
+          'player_profiles'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -139,9 +140,35 @@ export async function ensurePlayerWebRole(
           END IF;
         END LOOP;
 
+        -- Players can submit match review flags and read their own rows, never UPDATE/DELETE
+        IF to_regclass('public.match_review_flags') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, INSERT ON TABLE public.match_review_flags TO %I',
+            v_user
+          );
+        END IF;
+
+        -- Players generate fresh Discord link codes and revoke their own prior pending codes
+        IF to_regclass('public.discord_link_tokens') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, INSERT, DELETE ON TABLE public.discord_link_tokens TO %I',
+            v_user
+          );
+        END IF;
+
+        -- Players can view their own Discord link and unlink it; only the bot/owner inserts or updates
+        IF to_regclass('public.discord_links') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, DELETE ON TABLE public.discord_links TO %I',
+            v_user
+          );
+        END IF;
+
         FOREACH seq IN ARRAY ARRAY[
           'clip_exports_id_seq',
-          'clip_render_jobs_id_seq'
+          'clip_render_jobs_id_seq',
+          'match_review_flags_id_seq',
+          'discord_link_tokens_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(

@@ -1,0 +1,33 @@
+---
+import { getCountryName, normalizeCountryCode } from "@warfork-ranked/shared";
+
+interface Props {
+  code: string | null | undefined;
+  size?: "sm" | "md";
+  class?: string;
+}
+
+const { code, size = "sm", class: className } = Astro.props;
+const normalized = normalizeCountryCode(code);
+const countryName = normalized ? getCountryName(normalized) : null;
+const width = size === "md" ? 24 : 18;
+const height = size === "md" ? 18 : 13;
+---
+
+{
+  normalized && countryName && (
+    <img
+      src={`/flags/${normalized.toLowerCase()}.svg`}
+      alt={countryName}
+      title={countryName}
+      width={width}
+      height={height}
+      loading="lazy"
+      decoding="async"
+      class:list={[
+        "border-border/60 inline-block shrink-0 border align-middle",
+        className,
+      ]}
+    />
+  )
+}

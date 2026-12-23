@@ -3,8 +3,11 @@ import {
   asc,
   desc,
   eq,
+  exists,
+  ilike,
   inArray,
   isNotNull,
+  or,
   sql,
   type SQL,
 } from "drizzle-orm";
@@ -12,6 +15,7 @@ import {
   clips,
   matches,
   matchParticipants,
+  playerProfiles,
   type Database,
 } from "@warfork-ranked/db";
 import {
@@ -66,7 +70,7 @@ function visibleClipPredicate(): SQL {
   ) as SQL;
 }
 
-function filterPredicates(filters: ClipFilters): SQL[] {
+function filterPredicates(db: Database, filters: ClipFilters): SQL[] {
   const preds: SQL[] = [];
   if (filters.map) {
     preds.push(eq(clips.mapName, filters.map));
@@ -82,8 +86,30 @@ function filterPredicates(filters: ClipFilters): SQL[] {
     if (STEAM_ID_64_REGEX.test(q)) {
       preds.push(eq(clips.povSteamId, q));
     } else if (q.length > 0) {
+      const pattern = `%${escapeLikePattern(q)}%`;
+      const notObscuredSql = sql`NOT EXISTS (
+        SELECT 1 FROM player_moderation pm
+        WHERE pm.steam_id = ${clips.povSteamId}
+          AND pm.obscure_name = true
+      )`;
       preds.push(
-        sql`${clips.povNameClean} ILIKE ${"%" + escapeLikePattern(q) + "%"}`,
+        and(
+          notObscuredSql,
+          or(
+            ilike(clips.povNameClean, pattern),
+            exists(
+              db
+                .select({ one: sql`1` })
+                .from(playerProfiles)
+                .where(
+                  and(
+                    eq(playerProfiles.steamId, clips.povSteamId),
+                    ilike(playerProfiles.preferredNameClean, pattern),
+                  ),
+                ),
+            ),
+          ),
+        ) as SQL,
       );
     }
   }
@@ -171,7 +197,7 @@ async function mapClipRows(
 
   const modCtx = await loadPublicModerationContext(db, [...steamIds]);
   return rows.map((row) => {
-    const pov = modCtx.resolveName(
+    const pov = modCtx.resolveIdentityName(
       row.povSteamId,
       row.povNameRaw,
       row.povNameClean,
@@ -180,7 +206,7 @@ async function mapClipRows(
       opponentSteamIdByRowKey.get(`${row.matchId}:${row.povSteamId}`) ?? null;
     const opp =
       row.opponentNameRaw !== null
-        ? modCtx.resolveName(
+        ? modCtx.resolveIdentityName(
             oppSteamId,
             row.opponentNameRaw,
             row.opponentNameClean ?? row.opponentNameRaw,
@@ -217,7 +243,15 @@ export async function listPublicClips(
 ): Promise<{ items: PublicClipItem[]; total: number }> {
   const pageSize = params.pageSize ?? CLIPS_PAGE_SIZE;
   const page = Math.max(1, params.page);
-  const where = and(visibleClipPredicate(), ...filterPredicates(params));
+
+  if (params.player && params.player.trim().length > 0) {
+    const modCtx = await loadPublicModerationContext(db, []);
+    if (modCtx.isTextSlur(params.player.trim())) {
+      return { items: [], total: 0 };
+    }
+  }
+
+  const where = and(visibleClipPredicate(), ...filterPredicates(db, params));
 
   const [countRows, rows] = await Promise.all([
     db

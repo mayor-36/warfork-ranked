@@ -1,5 +1,10 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, lt } from "drizzle-orm";
+import {
+  isEnabledRegion,
+  STEAM_ID_64_REGEX,
+  type EnabledRegionSlug,
+} from "@warfork-ranked/shared";
 import { playerSessions, type Database } from "@warfork-ranked/db";
 import { getWebEnv, type WebEnv } from "./env.js";
 import {
@@ -13,6 +18,8 @@ export const PLAYER_SESSION_ABSOLUTE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const LAST_SEEN_REFRESH_INTERVAL_MS = 60 * 1000;
 
 export const PLAYER_HINT_COOKIE_NAME = "wf_player_hint";
+export const PLAYER_STEAM_COOKIE_NAME = "wf_player_steam";
+export const PLAYER_REGION_COOKIE_NAME = "wf_region";
 export const LOGIN_NEXT_COOKIE_NAME = "wf_login_next";
 export const LOGIN_STATE_COOKIE_NAME = "wf_login_state";
 export const LOGIN_NEXT_MAX_AGE_SECONDS = 300;
@@ -78,6 +85,68 @@ export function buildPlayerHintCookieHeader(
 
 export function buildClearPlayerHintCookieHeader(env: EnvUrl): string {
   return buildPlayerHintCookieHeader(env, 0, "");
+}
+
+/** Non-secret, JS-readable SteamID64 hint for My Stats & Edit Profile UI links. Never trusted for auth. */
+export function buildPlayerSteamCookieHeader(
+  steamId: string,
+  env: EnvUrl,
+  maxAgeSeconds = Math.floor(PLAYER_SESSION_ABSOLUTE_TTL_MS / 1000),
+): string {
+  const value = STEAM_ID_64_REGEX.test(steamId) ? steamId : "";
+  const parts = [
+    `${PLAYER_STEAM_COOKIE_NAME}=${value}`,
+    "Path=/",
+    "SameSite=Lax",
+    `Max-Age=${value ? maxAgeSeconds : 0}`,
+  ];
+  if (isHttps(env)) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export function buildClearPlayerSteamCookieHeader(env: EnvUrl): string {
+  return buildPlayerSteamCookieHeader("", env, 0);
+}
+
+/** Non-secret default region preference cookie mirrored from player_profiles.default_region. */
+export function buildPlayerRegionCookieHeader(
+  region: string,
+  env: EnvUrl,
+  maxAgeSeconds = Math.floor(PLAYER_SESSION_ABSOLUTE_TTL_MS / 1000),
+): string {
+  const cleaned = region.trim().toLowerCase();
+  const value = isEnabledRegion(cleaned) ? cleaned : "";
+  const parts = [
+    `${PLAYER_REGION_COOKIE_NAME}=${value}`,
+    "Path=/",
+    "SameSite=Lax",
+    `Max-Age=${value ? maxAgeSeconds : 0}`,
+  ];
+  if (isHttps(env)) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export function buildClearPlayerRegionCookieHeader(env: EnvUrl): string {
+  return buildPlayerRegionCookieHeader("", env, 0);
+}
+
+export function appendClearPlayerCookies(headers: Headers, env: EnvUrl): void {
+  headers.append("Set-Cookie", buildClearPlayerSessionCookieHeader(env));
+  headers.append("Set-Cookie", buildClearPlayerHintCookieHeader(env));
+  headers.append("Set-Cookie", buildClearPlayerSteamCookieHeader(env));
+  headers.append("Set-Cookie", buildClearPlayerRegionCookieHeader(env));
+}
+
+export function readPreferredRegionCookie(
+  request: Request,
+): EnabledRegionSlug | null {
+  const cookies = parseCookies(request.headers.get("cookie"));
+  const raw = cookies[PLAYER_REGION_COOKIE_NAME]?.trim().toLowerCase() ?? "";
+  return isEnabledRegion(raw) ? raw : null;
 }
 
 export function hasPlayerSessionCookie(

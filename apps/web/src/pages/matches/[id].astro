@@ -2,10 +2,13 @@
 import {
   calculateAccuracy,
   getRegionLabel,
+  MATCH_REVIEW_REASON_LABELS,
+  MATCH_REVIEW_REASONS,
   WEAPONS_ORDERED,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import ClipCard from "../../components/ClipCard.astro";
+import CountryFlag from "../../components/CountryFlag.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import WeaponIcon from "../../components/WeaponIcon.astro";
 import ItemIcon from "../../components/ItemIcon.astro";
@@ -153,17 +156,19 @@ const tierClassMap = {
             <div class="space-y-1 md:col-span-4 md:text-right">
               {p0 ? (
                 <>
-                  <div class="text-xl font-semibold">
+                  <div class="flex items-center gap-2 text-xl font-semibold md:justify-end">
                     {p0.steamId && !p0.profileHidden ? (
                       <a
                         href={`/players/${p0.steamId}?region=${encodeURIComponent(match.region)}`}
-                        class="no-underline hover:underline"
+                        class="inline-flex items-center gap-2 no-underline hover:underline"
                       >
                         <WarforkName raw={p0.nameRaw} />
+                        <CountryFlag code={p0.countryCode} />
                       </a>
                     ) : (
-                      <span>
+                      <span class="inline-flex items-center gap-2">
                         <WarforkName raw={p0.nameRaw} />
+                        <CountryFlag code={p0.countryCode} />
                         {p0.isBot && (
                           <span class="text-dim tabular-mono ml-1 text-xs">
                             [bot]
@@ -268,16 +273,18 @@ const tierClassMap = {
             <div class="space-y-1 md:col-span-4 md:text-left">
               {p1 ? (
                 <>
-                  <div class="text-xl font-semibold">
+                  <div class="flex items-center gap-2 text-xl font-semibold">
                     {p1.steamId && !p1.profileHidden ? (
                       <a
                         href={`/players/${p1.steamId}?region=${encodeURIComponent(match.region)}`}
-                        class="no-underline hover:underline"
+                        class="inline-flex items-center gap-2 no-underline hover:underline"
                       >
+                        <CountryFlag code={p1.countryCode} />
                         <WarforkName raw={p1.nameRaw} />
                       </a>
                     ) : (
-                      <span>
+                      <span class="inline-flex items-center gap-2">
+                        <CountryFlag code={p1.countryCode} />
                         <WarforkName raw={p1.nameRaw} />
                         {p1.isBot && (
                           <span class="text-dim tabular-mono ml-1 text-xs">
@@ -384,6 +391,91 @@ const tierClassMap = {
                 <span class="text-muted tabular-mono">Awaiting R2 upload</span>
               ) : null}
             </div>
+          </div>
+
+          {/* Private Match Review Flagging (progressive enhancement via /js/match-flag.js; CDN-safe) */}
+          <div
+            data-match-flag-root
+            data-match-id={String(match.id)}
+            hidden
+            class="border-border bg-canvas/40 border-t px-4 py-2.5 text-sm"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span
+                data-match-flag-status
+                hidden
+                class="border-war/50 bg-war/10 text-war tabular-mono border px-2 py-0.5 text-xs font-medium"
+              ></span>
+              <button
+                type="button"
+                data-match-flag-toggle
+                hidden
+                class="border-border bg-surface text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs font-medium transition-colors"
+              >
+                Flag match for review
+              </button>
+            </div>
+
+            <form
+              data-match-flag-form
+              hidden
+              method="post"
+              action={`/matches/${match.id}/flag`}
+              class="mt-3 space-y-2.5"
+            >
+              <input type="hidden" name="_csrf" value="" data-match-flag-csrf />
+              <div class="grid gap-2.5 sm:grid-cols-12">
+                <div class="sm:col-span-4">
+                  <label for="match-flag-reason" class="text-muted block text-xs">
+                    Reason
+                  </label>
+                  <select
+                    id="match-flag-reason"
+                    name="reason"
+                    required
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  >
+                    {MATCH_REVIEW_REASONS.map((r) => (
+                      <option value={r}>{MATCH_REVIEW_REASON_LABELS[r]}</option>
+                    ))}
+                  </select>
+                </div>
+                <div class="sm:col-span-8">
+                  <label for="match-flag-details" class="text-muted block text-xs">
+                    Details (optional, max 500 chars — private to staff)
+                  </label>
+                  <textarea
+                    id="match-flag-details"
+                    name="details"
+                    rows={2}
+                    maxlength={500}
+                    placeholder="Timestamps, demo moments, or context for staff..."
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  ></textarea>
+                </div>
+              </div>
+              <div
+                data-match-flag-error
+                hidden
+                class="border-negative/60 bg-negative/10 text-negative border px-2.5 py-1.5 text-xs"
+              ></div>
+              <div class="flex items-center gap-2">
+                <button
+                  type="submit"
+                  data-match-flag-submit
+                  class="border-war/70 bg-war/15 text-war hover:bg-war/25 cursor-pointer border px-3 py-1 text-xs font-semibold"
+                >
+                  Submit Report
+                </button>
+                <button
+                  type="button"
+                  data-match-flag-cancel
+                  class="text-muted hover:text-ink cursor-pointer px-2 py-1 text-xs"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
           </div>
 
           {match.achievementsUnlocked.length > 0 && (
@@ -665,4 +757,5 @@ const tierClassMap = {
       </div>
     )
   }
+  {match && <script src="/js/match-flag.js" defer></script>}
 </BaseLayout>

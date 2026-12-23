@@ -9,9 +9,11 @@ import {
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
+import CountryFlag from "../../components/CountryFlag.astro";
 import Pagination from "../../components/Pagination.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import { getDb } from "../../lib/db.js";
+import { readPreferredRegionCookie } from "../../lib/playerSession.js";
 import { getLeaderboard } from "../../lib/queries/leaderboard.js";
 import { getRegisteredMapsForGametype } from "../../lib/queries/maps.js";
 import {
@@ -23,9 +25,22 @@ import {
   sanitizeSearchQuery,
 } from "../../lib/format.js";
 
-const db = getDb();
 const params = Astro.url.searchParams;
 
+if (!params.has("region")) {
+  const next = new URLSearchParams(params);
+  next.set("region", readPreferredRegionCookie(Astro.request) ?? DEFAULT_REGION);
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: `/leaderboard?${next.toString()}`,
+      "Cache-Control": "private, no-store",
+      Vary: "Cookie",
+    },
+  });
+}
+
+const db = getDb();
 const rawRegion = params.get("region")?.trim().toLowerCase() ?? "";
 const region: EnabledRegionSlug = isEnabledRegion(rawRegion)
   ? rawRegion
@@ -256,8 +271,9 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
                       <td>
                         <a
                           href={playerHref}
-                          class="font-medium no-underline hover:underline"
+                          class="inline-flex items-center gap-1.5 font-medium no-underline hover:underline"
                         >
+                          <CountryFlag code={entry.countryCode} />
                           <WarforkName raw={entry.latestNameRaw} />
                         </a>
                         {entry.isProvisional && (

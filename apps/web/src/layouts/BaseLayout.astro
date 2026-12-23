@@ -111,6 +111,28 @@ const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
             class="text-muted hover:text-ink border-b-2 border-transparent px-3 py-3 text-[0.95rem] font-medium no-underline hover:no-underline"
             rel="nofollow">Sign in</a
           >
+          <a
+            data-nav-signed-in
+            hidden
+            href="/profile"
+            aria-current={isActiveNav("/profile", pathname) ? "page" : undefined}
+            class:list={[
+              "border-b-2 px-3 py-3 text-[0.95rem] font-medium no-underline transition-colors hover:no-underline",
+              isActiveNav("/profile", pathname)
+                ? "border-fork text-ink"
+                : "text-muted hover:text-ink border-transparent",
+            ]}
+          >
+            Profile
+          </a>
+          <a
+            data-nav-my-stats
+            hidden
+            href="/leaderboard"
+            class="text-muted hover:text-ink border-b-2 border-transparent px-3 py-3 text-[0.95rem] font-medium no-underline hover:no-underline"
+          >
+            My Stats
+          </a>
           <form
             data-nav-signed-in
             hidden
@@ -118,10 +140,15 @@ const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
             action="/auth/logout"
             class="flex items-center gap-2 px-3"
           >
-            <input type="hidden" name="return_to" value={pathname + Astro.url.search} />
-            <span class="border-border text-dim border px-1.5 py-0.5 text-[11px] uppercase">
-              Steam
-            </span>
+            <input
+              type="hidden"
+              name="return_to"
+              value={
+                pathname === "/profile" || pathname.startsWith("/profile/")
+                  ? "/leaderboard"
+                  : pathname + Astro.url.search
+              }
+            />
             <button
               type="submit"
               class="text-muted hover:text-ink cursor-pointer py-3 text-[0.95rem] font-medium"

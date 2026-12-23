@@ -10,6 +10,7 @@ import {
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import AchievementBadge from "../../components/AchievementBadge.astro";
 import ClipCard from "../../components/ClipCard.astro";
+import CountryFlag from "../../components/CountryFlag.astro";
 import Pagination from "../../components/Pagination.astro";
 import RatingChart from "../../components/RatingChart.astro";
 import WarforkName from "../../components/WarforkName.astro";
@@ -135,8 +136,9 @@ const tierClassMap = {
           <div
             class="flex flex-col justify-between gap-4 px-5 py-4 lg:flex-row lg:items-center"
           >
-            <div class="space-y-1">
+            <div class="space-y-1.5">
               <div class="flex flex-wrap items-center gap-2.5">
+                <CountryFlag code={profile.player.countryCode} size="md" />
                 <h1 class="text-ink text-2xl font-semibold tracking-tight sm:text-3xl">
                   <WarforkName raw={profile.player.latestNameRaw} />
                 </h1>
@@ -175,13 +177,68 @@ const tierClassMap = {
                     [provisional]
                   </span>
                 )}
+                <a
+                  data-own-profile-edit
+                  data-profile-steam-id={profile.player.steamId}
+                  hidden
+                  href="/profile"
+                  class="border-fork/60 bg-canvas text-fork hover:bg-fork/10 tabular-mono border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline"
+                >
+                  Edit Profile
+                </a>
               </div>
-              <div class="text-dim tabular-mono flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm">
+              <div class="text-dim tabular-mono flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
                 <span>{profile.player.steamId}</span>
                 <span>·</span>
                 <span>first seen {formatUtcDate(profile.player.firstSeenAt)}</span>
                 <span>·</span>
                 <span>last seen {formatUtcDate(profile.player.lastSeenAt)}</span>
+                <span>·</span>
+                <span class="inline-flex items-center gap-2">
+                  <a
+                    href={`https://steamcommunity.com/profiles/${encodeURIComponent(profile.player.steamId)}`}
+                    target="_blank"
+                    rel="noopener noreferrer ugc nofollow"
+                    title="Steam Profile"
+                    aria-label="Steam Profile"
+                    class="text-muted hover:text-ink inline-flex items-center gap-1 text-xs no-underline hover:no-underline"
+                  >
+                    <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658a3.387 3.387 0 0 1 1.912-.59c.064 0 .127.003.19.008l2.861-4.142V8.91a4.528 4.528 0 0 1 4.524-4.524 4.528 4.528 0 0 1 4.524 4.524 4.528 4.528 0 0 1-4.524 4.524h-.105l-4.076 2.911c0 .052.004.105.004.159 0 1.875-1.515 3.396-3.39 3.396a3.406 3.406 0 0 1-3.362-2.898L.453 15.075A11.98 11.98 0 0 0 11.979 24c6.627 0 12-5.373 12-12s-5.373-12-12-12z" />
+                    </svg>
+                    <span>Steam</span>
+                  </a>
+                  {profile.player.twitchUrl && (
+                    <a
+                      href={profile.player.twitchUrl}
+                      target="_blank"
+                      rel="noopener noreferrer ugc nofollow"
+                      title={`Twitch: ${profile.player.twitchHandle}`}
+                      aria-label="Twitch Channel"
+                      class="text-muted hover:text-fork inline-flex items-center gap-1 text-xs no-underline hover:no-underline"
+                    >
+                      <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <path d="M11.571 4.714h1.715v5.143H11.57zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714Z" />
+                      </svg>
+                      <span>Twitch</span>
+                    </a>
+                  )}
+                  {profile.player.youtubeUrl && (
+                    <a
+                      href={profile.player.youtubeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer ugc nofollow"
+                      title="YouTube Channel"
+                      aria-label="YouTube Channel"
+                      class="text-muted hover:text-war inline-flex items-center gap-1 text-xs no-underline hover:no-underline"
+                    >
+                      <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z" />
+                      </svg>
+                      <span>YouTube</span>
+                    </a>
+                  )}
+                </span>
               </div>
             </div>
 

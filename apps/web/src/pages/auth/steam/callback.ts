@@ -1,7 +1,7 @@
 import type { APIRoute } from "astro";
 import { eq } from "drizzle-orm";
-import { resolveEffectiveRole } from "@warfork-ranked/shared";
-import { adminUsers } from "@warfork-ranked/db";
+import { isEnabledRegion, resolveEffectiveRole } from "@warfork-ranked/shared";
+import { adminUsers, playerProfiles } from "@warfork-ranked/db";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import { getAdminClientIp } from "../../../lib/admin/pageHelpers.js";
 import {
@@ -17,7 +17,10 @@ import { getWebEnv } from "../../../lib/env.js";
 import {
   buildClearLoginNextCookieHeader,
   buildClearLoginStateCookieHeader,
+  buildClearPlayerRegionCookieHeader,
   buildPlayerHintCookieHeader,
+  buildPlayerRegionCookieHeader,
+  buildPlayerSteamCookieHeader,
   createPlayerSession,
   getPlayerSessionCookieName,
   LOGIN_NEXT_COOKIE_NAME,
@@ -115,7 +118,7 @@ export const GET: APIRoute = async (context) => {
   }
 
   const { steamId } = verification;
-  const next = sanitizeNextPath(cookies[LOGIN_NEXT_COOKIE_NAME]) ?? "/clips";
+  const next = sanitizeNextPath(cookies[LOGIN_NEXT_COOKIE_NAME]) ?? "/profile";
   const userAgent = context.request.headers.get("user-agent");
 
   // Revoke any prior player/admin session tokens before issuing fresh ones
@@ -134,16 +137,30 @@ export const GET: APIRoute = async (context) => {
     );
   }
 
-  const playerSession = await createPlayerSession(playerDb, {
-    steamId,
-    ipAddress: ip,
-    userAgent,
-    env,
-  });
+  const [playerSession, profileRows] = await Promise.all([
+    createPlayerSession(playerDb, {
+      steamId,
+      ipAddress: ip,
+      userAgent,
+      env,
+    }),
+    playerDb
+      .select({ defaultRegion: playerProfiles.defaultRegion })
+      .from(playerProfiles)
+      .where(eq(playerProfiles.steamId, steamId))
+      .limit(1),
+  ]);
 
+  const defaultRegion = profileRows[0]?.defaultRegion ?? null;
   const headers = new Headers({ "Cache-Control": "no-store, private" });
   headers.append("Set-Cookie", playerSession.cookieHeader);
   headers.append("Set-Cookie", buildPlayerHintCookieHeader(env));
+  headers.append("Set-Cookie", buildPlayerSteamCookieHeader(steamId, env));
+  if (defaultRegion && isEnabledRegion(defaultRegion)) {
+    headers.append("Set-Cookie", buildPlayerRegionCookieHeader(defaultRegion, env));
+  } else {
+    headers.append("Set-Cookie", buildClearPlayerRegionCookieHeader(env));
+  }
   headers.append("Set-Cookie", buildClearLoginNextCookieHeader(env));
   headers.append("Set-Cookie", buildClearLoginStateCookieHeader(env));
 

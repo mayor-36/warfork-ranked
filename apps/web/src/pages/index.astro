@@ -1,4 +1,20 @@
 ---
-const target = `/leaderboard${Astro.url.search}`;
-return Astro.redirect(target, 302);
+import { DEFAULT_REGION, isEnabledRegion } from "@warfork-ranked/shared";
+import { readPreferredRegionCookie } from "../lib/playerSession.js";
+
+const params = new URLSearchParams(Astro.url.searchParams);
+const rawRegion = params.get("region")?.trim().toLowerCase() ?? "";
+if (!rawRegion || !isEnabledRegion(rawRegion)) {
+  const targetRegion = readPreferredRegionCookie(Astro.request) ?? DEFAULT_REGION;
+  params.set("region", targetRegion);
+}
+
+return new Response(null, {
+  status: 302,
+  headers: {
+    Location: `/leaderboard?${params.toString()}`,
+    "Cache-Control": "private, no-store",
+    Vary: "Cookie",
+  },
+});
 ---

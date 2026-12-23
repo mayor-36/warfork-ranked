@@ -2,13 +2,16 @@ import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   playerBans,
   playerModeration,
+  playerProfiles,
   slurAllowlist,
   slurRules,
   type Database,
 } from "@warfork-ranked/db";
 import {
   containsSlur,
+  normalizeCountryCode,
   resolvePublicPlayerName,
+  type CountryCode,
   type PlayerModerationOverride,
   type ResolvedPublicPlayerName,
   type SlurMatchMode,
@@ -20,14 +23,31 @@ export interface PublicActiveBanInfo {
   expiresAt: Date | null;
 }
 
+export interface PublicPlayerProfileInfo {
+  countryCode: CountryCode | null;
+  preferredNameRaw: string | null;
+  preferredNameClean: string | null;
+  twitchHandle: string | null;
+  youtubeUrl: string | null;
+  defaultRegion: string | null;
+}
+
 export interface PublicModerationContext {
   slurRules: SlurRuleLike[];
   slurAllowlist: string[];
+  /** Match-time faithful name resolution (obscure + slur only; no preferred name override). */
   resolveName(
     steamId: string | null | undefined,
     rawName: string,
     cleanName?: string,
   ): ResolvedPublicPlayerName;
+  /** Player-identity name resolution (obscure > clean preferred name > ingested name + slur). */
+  resolveIdentityName(
+    steamId: string | null | undefined,
+    rawName: string,
+    cleanName?: string,
+  ): ResolvedPublicPlayerName;
+  getProfile(steamId: string | null | undefined): PublicPlayerProfileInfo | null;
   isNameObscured(steamId: string | null | undefined): boolean;
   isProfileHidden(steamId: string | null | undefined): boolean;
   getActiveBan(steamId: string | null | undefined): PublicActiveBanInfo | null;
@@ -79,7 +99,7 @@ export async function loadPublicModerationContext(
     ),
   ];
 
-  const [ruleRows, allowRows, modRows, banRows] = await Promise.all([
+  const [ruleRows, allowRows, modRows, banRows, profileRows] = await Promise.all([
     db
       .select({
         id: slurRules.id,
@@ -122,6 +142,20 @@ export async function loadPublicModerationContext(
             ),
           )
       : Promise.resolve([]),
+    uniqueSteamIds.length > 0
+      ? db
+          .select({
+            steamId: playerProfiles.steamId,
+            countryCode: playerProfiles.countryCode,
+            preferredNameRaw: playerProfiles.preferredNameRaw,
+            preferredNameClean: playerProfiles.preferredNameClean,
+            twitchHandle: playerProfiles.twitchHandle,
+            youtubeUrl: playerProfiles.youtubeUrl,
+            defaultRegion: playerProfiles.defaultRegion,
+          })
+          .from(playerProfiles)
+          .where(inArray(playerProfiles.steamId, uniqueSteamIds))
+      : Promise.resolve([]),
   ]);
 
   const rules: SlurRuleLike[] = ruleRows.map((r) => ({
@@ -147,6 +181,18 @@ export async function loadPublicModerationContext(
     });
   }
 
+  const profileBySteam = new Map<string, PublicPlayerProfileInfo>();
+  for (const row of profileRows) {
+    profileBySteam.set(row.steamId, {
+      countryCode: normalizeCountryCode(row.countryCode),
+      preferredNameRaw: row.preferredNameRaw,
+      preferredNameClean: row.preferredNameClean,
+      twitchHandle: row.twitchHandle,
+      youtubeUrl: row.youtubeUrl,
+      defaultRegion: row.defaultRegion,
+    });
+  }
+
   return {
     slurRules: rules,
     slurAllowlist: allowlist,
@@ -159,6 +205,23 @@ export async function loadPublicModerationContext(
         slurRules: rules,
         slurAllowlist: allowlist,
       });
+    },
+    resolveIdentityName(steamId, rawName, cleanName) {
+      const mod = steamId ? (modBySteam.get(steamId) ?? null) : null;
+      const profile = steamId ? (profileBySteam.get(steamId) ?? null) : null;
+      return resolvePublicPlayerName({
+        rawName,
+        cleanName,
+        preferredNameRaw: profile?.preferredNameRaw ?? null,
+        preferredNameClean: profile?.preferredNameClean ?? null,
+        moderation: mod,
+        slurRules: rules,
+        slurAllowlist: allowlist,
+      });
+    },
+    getProfile(steamId) {
+      if (!steamId) return null;
+      return profileBySteam.get(steamId) ?? null;
     },
     isNameObscured(steamId) {
       if (!steamId) return false;

@@ -14,15 +14,20 @@ import {
   sql,
 } from "drizzle-orm";
 import {
+  discordLinks,
+  discordLinkTokens,
   moderationEvents,
   playerBans,
   playerModeration,
+  playerProfiles,
   players,
   servers,
   slurAllowlist,
   slurRules,
 } from "@warfork-ranked/db";
 import {
+  adminDiscordUnlinkSchema,
+  adminProfileClearSchema,
   BAN_DURATION_PRESETS,
   containsSlur,
   MODERATION_EVENT_TYPES,
@@ -31,6 +36,7 @@ import {
   playerBanUpdateSchema,
   playerModerationUpsertSchema,
   REDACTED_NAME,
+  STEAM_ID_64_REGEX,
   type SlurMatchMode,
   type SlurRuleLike,
 } from "@warfork-ranked/shared";
@@ -352,6 +358,119 @@ if (Astro.request.method === "POST") {
       });
     }
 
+    if (action === "profile_clear") {
+      const parsed = adminProfileClearSchema.parse({
+        steamId: formString(formData, "steamId"),
+        clearPreferredName: formBoolean(formData, "clearPreferredName"),
+        clearCountry: formBoolean(formData, "clearCountry"),
+        clearSocials: formBoolean(formData, "clearSocials"),
+        clearDefaultRegion: formBoolean(formData, "clearDefaultRegion"),
+        clearAll: formBoolean(formData, "clearAll"),
+        note: formString(formData, "note") || null,
+      });
+
+      const now = new Date();
+      const setValues: Partial<typeof playerProfiles.$inferInsert> = {
+        updatedAt: now,
+      };
+      const clearedFields: string[] = [];
+
+      if (parsed.clearAll || parsed.clearPreferredName) {
+        setValues.preferredNameRaw = null;
+        setValues.preferredNameClean = null;
+        clearedFields.push("preferred_name");
+      }
+      if (parsed.clearAll || parsed.clearCountry) {
+        setValues.countryCode = null;
+        clearedFields.push("country_code");
+      }
+      if (parsed.clearAll || parsed.clearSocials) {
+        setValues.twitchHandle = null;
+        setValues.youtubeUrl = null;
+        clearedFields.push("socials");
+      }
+      if (parsed.clearAll || parsed.clearDefaultRegion) {
+        setValues.defaultRegion = null;
+        clearedFields.push("default_region");
+      }
+
+      const updated = await auth.db
+        .update(playerProfiles)
+        .set(setValues)
+        .where(eq(playerProfiles.steamId, parsed.steamId))
+        .returning({ steamId: playerProfiles.steamId });
+
+      if (!updated[0]) {
+        throw new Error(`No player_profiles row exists for ${parsed.steamId}.`);
+      }
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "player.profile_clear",
+        targetType: "player",
+        targetId: parsed.steamId,
+        payload: { clearedFields, note: parsed.note },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus(
+        `/admin/moderation?inspectSteamId=${encodeURIComponent(parsed.steamId)}#profile-discord-section`,
+        {
+          notice: `Cleared profile fields (${clearedFields.join(", ")}) for ${parsed.steamId}.`,
+        },
+      );
+    }
+
+    if (action === "discord_unlink") {
+      const parsed = adminDiscordUnlinkSchema.parse({
+        steamId: formString(formData, "steamId"),
+        note: formString(formData, "note") || null,
+      });
+
+      const removed = await auth.db.transaction(async (tx) => {
+        const deletedLinks = await tx
+          .delete(discordLinks)
+          .where(eq(discordLinks.steamId, parsed.steamId))
+          .returning({
+            discordUserId: discordLinks.discordUserId,
+            discordUsername: discordLinks.discordUsername,
+          });
+        await tx
+          .delete(discordLinkTokens)
+          .where(
+            and(
+              eq(discordLinkTokens.steamId, parsed.steamId),
+              isNull(discordLinkTokens.consumedAt),
+            ),
+          );
+        return deletedLinks[0] ?? null;
+      });
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "player.discord_unlink",
+        targetType: "player",
+        targetId: parsed.steamId,
+        payload: {
+          discordUserId: removed?.discordUserId ?? null,
+          discordUsername: removed?.discordUsername ?? null,
+          note: parsed.note,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus(
+        `/admin/moderation?inspectSteamId=${encodeURIComponent(parsed.steamId)}#profile-discord-section`,
+        {
+          notice: removed
+            ? `Force-unlinked Discord (${removed.discordUsername || removed.discordUserId}) from ${parsed.steamId}.`
+            : `No active Discord link found for ${parsed.steamId} (pending tokens cleared).`,
+        },
+      );
+    }
+
     throw new Error(`Unknown action "${action}".`);
   } catch (err: unknown) {
     return redirectWithStatus("/admin/moderation", {
@@ -374,6 +493,10 @@ const eventServerId = /^\d+$/.test(eventServerIdRaw)
   : null;
 const eventSteamFilter = sanitizeSearchQuery(params.get("eventSteamId"));
 const eventSinceRaw = params.get("since")?.trim() || "";
+const rawInspectSteamId = params.get("inspectSteamId")?.trim() || "";
+const inspectSteamId = STEAM_ID_64_REGEX.test(rawInspectSteamId)
+  ? rawInspectSteamId
+  : "";
 
 const banConditions = [];
 if (banStatusFilter === "active") {
@@ -421,81 +544,150 @@ if (eventSinceRaw && /^\d{4}-\d{2}-\d{2}$/.test(eventSinceRaw)) {
   }
 }
 
-const [banRows, moderationRows, eventRows, serverList, activeSlurRows, allowRows] =
-  auth.ok
-    ? await Promise.all([
-        auth.db
-          .select({
-            id: playerBans.id,
-            steamId: playerBans.steamId,
-            hideProfile: playerBans.hideProfile,
-            reason: playerBans.reason,
-            adminNote: playerBans.adminNote,
-            createdBySteamId: playerBans.createdBySteamId,
-            expiresAt: playerBans.expiresAt,
-            revokedAt: playerBans.revokedAt,
-            revokedBySteamId: playerBans.revokedBySteamId,
-            revokeReason: playerBans.revokeReason,
-            createdAt: playerBans.createdAt,
-            playerLatestName: players.latestName,
-            playerLatestNameRaw: players.latestNameRaw,
-          })
-          .from(playerBans)
-          .leftJoin(players, eq(playerBans.steamId, players.steamId))
-          .where(banConditions.length > 0 ? and(...banConditions) : undefined)
-          .orderBy(desc(playerBans.createdAt), desc(playerBans.id))
-          .limit(100),
-        auth.db
-          .select({
-            steamId: playerModeration.steamId,
-            obscureName: playerModeration.obscureName,
-            displayNameOverride: playerModeration.displayNameOverride,
-            note: playerModeration.note,
-            updatedBySteamId: playerModeration.updatedBySteamId,
-            updatedAt: playerModeration.updatedAt,
-            playerLatestName: players.latestName,
-          })
-          .from(playerModeration)
-          .leftJoin(players, eq(playerModeration.steamId, players.steamId))
-          .orderBy(desc(playerModeration.updatedAt))
-          .limit(100),
-        auth.db
-          .select({
-            id: moderationEvents.id,
-            serverId: moderationEvents.serverId,
-            serverSlug: servers.slug,
-            eventType: moderationEvents.eventType,
-            steamId: moderationEvents.steamId,
-            playerNameRaw: moderationEvents.playerNameRaw,
-            playerNameClean: moderationEvents.playerNameClean,
-            channel: moderationEvents.channel,
-            offendingText: moderationEvents.offendingText,
-            matchedRuleId: moderationEvents.matchedRuleId,
-            matchedTerm: moderationEvents.matchedTerm,
-            occurredAt: moderationEvents.occurredAt,
-          })
-          .from(moderationEvents)
-          .innerJoin(servers, eq(moderationEvents.serverId, servers.id))
-          .where(eventConditions.length > 0 ? and(...eventConditions) : undefined)
-          .orderBy(desc(moderationEvents.occurredAt), desc(moderationEvents.id))
-          .limit(100),
-        auth.db
-          .select({ id: servers.id, slug: servers.slug })
-          .from(servers)
-          .orderBy(asc(servers.slug)),
-        auth.db
-          .select({
-            id: slurRules.id,
-            normalizedTerm: slurRules.normalizedTerm,
-            matchMode: slurRules.matchMode,
-          })
-          .from(slurRules)
-          .where(eq(slurRules.isActive, true)),
-        auth.db
-          .select({ normalizedTerm: slurAllowlist.normalizedTerm })
-          .from(slurAllowlist),
-      ])
-    : [[], [], [], [], [], []];
+const [
+  banRows,
+  moderationRows,
+  eventRows,
+  serverList,
+  activeSlurRows,
+  allowRows,
+  recentProfiles,
+  recentDiscordLinks,
+  inspectedProfileRows,
+  inspectedDiscordRows,
+  inspectedPlayerRows,
+] = auth.ok
+  ? await Promise.all([
+      auth.db
+        .select({
+          id: playerBans.id,
+          steamId: playerBans.steamId,
+          hideProfile: playerBans.hideProfile,
+          reason: playerBans.reason,
+          adminNote: playerBans.adminNote,
+          createdBySteamId: playerBans.createdBySteamId,
+          expiresAt: playerBans.expiresAt,
+          revokedAt: playerBans.revokedAt,
+          revokedBySteamId: playerBans.revokedBySteamId,
+          revokeReason: playerBans.revokeReason,
+          createdAt: playerBans.createdAt,
+          playerLatestName: players.latestName,
+          playerLatestNameRaw: players.latestNameRaw,
+        })
+        .from(playerBans)
+        .leftJoin(players, eq(playerBans.steamId, players.steamId))
+        .where(banConditions.length > 0 ? and(...banConditions) : undefined)
+        .orderBy(desc(playerBans.createdAt), desc(playerBans.id))
+        .limit(100),
+      auth.db
+        .select({
+          steamId: playerModeration.steamId,
+          obscureName: playerModeration.obscureName,
+          displayNameOverride: playerModeration.displayNameOverride,
+          note: playerModeration.note,
+          updatedBySteamId: playerModeration.updatedBySteamId,
+          updatedAt: playerModeration.updatedAt,
+          playerLatestName: players.latestName,
+        })
+        .from(playerModeration)
+        .leftJoin(players, eq(playerModeration.steamId, players.steamId))
+        .orderBy(desc(playerModeration.updatedAt))
+        .limit(100),
+      auth.db
+        .select({
+          id: moderationEvents.id,
+          serverId: moderationEvents.serverId,
+          serverSlug: servers.slug,
+          eventType: moderationEvents.eventType,
+          steamId: moderationEvents.steamId,
+          playerNameRaw: moderationEvents.playerNameRaw,
+          playerNameClean: moderationEvents.playerNameClean,
+          channel: moderationEvents.channel,
+          offendingText: moderationEvents.offendingText,
+          matchedRuleId: moderationEvents.matchedRuleId,
+          matchedTerm: moderationEvents.matchedTerm,
+          occurredAt: moderationEvents.occurredAt,
+        })
+        .from(moderationEvents)
+        .innerJoin(servers, eq(moderationEvents.serverId, servers.id))
+        .where(eventConditions.length > 0 ? and(...eventConditions) : undefined)
+        .orderBy(desc(moderationEvents.occurredAt), desc(moderationEvents.id))
+        .limit(100),
+      auth.db
+        .select({ id: servers.id, slug: servers.slug })
+        .from(servers)
+        .orderBy(asc(servers.slug)),
+      auth.db
+        .select({
+          id: slurRules.id,
+          normalizedTerm: slurRules.normalizedTerm,
+          matchMode: slurRules.matchMode,
+        })
+        .from(slurRules)
+        .where(eq(slurRules.isActive, true)),
+      auth.db
+        .select({ normalizedTerm: slurAllowlist.normalizedTerm })
+        .from(slurAllowlist),
+      auth.db
+        .select({
+          steamId: playerProfiles.steamId,
+          preferredNameRaw: playerProfiles.preferredNameRaw,
+          preferredNameClean: playerProfiles.preferredNameClean,
+          countryCode: playerProfiles.countryCode,
+          twitchHandle: playerProfiles.twitchHandle,
+          youtubeUrl: playerProfiles.youtubeUrl,
+          defaultRegion: playerProfiles.defaultRegion,
+          updatedAt: playerProfiles.updatedAt,
+          playerLatestName: players.latestName,
+        })
+        .from(playerProfiles)
+        .leftJoin(players, eq(playerProfiles.steamId, players.steamId))
+        .orderBy(desc(playerProfiles.updatedAt))
+        .limit(50),
+      auth.db
+        .select({
+          steamId: discordLinks.steamId,
+          discordUserId: discordLinks.discordUserId,
+          discordUsername: discordLinks.discordUsername,
+          linkedAt: discordLinks.linkedAt,
+          playerLatestName: players.latestName,
+          preferredNameClean: playerProfiles.preferredNameClean,
+        })
+        .from(discordLinks)
+        .leftJoin(players, eq(discordLinks.steamId, players.steamId))
+        .leftJoin(playerProfiles, eq(discordLinks.steamId, playerProfiles.steamId))
+        .orderBy(desc(discordLinks.linkedAt))
+        .limit(50),
+      inspectSteamId
+        ? auth.db
+            .select()
+            .from(playerProfiles)
+            .where(eq(playerProfiles.steamId, inspectSteamId))
+            .limit(1)
+        : Promise.resolve([]),
+      inspectSteamId
+        ? auth.db
+            .select()
+            .from(discordLinks)
+            .where(eq(discordLinks.steamId, inspectSteamId))
+            .limit(1)
+        : Promise.resolve([]),
+      inspectSteamId
+        ? auth.db
+            .select({
+              steamId: players.steamId,
+              latestName: players.latestName,
+            })
+            .from(players)
+            .where(eq(players.steamId, inspectSteamId))
+            .limit(1)
+        : Promise.resolve([]),
+    ])
+  : [[], [], [], [], [], [], [], [], [], [], []];
+
+const inspectedProfile = inspectedProfileRows[0] ?? null;
+const inspectedDiscord = inspectedDiscordRows[0] ?? null;
+const inspectedPlayer = inspectedPlayerRows[0] ?? null;
 
 const banSteamIds = banRows.map((b) => b.steamId);
 const banModLookupRows =
@@ -1055,6 +1247,275 @@ const nowMs = Date.now();
                             {m.obscureName ? "Clear Obscure" : "Re-enable"}
                           </button>
                         </form>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {/* 3b. Player Profiles & Discord Links (Phase 3) */}
+        <section id="profile-discord-section" class="space-y-4">
+          <div class="border-border bg-surface border p-4">
+            <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+              Player Profiles &amp; Discord Links
+            </h2>
+            <p class="text-dim mt-0.5 text-xs">
+              Inspect any SteamID64&apos;s customized profile fields or private Discord binding, clear abusive preferred names or social links, or force-unlink a Discord account (all actions audited).
+            </p>
+
+            <form
+              method="get"
+              action="/admin/moderation#profile-discord-section"
+              class="mt-3 flex flex-wrap items-end gap-2"
+            >
+              <div class="min-w-[240px] flex-1 max-w-sm">
+                <label for="inspect-steam-id" class="text-muted block text-xs">
+                  Inspect SteamID64
+                </label>
+                <input
+                  id="inspect-steam-id"
+                  name="inspectSteamId"
+                  value={rawInspectSteamId}
+                  placeholder="7656119..."
+                  class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
+              >
+                Inspect
+              </button>
+              {rawInspectSteamId && (
+                <a
+                  href="/admin/moderation#profile-discord-section"
+                  class="text-muted hover:text-ink px-2 py-1.5 text-xs"
+                >
+                  Clear
+                </a>
+              )}
+            </form>
+
+            {inspectSteamId && (
+              <div class="border-border bg-canvas mt-4 grid gap-4 border p-4 lg:grid-cols-2">
+                <div class="space-y-2 text-xs">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-ink font-semibold uppercase">
+                      Profile: {inspectedPlayer?.latestName ?? "(Unplayed)"}
+                    </span>
+                    <span class="tabular-mono text-dim">{inspectSteamId}</span>
+                  </div>
+                  {inspectedProfile ? (
+                    <>
+                      <dl class="grid grid-cols-2 gap-x-3 gap-y-1">
+                        <dt class="text-muted">Preferred Name</dt>
+                        <dd class="tabular-mono text-ink break-all">
+                          {inspectedProfile.preferredNameRaw ?? "—"}
+                        </dd>
+                        <dt class="text-muted">Country</dt>
+                        <dd class="tabular-mono text-ink">
+                          {inspectedProfile.countryCode ?? "—"}
+                        </dd>
+                        <dt class="text-muted">Default Region</dt>
+                        <dd class="tabular-mono text-ink">
+                          {inspectedProfile.defaultRegion ?? "—"}
+                        </dd>
+                        <dt class="text-muted">Twitch</dt>
+                        <dd class="tabular-mono text-ink break-all">
+                          {inspectedProfile.twitchHandle ?? "—"}
+                        </dd>
+                        <dt class="text-muted">YouTube</dt>
+                        <dd class="tabular-mono text-ink break-all">
+                          {inspectedProfile.youtubeUrl ?? "—"}
+                        </dd>
+                        <dt class="text-muted">Updated</dt>
+                        <dd class="tabular-mono text-dim">
+                          {formatUtcTimestamp(inspectedProfile.updatedAt)}
+                        </dd>
+                      </dl>
+                      <form
+                        method="post"
+                        action="/admin/moderation"
+                        class="border-border mt-2 space-y-2 border-t pt-2"
+                      >
+                        <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                        <input type="hidden" name="action" value="profile_clear" />
+                        <input type="hidden" name="steamId" value={inspectSteamId} />
+                        <input
+                          name="note"
+                          maxlength={500}
+                          placeholder="Audit note (optional)..."
+                          class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
+                        />
+                        <div class="flex flex-wrap gap-1.5">
+                          <button
+                            type="submit"
+                            name="clearPreferredName"
+                            value="true"
+                            class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                          >
+                            Clear Preferred Name
+                          </button>
+                          <button
+                            type="submit"
+                            name="clearSocials"
+                            value="true"
+                            class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                          >
+                            Clear Socials
+                          </button>
+                          <button
+                            type="submit"
+                            name="clearAll"
+                            value="true"
+                            data-confirm={`Clear all profile fields for ${inspectSteamId}?`}
+                            class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-2 py-0.5 text-xs"
+                          >
+                            Clear All Fields
+                          </button>
+                        </div>
+                      </form>
+                    </>
+                  ) : (
+                    <div class="text-muted">No player_profiles row found.</div>
+                  )}
+                </div>
+
+                <div class="space-y-2 text-xs">
+                  <div class="text-ink font-semibold uppercase">
+                    Private Discord Binding
+                  </div>
+                  {inspectedDiscord ? (
+                    <>
+                      <dl class="grid grid-cols-2 gap-x-3 gap-y-1">
+                        <dt class="text-muted">Discord User ID</dt>
+                        <dd class="tabular-mono text-ink">
+                          {inspectedDiscord.discordUserId}
+                        </dd>
+                        <dt class="text-muted">Discord Username</dt>
+                        <dd class="text-ink">
+                          {inspectedDiscord.discordUsername ?? "—"}
+                        </dd>
+                        <dt class="text-muted">Linked At</dt>
+                        <dd class="tabular-mono text-dim">
+                          {formatUtcTimestamp(inspectedDiscord.linkedAt)}
+                        </dd>
+                      </dl>
+                      <form
+                        method="post"
+                        action="/admin/moderation"
+                        data-confirm={`Force-unlink Discord account ${inspectedDiscord.discordUserId} from ${inspectSteamId}?`}
+                        class="border-border mt-2 space-y-2 border-t pt-2"
+                      >
+                        <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                        <input type="hidden" name="action" value="discord_unlink" />
+                        <input type="hidden" name="steamId" value={inspectSteamId} />
+                        <input
+                          name="note"
+                          maxlength={500}
+                          placeholder="Audit note (optional)..."
+                          class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
+                        />
+                        <button
+                          type="submit"
+                          class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 cursor-pointer border px-2.5 py-1 text-xs font-medium"
+                        >
+                          Force-Unlink Discord
+                        </button>
+                      </form>
+                    </>
+                  ) : (
+                    <div class="text-muted">No Discord account linked.</div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {recentProfiles.length > 0 && (
+            <div class="border-border bg-surface overflow-x-auto border">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-left">Player / SteamID64</th>
+                    <th class="text-left">Preferred Name</th>
+                    <th class="text-left">Country / Region</th>
+                    <th class="text-left">Socials</th>
+                    <th class="text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recentProfiles.map((p) => (
+                    <tr>
+                      <td class="text-xs">
+                        <div class="text-ink font-medium">
+                          {p.playerLatestName ?? "(Unplayed)"}
+                        </div>
+                        <div class="tabular-mono text-dim">{p.steamId}</div>
+                      </td>
+                      <td class="tabular-mono text-ink text-xs">
+                        {p.preferredNameRaw ?? "—"}
+                      </td>
+                      <td class="tabular-mono text-muted text-xs">
+                        {p.countryCode ?? "—"} / {p.defaultRegion ?? "—"}
+                      </td>
+                      <td class="tabular-mono text-dim max-w-xs truncate text-xs">
+                        {[p.twitchHandle ? `twitch:${p.twitchHandle}` : null, p.youtubeUrl]
+                          .filter(Boolean)
+                          .join(" · ") || "—"}
+                      </td>
+                      <td class="text-right text-xs">
+                        <a
+                          href={`/admin/moderation?inspectSteamId=${encodeURIComponent(p.steamId)}#profile-discord-section`}
+                          class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork inline-block border px-2 py-0.5 no-underline hover:no-underline"
+                        >
+                          Inspect
+                        </a>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {recentDiscordLinks.length > 0 && (
+            <div class="border-border bg-surface overflow-x-auto border">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-left">Player / SteamID64</th>
+                    <th class="text-left">Discord User</th>
+                    <th class="text-left">Linked At</th>
+                    <th class="text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recentDiscordLinks.map((d) => (
+                    <tr>
+                      <td class="text-xs">
+                        <div class="text-ink font-medium">
+                          {d.preferredNameClean || d.playerLatestName || "(Unplayed)"}
+                        </div>
+                        <div class="tabular-mono text-dim">{d.steamId}</div>
+                      </td>
+                      <td class="tabular-mono text-xs">
+                        <div class="text-ink">{d.discordUsername ?? "—"}</div>
+                        <div class="text-dim">{d.discordUserId}</div>
+                      </td>
+                      <td class="tabular-mono text-dim text-xs">
+                        {formatUtcTimestamp(d.linkedAt)}
+                      </td>
+                      <td class="text-right text-xs">
+                        <a
+                          href={`/admin/moderation?inspectSteamId=${encodeURIComponent(d.steamId)}#profile-discord-section`}
+                          class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork inline-block border px-2 py-0.5 no-underline hover:no-underline"
+                        >
+                          Inspect
+                        </a>
                       </td>
                     </tr>
                   ))}

@@ -97,7 +97,8 @@ export async function ensureReadOnlyWebRole(
         );
 
         -- Keep admin auth/session/audit/job/moderation-event, player session,
-        -- internal R2 telemetry, clip permissions, and personal exports unreadable to the public web role
+        -- internal R2 telemetry, clip permissions, personal exports, match review
+        -- flags, and Discord link tables unreadable to the public web role
         FOREACH tbl IN ARRAY ARRAY[
           'admin_users',
           'admin_sessions',
@@ -107,7 +108,10 @@ export async function ensureReadOnlyWebRole(
           'player_sessions',
           'r2_usage_snapshots',
           'clip_permissions',
-          'clip_exports'
+          'clip_exports',
+          'match_review_flags',
+          'discord_link_tokens',
+          'discord_links'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);

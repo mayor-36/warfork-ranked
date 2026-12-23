@@ -4,11 +4,13 @@ import {
   DEFAULT_REGION,
   getProvisionalMatchThreshold,
   isEnabledRegion,
+  normalizeCountryCode,
   normalizeMapSlug,
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import {
   playerAliases,
+  playerProfiles,
   playerRatings,
   players,
   type Database,
@@ -101,7 +103,9 @@ export async function getLeaderboard(
       steamId: playerRatings.steamId,
       latestName: players.latestName,
       latestNameRaw: players.latestNameRaw,
-      countryCode: players.countryCode,
+      countryCode: sql<string | null>`coalesce(${playerProfiles.countryCode}, ${players.countryCode})`.as(
+        "country_code",
+      ),
       region: playerRatings.region,
       map: playerRatings.mapName,
       displayRating: playerRatings.displayRating,
@@ -118,6 +122,7 @@ export async function getLeaderboard(
     })
     .from(playerRatings)
     .innerJoin(players, eq(playerRatings.steamId, players.steamId))
+    .leftJoin(playerProfiles, eq(playerRatings.steamId, playerProfiles.steamId))
     .where(and(...baseConditions))
     .as("ranked_leaderboard");
 
@@ -153,7 +158,7 @@ export async function getLeaderboard(
     const qLower = q.toLowerCase();
     const filtered: LeaderboardEntry[] = [];
     for (const row of allRows) {
-      const resolved = modCtx.resolveName(
+      const resolved = modCtx.resolveIdentityName(
         row.steamId,
         row.latestNameRaw,
         row.latestName,
@@ -161,8 +166,21 @@ export async function getLeaderboard(
       const matchesSteamId = row.steamId.toLowerCase().includes(qLower);
       const matchesDisplayName = resolved.nameClean.toLowerCase().includes(qLower);
 
+      const matchesIngestedLatest =
+        !matchesSteamId &&
+        !matchesDisplayName &&
+        !resolved.isObscured &&
+        !modCtx.isTextSlur(row.latestNameRaw) &&
+        !modCtx.isTextSlur(row.latestName) &&
+        row.latestName.toLowerCase().includes(qLower);
+
       let matchesVisibleAlias = false;
-      if (!matchesSteamId && !matchesDisplayName && !resolved.isObscured) {
+      if (
+        !matchesSteamId &&
+        !matchesDisplayName &&
+        !matchesIngestedLatest &&
+        !resolved.isObscured
+      ) {
         const playerAliasList = aliasesBySteam.get(row.steamId) ?? [];
         for (const a of playerAliasList) {
           if (modCtx.isTextSlur(a.nameRaw) || modCtx.isTextSlur(a.name)) {
@@ -175,13 +193,18 @@ export async function getLeaderboard(
         }
       }
 
-      if (matchesSteamId || matchesDisplayName || matchesVisibleAlias) {
+      if (
+        matchesSteamId ||
+        matchesDisplayName ||
+        matchesIngestedLatest ||
+        matchesVisibleAlias
+      ) {
         filtered.push({
           rank: Number(row.rank),
           steamId: row.steamId,
           latestName: resolved.nameClean,
           latestNameRaw: resolved.nameRaw,
-          countryCode: row.countryCode,
+          countryCode: normalizeCountryCode(row.countryCode),
           region: row.region,
           map: row.map,
           displayRating: row.displayRating,
@@ -231,7 +254,7 @@ export async function getLeaderboard(
   );
 
   const items: LeaderboardEntry[] = rows.map((row) => {
-    const resolved = modCtx.resolveName(
+    const resolved = modCtx.resolveIdentityName(
       row.steamId,
       row.latestNameRaw,
       row.latestName,
@@ -241,7 +264,7 @@ export async function getLeaderboard(
       steamId: row.steamId,
       latestName: resolved.nameClean,
       latestNameRaw: resolved.nameRaw,
-      countryCode: row.countryCode,
+      countryCode: normalizeCountryCode(row.countryCode),
       region: row.region,
       map: row.map,
       displayRating: row.displayRating,

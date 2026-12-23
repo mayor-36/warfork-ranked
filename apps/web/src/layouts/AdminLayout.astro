@@ -1,6 +1,9 @@
 ---
 import "../styles/global.css";
+import { count, eq } from "drizzle-orm";
+import { matchReviewFlags } from "@warfork-ranked/db";
 import { hasPermission } from "@warfork-ranked/shared";
+import { getAdminDb } from "../lib/db.js";
 import type { AuthenticatedAdminSession } from "../lib/admin/session.js";
 
 interface Props {
@@ -10,6 +13,19 @@ interface Props {
 
 const { title, session } = Astro.props;
 const pathname = Astro.url.pathname;
+
+let openFlagCount = 0;
+if (session) {
+  try {
+    const rows = await getAdminDb()
+      .select({ total: count() })
+      .from(matchReviewFlags)
+      .where(eq(matchReviewFlags.status, "open"));
+    openFlagCount = Number(rows[0]?.total ?? 0);
+  } catch {
+    openFlagCount = 0;
+  }
+}
 
 const navLinks = [
   { href: "/admin", label: "Overview", visible: true },
@@ -115,6 +131,14 @@ const errorMsg = Astro.url.searchParams.get("error");
                     ]}
                   >
                     {item.label}
+                    {item.href === "/admin/matches" && openFlagCount > 0 && (
+                      <span
+                        class="border-war/70 bg-war/15 text-war tabular-mono ml-1.5 border px-1.5 py-0.25 text-[11px] font-semibold"
+                        title={`${openFlagCount} open match review flag${openFlagCount === 1 ? "" : "s"}`}
+                      >
+                        {openFlagCount}
+                      </span>
+                    )}
                   </a>
                 );
               })}

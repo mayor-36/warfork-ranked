@@ -71,6 +71,30 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		reverse_proxy web:4321
 	}
 
+	@player_profile path /profile /profile/*
+	handle @player_profile {
+		request_body {
+			max_size 64KB
+		}
+
+		@disallowed_profile_methods not method GET HEAD POST
+		respond @disallowed_profile_methods "Method Not Allowed" 405
+
+		reverse_proxy web:4321
+	}
+
+	@player_match_flag path_regexp player_match_flag ^/matches/[0-9]+/flag/?$
+	handle @player_match_flag {
+		request_body {
+			max_size 64KB
+		}
+
+		@disallowed_flag_methods not method GET HEAD POST
+		respond @disallowed_flag_methods "Method Not Allowed" 405
+
+		reverse_proxy web:4321
+	}
+
 	@analytics_bare path /analytics
 	redir @analytics_bare /analytics/ 308
 

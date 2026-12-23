@@ -2,7 +2,10 @@ import { defineMiddleware } from "astro:middleware";
 import { getWebEnv } from "./lib/env.js";
 import { errorResponse, PUBLIC_CACHE_CONTROL } from "./lib/http.js";
 import {
+  isPlayerActionPath,
   isPlayerClipActionPath,
+  isPlayerMatchFlagPath,
+  isPlayerProfilePath,
   isSameOriginMutation,
 } from "./lib/requestGuards.js";
 import {
@@ -38,6 +41,18 @@ const adminLimiter = createRateLimiter({
 const clipActionLimiter = createRateLimiter({
   windowMs: 60_000,
   maxRequests: 20,
+  maxTrackedKeys: 10_000,
+});
+
+const profileActionLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 20,
+  maxTrackedKeys: 10_000,
+});
+
+const matchFlagLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 10,
   maxTrackedKeys: 10_000,
 });
 
@@ -124,7 +139,10 @@ export const onRequest = defineMiddleware(async (context, next) => {
   const pathname = url.pathname;
   const isApiRoute = pathname.startsWith("/api/");
   const isAuthRoute = pathname.startsWith("/auth/");
-  const isPlayerAction = isPlayerClipActionPath(pathname);
+  const isPlayerClipAction = isPlayerClipActionPath(pathname);
+  const isPlayerProfile = isPlayerProfilePath(pathname);
+  const isPlayerMatchFlag = isPlayerMatchFlagPath(pathname);
+  const isPlayerAction = isPlayerActionPath(pathname);
   const isPrivileged = isPrivilegedPath(pathname) || isPlayerAction;
   const allowsPost = isPrivileged;
 
@@ -182,15 +200,19 @@ export const onRequest = defineMiddleware(async (context, next) => {
     pathname === "/api/v1/health" && isLoopbackIp(ip);
 
   if (!isLocalHealthCheck) {
-    const limiter = isPlayerAction
-      ? clipActionLimiter
-      : isAuthRoute
-      ? authLimiter
-      : isPrivileged
-        ? adminLimiter
-        : isApiRoute
-          ? apiLimiter
-          : pageLimiter;
+    const limiter = isPlayerMatchFlag
+      ? matchFlagLimiter
+      : isPlayerProfile
+        ? profileActionLimiter
+        : isPlayerClipAction
+          ? clipActionLimiter
+          : isAuthRoute
+            ? authLimiter
+            : isPrivileged
+              ? adminLimiter
+              : isApiRoute
+                ? apiLimiter
+                : pageLimiter;
     const rate = limiter.check(ip);
     if (!rate.allowed) {
       const res = isApiRoute

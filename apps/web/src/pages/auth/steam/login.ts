@@ -1,6 +1,6 @@
 import type { APIRoute } from "astro";
-import { resolveEffectiveRole } from "@warfork-ranked/shared";
-import { adminUsers } from "@warfork-ranked/db";
+import { isEnabledRegion, resolveEffectiveRole } from "@warfork-ranked/shared";
+import { adminUsers, playerProfiles } from "@warfork-ranked/db";
 import { eq } from "drizzle-orm";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import { getAdminClientIp } from "../../../lib/admin/pageHelpers.js";
@@ -10,9 +10,12 @@ import { getAdminDb, getPlayerDb } from "../../../lib/db.js";
 import { getWebEnv } from "../../../lib/env.js";
 import {
   buildClearLoginNextCookieHeader,
+  buildClearPlayerRegionCookieHeader,
   buildLoginNextCookieHeader,
   buildLoginStateCookieHeader,
   buildPlayerHintCookieHeader,
+  buildPlayerRegionCookieHeader,
+  buildPlayerSteamCookieHeader,
   createPlayerSession,
   generateLoginStateNonce,
   sanitizeNextPath,
@@ -51,12 +54,20 @@ export const GET: APIRoute = async (context) => {
       userAgent,
       env,
     });
-    const playerSession = await createPlayerSession(getPlayerDb(), {
-      steamId: env.adminDevSteamId,
-      ipAddress: ip,
-      userAgent,
-      env,
-    });
+    const playerDb = getPlayerDb();
+    const [playerSession, profileRows] = await Promise.all([
+      createPlayerSession(playerDb, {
+        steamId: env.adminDevSteamId,
+        ipAddress: ip,
+        userAgent,
+        env,
+      }),
+      playerDb
+        .select({ defaultRegion: playerProfiles.defaultRegion })
+        .from(playerProfiles)
+        .where(eq(playerProfiles.steamId, env.adminDevSteamId))
+        .limit(1),
+    ]);
 
     await writeAuditLog(db, {
       actorSteamId: env.adminDevSteamId,
@@ -74,6 +85,16 @@ export const GET: APIRoute = async (context) => {
     headers.append("Set-Cookie", session.cookieHeader);
     headers.append("Set-Cookie", playerSession.cookieHeader);
     headers.append("Set-Cookie", buildPlayerHintCookieHeader(env));
+    headers.append(
+      "Set-Cookie",
+      buildPlayerSteamCookieHeader(env.adminDevSteamId, env),
+    );
+    const defaultRegion = profileRows[0]?.defaultRegion ?? null;
+    if (defaultRegion && isEnabledRegion(defaultRegion)) {
+      headers.append("Set-Cookie", buildPlayerRegionCookieHeader(defaultRegion, env));
+    } else {
+      headers.append("Set-Cookie", buildClearPlayerRegionCookieHeader(env));
+    }
     return new Response(null, { status: 303, headers });
   }
 

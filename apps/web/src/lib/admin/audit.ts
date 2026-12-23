@@ -55,6 +55,7 @@ export type AuditTargetType =
   | "auth"
   | "map"
   | "match"
+  | "match_flag"
   | "server"
   | "rating"
   | "job"
