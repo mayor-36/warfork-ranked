@@ -47,6 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libvorbis-dev \
     libcurl4-openssl-dev \
     libfreetype-dev \
+    libsdl2-dev \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src/warfork-qfusion
