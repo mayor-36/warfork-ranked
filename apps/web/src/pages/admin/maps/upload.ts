@@ -1,3 +1,5 @@
+import { unlink } from "node:fs/promises";
+import { resolve } from "node:path";
 import type { APIRoute } from "astro";
 import { eq } from "drizzle-orm";
 import { adminJobs, maps } from "@warfork-ranked/db";
@@ -21,6 +23,8 @@ export const POST: APIRoute = async (context) => {
   if (!auth.ok) {
     return new Response(auth.reason, { status: auth.status });
   }
+
+  const stagedFiles: string[] = [];
 
   try {
     const formData = await context.request.formData();
@@ -51,6 +55,7 @@ export const POST: APIRoute = async (context) => {
         `.${validated.ext}`,
         validated.buffer,
       );
+      stagedFiles.push(stagedName);
       paramsJson.thumbnailStagedFile = stagedName;
       paramsJson.thumbnailExt = validated.ext;
       paramsJson.thumbnailContentType = validated.contentType;
@@ -66,6 +71,7 @@ export const POST: APIRoute = async (context) => {
         ".pk3",
         validated.buffer,
       );
+      stagedFiles.push(stagedName);
       paramsJson.pk3StagedFile = stagedName;
       paramsJson.pk3Filename = validated.safeFilename;
     }
@@ -103,6 +109,11 @@ export const POST: APIRoute = async (context) => {
       notice: `Queued asset upload job #${job?.id} for "${slug}".`,
     });
   } catch (err: unknown) {
+    await Promise.all(
+      stagedFiles.map((name) =>
+        unlink(resolve(auth.env.adminUploadDir, name)).catch(() => {}),
+      ),
+    );
     return redirectWithStatus("/admin/maps", {
       error: err instanceof Error ? err.message : String(err),
     });

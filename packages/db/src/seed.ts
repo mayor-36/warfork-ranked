@@ -124,29 +124,10 @@ export async function seedDatabase(databaseUrl?: string): Promise<void> {
 
     const primaryServer = getPrimaryServerSeed();
 
-    if (isPlaceholderHost(process.env.GAME_SERVER_HOST)) {
-      await db
-        .insert(servers)
-        .values(primaryServer)
-        .onConflictDoNothing({ target: servers.slug });
-    } else {
-      await db
-        .insert(servers)
-        .values(primaryServer)
-        .onConflictDoUpdate({
-          target: servers.slug,
-          set: {
-            name: primaryServer.name,
-            host: primaryServer.host,
-            udpPort: primaryServer.udpPort,
-            region: primaryServer.region,
-            sftpBasePath: primaryServer.sftpBasePath,
-            ...(primaryServer.sftpHostKeyFingerprint
-              ? { sftpHostKeyFingerprint: primaryServer.sftpHostKeyFingerprint }
-              : {}),
-          },
-        });
-    }
+    await db
+      .insert(servers)
+      .values(primaryServer)
+      .onConflictDoNothing({ target: servers.slug });
 
     const isProduction =
       (process.env.NODE_ENV ?? "").trim().toLowerCase() === "production";
@@ -160,14 +141,7 @@ export async function seedDatabase(databaseUrl?: string): Promise<void> {
     await db
       .insert(maps)
       .values([...STOCK_DUEL_MAPS])
-      .onConflictDoUpdate({
-        target: maps.slug,
-        set: {
-          displayName: sql`excluded.display_name`,
-          isStock: sql`excluded.is_stock`,
-          gametypes: sql`excluded.gametypes`,
-        },
-      });
+      .onConflictDoNothing({ target: maps.slug });
 
     // Ensure all map display names are lowercase
     await db

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { servers, type Database } from "@warfork-ranked/db";
 
 export const API_TOKEN_PREFIX = "wfr_";
@@ -11,6 +11,7 @@ export interface AuthenticatedServer {
   name: string;
   region: string;
   isActive: boolean;
+  archivedAt?: Date | null;
   apiTokenHash: string | null;
 }
 
@@ -90,10 +91,11 @@ export async function findServerByTokenHash(
       name: servers.name,
       region: servers.region,
       isActive: servers.isActive,
+      archivedAt: servers.archivedAt,
       apiTokenHash: servers.apiTokenHash,
     })
     .from(servers)
-    .where(eq(servers.apiTokenHash, tokenHash))
+    .where(and(eq(servers.apiTokenHash, tokenHash), isNull(servers.archivedAt)))
     .limit(1);
 
   return rows[0] ?? null;
@@ -129,11 +131,11 @@ export async function authenticateServerToken(
     };
   }
 
-  if (!server.isActive) {
+  if (!server.isActive || server.archivedAt != null) {
     return {
       ok: false,
       status: 403,
-      error: `Server "${server.slug}" is inactive.`,
+      error: `Server "${server.slug}" is inactive or archived.`,
     };
   }
 

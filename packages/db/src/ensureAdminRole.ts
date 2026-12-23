@@ -152,6 +152,31 @@ export async function ensureAdminWebRole(
             );
           END IF;
         END LOOP;
+
+        -- RLS policies allowing warfork_admin full staff access on RLS-enabled Phase 3 tables
+        FOREACH tbl IN ARRAY ARRAY[
+          'player_profiles',
+          'match_review_flags',
+          'discord_links',
+          'discord_link_tokens'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_admin_all', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR ALL TO %I USING (true) WITH CHECK (true)',
+              tbl || '_admin_all',
+              tbl,
+              v_user
+            );
+          END IF;
+        END LOOP;
+
+        IF to_regprocedure('public.admin_unlink_player_discord(varchar)') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT EXECUTE ON FUNCTION public.admin_unlink_player_discord(varchar) TO %I',
+            v_user
+          );
+        END IF;
       END
       $$;
     `);

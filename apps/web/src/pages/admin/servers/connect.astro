@@ -1,4 +1,5 @@
 ---
+import { eq } from "drizzle-orm";
 import { adminJobs, servers } from "@warfork-ranked/db";
 import {
   getRegionLabel,
@@ -69,12 +70,22 @@ if (Astro.request.method === "POST") {
         isActive: true,
       });
 
+      const existing = await manageAuth.db
+        .select({ slug: servers.slug, archivedAt: servers.archivedAt })
+        .from(servers)
+        .where(eq(servers.slug, validated.slug))
+        .limit(1);
+      if (existing[0]) {
+        throw new Error(
+          `Server slug "${validated.slug}" is already registered${existing[0].archivedAt ? " (archived)" : ""}. Manage it at /admin/servers/${validated.slug} or choose a different slug.`,
+        );
+      }
+
       const apiToken = generateServerApiToken();
       const apiTokenHash = hashServerApiToken(apiToken);
 
-      await manageAuth.db
-        .insert(servers)
-        .values({
+      try {
+        await manageAuth.db.insert(servers).values({
           slug: validated.slug,
           name: validated.name,
           host: validated.host,
@@ -90,21 +101,17 @@ if (Astro.request.method === "POST") {
           isActive: true,
           archivedAt: null,
           updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: servers.slug,
-          set: {
-            name: validated.name,
-            host: validated.host,
-            udpPort: validated.udpPort,
-            region: validated.region,
-            sftpEnabled: false,
-            apiTokenHash,
-            isActive: true,
-            archivedAt: null,
-            updatedAt: new Date(),
-          },
         });
+      } catch (insertErr: unknown) {
+        const pgCode = (insertErr as { code?: string; cause?: { code?: string } })?.code ??
+          (insertErr as { cause?: { code?: string } })?.cause?.code;
+        if (pgCode === "23505") {
+          throw new Error(
+            `Server slug "${validated.slug}" is already registered. Manage it at /admin/servers/${validated.slug} or choose a different slug.`,
+          );
+        }
+        throw insertErr;
+      }
 
       await writeAuditLog(manageAuth.db, {
         actorSteamId: manageAuth.session.steamId,
@@ -155,28 +162,26 @@ if (Astro.request.method === "POST") {
         isActive: true,
       });
 
-      const [saved] = await manageAuth.db
-        .insert(servers)
-        .values({
-          slug: validated.slug,
-          name: validated.name,
-          host: validated.host,
-          rconHost: null,
-          udpPort: validated.udpPort,
-          region: validated.region,
-          sftpEnabled: true,
-          sftpPort: validated.sftpPort,
-          sftpUsername: validated.sftpUsername,
-          sftpBasePath: validated.sftpBasePath,
-          isActive: true,
-          archivedAt: null,
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: servers.slug,
-          set: {
+      const existing = await manageAuth.db
+        .select({ slug: servers.slug, archivedAt: servers.archivedAt })
+        .from(servers)
+        .where(eq(servers.slug, validated.slug))
+        .limit(1);
+      if (existing[0]) {
+        throw new Error(
+          `Server slug "${validated.slug}" is already registered${existing[0].archivedAt ? " (archived)" : ""}. Manage it at /admin/servers/${validated.slug} or choose a different slug.`,
+        );
+      }
+
+      let saved: { id: number; slug: string } | undefined;
+      try {
+        [saved] = await manageAuth.db
+          .insert(servers)
+          .values({
+            slug: validated.slug,
             name: validated.name,
             host: validated.host,
+            rconHost: null,
             udpPort: validated.udpPort,
             region: validated.region,
             sftpEnabled: true,
@@ -186,9 +191,18 @@ if (Astro.request.method === "POST") {
             isActive: true,
             archivedAt: null,
             updatedAt: new Date(),
-          },
-        })
-        .returning({ id: servers.id, slug: servers.slug });
+          })
+          .returning({ id: servers.id, slug: servers.slug });
+      } catch (insertErr: unknown) {
+        const pgCode = (insertErr as { code?: string; cause?: { code?: string } })?.code ??
+          (insertErr as { cause?: { code?: string } })?.cause?.code;
+        if (pgCode === "23505") {
+          throw new Error(
+            `Server slug "${validated.slug}" is already registered. Manage it at /admin/servers/${validated.slug} or choose a different slug.`,
+          );
+        }
+        throw insertErr;
+      }
 
       if (saved) {
         await manageAuth.db.insert(adminJobs).values({

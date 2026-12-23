@@ -25,6 +25,38 @@ function isSafeServerHost(value: string): boolean {
   return !/[\s\0/\\@?#:]/.test(value) && !value.includes("://");
 }
 
+const IPV6_HEX_GROUP_REGEX = /^[0-9a-fA-F]{1,4}$/;
+
+function isValidBareIpv6(value: string): boolean {
+  if (!value.includes(":") || !/^[0-9a-fA-F:]+$/.test(value)) {
+    return false;
+  }
+  if (value.includes(":::")) {
+    return false;
+  }
+  const doubleColonParts = value.split("::");
+  if (doubleColonParts.length > 2) {
+    return false;
+  }
+  if (doubleColonParts.length === 1) {
+    const groups = value.split(":");
+    return (
+      groups.length === 8 &&
+      groups.every((g) => IPV6_HEX_GROUP_REGEX.test(g))
+    );
+  }
+  const [leftRaw, rightRaw] = doubleColonParts as [string, string];
+  const left = leftRaw.length > 0 ? leftRaw.split(":") : [];
+  const right = rightRaw.length > 0 ? rightRaw.split(":") : [];
+  if (left.length + right.length >= 8) {
+    return false;
+  }
+  return (
+    left.every((g) => IPV6_HEX_GROUP_REGEX.test(g)) &&
+    right.every((g) => IPV6_HEX_GROUP_REGEX.test(g))
+  );
+}
+
 function isSafeRconHost(value: string): boolean {
   if (isPlaceholderHostOrUser(value)) {
     return false;
@@ -37,8 +69,8 @@ function isSafeRconHost(value: string): boolean {
     return false;
   }
   if (value.includes(":")) {
-    // Only allow valid bare IPv6 characters (no port syntax like host:44400)
-    return /^[0-9a-fA-F:]+$/.test(value) && value.includes("::");
+    // Only allow valid bare IPv6 addresses (no port syntax like host:44400)
+    return isValidBareIpv6(value);
   }
   return true;
 }

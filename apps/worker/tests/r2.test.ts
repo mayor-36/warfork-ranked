@@ -3,6 +3,7 @@ import type { PutObjectCommand } from "@aws-sdk/client-s3";
 import type { Logger } from "../src/logger.js";
 import {
   buildDemoR2Key,
+  buildNeutralDemoR2Key,
   createR2Uploader,
   isR2Configured,
   sanitizeContentDispositionFilename,
@@ -372,5 +373,50 @@ describe("createR2Uploader", () => {
       event: "r2_disabled_skipping_delete",
       fields: { key: "clips/public/2026/12/clip_1_v1.mp4" },
     });
+  });
+
+  it("builds neutral matchUuid R2 keys and uses them in uploadDemo when matchUuid is provided", async () => {
+    expect(
+      buildNeutralDemoR2Key(
+        "duel",
+        "2026-12-20T22:53:00Z",
+        "1787850600_duel_wfdm12_a4f9c2",
+      ),
+    ).toBe("demos/duel/2026/12/1787850600_duel_wfdm12_a4f9c2.wfdz22");
+
+    const { logger } = createTestLogger();
+    const sentCommands: PutObjectCommand[] = [];
+    const mockS3: S3ClientLike = {
+      send: vi.fn(async (cmd: PutObjectCommand) => {
+        sentCommands.push(cmd);
+        return {};
+      }),
+    };
+
+    const uploader = createR2Uploader(
+      {
+        r2AccountId: "acct999",
+        r2AccessKeyId: "ak_live_999",
+        r2SecretAccessKey: "sk_live_999",
+        r2BucketName: "warfork-ranked-files",
+      },
+      { logger, s3Client: mockS3 },
+    );
+
+    const key = await uploader.uploadDemo({
+      gametype: "duel",
+      startedAt: "2026-12-20T22:53:00Z",
+      demoFilename: "2026-12-20_22-53_duel_wfdm12_BadName_vs_Other_auto1.wfdz22",
+      matchUuid: "1787850600_duel_wfdm12_a4f9c2",
+      body: Buffer.from("demo-bytes"),
+    });
+
+    expect(key).toBe("demos/duel/2026/12/1787850600_duel_wfdm12_a4f9c2.wfdz22");
+    expect(sentCommands[0]?.input?.Key).toBe(
+      "demos/duel/2026/12/1787850600_duel_wfdm12_a4f9c2.wfdz22",
+    );
+    expect(sentCommands[0]?.input?.ContentDisposition).toBe(
+      'attachment; filename="1787850600_duel_wfdm12_a4f9c2.wfdz22"',
+    );
   });
 });

@@ -3,7 +3,6 @@ import {
   asc,
   desc,
   eq,
-  exists,
   ilike,
   inArray,
   isNotNull,
@@ -70,7 +69,11 @@ function visibleClipPredicate(): SQL {
   ) as SQL;
 }
 
-function filterPredicates(db: Database, filters: ClipFilters): SQL[] {
+async function buildClipFilterPredicates(
+  db: Database,
+  filters: ClipFilters,
+  searchModCtx?: Awaited<ReturnType<typeof loadPublicModerationContext>>,
+): Promise<SQL[]> {
   const preds: SQL[] = [];
   if (filters.map) {
     preds.push(eq(clips.mapName, filters.map));
@@ -87,30 +90,66 @@ function filterPredicates(db: Database, filters: ClipFilters): SQL[] {
       preds.push(eq(clips.povSteamId, q));
     } else if (q.length > 0) {
       const pattern = `%${escapeLikePattern(q)}%`;
+      const modCtx = searchModCtx ?? (await loadPublicModerationContext(db, []));
+      const [candidateProfiles, candidatePovNames] = await Promise.all([
+        db
+          .select({
+            steamId: playerProfiles.steamId,
+            preferredNameRaw: playerProfiles.preferredNameRaw,
+            preferredNameClean: playerProfiles.preferredNameClean,
+          })
+          .from(playerProfiles)
+          .where(ilike(playerProfiles.preferredNameClean, pattern)),
+        db
+          .selectDistinct({
+            povNameRaw: clips.povNameRaw,
+            povNameClean: clips.povNameClean,
+          })
+          .from(clips)
+          .where(ilike(clips.povNameClean, pattern)),
+      ]);
+
+      const validPreferredSteamIds = candidateProfiles
+        .filter(
+          (row) =>
+            row.preferredNameRaw &&
+            row.preferredNameClean &&
+            !modCtx.isTextSlur(row.preferredNameRaw) &&
+            !modCtx.isTextSlur(row.preferredNameClean),
+        )
+        .map((row) => row.steamId);
+
+      const validPovCleanNames = Array.from(
+        new Set(
+          candidatePovNames
+            .filter(
+              (row) =>
+                !modCtx.isTextSlur(row.povNameRaw) &&
+                !modCtx.isTextSlur(row.povNameClean),
+            )
+            .map((row) => row.povNameClean),
+        ),
+      );
+
       const notObscuredSql = sql`NOT EXISTS (
         SELECT 1 FROM player_moderation pm
         WHERE pm.steam_id = ${clips.povSteamId}
           AND pm.obscure_name = true
       )`;
-      preds.push(
-        and(
-          notObscuredSql,
-          or(
-            ilike(clips.povNameClean, pattern),
-            exists(
-              db
-                .select({ one: sql`1` })
-                .from(playerProfiles)
-                .where(
-                  and(
-                    eq(playerProfiles.steamId, clips.povSteamId),
-                    ilike(playerProfiles.preferredNameClean, pattern),
-                  ),
-                ),
-            ),
-          ),
-        ) as SQL,
-      );
+
+      const namePreds: SQL[] = [];
+      if (validPovCleanNames.length > 0) {
+        namePreds.push(inArray(clips.povNameClean, validPovCleanNames));
+      }
+      if (validPreferredSteamIds.length > 0) {
+        namePreds.push(inArray(clips.povSteamId, validPreferredSteamIds));
+      }
+
+      if (namePreds.length === 0) {
+        preds.push(sql`false`);
+      } else {
+        preds.push(and(notObscuredSql, or(...namePreds)) as SQL);
+      }
     }
   }
   return preds;
@@ -244,14 +283,18 @@ export async function listPublicClips(
   const pageSize = params.pageSize ?? CLIPS_PAGE_SIZE;
   const page = Math.max(1, params.page);
 
+  let searchModCtx:
+    | Awaited<ReturnType<typeof loadPublicModerationContext>>
+    | undefined;
   if (params.player && params.player.trim().length > 0) {
-    const modCtx = await loadPublicModerationContext(db, []);
-    if (modCtx.isTextSlur(params.player.trim())) {
+    searchModCtx = await loadPublicModerationContext(db, []);
+    if (searchModCtx.isTextSlur(params.player.trim())) {
       return { items: [], total: 0 };
     }
   }
 
-  const where = and(visibleClipPredicate(), ...filterPredicates(db, params));
+  const filterPreds = await buildClipFilterPredicates(db, params, searchModCtx);
+  const where = and(visibleClipPredicate(), ...filterPreds);
 
   const [countRows, rows] = await Promise.all([
     db

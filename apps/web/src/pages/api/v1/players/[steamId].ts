@@ -7,6 +7,7 @@ import {
   STEAM_ID_64_REGEX,
 } from "@warfork-ranked/shared";
 import { getDb } from "../../../../lib/db.js";
+import { getWebEnv } from "../../../../lib/env.js";
 import { MAX_API_OFFSET, parseIntParam } from "../../../../lib/format.js";
 import { errorResponse, jsonResponse } from "../../../../lib/http.js";
 import { getRegisteredMapsForGametype } from "../../../../lib/queries/maps.js";
@@ -70,7 +71,20 @@ export const GET: APIRoute = async ({ params, url }) => {
       );
     }
 
-    return jsonResponse(profile);
+    const siteOrigin = new URL(getWebEnv().publicSiteUrl).origin;
+    return jsonResponse({
+      ...profile,
+      matches: {
+        ...profile.matches,
+        items: profile.matches.items.map(({ demoR2Key: _omitted, ...m }) => ({
+          ...m,
+          demoUrl:
+            m.demoUrl && m.demoUrl.startsWith("/")
+              ? `${siteOrigin}${m.demoUrl}`
+              : m.demoUrl,
+        })),
+      },
+    });
   } catch (err) {
     console.error("[api/v1/players/:steamId] Failed to query player:", err);
     return errorResponse("INTERNAL_ERROR", "Failed to fetch player profile.", 500);

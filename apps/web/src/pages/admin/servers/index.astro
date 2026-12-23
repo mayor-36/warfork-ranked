@@ -1,5 +1,7 @@
 ---
-import { asc, count, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { unlink } from "node:fs/promises";
+import { resolve } from "node:path";
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import {
   adminJobs,
   liveServerSnapshots,
@@ -50,12 +52,19 @@ if (Astro.request.method === "POST") {
       assertValidFormCsrf(testAuth.session, formData);
       const serverId = Number.parseInt(formString(formData, "serverId"), 10);
       const rows = await testAuth.db
-        .select({ id: servers.id, slug: servers.slug })
+        .select({
+          id: servers.id,
+          slug: servers.slug,
+          archivedAt: servers.archivedAt,
+        })
         .from(servers)
         .where(eq(servers.id, serverId))
         .limit(1);
       if (!rows[0]) {
         throw new Error("Server not found.");
+      }
+      if (rows[0].archivedAt) {
+        throw new Error(`Server "${rows[0].slug}" is archived. Unarchive it first.`);
       }
 
       const [job] = await testAuth.db
@@ -103,6 +112,8 @@ if (Astro.request.method === "POST") {
           slug: servers.slug,
           name: servers.name,
           isActive: servers.isActive,
+          archivedAt: servers.archivedAt,
+          sftpEnabled: servers.sftpEnabled,
           sftpHostKeyFingerprint: servers.sftpHostKeyFingerprint,
           rconHost: servers.rconHost,
           rconPasswordEnc: servers.rconPasswordEnc,
@@ -114,12 +125,17 @@ if (Astro.request.method === "POST") {
       if (!srv) {
         throw new Error("Server not found.");
       }
+      if (srv.archivedAt) {
+        throw new Error(`Server "${srv.slug}" is archived and cannot be restarted.`);
+      }
       if (!srv.isActive) {
         throw new Error(`Server "${srv.slug}" is retired and cannot be restarted.`);
       }
 
       const useSshRestart =
-        restartAuth.env.restartSshEnabled && Boolean(srv.sftpHostKeyFingerprint);
+        restartAuth.env.restartSshEnabled &&
+        srv.sftpEnabled &&
+        Boolean(srv.sftpHostKeyFingerprint);
       const useRconQuit = Boolean(srv.rconHost && srv.rconPasswordEnc);
       if (!useSshRestart && !useRconQuit) {
         throw new Error(
@@ -127,7 +143,9 @@ if (Astro.request.method === "POST") {
         );
       }
 
-      const command = useSshRestart ? "ssh_restart" : "quit";
+      // Prefer WireGuard RCON quit when configured (works on both Hub-managed and internal-sftp community hosts);
+      // fall back to SSH forced restart when only SSH restart is available.
+      const command = useRconQuit ? "quit" : "ssh_restart";
       const [job] = await restartAuth.db
         .insert(adminJobs)
         .values({
@@ -171,6 +189,7 @@ if (Astro.request.method === "POST") {
         .select({
           id: servers.id,
           slug: servers.slug,
+          archivedAt: servers.archivedAt,
           sftpHostKeyFingerprint: servers.sftpHostKeyFingerprint,
         })
         .from(servers)
@@ -178,6 +197,9 @@ if (Astro.request.method === "POST") {
         .limit(1);
       if (!rows[0]) {
         throw new Error("Server not found.");
+      }
+      if (rows[0].archivedAt) {
+        throw new Error(`Server "${rows[0].slug}" is archived. Unarchive it first.`);
       }
       if (!rows[0].sftpHostKeyFingerprint) {
         throw new Error(
@@ -325,14 +347,14 @@ if (Astro.request.method === "POST") {
         .update(servers)
         .set(
           nextActive
-            ? { isActive: true, archivedAt: null, updatedAt: new Date() }
+            ? { isActive: true, updatedAt: new Date() }
             : { isActive: false, sftpEnabled: false, updatedAt: new Date() },
         )
-        .where(eq(servers.id, serverId))
+        .where(and(eq(servers.id, serverId), isNull(servers.archivedAt)))
         .returning({ slug: servers.slug });
 
       if (!updated) {
-        throw new Error("Server not found.");
+        throw new Error("Server not found or is archived (unarchive it first).");
       }
 
       await writeAuditLog(manageAuth.db, {
@@ -456,11 +478,11 @@ if (Astro.request.method === "POST") {
       const [updated] = await manageAuth.db
         .update(servers)
         .set({ sftpHostKeyFingerprint: normalized, updatedAt: new Date() })
-        .where(eq(servers.id, serverId))
+        .where(and(eq(servers.id, serverId), isNull(servers.archivedAt)))
         .returning({ slug: servers.slug });
 
       if (!updated) {
-        throw new Error("Server not found.");
+        throw new Error("Server not found or is archived.");
       }
 
       await writeAuditLog(manageAuth.db, {
@@ -482,12 +504,15 @@ if (Astro.request.method === "POST") {
       const serverId = Number.parseInt(formString(formData, "serverId"), 10);
       const clear = formBoolean(formData, "clear");
       const [srv] = await manageAuth.db
-        .select({ id: servers.id, slug: servers.slug })
+        .select({ id: servers.id, slug: servers.slug, archivedAt: servers.archivedAt })
         .from(servers)
         .where(eq(servers.id, serverId))
         .limit(1);
       if (!srv) {
         throw new Error("Server not found.");
+      }
+      if (srv.archivedAt) {
+        throw new Error(`Server "${srv.slug}" is archived. Unarchive it first.`);
       }
 
       if (clear) {
@@ -529,16 +554,24 @@ if (Astro.request.method === "POST") {
         0o600,
       );
 
-      const [job] = await manageAuth.db
-        .insert(adminJobs)
-        .values({
-          type: "server.rcon_secret",
-          status: "pending",
-          requestedBySteamId: manageAuth.session.steamId,
-          targetServerId: srv.id,
-          paramsJson: { secretStagedFile },
-        })
-        .returning({ id: adminJobs.id });
+      let job: { id: number } | undefined;
+      try {
+        [job] = await manageAuth.db
+          .insert(adminJobs)
+          .values({
+            type: "server.rcon_secret",
+            status: "pending",
+            requestedBySteamId: manageAuth.session.steamId,
+            targetServerId: srv.id,
+            paramsJson: { secretStagedFile },
+          })
+          .returning({ id: adminJobs.id });
+      } catch (dbErr: unknown) {
+        await unlink(
+          resolve(manageAuth.env.adminUploadDir, secretStagedFile),
+        ).catch(() => {});
+        throw dbErr;
+      }
 
       await writeAuditLog(manageAuth.db, {
         actorSteamId: manageAuth.session.steamId,
@@ -567,8 +600,12 @@ const showArchived = Astro.url.searchParams.get("showArchived") === "1";
 const canTest = auth.ok && hasPermission(auth.session.role, "servers:test");
 const canManage = auth.ok && hasPermission(auth.session.role, "servers:manage");
 const canDeploy = auth.ok && hasPermission(auth.session.role, "servers:deploy");
+const canRconBasic =
+  auth.ok && hasPermission(auth.session.role, "servers:rcon_basic");
 const canRestart =
   auth.ok && hasPermission(auth.session.role, "servers:rcon_restart");
+const canViewAllJobs =
+  auth.ok && hasPermission(auth.session.role, "admin:audit_read");
 
 const [
   serverRows,
@@ -632,12 +669,22 @@ const [
         .select()
         .from(adminJobs)
         .where(
-          inArray(adminJobs.type, [
-            "server.test",
-            "server.deploy",
-            "server.rcon",
-            "server.rcon_secret",
-          ]),
+          canViewAllJobs
+            ? inArray(adminJobs.type, [
+                "server.test",
+                "server.deploy",
+                "server.rcon",
+                "server.rcon_secret",
+              ])
+            : and(
+                inArray(adminJobs.type, [
+                  "server.test",
+                  "server.deploy",
+                  "server.rcon",
+                  "server.rcon_secret",
+                ]),
+                eq(adminJobs.requestedBySteamId, auth.session.steamId),
+              ),
         )
         .orderBy(desc(adminJobs.createdAt))
         .limit(12),
@@ -782,7 +829,9 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                     const canRemoteRestart =
                       srv.isActive &&
                       !srv.archivedAt &&
-                      ((auth.env.restartSshEnabled && Boolean(srv.sftpHostKeyFingerprint)) ||
+                      ((auth.env.restartSshEnabled &&
+                        srv.sftpEnabled &&
+                        Boolean(srv.sftpHostKeyFingerprint)) ||
                         Boolean(srv.rconHost && srv.hasRconPassword));
                     const isArchived = Boolean(srv.archivedAt);
 
@@ -1239,6 +1288,12 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                 <tbody>
                   {recentServerJobs.map((j) => {
                     const view = formatAdminJobSummary(j);
+                    const canViewRawDetails =
+                      j.type === "server.rcon"
+                        ? canRconBasic
+                        : j.type === "server.test"
+                          ? canTest
+                          : true;
                     return (
                       <tr>
                         <td class="text-ink text-xs font-medium whitespace-nowrap">
@@ -1262,7 +1317,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                           <span class={j.errorText ? "text-negative" : "text-muted"}>
                             {view.summary}
                           </span>
-                          {j.resultJson && (
+                          {j.resultJson && canViewRawDetails && (
                             <details class="mt-1">
                               <summary class="text-dim hover:text-muted cursor-pointer text-[11px]">
                                 Raw details

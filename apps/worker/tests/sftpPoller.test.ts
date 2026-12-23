@@ -187,6 +187,41 @@ function createMockSftpClient(fs: MockSftpFsOptions) {
 }
 
 describe("resolveSftpConnectConfig", () => {
+  it("does not inherit global SFTP_HOST_KEY_FINGERPRINT for a different community host", async () => {
+    const digestB64 = createHash("sha256")
+      .update("primary-host-key")
+      .digest("base64")
+      .replace(/=+$/, "");
+    const primaryFp = `SHA256:${digestB64}`;
+
+    // Primary host matching SFTP_HOST inherits global fingerprint
+    const primaryCfg = await resolveSftpConnectConfig(
+      {
+        host: "198.51.100.10",
+        username: "warfork",
+        password: "pw",
+        hostKeyFingerprint: primaryFp,
+        strictHostKey: true,
+      },
+      { host: "198.51.100.10", sftpHostKeyFingerprint: null },
+    );
+    expect(primaryCfg.hostVerifier).toBeTypeOf("function");
+
+    // Different community host without per-server fingerprint MUST NOT inherit primaryFp
+    await expect(
+      resolveSftpConnectConfig(
+        {
+          host: "198.51.100.10",
+          username: "warfork",
+          password: "pw",
+          hostKeyFingerprint: primaryFp,
+          strictHostKey: true,
+        },
+        { host: "203.0.113.55", sftpHostKeyFingerprint: null },
+      ),
+    ).rejects.toThrow(/fingerprint is required/i);
+  });
+
   it("falls back automatically to SFTP_PASSWORD when private key path is unreadable", async () => {
     const { logger, entries } = createTestLogger();
     const config = await resolveSftpConnectConfig(
@@ -595,6 +630,7 @@ describe("pollServerSftp", () => {
       gametype: "duel",
       startedAt: validMatch.startedAt,
       demoFilename,
+      matchUuid: validMatch.matchUuid,
       body: demoPayload,
     });
 

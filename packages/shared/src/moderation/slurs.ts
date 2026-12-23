@@ -964,6 +964,106 @@ function matchWordRulesAgainstTokens(
   return null;
 }
 
+function computeMaxAllowWords(allowSet: ReadonlySet<string>): number {
+  let maxWords = 1;
+  for (const term of allowSet) {
+    let words = 1;
+    for (let i = 0; i < term.length; i++) {
+      if (term.charCodeAt(i) === 32) {
+        words++;
+      }
+    }
+    if (words > maxWords) {
+      maxWords = words;
+    }
+  }
+  return maxWords;
+}
+
+function getAllowCandidateToken(
+  token: string,
+  isWildcardTokens: boolean,
+): string | null {
+  if (!isWildcardTokens || !token.includes("*")) {
+    return token;
+  }
+  const trimmed = trimOuterStars(token);
+  if (trimmed.length === 0 || trimmed.includes("*")) {
+    return null;
+  }
+  return trimmed;
+}
+
+function maskAllowlistedTokenSpans(
+  tokens: readonly string[],
+  allowSet: ReadonlySet<string>,
+  allowCollapsedSet: ReadonlySet<string>,
+  allowlistHits: Set<string>,
+  isWildcardTokens: boolean,
+): string[] {
+  const maxAllowWords = computeMaxAllowWords(allowSet);
+  const unmasked: string[] = [];
+  let i = 0;
+
+  while (i < tokens.length) {
+    let matchedSpanLen = 0;
+    if (maxAllowWords > 1) {
+      const limit = Math.min(maxAllowWords, tokens.length - i);
+      for (let len = limit; len >= 2; len--) {
+        const spanCandidates: string[] = [];
+        let allValid = true;
+        for (let k = 0; k < len; k++) {
+          const cand = getAllowCandidateToken(
+            tokens[i + k]!,
+            isWildcardTokens,
+          );
+          if (cand === null) {
+            allValid = false;
+            break;
+          }
+          spanCandidates.push(cand);
+        }
+        if (!allValid) {
+          continue;
+        }
+        const spanJoined = spanCandidates.join(" ");
+        const spanCollapsed = spanCandidates.join("");
+        if (allowSet.has(spanJoined)) {
+          allowlistHits.add(spanJoined);
+          matchedSpanLen = len;
+          break;
+        }
+        if (allowCollapsedSet.has(spanCollapsed)) {
+          allowlistHits.add(spanCollapsed);
+          matchedSpanLen = len;
+          break;
+        }
+      }
+    }
+
+    if (matchedSpanLen > 0) {
+      i += matchedSpanLen;
+      continue;
+    }
+
+    const tok = tokens[i]!;
+    const singleCand = getAllowCandidateToken(tok, isWildcardTokens);
+    if (
+      singleCand !== null &&
+      (allowSet.has(singleCand) || allowCollapsedSet.has(singleCand))
+    ) {
+      allowlistHits.add(singleCand);
+      i += 1;
+      continue;
+    }
+
+    unmasked.push(tok);
+    i += 1;
+  }
+
+  return unmasked;
+}
+
 function evaluateVariant(
   variantText: string,
   rules: readonly SlurRuleLike[],
@@ -985,14 +1085,13 @@ function evaluateVariant(
       return null;
     }
 
-    const unmaskedTokens: string[] = [];
-    for (const tok of tokens) {
-      if (allowSet.has(tok) || allowCollapsedSet.has(tok)) {
-        allowlistHits.add(tok);
-        continue;
-      }
-      unmaskedTokens.push(tok);
-    }
+    const unmaskedTokens = maskAllowlistedTokenSpans(
+      tokens,
+      allowSet,
+      allowCollapsedSet,
+      allowlistHits,
+      false,
+    );
 
     if (unmaskedTokens.length > 0) {
       const collapsed = unmaskedTokens.join("");
@@ -1098,26 +1197,13 @@ function evaluateVariant(
     return null;
   }
 
-  const unmaskedWTokens: string[] = [];
-  for (const tok of wTokens) {
-    if (!tok.includes("*")) {
-      if (allowSet.has(tok) || allowCollapsedSet.has(tok)) {
-        allowlistHits.add(tok);
-        continue;
-      }
-    } else {
-      const trimmed = trimOuterStars(tok);
-      if (
-        trimmed.length > 0 &&
-        !trimmed.includes("*") &&
-        (allowSet.has(trimmed) || allowCollapsedSet.has(trimmed))
-      ) {
-        allowlistHits.add(trimmed);
-        continue;
-      }
-    }
-    unmaskedWTokens.push(tok);
-  }
+  const unmaskedWTokens = maskAllowlistedTokenSpans(
+    wTokens,
+    allowSet,
+    allowCollapsedSet,
+    allowlistHits,
+    true,
+  );
 
   if (unmaskedWTokens.length === 0) {
     return null;
@@ -1248,10 +1334,61 @@ function maskAllowlistedInCaseBase(
   ) {
     return "";
   }
-  return caseBase.replace(/[A-Za-z0-9]+/g, (word) => {
-    const lower = word.toLowerCase();
-    return allowSet.has(lower) || allowCollapsedSet.has(lower) ? " " : word;
-  });
+
+  const wordMatches: Array<{ start: number; end: number; lower: string }> = [];
+  for (const match of caseBase.matchAll(/[A-Za-z0-9]+/g)) {
+    if (match.index === undefined) continue;
+    wordMatches.push({
+      start: match.index,
+      end: match.index + match[0].length,
+      lower: match[0].toLowerCase(),
+    });
+  }
+  if (wordMatches.length === 0) return caseBase;
+
+  const maxAllowWords = computeMaxAllowWords(allowSet);
+  const maskedIndices = new Set<number>();
+  let idx = 0;
+  while (idx < wordMatches.length) {
+    let matchedLen = 0;
+    if (maxAllowWords > 1) {
+      const limit = Math.min(maxAllowWords, wordMatches.length - idx);
+      for (let len = limit; len >= 2; len--) {
+        const slice = wordMatches.slice(idx, idx + len).map((w) => w.lower);
+        if (
+          allowSet.has(slice.join(" ")) ||
+          allowCollapsedSet.has(slice.join(""))
+        ) {
+          matchedLen = len;
+          break;
+        }
+      }
+    }
+    if (matchedLen > 0) {
+      for (let k = 0; k < matchedLen; k++) {
+        maskedIndices.add(idx + k);
+      }
+      idx += matchedLen;
+      continue;
+    }
+    const lower = wordMatches[idx]!.lower;
+    if (allowSet.has(lower) || allowCollapsedSet.has(lower)) {
+      maskedIndices.add(idx);
+    }
+    idx += 1;
+  }
+
+  if (maskedIndices.size === 0) return caseBase;
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < wordMatches.length; i++) {
+    if (!maskedIndices.has(i)) continue;
+    const wm = wordMatches[i]!;
+    out += caseBase.slice(cursor, wm.start) + " ";
+    cursor = wm.end;
+  }
+  out += caseBase.slice(cursor);
+  return out;
 }
 
 /**
@@ -1382,19 +1519,39 @@ export function resolvePublicPlayerName(params: {
   slurAllowlist?: readonly string[];
 }): ResolvedPublicPlayerName {
   const cleanName = params.cleanName ?? stripWarforkColors(params.rawName);
+  const allowlist = params.slurAllowlist ?? [];
 
   if (params.moderation?.obscureName) {
-    const custom = params.moderation.displayNameOverride?.trim();
-    const label = custom && custom.length > 0 ? custom : REDACTED_NAME;
+    const customRaw = params.moderation.displayNameOverride?.trim() ?? "";
+    if (customRaw.length > 0) {
+      const customClean = stripWarforkColors(customRaw).trim();
+      if (
+        customClean.length > 0 &&
+        !containsSlur(customRaw, params.slurRules, allowlist) &&
+        (customClean === customRaw ||
+          !containsSlur(customClean, params.slurRules, allowlist))
+      ) {
+        return {
+          nameRaw: customRaw,
+          nameClean: customClean,
+          isObscured: true,
+          isSlurRedacted: false,
+        };
+      }
+      return {
+        nameRaw: REDACTED_NAME,
+        nameClean: REDACTED_NAME,
+        isObscured: true,
+        isSlurRedacted: true,
+      };
+    }
     return {
-      nameRaw: label,
-      nameClean: label,
+      nameRaw: REDACTED_NAME,
+      nameClean: REDACTED_NAME,
       isObscured: true,
       isSlurRedacted: false,
     };
   }
-
-  const allowlist = params.slurAllowlist ?? [];
 
   const preferredRaw = params.preferredNameRaw?.trim() ?? "";
   if (preferredRaw.length > 0) {

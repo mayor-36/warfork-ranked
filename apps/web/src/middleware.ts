@@ -3,10 +3,10 @@ import { getWebEnv } from "./lib/env.js";
 import { errorResponse, PUBLIC_CACHE_CONTROL } from "./lib/http.js";
 import {
   isPlayerActionPath,
-  isPlayerClipActionPath,
-  isPlayerMatchFlagPath,
-  isPlayerProfilePath,
+  isPlayerMatchFlagStatusPath,
   isSameOriginMutation,
+  selectRateLimiterBucket,
+  type RateLimiterBucket,
 } from "./lib/requestGuards.js";
 import {
   createRateLimiter,
@@ -50,11 +50,28 @@ const profileActionLimiter = createRateLimiter({
   maxTrackedKeys: 10_000,
 });
 
+const profileReadLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 120,
+  maxTrackedKeys: 10_000,
+});
+
 const matchFlagLimiter = createRateLimiter({
   windowMs: 60_000,
   maxRequests: 10,
   maxTrackedKeys: 10_000,
 });
+
+const RATE_LIMITERS: Record<RateLimiterBucket, ReturnType<typeof createRateLimiter>> = {
+  matchFlag: matchFlagLimiter,
+  profileAction: profileActionLimiter,
+  profileRead: profileReadLimiter,
+  clipAction: clipActionLimiter,
+  auth: authLimiter,
+  admin: adminLimiter,
+  api: apiLimiter,
+  page: pageLimiter,
+};
 
 const BLOCKED_INTERNAL_PREFIXES = ["/_image", "/_server-islands"];
 
@@ -138,15 +155,12 @@ export const onRequest = defineMiddleware(async (context, next) => {
   const isHttps = env.publicSiteUrl.startsWith("https://");
   const pathname = url.pathname;
   const isApiRoute = pathname.startsWith("/api/");
-  const isAuthRoute = pathname.startsWith("/auth/");
-  const isPlayerClipAction = isPlayerClipActionPath(pathname);
-  const isPlayerProfile = isPlayerProfilePath(pathname);
-  const isPlayerMatchFlag = isPlayerMatchFlagPath(pathname);
+  const isPlayerMatchFlagStatus = isPlayerMatchFlagStatusPath(pathname);
   const isPlayerAction = isPlayerActionPath(pathname);
   const isPrivileged = isPrivilegedPath(pathname) || isPlayerAction;
-  const allowsPost = isPrivileged;
+  const allowsPost = isPrivileged && !isPlayerMatchFlagStatus;
 
-  // 1. Strict HTTP method enforcement (POST allowed strictly on /auth/*, /admin/* and player clip actions)
+  // 1. Strict HTTP method enforcement (POST allowed strictly on /auth/*, /admin/* and player action routes)
   const methodAllowed = allowsPost
     ? request.method === "GET" ||
       request.method === "HEAD" ||
@@ -161,7 +175,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
       isApiRoute,
       isPrivileged,
     });
-    secured.headers.set("Allow", isPrivileged ? "GET, HEAD, POST" : "GET, HEAD");
+    secured.headers.set("Allow", allowsPost ? "GET, HEAD, POST" : "GET, HEAD");
     return secured;
   }
 
@@ -200,19 +214,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
     pathname === "/api/v1/health" && isLoopbackIp(ip);
 
   if (!isLocalHealthCheck) {
-    const limiter = isPlayerMatchFlag
-      ? matchFlagLimiter
-      : isPlayerProfile
-        ? profileActionLimiter
-        : isPlayerClipAction
-          ? clipActionLimiter
-          : isAuthRoute
-            ? authLimiter
-            : isPrivileged
-              ? adminLimiter
-              : isApiRoute
-                ? apiLimiter
-                : pageLimiter;
+    const limiter = RATE_LIMITERS[selectRateLimiterBucket(pathname, request.method)];
     const rate = limiter.check(ip);
     if (!rate.allowed) {
       const res = isApiRoute

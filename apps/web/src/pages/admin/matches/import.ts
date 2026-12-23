@@ -1,3 +1,5 @@
+import { unlink } from "node:fs/promises";
+import { resolve } from "node:path";
 import type { APIRoute } from "astro";
 import { adminJobs } from "@warfork-ranked/db";
 import {
@@ -26,6 +28,8 @@ export const POST: APIRoute = async (context) => {
   if (!auth.ok) {
     return new Response(auth.reason, { status: auth.status });
   }
+
+  const stagedFiles: string[] = [];
 
   try {
     const formData = await context.request.formData();
@@ -57,6 +61,7 @@ export const POST: APIRoute = async (context) => {
         ".json",
         jsonBuf,
       );
+      stagedFiles.push(jsonStagedFile);
 
       const paramsJson: Record<string, unknown> = {
         mode: "json",
@@ -74,6 +79,7 @@ export const POST: APIRoute = async (context) => {
           ".wfdz22",
           validatedDemo.buffer,
         );
+        stagedFiles.push(demoStagedFile);
         paramsJson.demoStagedFile = demoStagedFile;
         paramsJson.demoOriginalFilename = validatedDemo.safeFilename;
       }
@@ -167,6 +173,11 @@ export const POST: APIRoute = async (context) => {
 
     throw new Error(`Unsupported import mode "${mode}".`);
   } catch (err: unknown) {
+    await Promise.all(
+      stagedFiles.map((name) =>
+        unlink(resolve(auth.env.adminUploadDir, name)).catch(() => {}),
+      ),
+    );
     return redirectWithStatus("/admin/matches", {
       error: err instanceof Error ? err.message : String(err),
     });

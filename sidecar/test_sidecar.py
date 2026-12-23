@@ -219,6 +219,7 @@ class MockHubState:
             "allowlist": ["retardant"],
         }
         self.next_mod_events_status = 200
+        self.reject_mod_event_if_invalid = False
         self.snapshot = {
             "version": "ver1",
             "region": "eu-west",
@@ -309,8 +310,15 @@ def make_handler(state: MockHubState):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             if self.path == "/api/internal/moderation/events":
                 state.moderation_events.append(payload)
-                body = json.dumps({"status": "recorded", "count": len(payload.get("events", []))}).encode("utf-8")
-                self.send_response(state.next_mod_events_status)
+                events = payload.get("events", [])
+                if state.reject_mod_event_if_invalid and any(
+                    e.get("eventType") == "INVALID_TYPE" for e in events
+                ):
+                    body = json.dumps({"error": "Invalid eventType"}).encode("utf-8")
+                    self.send_response(400)
+                else:
+                    body = json.dumps({"status": "recorded", "count": len(events)}).encode("utf-8")
+                    self.send_response(state.next_mod_events_status)
             else:
                 state.ingest_requests.append(payload)
                 body = json.dumps(state.next_ingest_response).encode("utf-8")
@@ -453,6 +461,42 @@ class SidecarIntegrationTests(unittest.TestCase):
                 self.assertTrue(runner.sync_clip_perms(rt, force=False, now_mono=190.0))
                 self.assertIsNone(hub_state.clip_perms_requests[-1])
                 self.assertTrue((rt.ranked_dir / "clip_perms.dat").exists())
+
+                # 10. HTTP 403 (temporarily retired server) backs off instead of dropping matchlogs or mod events
+                match_file_403 = rt.matchlogs_dir / "1787850800_duel_wfdm12_403test.json"
+                atomic_write_text(match_file_403, json.dumps({"matchUuid": "m403"}))
+                hub_state.next_ingest_status = 403
+                hub_state.next_ingest_response = {"error": "Server inactive"}
+                self.assertFalse(runner.poll_instance_matchlogs(rt, now_mono=200.0, now_unix=2000))
+                self.assertNotIn(match_file_403.name, rt.sent_set)
+                self.assertTrue(match_file_403.exists())
+                self.assertIn(match_file_403.name, rt.retries)
+
+                evt_403 = rt.mod_events_dir / "1798000010_1_403evt.json"
+                atomic_write_text(evt_403, json.dumps({"eventType": "ban_kick"}))
+                hub_state.next_mod_events_status = 403
+                self.assertEqual(runner.flush_moderation_events(rt, now_mono=200.0), 0)
+                self.assertTrue(evt_403.exists())
+
+                # 11. HTTP 400 on matchlog quarantines into matchlogs/rejected/
+                match_file_400 = rt.matchlogs_dir / "1787850900_duel_wfdm12_400test.json"
+                atomic_write_text(match_file_400, json.dumps({"matchUuid": "m400"}))
+                hub_state.next_ingest_status = 400
+                hub_state.next_ingest_response = {"error": "Invalid payload"}
+                self.assertFalse(runner.poll_instance_matchlogs(rt, now_mono=210.0, now_unix=2010))
+                self.assertFalse(match_file_400.exists())
+                self.assertTrue((rt.matchlogs_dir / "rejected" / match_file_400.name).exists())
+
+                # 12. HTTP 400 on mixed moderation batch isolates bad event to rejected/ while flushing valid sibling
+                evt_bad = rt.mod_events_dir / "1798000011_2_badevt.json"
+                atomic_write_text(evt_bad, json.dumps({"eventType": "INVALID_TYPE"}))
+                hub_state.next_mod_events_status = 200
+                hub_state.reject_mod_event_if_invalid = True
+                flushed = runner.flush_moderation_events(rt, now_mono=220.0)
+                self.assertEqual(flushed, 1)
+                self.assertFalse(evt_403.exists())
+                self.assertFalse(evt_bad.exists())
+                self.assertTrue((rt.mod_events_dir / "rejected" / evt_bad.name).exists())
         finally:
             server.shutdown()
             server.server_close()

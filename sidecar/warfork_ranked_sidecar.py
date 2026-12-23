@@ -615,10 +615,7 @@ class SidecarRunner:
                 corrupt_files.append(fpath)
 
         for bad in corrupt_files:
-            try:
-                bad.unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._quarantine_file(bad, rt.mod_events_dir / "rejected")
 
         if not batch_events:
             return 0
@@ -648,21 +645,59 @@ class SidecarRunner:
             log.info("[%s] Flushed %d moderation event(s)", rt.config.slug, len(valid_files))
             return len(valid_files)
 
-        if status in (400, 403):
+        if status == 400:
             log.error(
-                "[%s] Hub rejected %d moderation event(s) with HTTP %d: %s",
+                "[%s] Hub rejected %d moderation event(s) with HTTP 400: %s",
                 rt.config.slug,
                 len(valid_files),
-                status,
                 resp_bytes.decode("utf-8", errors="replace")[:300],
             )
-            for fpath in valid_files:
+            rejected_dir = rt.mod_events_dir / "rejected"
+            if len(valid_files) == 1:
+                self._quarantine_file(valid_files[0], rejected_dir)
+                rt.mod_event_retry = RetryState()
+                return 0
+
+            # Isolate bad event(s) by sending each event individually so valid siblings are preserved
+            flushed_individually = 0
+            for fpath, evt in zip(valid_files, batch_events):
+                single_body = json.dumps({"events": [evt]}).encode("utf-8")
                 try:
-                    fpath.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    s_status, _, _ = self._http_request(
+                        "POST",
+                        "/api/internal/moderation/events",
+                        rt.config.api_token,
+                        body=single_body,
+                    )
+                except Exception as exc:
+                    rt.mod_event_retry.attempts += 1
+                    delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (rt.mod_event_retry.attempts - 1)))
+                    rt.mod_event_retry.next_retry_ts = now_val + delay
+                    log.warning("[%s] Single-event isolation failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
+                    return flushed_individually
+
+                if s_status == 200:
+                    try:
+                        fpath.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    flushed_individually += 1
+                elif s_status == 400:
+                    self._quarantine_file(fpath, rejected_dir)
+                else:
+                    rt.mod_event_retry.attempts += 1
+                    delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (rt.mod_event_retry.attempts - 1)))
+                    rt.mod_event_retry.next_retry_ts = now_val + delay
+                    log.warning(
+                        "[%s] Hub returned HTTP %d during event isolation; retry in %.1fs",
+                        rt.config.slug,
+                        s_status,
+                        delay,
+                    )
+                    return flushed_individually
+
             rt.mod_event_retry = RetryState()
-            return 0
+            return flushed_individually
 
         rt.mod_event_retry.attempts += 1
         delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (rt.mod_event_retry.attempts - 1)))
@@ -674,6 +709,18 @@ class SidecarRunner:
             delay,
         )
         return 0
+
+    def _quarantine_file(self, src: Path, rejected_dir: Path) -> bool:
+        try:
+            rejected_dir.mkdir(parents=True, exist_ok=True)
+            dest = rejected_dir / src.name
+            if dest.exists():
+                dest = rejected_dir / f"{src.stem}_{int(time.time())}{src.suffix}"
+            os.replace(src, dest)
+            return True
+        except OSError as exc:
+            log.warning("Failed to quarantine %s into %s: %s", src, rejected_dir, exc)
+            return False
 
     def _schedule_backoff(self, rt: InstanceRuntime, filename: str, now_mono: float) -> float:
         state = rt.retries.get(filename) or RetryState()
@@ -788,15 +835,15 @@ class SidecarRunner:
                         filename,
                         delay,
                     )
-            elif status in (400, 403):
+            elif status == 400:
                 log.error(
-                    "[%s] Rejected matchlog %s with HTTP %d: %s",
+                    "[%s] Rejected invalid matchlog %s with HTTP 400: %s",
                     rt.config.slug,
                     filename,
-                    status,
                     resp_bytes.decode("utf-8", errors="replace")[:300],
                 )
-                rt.mark_sent(filename)
+                if not self._quarantine_file(entry, rt.matchlogs_dir / "rejected"):
+                    self._schedule_backoff(rt, filename, now_val)
             else:
                 delay = self._schedule_backoff(rt, filename, now_val)
                 log.warning(

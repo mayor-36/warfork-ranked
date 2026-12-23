@@ -13,7 +13,6 @@ import WarforkName from "../../components/WarforkName.astro";
 import WeaponIcon from "../../components/WeaponIcon.astro";
 import ItemIcon from "../../components/ItemIcon.astro";
 import { getDb } from "../../lib/db.js";
-import { buildR2PublicUrl } from "../../lib/env.js";
 import { getClipsForMatch } from "../../lib/queries/clips.js";
 import { getMatchDetail } from "../../lib/queries/matches.js";
 import {
@@ -52,7 +51,7 @@ const p1Won =
   match.winnerTeam !== null &&
   match.winnerTeam === p1.teamIndex;
 
-const demoUrl = match ? buildR2PublicUrl(match.demoR2Key) : null;
+const demoUrl = match?.demoUrl ?? null;
 const matchRegionLabel = match ? getRegionLabel(match.region) : "";
 const matchMapSlug = match ? match.mapName.toLowerCase() : "";
 const matchMapLabel = match

@@ -1,10 +1,14 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AdminJob, Database, Server } from "@warfork-ranked/db";
-import { executeClaimedAdminJob } from "../src/admin/jobRunner.js";
+import {
+  executeClaimedAdminJob,
+  reapStaleAdminJobsAndUploads,
+} from "../src/admin/jobRunner.js";
+import { authenticateServerToken, hashApiToken } from "../src/http/auth.js";
 import {
   buildAllowlistedRconCommand,
   buildSshRestartCommand,
@@ -518,6 +522,120 @@ describe("SSH restart slug validation & R2 map sync", () => {
       });
     } finally {
       rmSync(tmpThumbs, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Staged upload cleanup, orphan reaper & archived server auth", () => {
+  it("unlinks staged plaintext RCON secret files even when RBAC denies the job", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "wf-staged-deny-"));
+    try {
+      const secretFile = "rcon_eu-duel-1-test.secret";
+      const secretPath = join(tmpDir, secretFile);
+      writeFileSync(secretPath, "super-secret-rcon", { mode: 0o600 });
+      expect(existsSync(secretPath)).toBe(true);
+
+      const env = parseWorkerEnv({
+        ADMIN_OWNER_STEAM_IDS: "76561198139745024",
+        ADMIN_UPLOAD_DIR: tmpDir,
+      });
+
+      const mockDb = {
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              limit: async () => [{ role: "moderator", isActive: true }],
+            }),
+          }),
+        }),
+        update: () => ({ set: () => ({ where: async () => [] }) }),
+        insert: () => ({ values: async () => [] }),
+      } as unknown as Database;
+
+      const job: AdminJob = {
+        id: 99,
+        type: "server.rcon_secret",
+        status: "running",
+        requestedBySteamId: "76561198000000055",
+        targetServerId: 1,
+        paramsJson: { secretStagedFile: secretFile },
+        resultJson: null,
+        errorText: null,
+        createdAt: new Date(),
+        startedAt: new Date(),
+        finishedAt: null,
+      };
+
+      await executeClaimedAdminJob(mockDb, job, {
+        env,
+        r2Uploader: createR2Uploader({}),
+        sftpAuth: {},
+      });
+
+      expect(existsSync(secretPath)).toBe(false);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reaps orphaned staged files while preserving files referenced by pending jobs", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "wf-reaper-"));
+    try {
+      const orphanFile = "orphan-old.secret";
+      const pendingFile = "pending-job.secret";
+      const orphanPath = join(tmpDir, orphanFile);
+      const pendingPath = join(tmpDir, pendingFile);
+      writeFileSync(orphanPath, "stale");
+      writeFileSync(pendingPath, "active");
+
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      utimesSync(orphanPath, twoHoursAgo, twoHoursAgo);
+      utimesSync(pendingPath, twoHoursAgo, twoHoursAgo);
+
+      const mockDb = {
+        update: () => ({
+          set: () => ({
+            where: () => ({
+              returning: async () => [],
+            }),
+          }),
+        }),
+        select: () => ({
+          from: () => ({
+            where: async () => [
+              { paramsJson: { secretStagedFile: pendingFile } },
+            ],
+          }),
+        }),
+      } as unknown as Database;
+
+      const res = await reapStaleAdminJobsAndUploads(mockDb, {
+        uploadDir: tmpDir,
+      });
+
+      expect(res.orphanFilesDeleted).toBe(1);
+      expect(existsSync(orphanPath)).toBe(false);
+      expect(existsSync(pendingPath)).toBe(true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects archived servers in authenticateServerToken with 403", async () => {
+    const token = "wfr_archived_server_token_12345678901234567890";
+    const hash = hashApiToken(token);
+    const res = await authenticateServerToken(token, async () => ({
+      id: 4,
+      slug: "old-eu-1",
+      name: "Old EU 1",
+      region: "eu-west",
+      isActive: true,
+      archivedAt: new Date("2026-01-01T00:00:00Z"),
+      apiTokenHash: hash,
+    }));
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.status).toBe(403);
     }
   });
 });

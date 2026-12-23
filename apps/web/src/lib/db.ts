@@ -89,6 +89,29 @@ export function getPlayerDb(): Database {
   return getPlayerDbConnection().db;
 }
 
+export type PlayerDbTransaction = Parameters<
+  Parameters<Database["transaction"]>[0]
+>[0];
+
+/**
+ * Executes a player-scoped PostgreSQL transaction with `warfork.steam_id`
+ * set transaction-locally (`is_local = true`) so Row-Level Security (RLS)
+ * policies and `SECURITY DEFINER` player functions enforce strict per-user
+ * isolation even under connection pooling.
+ */
+export async function withPlayerScope<T>(
+  db: Database,
+  steamId: string,
+  fn: (tx: PlayerDbTransaction) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT set_config('warfork.steam_id', ${steamId}, true)`,
+    );
+    return fn(tx);
+  });
+}
+
 export async function checkDatabaseHealth(): Promise<boolean> {
   try {
     const db = getDb();

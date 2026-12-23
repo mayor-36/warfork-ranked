@@ -8,6 +8,7 @@ import {
   MATCH_REVIEW_DAILY_CAP,
 } from "@warfork-ranked/shared";
 import {
+  adminUnlinkDiscordAccount,
   createDbClient,
   discordLinks,
   discordLinkTokens,
@@ -16,11 +17,15 @@ import {
   ensureReadOnlyWebRole,
   matches,
   matchReviewFlags,
+  pickupActivePlayers,
+  pickupMatches,
+  pickupQueueEntries,
   playerBans,
   players,
   redeemDiscordLinkToken,
   runMigrations,
   servers,
+  sweepExpiredDiscordLinkTokens,
   unlinkDiscordAccountByDiscordId,
   type Database,
 } from "../src/index.js";
@@ -174,49 +179,124 @@ describePg("Phase 3 PostgreSQL role isolation, Discord redemption & match flags"
       ),
     ).rejects.toThrow(/permission denied/i);
 
-    // 2. warfork_player: scoped writes only
+    // Column-level SELECT restrictions on staff-only columns
     await expect(
-      playerPool.query(
-        "INSERT INTO player_profiles (steam_id, country_code) VALUES ($1, 'US') ON CONFLICT (steam_id) DO UPDATE SET country_code = 'DE'",
-        [STEAM_B],
-      ),
-    ).resolves.toBeDefined();
-
-    // Denied UPDATE on players
-    await expect(
-      playerPool.query(
-        "UPDATE players SET latest_name = 'hacked' WHERE steam_id = $1",
-        [STEAM_A],
-      ),
-    ).rejects.toThrow(/permission denied/i);
-
-    // Allowed INSERT/SELECT on match_review_flags, denied UPDATE/DELETE
-    await expect(
-      playerPool.query(
-        "INSERT INTO match_review_flags (match_id, reporter_steam_id, reason) VALUES ($1, $2, 'other')",
-        [sampleMatchId, STEAM_B],
-      ),
+      webPool.query("SELECT id, slug, name FROM servers LIMIT 1"),
     ).resolves.toBeDefined();
     await expect(
-      playerPool.query(
-        "UPDATE match_review_flags SET status = 'resolved' WHERE match_id = $1",
-        [sampleMatchId],
-      ),
+      webPool.query("SELECT rcon_password_enc FROM servers LIMIT 1"),
     ).rejects.toThrow(/permission denied/i);
     await expect(
-      playerPool.query(
-        "DELETE FROM match_review_flags WHERE match_id = $1",
-        [sampleMatchId],
-      ),
+      webPool.query("SELECT api_token_hash FROM servers LIMIT 1"),
+    ).rejects.toThrow(/permission denied/i);
+    await expect(
+      webPool.query("SELECT reason FROM player_bans LIMIT 1"),
+    ).rejects.toThrow(/permission denied/i);
+    await expect(
+      webPool.query("SELECT note FROM player_moderation LIMIT 1"),
+    ).rejects.toThrow(/permission denied/i);
+    await expect(
+      webPool.query("SELECT admin_note FROM matches LIMIT 1"),
     ).rejects.toThrow(/permission denied/i);
 
-    // Denied INSERT into discord_links (bot/owner only)
-    await expect(
-      playerPool.query(
-        "INSERT INTO discord_links (steam_id, discord_user_id) VALUES ($1, $2)",
-        [STEAM_B, DISCORD_2],
-      ),
-    ).rejects.toThrow(/permission denied/i);
+    // 2. warfork_player: scoped writes only (RLS + column-level grants)
+    const pClient = await playerPool.connect();
+    try {
+      await pClient.query("BEGIN");
+      await pClient.query("SELECT set_config('warfork.steam_id', $1, true)", [
+        STEAM_B,
+      ]);
+
+      await expect(
+        pClient.query(
+          "INSERT INTO player_profiles (steam_id, country_code) VALUES ($1, 'US') ON CONFLICT (steam_id) DO UPDATE SET country_code = 'DE'",
+          [STEAM_B],
+        ),
+      ).resolves.toBeDefined();
+
+      // RLS blocks writing another player's profile
+      await expect(
+        pClient.query(
+          "INSERT INTO player_profiles (steam_id, country_code) VALUES ($1, 'FR')",
+          [STEAM_A],
+        ),
+      ).rejects.toThrow(/row-level security/i);
+      await pClient.query("ROLLBACK");
+
+      await pClient.query("BEGIN");
+      await pClient.query("SELECT set_config('warfork.steam_id', $1, true)", [
+        STEAM_B,
+      ]);
+
+      // Denied UPDATE on players
+      await expect(
+        pClient.query(
+          "UPDATE players SET latest_name = 'hacked' WHERE steam_id = $1",
+          [STEAM_A],
+        ),
+      ).rejects.toThrow(/permission denied/i);
+      await pClient.query("ROLLBACK");
+
+      await pClient.query("BEGIN");
+      await pClient.query("SELECT set_config('warfork.steam_id', $1, true)", [
+        STEAM_B,
+      ]);
+
+      // Allowed INSERT/SELECT on own match_review_flags (excluding resolution_note)
+      await expect(
+        pClient.query(
+          "INSERT INTO match_review_flags (match_id, reporter_steam_id, reason) VALUES ($1, $2, 'other')",
+          [sampleMatchId, STEAM_B],
+        ),
+      ).resolves.toBeDefined();
+
+      await expect(
+        pClient.query(
+          "SELECT id, status FROM match_review_flags WHERE match_id = $1",
+          [sampleMatchId],
+        ),
+      ).resolves.toMatchObject({ rowCount: 1 });
+
+      // Column-level grant blocks staff resolution_note & resolved_by_steam_id
+      await expect(
+        pClient.query("SELECT resolution_note FROM match_review_flags LIMIT 1"),
+      ).rejects.toThrow(/permission denied/i);
+      await pClient.query("ROLLBACK");
+
+      // Without warfork.steam_id, RLS hides all rows in match_review_flags & discord_links
+      const unscopedFlags = await pClient.query(
+        "SELECT id FROM match_review_flags",
+      );
+      expect(unscopedFlags.rowCount).toBe(0);
+
+      await expect(
+        pClient.query(
+          "UPDATE match_review_flags SET status = 'resolved' WHERE match_id = $1",
+          [sampleMatchId],
+        ),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(
+        pClient.query(
+          "DELETE FROM match_review_flags WHERE match_id = $1",
+          [sampleMatchId],
+        ),
+      ).rejects.toThrow(/permission denied/i);
+
+      // Denied INSERT & direct DELETE on discord_links (unlink goes through SECURITY DEFINER)
+      await expect(
+        pClient.query(
+          "INSERT INTO discord_links (steam_id, discord_user_id) VALUES ($1, $2)",
+          [STEAM_B, DISCORD_2],
+        ),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(
+        pClient.query("DELETE FROM discord_links WHERE steam_id = $1", [
+          STEAM_B,
+        ]),
+      ).rejects.toThrow(/permission denied/i);
+    } finally {
+      pClient.release();
+    }
 
     // 3. warfork_admin: can UPDATE match_review_flags & player_profiles, denied UPDATE on players
     await expect(
@@ -365,5 +445,76 @@ describePg("Phase 3 PostgreSQL role isolation, Discord redemption & match flags"
       .from(discordLinks)
       .where(eq(discordLinks.steamId, STEAM_B));
     expect(remaining).toHaveLength(0);
+
+    // 8. L3: sweepExpiredDiscordLinkTokens cleans old tokens while preserving fresh ones
+    const oldExpiredCode = generateDiscordLinkCode();
+    await ownerDb.insert(discordLinkTokens).values({
+      tokenHash: hashDiscordLinkCode(oldExpiredCode),
+      steamId: STEAM_A,
+      expiresAt: new Date(now.getTime() - 48 * 60 * 60 * 1000),
+    });
+    const sweptCount = await sweepExpiredDiscordLinkTokens(ownerDb, { now });
+    expect(sweptCount).toBeGreaterThanOrEqual(1);
+
+    // 9. M3: SECURITY DEFINER unlink refuses during active pickup & cleans queue entries otherwise
+    await ownerDb.insert(discordLinks).values({
+      steamId: STEAM_B,
+      discordUserId: DISCORD_1,
+      discordUsername: "player_b",
+    });
+    await ownerDb.insert(pickupQueueEntries).values({
+      poolScope: "global",
+      gametype: "duel",
+      region: "eu-west",
+      discordUserId: DISCORD_1,
+      steamId: STEAM_B,
+      originServerId: "999",
+      originChannelId: "888",
+      expiresAt: future,
+    });
+    const [activePickup] = await ownerDb
+      .insert(pickupMatches)
+      .values({
+        poolScope: "global",
+        gametype: "duel",
+        region: "eu-west",
+        status: "active",
+      })
+      .returning({ id: pickupMatches.id });
+    await ownerDb.insert(pickupActivePlayers).values({
+      discordUserId: DISCORD_1,
+      steamId: STEAM_B,
+      pickupMatchId: activePickup!.id,
+    });
+
+    const blockedUnlink = await adminUnlinkDiscordAccount(ownerDb, STEAM_B);
+    expect(blockedUnlink.status).toBe("in_active_pickup");
+    expect(blockedUnlink.activePickupId).toBe(activePickup!.id);
+
+    await ownerDb
+      .delete(pickupActivePlayers)
+      .where(eq(pickupActivePlayers.steamId, STEAM_B));
+    await ownerDb
+      .delete(pickupMatches)
+      .where(eq(pickupMatches.id, activePickup!.id));
+
+    const cleanUnlink = await adminUnlinkDiscordAccount(ownerDb, STEAM_B);
+    expect(cleanUnlink.status).toBe("unlinked");
+    expect(cleanUnlink.removedQueueCount).toBe(1);
+    expect(cleanUnlink.affectedScopes).toEqual(["global"]);
+
+    // 10. L9: CHECK constraints reject invalid enum/region/country values
+    await expect(
+      ownerPool.query(
+        "INSERT INTO match_review_flags (match_id, reporter_steam_id, reason) VALUES ($1, $2, 'invalid_reason')",
+        [sampleMatchId, STEAM_A],
+      ),
+    ).rejects.toThrow(/check constraint/i);
+    await expect(
+      ownerPool.query(
+        "INSERT INTO player_profiles (steam_id, default_region) VALUES ($1, 'mars')",
+        [STEAM_A],
+      ),
+    ).rejects.toThrow(/check constraint/i);
   });
 });

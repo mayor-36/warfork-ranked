@@ -14,8 +14,8 @@ import {
   sql,
 } from "drizzle-orm";
 import {
+  adminUnlinkDiscordAccount,
   discordLinks,
-  discordLinkTokens,
   moderationEvents,
   playerBans,
   playerModeration,
@@ -28,6 +28,7 @@ import {
 import {
   adminDiscordUnlinkSchema,
   adminProfileClearSchema,
+  adminProfileLocksSchema,
   BAN_DURATION_PRESETS,
   containsSlur,
   MODERATION_EVENT_TYPES,
@@ -37,6 +38,7 @@ import {
   playerModerationUpsertSchema,
   REDACTED_NAME,
   STEAM_ID_64_REGEX,
+  stripWarforkColors,
   type SlurMatchMode,
   type SlurRuleLike,
 } from "@warfork-ranked/shared";
@@ -52,6 +54,7 @@ import {
 } from "../../../lib/admin/pageHelpers.js";
 import { requireAdminAuth } from "../../../lib/admin/session.js";
 import {
+  escapeLikePattern,
   formatUtcTimestamp,
   sanitizeSearchQuery,
 } from "../../../lib/format.js";
@@ -117,6 +120,48 @@ function formatExpiryCountdown(expiresAt: Date | null, nowMs: number): string {
   return `in ${parts.join(" ") || "<1m"} (${formatUtcTimestamp(expiresAt)})`;
 }
 
+async function assertSafeDisplayNameOverride(
+  db: NonNullable<typeof auth extends { db: infer D } ? D : never>,
+  override: string | null | undefined,
+): Promise<void> {
+  if (!override) return;
+  const trimmed = override.trim();
+  if (!trimmed) return;
+  const clean = stripWarforkColors(trimmed).trim();
+  if (!clean) {
+    throw new Error(
+      "Custom replacement name must contain visible characters after stripping color codes.",
+    );
+  }
+  const [ruleRows, allowRows] = await Promise.all([
+    db
+      .select({
+        id: slurRules.id,
+        normalizedTerm: slurRules.normalizedTerm,
+        matchMode: slurRules.matchMode,
+      })
+      .from(slurRules)
+      .where(eq(slurRules.isActive, true)),
+    db
+      .select({ normalizedTerm: slurAllowlist.normalizedTerm })
+      .from(slurAllowlist),
+  ]);
+  const rules: SlurRuleLike[] = ruleRows.map((r) => ({
+    id: r.id,
+    normalizedTerm: r.normalizedTerm,
+    matchMode: r.matchMode === "word" ? ("word" as SlurMatchMode) : "substring",
+  }));
+  const allowlist = allowRows.map((a) => a.normalizedTerm);
+  if (
+    containsSlur(trimmed, rules, allowlist) ||
+    (clean !== trimmed && containsSlur(clean, rules, allowlist))
+  ) {
+    throw new Error(
+      "Custom replacement name matches an active slur rule and cannot be saved.",
+    );
+  }
+}
+
 if (Astro.request.method === "POST") {
   if (!auth.ok) {
     return new Response(auth.reason, { status: auth.status });
@@ -144,6 +189,9 @@ if (Astro.request.method === "POST") {
         parsed.durationPreset,
         parsed.expiresAt,
       );
+      if (parsed.obscureName && parsed.displayNameOverride) {
+        await assertSafeDisplayNameOverride(auth.db, parsed.displayNameOverride);
+      }
       const now = new Date();
 
       const inserted = await auth.db.transaction(async (tx) => {
@@ -236,6 +284,11 @@ if (Astro.request.method === "POST") {
       });
 
       const expiresAt = parseUtcDateInput(parsed.expiresAt);
+      if (expiresAt !== null && expiresAt.getTime() <= Date.now()) {
+        throw new Error(
+          "Ban expiration must be a future UTC date/time (or leave blank for permanent).",
+        );
+      }
       const updated = await auth.db
         .update(playerBans)
         .set({
@@ -245,11 +298,19 @@ if (Astro.request.method === "POST") {
           adminNote: parsed.adminNote,
           updatedAt: new Date(),
         })
-        .where(eq(playerBans.id, parsed.banId))
+        .where(
+          and(
+            eq(playerBans.id, parsed.banId),
+            isNull(playerBans.revokedAt),
+            or(isNull(playerBans.expiresAt), sql`${playerBans.expiresAt} > NOW()`),
+          ),
+        )
         .returning({ id: playerBans.id, steamId: playerBans.steamId });
 
       if (!updated[0]) {
-        throw new Error(`Ban #${parsed.banId} not found.`);
+        throw new Error(
+          `Active ban #${parsed.banId} not found, already revoked, or expired.`,
+        );
       }
 
       await writeAuditLog(auth.db, {
@@ -321,6 +382,10 @@ if (Astro.request.method === "POST") {
         note: formString(formData, "note") || null,
       });
 
+      if (parsed.displayNameOverride) {
+        await assertSafeDisplayNameOverride(auth.db, parsed.displayNameOverride);
+      }
+
       const now = new Date();
       await auth.db
         .insert(playerModeration)
@@ -366,6 +431,8 @@ if (Astro.request.method === "POST") {
         clearSocials: formBoolean(formData, "clearSocials"),
         clearDefaultRegion: formBoolean(formData, "clearDefaultRegion"),
         clearAll: formBoolean(formData, "clearAll"),
+        lockSocials: formBoolean(formData, "lockSocials"),
+        lockProfile: formBoolean(formData, "lockProfile"),
         note: formString(formData, "note") || null,
       });
 
@@ -394,15 +461,61 @@ if (Astro.request.method === "POST") {
         clearedFields.push("default_region");
       }
 
-      const updated = await auth.db
-        .update(playerProfiles)
-        .set(setValues)
-        .where(eq(playerProfiles.steamId, parsed.steamId))
-        .returning({ steamId: playerProfiles.steamId });
+      const appliedLocks: string[] = [];
+      if (parsed.lockSocials) appliedLocks.push("lock_socials");
+      if (parsed.lockProfile) appliedLocks.push("lock_profile");
 
-      if (!updated[0]) {
-        throw new Error(`No player_profiles row exists for ${parsed.steamId}.`);
-      }
+      await auth.db.transaction(async (tx) => {
+        if (clearedFields.length > 0) {
+          const updated = await tx
+            .update(playerProfiles)
+            .set(setValues)
+            .where(eq(playerProfiles.steamId, parsed.steamId))
+            .returning({ steamId: playerProfiles.steamId });
+
+          if (!updated[0] && appliedLocks.length === 0) {
+            throw new Error(`No player_profiles row exists for ${parsed.steamId}.`);
+          }
+        }
+
+        if (appliedLocks.length > 0) {
+          const existingMod = await tx
+            .select({
+              obscureName: playerModeration.obscureName,
+              lockSocials: playerModeration.lockSocials,
+              lockProfile: playerModeration.lockProfile,
+              displayNameOverride: playerModeration.displayNameOverride,
+              note: playerModeration.note,
+            })
+            .from(playerModeration)
+            .where(eq(playerModeration.steamId, parsed.steamId))
+            .limit(1);
+
+          const prev = existingMod[0];
+          await tx
+            .insert(playerModeration)
+            .values({
+              steamId: parsed.steamId,
+              obscureName: prev?.obscureName ?? false,
+              lockSocials: parsed.lockSocials || (prev?.lockSocials ?? false),
+              lockProfile: parsed.lockProfile || (prev?.lockProfile ?? false),
+              displayNameOverride: prev?.displayNameOverride ?? null,
+              note: parsed.note ?? prev?.note ?? null,
+              updatedBySteamId: auth.session.steamId,
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: playerModeration.steamId,
+              set: {
+                lockSocials: parsed.lockSocials || (prev?.lockSocials ?? false),
+                lockProfile: parsed.lockProfile || (prev?.lockProfile ?? false),
+                note: parsed.note ?? prev?.note ?? null,
+                updatedBySteamId: auth.session.steamId,
+                updatedAt: now,
+              },
+            });
+        }
+      });
 
       await writeAuditLog(auth.db, {
         actorSteamId: auth.session.steamId,
@@ -410,14 +523,89 @@ if (Astro.request.method === "POST") {
         action: "player.profile_clear",
         targetType: "player",
         targetId: parsed.steamId,
-        payload: { clearedFields, note: parsed.note },
+        payload: { clearedFields, appliedLocks, note: parsed.note },
+        ipAddress: ip,
+      });
+
+      const summaryParts: string[] = [];
+      if (clearedFields.length > 0) {
+        summaryParts.push(`cleared ${clearedFields.join(", ")}`);
+      }
+      if (appliedLocks.length > 0) {
+        summaryParts.push(`applied ${appliedLocks.join(", ")}`);
+      }
+
+      return redirectWithStatus(
+        `/admin/moderation?inspectSteamId=${encodeURIComponent(parsed.steamId)}#profile-discord-section`,
+        {
+          notice: `Updated profile moderation (${summaryParts.join("; ")}) for ${parsed.steamId}.`,
+        },
+      );
+    }
+
+    if (action === "profile_locks") {
+      const parsed = adminProfileLocksSchema.parse({
+        steamId: formString(formData, "steamId"),
+        lockSocials: formBoolean(formData, "lockSocials"),
+        lockProfile: formBoolean(formData, "lockProfile"),
+        note: formString(formData, "note") || null,
+      });
+
+      const now = new Date();
+      await auth.db.transaction(async (tx) => {
+        const existingMod = await tx
+          .select({
+            obscureName: playerModeration.obscureName,
+            displayNameOverride: playerModeration.displayNameOverride,
+            note: playerModeration.note,
+          })
+          .from(playerModeration)
+          .where(eq(playerModeration.steamId, parsed.steamId))
+          .limit(1);
+
+        const prev = existingMod[0];
+        await tx
+          .insert(playerModeration)
+          .values({
+            steamId: parsed.steamId,
+            obscureName: prev?.obscureName ?? false,
+            lockSocials: parsed.lockSocials,
+            lockProfile: parsed.lockProfile,
+            displayNameOverride: prev?.displayNameOverride ?? null,
+            note: parsed.note ?? prev?.note ?? null,
+            updatedBySteamId: auth.session.steamId,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: playerModeration.steamId,
+            set: {
+              lockSocials: parsed.lockSocials,
+              lockProfile: parsed.lockProfile,
+              note: parsed.note ?? prev?.note ?? null,
+              updatedBySteamId: auth.session.steamId,
+              updatedAt: now,
+            },
+          });
+      });
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "player.profile_locks_update",
+        targetType: "player",
+        targetId: parsed.steamId,
+        payload: {
+          lockSocials: parsed.lockSocials,
+          lockProfile: parsed.lockProfile,
+          note: parsed.note,
+        },
         ipAddress: ip,
       });
 
       return redirectWithStatus(
         `/admin/moderation?inspectSteamId=${encodeURIComponent(parsed.steamId)}#profile-discord-section`,
         {
-          notice: `Cleared profile fields (${clearedFields.join(", ")}) for ${parsed.steamId}.`,
+          notice: `Updated profile locks for ${parsed.steamId} (socials=${parsed.lockSocials}, profile=${parsed.lockProfile}).`,
         },
       );
     }
@@ -428,24 +616,16 @@ if (Astro.request.method === "POST") {
         note: formString(formData, "note") || null,
       });
 
-      const removed = await auth.db.transaction(async (tx) => {
-        const deletedLinks = await tx
-          .delete(discordLinks)
-          .where(eq(discordLinks.steamId, parsed.steamId))
-          .returning({
-            discordUserId: discordLinks.discordUserId,
-            discordUsername: discordLinks.discordUsername,
-          });
-        await tx
-          .delete(discordLinkTokens)
-          .where(
-            and(
-              eq(discordLinkTokens.steamId, parsed.steamId),
-              isNull(discordLinkTokens.consumedAt),
-            ),
-          );
-        return deletedLinks[0] ?? null;
-      });
+      const unlinkResult = await adminUnlinkDiscordAccount(
+        auth.db,
+        parsed.steamId,
+      );
+
+      if (unlinkResult.status === "in_active_pickup") {
+        throw new Error(
+          `Cannot unlink Discord while player is in active Pickup #${unlinkResult.activePickupId}. Wait for it to finish or cancel it in Discord first.`,
+        );
+      }
 
       await writeAuditLog(auth.db, {
         actorSteamId: auth.session.steamId,
@@ -454,19 +634,27 @@ if (Astro.request.method === "POST") {
         targetType: "player",
         targetId: parsed.steamId,
         payload: {
-          discordUserId: removed?.discordUserId ?? null,
-          discordUsername: removed?.discordUsername ?? null,
+          discordUserId: unlinkResult.discordUserId,
+          discordUsername: unlinkResult.discordUsername,
+          removedQueueCount: unlinkResult.removedQueueCount,
+          affectedScopes: unlinkResult.affectedScopes,
           note: parsed.note,
         },
         ipAddress: ip,
       });
 
+      const queueNote =
+        unlinkResult.removedQueueCount > 0
+          ? ` Removed from ${unlinkResult.removedQueueCount} pickup queue(s).`
+          : "";
+
       return redirectWithStatus(
         `/admin/moderation?inspectSteamId=${encodeURIComponent(parsed.steamId)}#profile-discord-section`,
         {
-          notice: removed
-            ? `Force-unlinked Discord (${removed.discordUsername || removed.discordUserId}) from ${parsed.steamId}.`
-            : `No active Discord link found for ${parsed.steamId} (pending tokens cleared).`,
+          notice:
+            unlinkResult.status === "unlinked"
+              ? `Force-unlinked Discord (${unlinkResult.discordUsername || unlinkResult.discordUserId}) from ${parsed.steamId}.${queueNote}`
+              : `No active Discord link found for ${parsed.steamId} (pending tokens cleared).${queueNote}`,
         },
       );
     }
@@ -514,7 +702,7 @@ if (banStatusFilter === "active") {
   banConditions.push(isNotNull(playerBans.revokedAt));
 }
 if (banSearch) {
-  const pat = `%${banSearch}%`;
+  const pat = `%${escapeLikePattern(banSearch)}%`;
   banConditions.push(
     or(
       ilike(playerBans.steamId, pat),
@@ -535,7 +723,9 @@ if (eventServerId !== null) {
   eventConditions.push(eq(moderationEvents.serverId, eventServerId));
 }
 if (eventSteamFilter) {
-  eventConditions.push(ilike(moderationEvents.steamId, `%${eventSteamFilter}%`));
+  eventConditions.push(
+    ilike(moderationEvents.steamId, `%${escapeLikePattern(eventSteamFilter)}%`),
+  );
 }
 if (eventSinceRaw && /^\d{4}-\d{2}-\d{2}$/.test(eventSinceRaw)) {
   const sinceDate = new Date(`${eventSinceRaw}T00:00:00Z`);
@@ -556,6 +746,7 @@ const [
   inspectedProfileRows,
   inspectedDiscordRows,
   inspectedPlayerRows,
+  inspectedModRows,
 ] = auth.ok
   ? await Promise.all([
       auth.db
@@ -583,6 +774,8 @@ const [
         .select({
           steamId: playerModeration.steamId,
           obscureName: playerModeration.obscureName,
+          lockSocials: playerModeration.lockSocials,
+          lockProfile: playerModeration.lockProfile,
           displayNameOverride: playerModeration.displayNameOverride,
           note: playerModeration.note,
           updatedBySteamId: playerModeration.updatedBySteamId,
@@ -682,12 +875,24 @@ const [
             .where(eq(players.steamId, inspectSteamId))
             .limit(1)
         : Promise.resolve([]),
+      inspectSteamId
+        ? auth.db
+            .select({
+              obscureName: playerModeration.obscureName,
+              lockSocials: playerModeration.lockSocials,
+              lockProfile: playerModeration.lockProfile,
+            })
+            .from(playerModeration)
+            .where(eq(playerModeration.steamId, inspectSteamId))
+            .limit(1)
+        : Promise.resolve([]),
     ])
-  : [[], [], [], [], [], [], [], [], [], [], []];
+  : [[], [], [], [], [], [], [], [], [], [], [], []];
 
 const inspectedProfile = inspectedProfileRows[0] ?? null;
 const inspectedDiscord = inspectedDiscordRows[0] ?? null;
 const inspectedPlayer = inspectedPlayerRows[0] ?? null;
+const inspectedMod = inspectedModRows[0] ?? null;
 
 const banSteamIds = banRows.map((b) => b.steamId);
 const banModLookupRows =
@@ -1208,11 +1413,23 @@ const nowMs = Date.now();
                         <div class="tabular-mono text-dim">{m.steamId}</div>
                       </td>
                       <td class="tabular-mono text-xs">
-                        {m.obscureName ? (
-                          <span class="text-war font-semibold">ACTIVE</span>
-                        ) : (
-                          <span class="text-dim">OFF</span>
-                        )}
+                        <div class="flex flex-wrap gap-1">
+                          {m.obscureName ? (
+                            <span class="text-war font-semibold">OBSCURED</span>
+                          ) : (
+                            <span class="text-dim">OFF</span>
+                          )}
+                          {m.lockSocials && (
+                            <span class="border-war/60 text-war border px-1 text-[10px]">
+                              SOCIALS LOCKED
+                            </span>
+                          )}
+                          {m.lockProfile && (
+                            <span class="border-negative/60 text-negative border px-1 text-[10px]">
+                              PROFILE LOCKED
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td class="tabular-mono text-ink text-xs">
                         {m.obscureName
@@ -1350,6 +1567,26 @@ const nowMs = Date.now();
                           placeholder="Audit note (optional)..."
                           class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
                         />
+                        <div class="flex flex-wrap gap-3 text-[11px]">
+                          <label class="text-ink flex cursor-pointer items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              name="lockSocials"
+                              value="true"
+                              class="accent-fork"
+                            />
+                            <span>Also lock socials</span>
+                          </label>
+                          <label class="text-ink flex cursor-pointer items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              name="lockProfile"
+                              value="true"
+                              class="accent-fork"
+                            />
+                            <span>Also lock entire profile</span>
+                          </label>
+                        </div>
                         <div class="flex flex-wrap gap-1.5">
                           <button
                             type="submit"
@@ -1382,6 +1619,53 @@ const nowMs = Date.now();
                   ) : (
                     <div class="text-muted">No player_profiles row found.</div>
                   )}
+
+                  <form
+                    method="post"
+                    action="/admin/moderation"
+                    class="border-border mt-3 space-y-2 border-t pt-2"
+                  >
+                    <div class="text-ink font-semibold uppercase">
+                      Profile Edit Locks
+                    </div>
+                    <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                    <input type="hidden" name="action" value="profile_locks" />
+                    <input type="hidden" name="steamId" value={inspectSteamId} />
+                    <div class="flex flex-wrap gap-3 text-xs">
+                      <label class="text-ink flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          name="lockSocials"
+                          value="true"
+                          checked={inspectedMod?.lockSocials === true}
+                          class="accent-fork"
+                        />
+                        <span>Lock socials (hides &amp; blocks Twitch/YouTube)</span>
+                      </label>
+                      <label class="text-ink flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          name="lockProfile"
+                          value="true"
+                          checked={inspectedMod?.lockProfile === true}
+                          class="accent-fork"
+                        />
+                        <span>Lock entire profile</span>
+                      </label>
+                    </div>
+                    <input
+                      name="note"
+                      maxlength={500}
+                      placeholder="Audit note (optional)..."
+                      class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 cursor-pointer border px-2.5 py-1 text-xs font-medium"
+                    >
+                      Save Profile Locks
+                    </button>
+                  </form>
                 </div>
 
                 <div class="space-y-2 text-xs">

@@ -23,6 +23,7 @@ import {
   applyDuelMatchRatingsForScopes,
   DEFAULT_SEASON_ID,
   isMapRegisteredForGametype,
+  RATING_REPLAY_ADVISORY_LOCK_KEY,
   type AppliedPlayerRating,
   type ApplyDuelRatingResult,
 } from "./applyDuelRating.js";
@@ -181,6 +182,11 @@ export async function ingestMatch(
   const resolvedDemoR2Key = options.demoR2Key ?? null;
 
   return db.transaction(async (tx) => {
+    // Serialize cleanly against exclusive recalculateRatings() replays while allowing concurrent live ingests
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock_shared(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,
+    );
+
     // 1. Idempotency check
     const existingMatch = await tx
       .select({ id: matches.id })

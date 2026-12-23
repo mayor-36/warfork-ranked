@@ -1,5 +1,5 @@
 ---
-import { and, asc, count, desc, eq, ilike, inArray, isNull, or, exists, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, ilike, inArray, isNull, ne, or, exists, sql } from "drizzle-orm";
 import {
   adminJobs,
   maps,
@@ -12,10 +12,12 @@ import {
 } from "@warfork-ranked/db";
 import {
   ENABLED_REGIONS,
+  evaluateDuelEligibility,
   getRegionLabel,
   hasPermission,
   MATCH_REVIEW_REASON_LABELS,
   MATCH_REVIEW_STATUSES,
+  matchLogSchema,
   matchModerationSchema,
   matchReviewFlagTriageSchema,
   type MatchReviewReason,
@@ -25,6 +27,7 @@ import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import {
   assertValidFormCsrf,
+  formBoolean,
   formString,
   getAdminClientIp,
   redirectWithStatus,
@@ -56,6 +59,12 @@ if (Astro.request.method === "POST") {
     if (!recalcAuth.ok) {
       return new Response(recalcAuth.reason, { status: recalcAuth.status });
     }
+    const returnTab = formString(formData, "returnTab");
+    const returnFlagStatus = formString(formData, "returnFlagStatus") || "open";
+    const recalcReturnPath =
+      returnTab === "flags"
+        ? `/admin/matches?tab=flags&flagStatus=${encodeURIComponent(returnFlagStatus)}`
+        : "/admin/matches";
     try {
       assertValidFormCsrf(recalcAuth.session, formData);
       const [job] = await recalcAuth.db
@@ -78,11 +87,11 @@ if (Astro.request.method === "POST") {
         ipAddress: getAdminClientIp(Astro, recalcAuth.env),
       });
 
-      return redirectWithStatus("/admin/matches", {
+      return redirectWithStatus(recalcReturnPath, {
         notice: `Queued deterministic OpenSkill rating replay job #${job?.id}.`,
       });
     } catch (err: unknown) {
-      return redirectWithStatus("/admin/matches", {
+      return redirectWithStatus(recalcReturnPath, {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -106,39 +115,18 @@ if (Astro.request.method === "POST") {
       const parsed = matchReviewFlagTriageSchema.parse({
         action: formString(formData, "triageAction"),
         resolutionNote: formString(formData, "resolutionNote") || null,
+        triggerRecalculate: formBoolean(formData, "triggerRecalculate"),
       });
 
       const now = new Date();
       const newStatus = parsed.action === "dismiss" ? "dismissed" : "resolved";
+      const mayRecalculate = hasPermission(
+        modAuth.session.role,
+        "ratings:recalculate",
+      );
 
       const result = await modAuth.db.transaction(async (tx) => {
-        const existing = await tx
-          .select({
-            id: matchReviewFlags.id,
-            matchId: matchReviewFlags.matchId,
-            reporterSteamId: matchReviewFlags.reporterSteamId,
-            reason: matchReviewFlags.reason,
-          })
-          .from(matchReviewFlags)
-          .where(eq(matchReviewFlags.id, flagId))
-          .limit(1);
-
-        const flag = existing[0];
-        if (!flag) {
-          throw new Error(`Match review flag #${flagId} not found.`);
-        }
-
-        if (parsed.action === "void_and_resolve") {
-          await tx
-            .update(matches)
-            .set({
-              isRanked: false,
-              unrankedReason: "admin_voided",
-            })
-            .where(eq(matches.id, flag.matchId));
-        }
-
-        await tx
+        const updatedFlags = await tx
           .update(matchReviewFlags)
           .set({
             status: newStatus,
@@ -147,9 +135,90 @@ if (Astro.request.method === "POST") {
             resolvedAt: now,
             updatedAt: now,
           })
-          .where(eq(matchReviewFlags.id, flagId));
+          .where(
+            and(
+              eq(matchReviewFlags.id, flagId),
+              eq(matchReviewFlags.status, "open"),
+            ),
+          )
+          .returning({
+            id: matchReviewFlags.id,
+            matchId: matchReviewFlags.matchId,
+            reporterSteamId: matchReviewFlags.reporterSteamId,
+            reason: matchReviewFlags.reason,
+          });
 
-        return flag;
+        const flag = updatedFlags[0];
+        if (!flag) {
+          const existing = await tx
+            .select({ status: matchReviewFlags.status })
+            .from(matchReviewFlags)
+            .where(eq(matchReviewFlags.id, flagId))
+            .limit(1);
+          if (existing[0]) {
+            throw new Error(
+              `Flag #${flagId} has already been triaged (status: ${existing[0].status}).`,
+            );
+          }
+          throw new Error(`Match review flag #${flagId} not found.`);
+        }
+
+        let voidedMatch: { id: number; matchUuid: string } | null = null;
+        let autoResolvedFlagIds: number[] = [];
+        let recalcJobId: number | null = null;
+
+        if (parsed.action === "void_and_resolve") {
+          const voidedRows = await tx
+            .update(matches)
+            .set({
+              isRanked: false,
+              unrankedReason: "admin_voided",
+              ...(parsed.resolutionNote ? { adminNote: parsed.resolutionNote } : {}),
+            })
+            .where(
+              and(eq(matches.id, flag.matchId), eq(matches.isRanked, true)),
+            )
+            .returning({ id: matches.id, matchUuid: matches.matchUuid });
+
+          voidedMatch = voidedRows[0] ?? null;
+
+          const siblingNote =
+            parsed.resolutionNote ??
+            `Auto-resolved: match voided via flag #${flagId}.`;
+          const siblingRows = await tx
+            .update(matchReviewFlags)
+            .set({
+              status: "resolved",
+              resolvedBySteamId: modAuth.session.steamId,
+              resolutionNote: siblingNote,
+              resolvedAt: now,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(matchReviewFlags.matchId, flag.matchId),
+                ne(matchReviewFlags.id, flagId),
+                eq(matchReviewFlags.status, "open"),
+              ),
+            )
+            .returning({ id: matchReviewFlags.id });
+          autoResolvedFlagIds = siblingRows.map((r) => r.id);
+
+          if (parsed.triggerRecalculate && voidedMatch && mayRecalculate) {
+            const [job] = await tx
+              .insert(adminJobs)
+              .values({
+                type: "rating.recalculate",
+                status: "pending",
+                requestedBySteamId: modAuth.session.steamId,
+                paramsJson: { gametype: "duel", seasonId: "all-time" },
+              })
+              .returning({ id: adminJobs.id });
+            recalcJobId = job?.id ?? null;
+          }
+        }
+
+        return { flag, voidedMatch, autoResolvedFlagIds, recalcJobId };
       });
 
       const auditAction =
@@ -159,6 +228,7 @@ if (Astro.request.method === "POST") {
             ? "match_flag.dismiss"
             : "match_flag.void_and_resolve";
 
+      const ip = getAdminClientIp(Astro, modAuth.env);
       await writeAuditLog(modAuth.db, {
         actorSteamId: modAuth.session.steamId,
         actorRole: modAuth.session.role,
@@ -166,18 +236,65 @@ if (Astro.request.method === "POST") {
         targetType: "match_flag",
         targetId: String(flagId),
         payload: {
-          matchId: result.matchId,
-          reporterSteamId: result.reporterSteamId,
-          reason: result.reason,
+          matchId: result.flag.matchId,
+          reporterSteamId: result.flag.reporterSteamId,
+          reason: result.flag.reason,
           resolutionNote: parsed.resolutionNote,
+          voidedMatch: result.voidedMatch !== null,
+          autoResolvedFlagIds: result.autoResolvedFlagIds,
+          recalcJobId: result.recalcJobId,
         },
-        ipAddress: getAdminClientIp(Astro, modAuth.env),
+        ipAddress: ip,
       });
 
-      const noticeMsg =
-        parsed.action === "void_and_resolve"
-          ? `Voided match #${result.matchId} and resolved flag #${flagId}. Click "Trigger OpenSkill Rating Replay" above to recompute ratings.`
-          : `Flag #${flagId} marked as ${newStatus}.`;
+      if (result.voidedMatch) {
+        await writeAuditLog(modAuth.db, {
+          actorSteamId: modAuth.session.steamId,
+          actorRole: modAuth.session.role,
+          action: "match.void",
+          targetType: "match",
+          targetId: String(result.flag.matchId),
+          payload: {
+            matchUuid: result.voidedMatch.matchUuid,
+            viaFlagId: flagId,
+            resolutionNote: parsed.resolutionNote,
+          },
+          ipAddress: ip,
+        });
+      }
+
+      if (result.recalcJobId !== null) {
+        await writeAuditLog(modAuth.db, {
+          actorSteamId: modAuth.session.steamId,
+          actorRole: modAuth.session.role,
+          action: "rating.recalculate",
+          targetType: "rating",
+          targetId: "duel:all-time",
+          payload: {
+            jobId: result.recalcJobId,
+            viaFlagId: flagId,
+            matchId: result.flag.matchId,
+          },
+          ipAddress: ip,
+        });
+      }
+
+      const siblingSuffix =
+        result.autoResolvedFlagIds.length > 0
+          ? ` Auto-resolved ${result.autoResolvedFlagIds.length} sibling open flag(s).`
+          : "";
+      let noticeMsg: string;
+      if (parsed.action === "void_and_resolve") {
+        if (result.voidedMatch) {
+          noticeMsg = result.recalcJobId !== null
+            ? `Voided match #${result.flag.matchId}, resolved flag #${flagId}, and queued rating replay job #${result.recalcJobId}.${siblingSuffix}`
+            : `Voided match #${result.flag.matchId} and resolved flag #${flagId}.${siblingSuffix} Trigger a rating replay to recompute ratings.`;
+        } else {
+          noticeMsg = `Match #${result.flag.matchId} was already unranked (existing reason preserved); resolved flag #${flagId}.${siblingSuffix}`;
+        }
+      } else {
+        noticeMsg = `Flag #${flagId} marked as ${newStatus}.`;
+      }
 
       return redirectWithStatus(returnPath, { notice: noticeMsg });
     } catch (err: unknown) {
@@ -194,9 +311,12 @@ if (Astro.request.method === "POST") {
       throw new Error("Invalid matchId.");
     }
 
+    const hasAdminNoteField = formData.has("adminNote");
     const parsed = matchModerationSchema.parse({
       action,
-      adminNote: formString(formData, "adminNote") || null,
+      ...(hasAdminNoteField
+        ? { adminNote: formString(formData, "adminNote") || null }
+        : {}),
     });
 
     const updateValues: Partial<typeof matches.$inferInsert> = {};
@@ -207,6 +327,56 @@ if (Astro.request.method === "POST") {
         updateValues.adminNote = parsed.adminNote;
       }
     } else if (parsed.action === "restore") {
+      const [targetMatch] = await modAuth.db
+        .select({
+          id: matches.id,
+          matchUuid: matches.matchUuid,
+          unrankedReason: matches.unrankedReason,
+          rawJson: matches.rawJson,
+        })
+        .from(matches)
+        .where(eq(matches.id, matchId))
+        .limit(1);
+
+      if (!targetMatch) {
+        throw new Error(`Match #${matchId} not found.`);
+      }
+      if (targetMatch.unrankedReason !== "admin_voided") {
+        throw new Error(
+          `Only matches previously voided by staff (admin_voided) can be restored to ranked (current reason: ${targetMatch.unrankedReason ?? "none"}).`,
+        );
+      }
+
+      const parsedRaw = matchLogSchema.safeParse(targetMatch.rawJson);
+      if (!parsedRaw.success) {
+        throw new Error(
+          `Cannot restore match #${matchId}: stored match log is invalid.`,
+        );
+      }
+      const eligibility = evaluateDuelEligibility(parsedRaw.data);
+      if (!eligibility.isRanked) {
+        throw new Error(
+          `Cannot restore match #${matchId}: match is not eligible for ranked Duel (${eligibility.unrankedReason ?? "ineligible"}).`,
+        );
+      }
+
+      const targetParticipants = await modAuth.db
+        .select({
+          steamId: matchParticipants.steamId,
+          isBot: matchParticipants.isBot,
+        })
+        .from(matchParticipants)
+        .where(eq(matchParticipants.matchId, matchId));
+
+      if (
+        targetParticipants.length !== 2 ||
+        targetParticipants.some((p) => p.isBot || p.steamId === null)
+      ) {
+        throw new Error(
+          `Cannot restore match #${matchId}: ranked Duel requires exactly 2 human participants with valid SteamID64.`,
+        );
+      }
+
       updateValues.isRanked = true;
       updateValues.unrankedReason = null;
       if (parsed.adminNote !== undefined) {
@@ -264,6 +434,8 @@ const canModerate =
 const canRecalculate =
   auth.ok && hasPermission(auth.session.role, "ratings:recalculate");
 const canImport = auth.ok && hasPermission(auth.session.role, "matches:import");
+const canViewAllJobs =
+  auth.ok && hasPermission(auth.session.role, "admin:audit_read");
 
 const activeTab =
   Astro.url.searchParams.get("tab")?.trim() === "flags" ? "flags" : "matches";
@@ -345,7 +517,18 @@ const [matchRows, serverList, mapList, recentReplayJobs, openFlagCountRows, flag
         .select()
         .from(adminJobs)
         .where(
-          inArray(adminJobs.type, ["rating.recalculate", "match.ingest_manual"]),
+          canViewAllJobs
+            ? inArray(adminJobs.type, [
+                "rating.recalculate",
+                "match.ingest_manual",
+              ])
+            : and(
+                inArray(adminJobs.type, [
+                  "rating.recalculate",
+                  "match.ingest_manual",
+                ]),
+                eq(adminJobs.requestedBySteamId, auth.session.steamId),
+              ),
         )
         .orderBy(desc(adminJobs.createdAt))
         .limit(8),
@@ -631,7 +814,7 @@ for (const p of participantRows) {
                             )}
                           </td>
                           <td class="min-w-[230px]">
-                            {canModerate ? (
+                            {canModerate && flag.status === "open" ? (
                               <form method="post" action="/admin/matches" class="space-y-1.5">
                                 <input
                                   type="hidden"
@@ -652,6 +835,17 @@ for (const p of participantRows) {
                                   placeholder="Private staff resolution note..."
                                   class="border-border bg-canvas text-ink w-full border px-2 py-1 text-xs"
                                 />
+                                {canRecalculate && flag.matchIsRanked && (
+                                  <label class="text-muted flex cursor-pointer items-center gap-1.5 text-[11px]">
+                                    <input
+                                      type="checkbox"
+                                      name="triggerRecalculate"
+                                      value="true"
+                                      class="accent-fork"
+                                    />
+                                    <span>Also queue rating replay on void</span>
+                                  </label>
+                                )}
                                 <div class="flex flex-wrap gap-1.5">
                                   <button
                                     type="submit"
@@ -669,21 +863,55 @@ for (const p of participantRows) {
                                   >
                                     Dismiss
                                   </button>
-                                  <button
-                                    type="submit"
-                                    name="triageAction"
-                                    value="void_and_resolve"
-                                    data-confirm={`Void match #${flag.matchId} (set unranked: admin_voided) and resolve flag #${flag.id}?`}
-                                    class="border-war/70 bg-war/10 text-war hover:bg-war/20 cursor-pointer border px-2 py-0.5 text-xs font-medium"
-                                  >
-                                    Void Match &amp; Resolve
-                                  </button>
+                                  {flag.matchIsRanked ? (
+                                    <button
+                                      type="submit"
+                                      name="triageAction"
+                                      value="void_and_resolve"
+                                      data-confirm={`Void match #${flag.matchId} (set unranked: admin_voided) and resolve flag #${flag.id}?`}
+                                      class="border-war/70 bg-war/10 text-war hover:bg-war/20 cursor-pointer border px-2 py-0.5 text-xs font-medium"
+                                    >
+                                      Void Match &amp; Resolve
+                                    </button>
+                                  ) : (
+                                    <span
+                                      class="border-border text-dim border px-2 py-0.5 text-xs"
+                                      title="Match is already unranked"
+                                    >
+                                      Already Unranked
+                                    </span>
+                                  )}
                                 </div>
                               </form>
                             ) : (
-                              <span class="text-dim text-xs">
-                                {flag.resolutionNote ?? "Read-only"}
-                              </span>
+                              <div class="space-y-1.5 text-xs">
+                                <div class="text-muted whitespace-pre-wrap break-words">
+                                  {flag.resolutionNote ?? (canModerate ? "Closed" : "Read-only")}
+                                </div>
+                                {canRecalculate &&
+                                  flag.matchUnrankedReason === "admin_voided" && (
+                                    <form method="post" action="/admin/matches">
+                                      <input
+                                        type="hidden"
+                                        name="_csrf"
+                                        value={auth.session.csrfToken}
+                                      />
+                                      <input type="hidden" name="action" value="recalculate" />
+                                      <input type="hidden" name="returnTab" value="flags" />
+                                      <input
+                                        type="hidden"
+                                        name="returnFlagStatus"
+                                        value={flagStatusFilter}
+                                      />
+                                      <button
+                                        type="submit"
+                                        class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 cursor-pointer border px-2 py-0.5 text-xs font-medium"
+                                      >
+                                        Replay Ratings
+                                      </button>
+                                    </form>
+                                  )}
+                              </div>
                             )}
                           </td>
                         </tr>
@@ -845,7 +1073,7 @@ for (const p of participantRows) {
                                 >
                                   Void
                                 </button>
-                              ) : (
+                              ) : m.unrankedReason === "admin_voided" ? (
                                 <button
                                   type="submit"
                                   name="action"
@@ -854,7 +1082,7 @@ for (const p of participantRows) {
                                 >
                                   Restore
                                 </button>
-                              )}
+                              ) : null}
                               {m.isHidden ? (
                                 <button
                                   type="submit"

@@ -6,9 +6,11 @@ import {
   hasPermission,
   manualMatchEntrySchema,
   mapUpsertSchema,
+  matchModerationSchema,
   parseOwnerSteamIds,
   rconCommandSchema,
   resolveEffectiveRole,
+  serverEntrySchema,
   synthesizeManualMatchLog,
 } from "../src/index.js";
 
@@ -194,6 +196,60 @@ describe("Admin schemas", () => {
     ).toBe(false);
     expect(
       rconCommandSchema.safeParse({ command: "kick", clientId: -1 }).success,
+    ).toBe(false);
+  });
+
+  it("preserves undefined adminNote when omitted in matchModerationSchema", () => {
+    const omitted = matchModerationSchema.parse({ action: "void" });
+    expect(omitted.adminNote).toBeUndefined();
+
+    const cleared = matchModerationSchema.parse({
+      action: "void",
+      adminNote: "",
+    });
+    expect(cleared.adminNote).toBeNull();
+
+    const setNote = matchModerationSchema.parse({
+      action: "void",
+      adminNote: "  cheating  ",
+    });
+    expect(setNote.adminNote).toBe("cheating");
+  });
+
+  it("validates uncompressed and compressed IPv6 rconHost addresses while rejecting invalid port syntax", () => {
+    const base = {
+      slug: "eu-duel-1",
+      name: "EU Duel 1",
+      host: "198.51.100.10",
+      udpPort: 44400,
+      region: "eu-west",
+    };
+
+    expect(
+      serverEntrySchema.safeParse({
+        ...base,
+        rconHost: "fd12:3456:789a:bcde:1:2:3:4",
+      }).success,
+    ).toBe(true);
+    expect(
+      serverEntrySchema.safeParse({ ...base, rconHost: "fd00::1" }).success,
+    ).toBe(true);
+    expect(
+      serverEntrySchema.safeParse({ ...base, rconHost: "::1" }).success,
+    ).toBe(true);
+
+    expect(
+      serverEntrySchema.safeParse({ ...base, rconHost: "127.0.0.1::44400" })
+        .success,
+    ).toBe(false);
+    expect(
+      serverEntrySchema.safeParse({ ...base, rconHost: "host:44400" }).success,
+    ).toBe(false);
+    expect(
+      serverEntrySchema.safeParse({ ...base, rconHost: "1:2:3" }).success,
+    ).toBe(false);
+    expect(
+      serverEntrySchema.safeParse({ ...base, rconHost: "1::2::3" }).success,
     ).toBe(false);
   });
 });

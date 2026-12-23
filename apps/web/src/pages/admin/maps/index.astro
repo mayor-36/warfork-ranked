@@ -1,5 +1,5 @@
 ---
-import { asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { adminJobs, maps, pickupMappools } from "@warfork-ranked/db";
 import {
   hasPermission,
@@ -327,6 +327,8 @@ if (Astro.request.method === "POST") {
 }
 
 const canWrite = auth.ok && hasPermission(auth.session.role, "maps:write");
+const canViewAllJobs =
+  auth.ok && hasPermission(auth.session.role, "admin:audit_read");
 const editSlug = Astro.url.searchParams.get("edit")?.trim().toLowerCase() ?? "";
 const editPoolSlug =
   Astro.url.searchParams.get("editPool")?.trim().toLowerCase() ?? "";
@@ -338,7 +340,14 @@ const [mapRows, mappoolRows, uploadJobs] = auth.ok
       auth.db
         .select()
         .from(adminJobs)
-        .where(inArray(adminJobs.type, ["asset.upload_map", "asset.sync_maps_r2"]))
+        .where(
+          canViewAllJobs
+            ? inArray(adminJobs.type, ["asset.upload_map", "asset.sync_maps_r2"])
+            : and(
+                inArray(adminJobs.type, ["asset.upload_map", "asset.sync_maps_r2"]),
+                eq(adminJobs.requestedBySteamId, auth.session.steamId),
+              ),
+        )
         .orderBy(desc(adminJobs.createdAt))
         .limit(10),
     ])

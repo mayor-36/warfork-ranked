@@ -1,11 +1,14 @@
 import { and, asc, count, eq, inArray, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
+  buildTwitchUrl,
   DEFAULT_REGION,
+  extractYoutubeSlurCheckText,
   getProvisionalMatchThreshold,
   isEnabledRegion,
   normalizeCountryCode,
   normalizeMapSlug,
+  REDACTED_NAME,
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import {
@@ -40,6 +43,10 @@ export interface LeaderboardEntry {
   latestName: string;
   latestNameRaw: string;
   countryCode: string | null;
+  twitchHandle: string | null;
+  twitchUrl: string | null;
+  youtubeUrl: string | null;
+  defaultRegion: EnabledRegionSlug | null;
   region: string;
   map: string;
   displayRating: number;
@@ -156,23 +163,41 @@ export async function getLeaderboard(
     }
 
     const qLower = q.toLowerCase();
+    const qCouldMatchRedacted = REDACTED_NAME.toLowerCase().includes(qLower);
     const filtered: LeaderboardEntry[] = [];
     for (const row of allRows) {
+      const matchesSteamId = row.steamId.toLowerCase().includes(qLower);
+      const profile = modCtx.getProfile(row.steamId);
+      const isObscured = modCtx.isNameObscured(row.steamId);
+      const playerAliasList = aliasesBySteam.get(row.steamId) ?? [];
+
+      // Cheap pre-filter before running expensive NFKD/homoglyph slur checks on non-matching rows
+      const rawCandidateHit =
+        matchesSteamId ||
+        isObscured ||
+        qCouldMatchRedacted ||
+        (profile?.preferredNameClean?.toLowerCase().includes(qLower) ?? false) ||
+        row.latestName.toLowerCase().includes(qLower) ||
+        playerAliasList.some((a) => a.name.toLowerCase().includes(qLower));
+
+      if (!rawCandidateHit) {
+        continue;
+      }
+
       const resolved = modCtx.resolveIdentityName(
         row.steamId,
         row.latestNameRaw,
         row.latestName,
       );
-      const matchesSteamId = row.steamId.toLowerCase().includes(qLower);
       const matchesDisplayName = resolved.nameClean.toLowerCase().includes(qLower);
 
       const matchesIngestedLatest =
         !matchesSteamId &&
         !matchesDisplayName &&
         !resolved.isObscured &&
+        row.latestName.toLowerCase().includes(qLower) &&
         !modCtx.isTextSlur(row.latestNameRaw) &&
-        !modCtx.isTextSlur(row.latestName) &&
-        row.latestName.toLowerCase().includes(qLower);
+        !modCtx.isTextSlur(row.latestName);
 
       let matchesVisibleAlias = false;
       if (
@@ -181,15 +206,15 @@ export async function getLeaderboard(
         !matchesIngestedLatest &&
         !resolved.isObscured
       ) {
-        const playerAliasList = aliasesBySteam.get(row.steamId) ?? [];
         for (const a of playerAliasList) {
+          if (!a.name.toLowerCase().includes(qLower)) {
+            continue;
+          }
           if (modCtx.isTextSlur(a.nameRaw) || modCtx.isTextSlur(a.name)) {
             continue;
           }
-          if (a.name.toLowerCase().includes(qLower)) {
-            matchesVisibleAlias = true;
-            break;
-          }
+          matchesVisibleAlias = true;
+          break;
         }
       }
 
@@ -199,12 +224,34 @@ export async function getLeaderboard(
         matchesIngestedLatest ||
         matchesVisibleAlias
       ) {
+        const socialsSuppressed = modCtx.areSocialsSuppressed(row.steamId);
+        const safeTwitchHandle =
+          !socialsSuppressed &&
+          profile?.twitchHandle &&
+          !modCtx.isTextSlur(profile.twitchHandle)
+            ? profile.twitchHandle
+            : null;
+        const safeYoutubeUrl =
+          !socialsSuppressed &&
+          profile?.youtubeUrl &&
+          !modCtx.isTextSlur(extractYoutubeSlurCheckText(profile.youtubeUrl))
+            ? profile.youtubeUrl
+            : null;
+        const profileDefaultRegion: EnabledRegionSlug | null =
+          profile?.defaultRegion && isEnabledRegion(profile.defaultRegion)
+            ? profile.defaultRegion
+            : null;
+
         filtered.push({
           rank: Number(row.rank),
           steamId: row.steamId,
           latestName: resolved.nameClean,
           latestNameRaw: resolved.nameRaw,
           countryCode: normalizeCountryCode(row.countryCode),
+          twitchHandle: safeTwitchHandle,
+          twitchUrl: buildTwitchUrl(safeTwitchHandle),
+          youtubeUrl: safeYoutubeUrl,
+          defaultRegion: profileDefaultRegion,
           region: row.region,
           map: row.map,
           displayRating: row.displayRating,
@@ -259,12 +306,35 @@ export async function getLeaderboard(
       row.latestNameRaw,
       row.latestName,
     );
+    const profile = modCtx.getProfile(row.steamId);
+    const socialsSuppressed = modCtx.areSocialsSuppressed(row.steamId);
+    const safeTwitchHandle =
+      !socialsSuppressed &&
+      profile?.twitchHandle &&
+      !modCtx.isTextSlur(profile.twitchHandle)
+        ? profile.twitchHandle
+        : null;
+    const safeYoutubeUrl =
+      !socialsSuppressed &&
+      profile?.youtubeUrl &&
+      !modCtx.isTextSlur(extractYoutubeSlurCheckText(profile.youtubeUrl))
+        ? profile.youtubeUrl
+        : null;
+    const profileDefaultRegion: EnabledRegionSlug | null =
+      profile?.defaultRegion && isEnabledRegion(profile.defaultRegion)
+        ? profile.defaultRegion
+        : null;
+
     return {
       rank: Number(row.rank),
       steamId: row.steamId,
       latestName: resolved.nameClean,
       latestNameRaw: resolved.nameRaw,
       countryCode: normalizeCountryCode(row.countryCode),
+      twitchHandle: safeTwitchHandle,
+      twitchUrl: buildTwitchUrl(safeTwitchHandle),
+      youtubeUrl: safeYoutubeUrl,
+      defaultRegion: profileDefaultRegion,
       region: row.region,
       map: row.map,
       displayRating: row.displayRating,

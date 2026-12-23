@@ -1,6 +1,10 @@
 ---
 import { and, eq, isNull } from "drizzle-orm";
-import { discordLinks, discordLinkTokens } from "@warfork-ranked/db";
+import {
+  discordLinks,
+  discordLinkTokens,
+  unlinkOwnDiscordAccount,
+} from "@warfork-ranked/db";
 import {
   DISCORD_LINK_TOKEN_TTL_MS,
   generateDiscordLinkCode,
@@ -8,7 +12,7 @@ import {
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import { formString } from "../../lib/admin/pageHelpers.js";
-import { getPlayerDb } from "../../lib/db.js";
+import { getPlayerDb, withPlayerScope } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
 import { formatUtcTimestamp } from "../../lib/format.js";
 import { getActivePlayerBan } from "../../lib/playerProfileHelpers.js";
@@ -66,26 +70,28 @@ if (!verifyPlayerCsrfToken(session, formString(formData, "_csrf"))) {
 const action = formString(formData, "action");
 
 if (action === "unlink") {
-  // Actively banned users are still permitted to unlink an existing Discord account.
-  await playerDb.transaction(async (tx) => {
-    await tx
-      .delete(discordLinks)
-      .where(eq(discordLinks.steamId, session.steamId));
-    await tx
-      .delete(discordLinkTokens)
-      .where(
-        and(
-          eq(discordLinkTokens.steamId, session.steamId),
-          isNull(discordLinkTokens.consumedAt),
-        ),
-      );
-  });
+  // Actively banned users are still permitted to unlink an existing Discord account,
+  // unless they are currently in a check_in/active pickup match.
+  const unlinkResult = await withPlayerScope(
+    playerDb,
+    session.steamId,
+    async (tx) => unlinkOwnDiscordAccount(tx),
+  );
+
+  if (unlinkResult.status === "in_active_pickup") {
+    return new Response(null, {
+      status: 303,
+      headers: {
+        Location: "/profile?error=unlink_active_pickup",
+        "Cache-Control": "no-store, private",
+      },
+    });
+  }
 
   return new Response(null, {
     status: 303,
     headers: {
-      Location:
-        "/profile?notice=" + encodeURIComponent("Discord account unlinked."),
+      Location: "/profile?notice=discord_unlinked",
       "Cache-Control": "no-store, private",
     },
   });
@@ -98,16 +104,52 @@ if (action !== "generate") {
   });
 }
 
-const [activeBan, existingLinks] = await Promise.all([
-  getActivePlayerBan(playerDb, session.steamId),
-  playerDb
-    .select({ steamId: discordLinks.steamId })
-    .from(discordLinks)
-    .where(eq(discordLinks.steamId, session.steamId))
-    .limit(1),
-]);
+const code = generateDiscordLinkCode();
+const tokenHash = hashDiscordLinkCode(code);
+const now = new Date();
+const expiresAt = new Date(now.getTime() + DISCORD_LINK_TOKEN_TTL_MS);
 
-if (activeBan) {
+const generateOutcome = await withPlayerScope(
+  playerDb,
+  session.steamId,
+  async (tx) => {
+    const [activeBan, existingLinks] = await Promise.all([
+      getActivePlayerBan(tx, session.steamId),
+      tx
+        .select({ steamId: discordLinks.steamId })
+        .from(discordLinks)
+        .where(eq(discordLinks.steamId, session.steamId))
+        .limit(1),
+    ]);
+
+    if (activeBan) {
+      return "banned" as const;
+    }
+    if (existingLinks.length > 0) {
+      return "already_linked" as const;
+    }
+
+    await tx
+      .delete(discordLinkTokens)
+      .where(
+        and(
+          eq(discordLinkTokens.steamId, session.steamId),
+          isNull(discordLinkTokens.consumedAt),
+        ),
+      );
+
+    await tx.insert(discordLinkTokens).values({
+      tokenHash,
+      steamId: session.steamId,
+      expiresAt,
+      createdAt: now,
+    });
+
+    return "generated" as const;
+  },
+);
+
+if (generateOutcome === "banned") {
   return new Response(
     "Banned accounts cannot generate Discord verification codes.",
     {
@@ -120,42 +162,15 @@ if (activeBan) {
   );
 }
 
-if (existingLinks.length > 0) {
+if (generateOutcome === "already_linked") {
   return new Response(null, {
     status: 303,
     headers: {
-      Location:
-        "/profile?error=" +
-        encodeURIComponent(
-          "Your account is already linked to Discord. Unlink it first to generate a new code.",
-        ),
+      Location: "/profile?error=discord_already_linked",
       "Cache-Control": "no-store, private",
     },
   });
 }
-
-const code = generateDiscordLinkCode();
-const tokenHash = hashDiscordLinkCode(code);
-const now = new Date();
-const expiresAt = new Date(now.getTime() + DISCORD_LINK_TOKEN_TTL_MS);
-
-await playerDb.transaction(async (tx) => {
-  await tx
-    .delete(discordLinkTokens)
-    .where(
-      and(
-        eq(discordLinkTokens.steamId, session.steamId),
-        isNull(discordLinkTokens.consumedAt),
-      ),
-    );
-
-  await tx.insert(discordLinkTokens).values({
-    tokenHash,
-    steamId: session.steamId,
-    expiresAt,
-    createdAt: now,
-  });
-});
 
 const slashCommand = `/link ${code}`;
 ---

@@ -237,11 +237,17 @@ const OPENSSH_SHA256_REGEX = /^SHA256:([A-Za-z0-9+/]{43}=?)$/;
 function resolveHostKeyFingerprint(
   auth: SftpAuthConfig,
   serverFingerprint?: string | null,
+  resolvedHost?: string,
 ): string | undefined {
   if (!isPlaceholderOrEmpty(serverFingerprint)) {
     return serverFingerprint!.trim();
   }
-  if (!isPlaceholderOrEmpty(auth.hostKeyFingerprint)) {
+  if (
+    !isPlaceholderOrEmpty(auth.hostKeyFingerprint) &&
+    !isPlaceholderOrEmpty(auth.host) &&
+    resolvedHost &&
+    auth.host!.trim().toLowerCase() === resolvedHost.trim().toLowerCase()
+  ) {
     return auth.hostKeyFingerprint!.trim();
   }
   return undefined;
@@ -350,6 +356,7 @@ export async function resolveSftpConnectConfig(
   const hostKeyFingerprint = resolveHostKeyFingerprint(
     auth,
     target.sftpHostKeyFingerprint,
+    host,
   );
   if (strictHostKey && !hostKeyFingerprint) {
     throw new Error(
@@ -833,7 +840,7 @@ export async function pollServerSftp(
 
     const uploadMatchedDemo = async (
       filename: string,
-      parsedMatch: { gametype: string; startedAt: string },
+      parsedMatch: { matchUuid: string; gametype: string; startedAt: string },
       matchedDemo: DemoFileCandidate,
     ): Promise<{ r2Key: string | null; demoBuffer: Buffer | null }> => {
       if (options.r2Uploader.enabled) {
@@ -870,6 +877,7 @@ export async function pollServerSftp(
           gametype: parsedMatch.gametype,
           startedAt: parsedMatch.startedAt,
           demoFilename: matchedDemo.filename,
+          matchUuid: parsedMatch.matchUuid,
           body: demoBuffer,
         });
 
@@ -884,6 +892,7 @@ export async function pollServerSftp(
         gametype: parsedMatch.gametype,
         startedAt: parsedMatch.startedAt,
         demoFilename: matchedDemo.filename,
+        matchUuid: parsedMatch.matchUuid,
         body: Buffer.alloc(0),
       });
       return { r2Key, demoBuffer: null };

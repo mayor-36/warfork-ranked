@@ -22,9 +22,9 @@ import {
   buildPlayerRegionCookieHeader,
   buildPlayerSteamCookieHeader,
   createPlayerSession,
+  getLoginNextCookieName,
+  getLoginStateCookieName,
   getPlayerSessionCookieName,
-  LOGIN_NEXT_COOKIE_NAME,
-  LOGIN_STATE_COOKIE_NAME,
   revokePlayerSessionByHash,
   sanitizeNextPath,
   verifyLoginStateNonce,
@@ -61,9 +61,10 @@ export const GET: APIRoute = async (context) => {
   const ip = getAdminClientIp(context, env);
   const cookies = parseCookies(context.request.headers.get("cookie"));
 
+  const cookieState = cookies[getLoginStateCookieName(env.publicSiteUrl)];
   if (
     !verifyLoginStateNonce(
-      cookies[LOGIN_STATE_COOKIE_NAME],
+      cookieState,
       context.url.searchParams.get("state"),
     )
   ) {
@@ -92,6 +93,8 @@ export const GET: APIRoute = async (context) => {
   const verification = await verifySteamCallback(
     context.url.searchParams,
     env.publicSiteUrl,
+    fetch,
+    cookieState,
   );
 
   if (!verification.ok) {
@@ -118,7 +121,9 @@ export const GET: APIRoute = async (context) => {
   }
 
   const { steamId } = verification;
-  const next = sanitizeNextPath(cookies[LOGIN_NEXT_COOKIE_NAME]) ?? "/profile";
+  const next =
+    sanitizeNextPath(cookies[getLoginNextCookieName(env.publicSiteUrl)]) ??
+    "/profile";
   const userAgent = context.request.headers.get("user-agent");
 
   // Revoke any prior player/admin session tokens before issuing fresh ones

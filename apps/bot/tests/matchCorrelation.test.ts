@@ -26,7 +26,10 @@ import {
   markFeedChannelDelivered,
   type MatchResultView,
 } from "../src/services/matchCorrelation.js";
-import { parseMatchIngestedPayload } from "../src/services/matchListener.js";
+import {
+  parseMatchIngestedPayload,
+  parsePickupQueueChangedPayload,
+} from "../src/services/matchListener.js";
 
 function toJson<T>(item: unknown): T {
   if (
@@ -56,6 +59,23 @@ describe("Match correlation, rank delta, and result embed unit tests", () => {
     ).toBeNull();
     expect(
       parseMatchIngestedPayload(JSON.stringify({ matchId: "123" })),
+    ).toBeNull();
+  });
+
+  it("parses pg_notify warfork_pickup_queue_changed JSON payloads safely (M3)", () => {
+    expect(
+      parsePickupQueueChangedPayload(
+        JSON.stringify({ scopes: ["global", "1234567890", "global"] }),
+      ),
+    ).toEqual({ scopes: ["global", "1234567890"] });
+
+    expect(parsePickupQueueChangedPayload(undefined)).toBeNull();
+    expect(parsePickupQueueChangedPayload("not-json")).toBeNull();
+    expect(
+      parsePickupQueueChangedPayload(JSON.stringify({ scopes: [] })),
+    ).toBeNull();
+    expect(
+      parsePickupQueueChangedPayload(JSON.stringify({ scopes: ["", 123] })),
     ).toBeNull();
   });
 

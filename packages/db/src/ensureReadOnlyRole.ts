@@ -66,6 +66,7 @@ export async function ensureReadOnlyWebRole(
         v_pass text := current_setting('warfork.ro_pass');
         v_db   text := current_database();
         tbl    text;
+        col_list text;
       BEGIN
         IF v_user = current_user THEN
           RAISE EXCEPTION 'Refusing to alter current_user role %', v_user;
@@ -92,9 +93,17 @@ export async function ensureReadOnlyWebRole(
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
         EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA public TO %I', v_user);
         EXECUTE format(
-          'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO %I',
+          'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM %I',
           v_user
         );
+
+        IF to_regclass('public.player_profiles') IS NOT NULL THEN
+          EXECUTE 'DROP POLICY IF EXISTS player_profiles_web_select ON public.player_profiles';
+          EXECUTE format(
+            'CREATE POLICY player_profiles_web_select ON public.player_profiles FOR SELECT TO %I USING (true)',
+            v_user
+          );
+        END IF;
 
         -- Keep admin auth/session/audit/job/moderation-event, player session,
         -- internal R2 telemetry, clip permissions, personal exports, match review
@@ -125,6 +134,80 @@ export async function ensureReadOnlyWebRole(
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
           END IF;
         END LOOP;
+
+        -- Column-level SELECT restrictions for tables containing staff-only fields
+        IF to_regclass('public.servers') IS NOT NULL THEN
+          EXECUTE format('REVOKE SELECT ON TABLE public.servers FROM %I', v_user);
+          SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+          INTO col_list
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'servers'
+            AND NOT (column_name = ANY(ARRAY[
+              'rcon_password_enc',
+              'api_token_hash',
+              'rcon_host',
+              'sftp_enabled',
+              'sftp_port',
+              'sftp_username',
+              'sftp_base_path',
+              'sftp_host_key_fingerprint'
+            ]));
+          IF col_list IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE public.servers TO %I', col_list, v_user);
+          END IF;
+        END IF;
+
+        IF to_regclass('public.player_bans') IS NOT NULL THEN
+          EXECUTE format('REVOKE SELECT ON TABLE public.player_bans FROM %I', v_user);
+          SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+          INTO col_list
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'player_bans'
+            AND NOT (column_name = ANY(ARRAY[
+              'reason',
+              'admin_note',
+              'created_by_steam_id',
+              'revoked_by_steam_id',
+              'revoke_reason'
+            ]));
+          IF col_list IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE public.player_bans TO %I', col_list, v_user);
+          END IF;
+        END IF;
+
+        IF to_regclass('public.player_moderation') IS NOT NULL THEN
+          EXECUTE format('REVOKE SELECT ON TABLE public.player_moderation FROM %I', v_user);
+          SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+          INTO col_list
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'player_moderation'
+            AND NOT (column_name = ANY(ARRAY[
+              'note',
+              'updated_by_steam_id'
+            ]));
+          IF col_list IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE public.player_moderation TO %I', col_list, v_user);
+          END IF;
+        END IF;
+
+        IF to_regclass('public.matches') IS NOT NULL THEN
+          EXECUTE format('REVOKE SELECT ON TABLE public.matches FROM %I', v_user);
+          SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+          INTO col_list
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'matches'
+            AND NOT (column_name = ANY(ARRAY[
+              'admin_note',
+              'raw_json'
+            ]));
+          IF col_list IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE public.matches TO %I', col_list, v_user);
+          END IF;
+        END IF;
       END
       $$;
     `);

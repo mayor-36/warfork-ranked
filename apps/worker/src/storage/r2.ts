@@ -24,6 +24,7 @@ export interface UploadDemoParams {
   gametype: string;
   startedAt: Date | string;
   demoFilename: string;
+  matchUuid?: string;
   body: Buffer | Uint8Array;
 }
 
@@ -199,6 +200,34 @@ export function buildDemoR2Key(
 }
 
 /**
+ * Builds a privacy-safe neutral R2 object key for a demo file that never embeds
+ * raw player names: `demos/{gametype}/{YYYY}/{MM}/{matchUuid}.wfdz22`.
+ */
+export function buildNeutralDemoR2Key(
+  gametype: string,
+  startedAt: Date | string,
+  matchUuid: string,
+): string {
+  const trimmedUuid = matchUuid.trim();
+  if (
+    !trimmedUuid ||
+    trimmedUuid.startsWith(".") ||
+    trimmedUuid.includes("..") ||
+    /[/\\\0\r\n]/.test(trimmedUuid)
+  ) {
+    throw new Error(`Invalid matchUuid for neutral R2 demo key: "${matchUuid}"`);
+  }
+  const safeStem = trimmedUuid.replace(/[^A-Za-z0-9._-]+/g, "_");
+  if (!safeStem || safeStem.startsWith(".") || !/[A-Za-z0-9]/.test(safeStem)) {
+    throw new Error(`Invalid matchUuid for neutral R2 demo key: "${matchUuid}"`);
+  }
+  const neutralFilename = safeStem.toLowerCase().endsWith(".wfdz22")
+    ? safeStem
+    : `${safeStem}.wfdz22`;
+  return buildDemoR2Key(gametype, startedAt, neutralFilename);
+}
+
+/**
  * Creates a Cloudflare R2 demo uploader using the S3-compatible API.
  * When R2 is unconfigured (empty or `your_*` placeholders), returns a clean
  * no-op uploader that logs `r2_disabled_skipping_upload` and resolves to `null`.
@@ -272,14 +301,22 @@ export function createR2Uploader(
   return {
     enabled: true,
     async uploadDemo(params: UploadDemoParams): Promise<string | null> {
-      const key = buildDemoR2Key(
-        params.gametype,
-        params.startedAt,
-        params.demoFilename,
-      );
-      const sanitizedFilename = sanitizeContentDispositionFilename(
-        params.demoFilename,
-      );
+      const key = params.matchUuid
+        ? buildNeutralDemoR2Key(
+            params.gametype,
+            params.startedAt,
+            params.matchUuid,
+          )
+        : buildDemoR2Key(
+            params.gametype,
+            params.startedAt,
+            params.demoFilename,
+          );
+      const dispositionBase = params.matchUuid
+        ? (key.split("/").pop() ?? `${params.matchUuid}.wfdz22`)
+        : params.demoFilename;
+      const sanitizedFilename =
+        sanitizeContentDispositionFilename(dispositionBase);
 
       const command = new PutObjectCommand({
         Bucket: bucketName,

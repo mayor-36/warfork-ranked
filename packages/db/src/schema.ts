@@ -2,6 +2,7 @@ import { relations, sql } from "drizzle-orm";
 import {
   bigint,
   boolean,
+  check,
   doublePrecision,
   index,
   integer,
@@ -495,6 +496,8 @@ export const playerBans = pgTable(
 export const playerModeration = pgTable("player_moderation", {
   steamId: varchar("steam_id", { length: 20 }).primaryKey(),
   obscureName: boolean("obscure_name").notNull().default(false),
+  lockSocials: boolean("lock_socials").notNull().default(false),
+  lockProfile: boolean("lock_profile").notNull().default(false),
   displayNameOverride: text("display_name_override"),
   note: text("note"),
   updatedBySteamId: varchar("updated_by_steam_id", { length: 20 }).notNull(),
@@ -855,21 +858,34 @@ export const r2UsageSnapshots = pgTable(
 );
 
 // 28. player_profiles (Phase 3 player-editable preferences, isolated from worker-owned players)
-export const playerProfiles = pgTable("player_profiles", {
-  steamId: varchar("steam_id", { length: 20 }).primaryKey(),
-  countryCode: varchar("country_code", { length: 2 }),
-  preferredNameRaw: text("preferred_name_raw"),
-  preferredNameClean: text("preferred_name_clean"),
-  twitchHandle: text("twitch_handle"),
-  youtubeUrl: text("youtube_url"),
-  defaultRegion: text("default_region"),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const playerProfiles = pgTable(
+  "player_profiles",
+  {
+    steamId: varchar("steam_id", { length: 20 }).primaryKey(),
+    countryCode: varchar("country_code", { length: 2 }),
+    preferredNameRaw: text("preferred_name_raw"),
+    preferredNameClean: text("preferred_name_clean"),
+    twitchHandle: text("twitch_handle"),
+    youtubeUrl: text("youtube_url"),
+    defaultRegion: text("default_region"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      "player_profiles_country_code_chk",
+      sql`${table.countryCode} IS NULL OR ${table.countryCode} ~ '^[A-Z]{2}$'`,
+    ),
+    check(
+      "player_profiles_default_region_chk",
+      sql`${table.defaultRegion} IS NULL OR ${table.defaultRegion} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
+    ),
+  ],
+);
 
 // 29. match_review_flags (Phase 3 private player-submitted match review reports)
 export const matchReviewFlags = pgTable(
@@ -908,6 +924,14 @@ export const matchReviewFlags = pgTable(
       table.createdAt.desc(),
     ),
     index("match_review_flags_match_id_idx").on(table.matchId),
+    check(
+      "match_review_flags_reason_chk",
+      sql`${table.reason} IN ('suspected_cheating', 'win_trading', 'bugged_match', 'abusive_behavior', 'other')`,
+    ),
+    check(
+      "match_review_flags_status_chk",
+      sql`${table.status} IN ('open', 'resolved', 'dismissed')`,
+    ),
   ],
 );
 

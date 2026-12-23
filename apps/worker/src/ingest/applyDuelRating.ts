@@ -19,6 +19,7 @@ import {
 } from "@warfork-ranked/db";
 
 export const DEFAULT_SEASON_ID = "all-time";
+export const RATING_REPLAY_ADVISORY_LOCK_KEY = 74291042;
 
 export type DbTransaction = Parameters<
   Parameters<Database["transaction"]>[0]
@@ -299,6 +300,7 @@ export async function isMapRegisteredForGametype(
     .from(maps)
     .where(
       and(
+        eq(maps.isActive, true),
         sql`lower(${maps.slug}) = ${normalized}`,
         sql`${gametype} = ANY(${maps.gametypes})`,
       ),

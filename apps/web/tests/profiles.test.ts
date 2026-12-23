@@ -13,8 +13,17 @@ import {
 import {
   isPlayerActionPath,
   isPlayerMatchFlagPath,
+  isPlayerMatchFlagStatusPath,
   isPlayerProfilePath,
+  selectRateLimiterBucket,
 } from "../src/lib/requestGuards.js";
+import {
+  mapProfileValidationErrorToCode,
+  PROFILE_ERROR_MESSAGES,
+  PROFILE_NOTICE_MESSAGES,
+  resolveProfileError,
+  resolveProfileNotice,
+} from "../src/lib/profileMessages.js";
 
 describe("Self-hosted country flag SVG assets", () => {
   it("bundles a safe self-hosted 4:3 SVG for every ISO country code in COUNTRY_CODES", () => {
@@ -50,6 +59,58 @@ describe("Phase 3 player action path guards", () => {
     expect(isPlayerActionPath("/clips/12/actions")).toBe(true);
     expect(isPlayerActionPath("/leaderboard")).toBe(false);
     expect(isPlayerActionPath("/api/v1/players/76561198000000001")).toBe(false);
+
+    // H1: match-flag-status & GET /profile use profileRead; POST /profile* uses profileAction
+    expect(isPlayerMatchFlagStatusPath("/profile/match-flag-status")).toBe(true);
+    expect(isPlayerMatchFlagStatusPath("/profile/match-flag-status/")).toBe(true);
+    expect(isPlayerMatchFlagStatusPath("/profile")).toBe(false);
+
+    expect(selectRateLimiterBucket("/profile/match-flag-status", "GET")).toBe(
+      "profileRead",
+    );
+    expect(selectRateLimiterBucket("/profile", "GET")).toBe("profileRead");
+    expect(selectRateLimiterBucket("/profile", "POST")).toBe("profileAction");
+    expect(selectRateLimiterBucket("/profile/discord", "POST")).toBe(
+      "profileAction",
+    );
+    expect(selectRateLimiterBucket("/matches/42/flag", "POST")).toBe(
+      "matchFlag",
+    );
+  });
+
+  it("maps fixed profile notice/error codes and rejects arbitrary URL text (L4)", () => {
+    expect(resolveProfileNotice("saved")).toBe(PROFILE_NOTICE_MESSAGES.saved);
+    expect(resolveProfileNotice("discord_unlinked")).toBe(
+      PROFILE_NOTICE_MESSAGES.discord_unlinked,
+    );
+    expect(resolveProfileNotice("Your account is compromised")).toBeNull();
+    expect(resolveProfileNotice("__proto__")).toBeNull();
+
+    expect(resolveProfileError("name_taken")).toBe(
+      PROFILE_ERROR_MESSAGES.name_taken,
+    );
+    expect(resolveProfileError("unlink_active_pickup")).toBe(
+      PROFILE_ERROR_MESSAGES.unlink_active_pickup,
+    );
+    expect(resolveProfileError("Visit evil.example.com")).toBeNull();
+    expect(resolveProfileError("constructor")).toBeNull();
+
+    expect(mapProfileValidationErrorToCode(["preferredNameRaw"])).toBe(
+      "invalid_name",
+    );
+    expect(mapProfileValidationErrorToCode(["twitchInput"])).toBe(
+      "invalid_twitch",
+    );
+    expect(mapProfileValidationErrorToCode(["youtubeInput"])).toBe(
+      "invalid_youtube",
+    );
+    expect(mapProfileValidationErrorToCode(["countryCode"])).toBe(
+      "invalid_country",
+    );
+    expect(mapProfileValidationErrorToCode(["defaultRegion"])).toBe(
+      "invalid_region",
+    );
+    expect(mapProfileValidationErrorToCode([])).toBe("invalid_profile");
   });
 });
 

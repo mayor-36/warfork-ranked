@@ -1,7 +1,11 @@
 import { eq } from "drizzle-orm";
 import { Client as PgClient } from "pg";
 import type { Client as DiscordClient, TextBasedChannel } from "discord.js";
-import { matches, type Database } from "@warfork-ranked/db";
+import {
+  matches,
+  PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL,
+  type Database,
+} from "@warfork-ranked/db";
 import type { BotEnv } from "../env.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import { buildMatchEndedEdit, buildMatchResultEmbed } from "./embeds.js";
@@ -39,6 +43,34 @@ function isSendableChannel(
     return false;
   }
   return typeof (channel as Record<string, unknown>).send === "function";
+}
+
+export function parsePickupQueueChangedPayload(
+  rawPayload: string | undefined,
+): { scopes: string[] } | null {
+  if (!rawPayload) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawPayload) as Record<string, unknown>;
+    if (!Array.isArray(parsed.scopes)) {
+      return null;
+    }
+    const scopes = Array.from(
+      new Set(
+        parsed.scopes
+          .filter((s): s is string => typeof s === "string")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0),
+      ),
+    );
+    if (scopes.length === 0) {
+      return null;
+    }
+    return { scopes };
+  } catch {
+    return null;
+  }
 }
 
 export function parseMatchIngestedPayload(
@@ -159,6 +191,20 @@ export class MatchIngestListener {
     this.pgClient = client;
 
     client.on("notification", (msg) => {
+      if (msg.channel === PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL) {
+        const parsedQueue = parsePickupQueueChangedPayload(msg.payload);
+        if (parsedQueue) {
+          void this.stickyPanels
+            .scheduleRefreshForScopes(parsedQueue.scopes)
+            .catch((err: unknown) => {
+              this.logger.warn("pickup_queue_changed_refresh_failed", {
+                scopes: parsedQueue.scopes,
+                error: serializeError(err),
+              });
+            });
+        }
+        return;
+      }
       if (msg.channel !== MATCH_INGESTED_NOTIFY_CHANNEL) {
         return;
       }
@@ -193,9 +239,13 @@ export class MatchIngestListener {
     try {
       await client.connect();
       await client.query(`LISTEN ${MATCH_INGESTED_NOTIFY_CHANNEL}`);
+      await client.query(`LISTEN ${PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL}`);
       this.reconnectDelayMs = INITIAL_RECONNECT_MS;
       this.logger.info("match_listener_connected", {
-        channel: MATCH_INGESTED_NOTIFY_CHANNEL,
+        channels: [
+          MATCH_INGESTED_NOTIFY_CHANNEL,
+          PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL,
+        ],
       });
       // Catch up any matches ingested while disconnected
       void this.sweepRecentMatches();

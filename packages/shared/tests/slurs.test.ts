@@ -390,4 +390,65 @@ describe("Slur normalization & matching engine", () => {
 
     expect(containsSlur(`^2${SLUR_C}`, SAMPLE_RULES, SAMPLE_ALLOWLIST)).toBe(true);
   });
+
+  it("masks multi-word allowlist phrases inside longer text while still catching adjacent slurs", () => {
+    const multiAllow = ["flame retardant"];
+    expect(
+      matchSlurText("[CLAN] Flame Retardant", SAMPLE_RULES, multiAllow).matched,
+    ).toBe(false);
+    expect(
+      matchSlurText("use flame retardant foam", SAMPLE_RULES, multiAllow).matched,
+    ).toBe(false);
+    expect(
+      matchSlurText("FlameRetardant", SAMPLE_RULES, multiAllow).matched,
+    ).toBe(false);
+    expect(
+      matchSlurText(`flame retardant ${SLUR_D}`, SAMPLE_RULES, multiAllow)
+        .matched,
+    ).toBe(true);
+  });
+
+  it("strips Warfork color codes from displayNameOverride and redacts slurs or empty overrides", () => {
+    expect(
+      resolvePublicPlayerName({
+        rawName: "^1CleanPlayer",
+        moderation: { obscureName: true, displayNameOverride: "^5Player ^7#42" },
+        slurRules: SAMPLE_RULES,
+        slurAllowlist: SAMPLE_ALLOWLIST,
+      }),
+    ).toEqual({
+      nameRaw: "^5Player ^7#42",
+      nameClean: "Player #42",
+      isObscured: true,
+      isSlurRedacted: false,
+    });
+
+    expect(
+      resolvePublicPlayerName({
+        rawName: "^1CleanPlayer",
+        moderation: { obscureName: true, displayNameOverride: `^1${SLUR_B}` },
+        slurRules: SAMPLE_RULES,
+        slurAllowlist: SAMPLE_ALLOWLIST,
+      }),
+    ).toEqual({
+      nameRaw: REDACTED_NAME,
+      nameClean: REDACTED_NAME,
+      isObscured: true,
+      isSlurRedacted: true,
+    });
+
+    expect(
+      resolvePublicPlayerName({
+        rawName: "^1CleanPlayer",
+        moderation: { obscureName: true, displayNameOverride: "^1^2" },
+        slurRules: SAMPLE_RULES,
+        slurAllowlist: SAMPLE_ALLOWLIST,
+      }),
+    ).toEqual({
+      nameRaw: REDACTED_NAME,
+      nameClean: REDACTED_NAME,
+      isObscured: true,
+      isSlurRedacted: true,
+    });
+  });
 });

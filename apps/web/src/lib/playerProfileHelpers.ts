@@ -12,12 +12,20 @@ export interface PlayerActiveBanStatus {
   expiresAt: Date | null;
 }
 
+export interface PlayerModerationLocks {
+  obscureName: boolean;
+  lockSocials: boolean;
+  lockProfile: boolean;
+}
+
+type SelectableDb = Pick<Database, "select">;
+
 /**
  * Checks whether a SteamID64 currently has an active ban.
  * Strictly selects only `expiresAt` — never private ban `reason` or `adminNote`.
  */
 export async function getActivePlayerBan(
-  db: Database,
+  db: SelectableDb,
   steamId: string,
 ): Promise<PlayerActiveBanStatus | null> {
   const rows = await db
@@ -36,24 +44,44 @@ export async function getActivePlayerBan(
 }
 
 /**
- * Returns true if staff moderation has enabled `obscure_name` for this player.
+ * Loads staff moderation locks (`obscure_name`, `lock_socials`, `lock_profile`)
+ * for a player's `/profile` page and `POST /profile` enforcement.
  */
-export async function isPlayerNameObscured(
-  db: Database,
+export async function getPlayerModerationLocks(
+  db: SelectableDb,
   steamId: string,
-): Promise<boolean> {
+): Promise<PlayerModerationLocks> {
   const rows = await db
-    .select({ obscureName: playerModeration.obscureName })
+    .select({
+      obscureName: playerModeration.obscureName,
+      lockSocials: playerModeration.lockSocials,
+      lockProfile: playerModeration.lockProfile,
+    })
     .from(playerModeration)
     .where(eq(playerModeration.steamId, steamId))
     .limit(1);
-  return rows[0]?.obscureName === true;
+  return {
+    obscureName: rows[0]?.obscureName === true,
+    lockSocials: rows[0]?.lockSocials === true,
+    lockProfile: rows[0]?.lockProfile === true,
+  };
+}
+
+/**
+ * Returns true if staff moderation has enabled `obscure_name` for this player.
+ */
+export async function isPlayerNameObscured(
+  db: SelectableDb,
+  steamId: string,
+): Promise<boolean> {
+  const locks = await getPlayerModerationLocks(db, steamId);
+  return locks.obscureName;
 }
 
 /**
  * Loads active slur rules and allowlist entries for validating player profile saves.
  */
-export async function loadActiveSlurMatcher(db: Database): Promise<{
+export async function loadActiveSlurMatcher(db: SelectableDb): Promise<{
   rules: SlurRuleLike[];
   allowlist: string[];
 }> {

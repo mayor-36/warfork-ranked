@@ -1,10 +1,13 @@
 # Upstream `warfork-qfusion` port: `snd_openal` demoavi audio via `ALC_SOFT_loopback`
 
+* **Upstream PR:** https://github.com/TeamForbiddenLLC/warfork-qfusion/pull/617 (`mayor-36:feat/snd-openal-demoavi-loopback` → `TeamForbiddenLLC/warfork-qfusion:master`)
+
 `warfork-qfusion-development-snd-openal-loopback.patch` is the PR-ready port of
 `../warfork-snd-openal-loopback.patch` (the hub build patch, pinned to
-`82128e31f1593d3929efcbb93b7f3f806b1b3f85`) onto
-`TeamForbiddenLLC/warfork-qfusion` `development` at
-`8711b746417deb637e0d635d08f0580e2ada6ba3`.
+`82128e31f1593d3929efcbb93b7f3f806b1b3f85`) onto `TeamForbiddenLLC/warfork-qfusion`
+`master` (`cc1a4129943b2a2ededbbe21f14d43d8b33ba9fc`; also applies cleanly to the
+older `development` branch at `8711b746417deb637e0d635d08f0580e2ada6ba3`, which
+has identical `source/snd_*` files).
 
 The two patches carry identical loopback logic; they differ only in upstream
 context (`TracyC` zones and `cl_flip` / `s_flip` on `development`).
@@ -16,9 +19,9 @@ This file is not used by the Docker build. It is kept here so the upstream PR
 ## Apply
 
 ```sh
-git clone --branch development https://github.com/TeamForbiddenLLC/warfork-qfusion.git
+git clone --branch master https://github.com/TeamForbiddenLLC/warfork-qfusion.git
 cd warfork-qfusion
-git checkout -b feat/snd-openal-demoavi-loopback 8711b746417deb637e0d635d08f0580e2ada6ba3
+git checkout -b feat/snd-openal-demoavi-loopback
 git apply /path/to/warfork-qfusion-development-snd-openal-loopback.patch
 ```
 

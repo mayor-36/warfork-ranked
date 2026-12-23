@@ -312,7 +312,12 @@ export async function getRegionRatingsSnapshot(
     db
       .select({ slug: maps.slug })
       .from(maps)
-      .where(sql`${gametype} = ANY(${maps.gametypes})`),
+      .where(
+        and(
+          eq(maps.isActive, true),
+          sql`${gametype} = ANY(${maps.gametypes})`,
+        ),
+      ),
     db
       .select({
         steamId: playerRatings.steamId,

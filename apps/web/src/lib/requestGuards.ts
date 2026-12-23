@@ -32,9 +32,14 @@ export function isSameOriginMutation(
 
 const PLAYER_CLIP_ACTION_REGEX = /^\/clips\/\d{1,10}\/(actions|export)\/?$/;
 const PLAYER_MATCH_FLAG_REGEX = /^\/matches\/\d{1,10}\/flag\/?$/;
+const PLAYER_MATCH_FLAG_STATUS_REGEX = /^\/profile\/match-flag-status\/?$/;
 
 export function isPlayerClipActionPath(pathname: string): boolean {
   return PLAYER_CLIP_ACTION_REGEX.test(pathname);
+}
+
+export function isPlayerMatchFlagStatusPath(pathname: string): boolean {
+  return PLAYER_MATCH_FLAG_STATUS_REGEX.test(pathname);
 }
 
 export function isPlayerProfilePath(pathname: string): boolean {
@@ -51,4 +56,42 @@ export function isPlayerActionPath(pathname: string): boolean {
     isPlayerProfilePath(pathname) ||
     isPlayerMatchFlagPath(pathname)
   );
+}
+
+export type RateLimiterBucket =
+  | "matchFlag"
+  | "profileAction"
+  | "profileRead"
+  | "clipAction"
+  | "auth"
+  | "admin"
+  | "api"
+  | "page";
+
+export function selectRateLimiterBucket(
+  pathname: string,
+  method: string,
+): RateLimiterBucket {
+  if (isPlayerMatchFlagPath(pathname)) {
+    return "matchFlag";
+  }
+  if (isPlayerMatchFlagStatusPath(pathname)) {
+    return "profileRead";
+  }
+  if (isPlayerProfilePath(pathname)) {
+    return method.toUpperCase() === "POST" ? "profileAction" : "profileRead";
+  }
+  if (isPlayerClipActionPath(pathname)) {
+    return "clipAction";
+  }
+  if (pathname.startsWith("/auth/")) {
+    return "auth";
+  }
+  if (pathname === "/admin" || pathname.startsWith("/admin/")) {
+    return "admin";
+  }
+  if (pathname.startsWith("/api/")) {
+    return "api";
+  }
+  return "page";
 }

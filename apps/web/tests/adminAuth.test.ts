@@ -28,6 +28,12 @@ import {
 } from "../src/lib/admin/serverTokens.js";
 import { getWebEnv } from "../src/lib/env.js";
 import { resolveMapImageUrl } from "../src/lib/mapImages.js";
+import {
+  buildLoginNextCookieHeader,
+  buildLoginStateCookieHeader,
+  getLoginNextCookieName,
+  getLoginStateCookieName,
+} from "../src/lib/playerSession.js";
 
 describe("Steam OpenID 2.0", () => {
   it("anchors return_to and realm strictly to PUBLIC_SITE_URL", () => {
@@ -48,10 +54,11 @@ describe("Steam OpenID 2.0", () => {
       "openid.op_endpoint": STEAM_OPENID_ENDPOINT,
       "openid.claimed_id": "https://steamcommunity.com/openid/id/76561198139745024",
       "openid.identity": "https://steamcommunity.com/openid/id/76561198139745024",
-      "openid.return_to": "https://warforkranked.com/auth/steam/callback",
+      "openid.return_to": "https://warforkranked.com/auth/steam/callback?state=nonce1234567890abcdef",
       "openid.response_nonce": "2026-12-15T00:00:00Zabc",
       "openid.assoc_handle": "1234",
-      "openid.signed": "signed,op_endpoint,claimed_id,identity,return_to",
+      "openid.signed":
+        "signed,op_endpoint,claimed_id,identity,return_to,response_nonce",
       "openid.sig": "sig==",
     });
 
@@ -65,8 +72,38 @@ describe("Steam OpenID 2.0", () => {
       baseParams,
       "https://warforkranked.com",
       validFetch,
+      "nonce1234567890abcdef",
     );
     expect(okRes).toEqual({ ok: true, steamId: "76561198139745024" });
+
+    // Mismatched signed state in openid.return_to (Login CSRF defense)
+    expect(
+      (
+        await verifySteamCallback(
+          baseParams,
+          "https://warforkranked.com",
+          validFetch,
+          "different_tossed_state_nonce",
+        )
+      ).ok,
+    ).toBe(false);
+
+    // Missing mandatory openid.signed field (response_nonce)
+    const unsignedNonce = new URLSearchParams(baseParams);
+    unsignedNonce.set(
+      "openid.signed",
+      "signed,op_endpoint,claimed_id,identity,return_to",
+    );
+    expect(
+      (
+        await verifySteamCallback(
+          unsignedNonce,
+          "https://warforkranked.com",
+          validFetch,
+          "nonce1234567890abcdef",
+        )
+      ).ok,
+    ).toBe(false);
 
     // Forged return_to origin
     const forgedReturn = new URLSearchParams(baseParams);
@@ -149,6 +186,28 @@ describe("Session hardening, CSRF & fail-closed env", () => {
       publicSiteUrl: "https://warforkranked.com",
     });
     expect(cleared).toContain("Max-Age=0");
+
+    // __Host- prefix + Path=/ + Secure on login state/next cookies over HTTPS
+    expect(getLoginStateCookieName("https://warforkranked.com")).toBe(
+      "__Host-wf_login_state",
+    );
+    expect(getLoginNextCookieName("https://warforkranked.com")).toBe(
+      "__Host-wf_login_next",
+    );
+    const stateCookie = buildLoginStateCookieHeader("abc123", {
+      publicSiteUrl: "https://warforkranked.com",
+    });
+    expect(stateCookie).toContain("__Host-wf_login_state=abc123");
+    expect(stateCookie).toContain("Path=/");
+    expect(stateCookie).toContain("Secure");
+    expect(stateCookie).toContain("HttpOnly");
+
+    const nextCookie = buildLoginNextCookieHeader("/admin", {
+      publicSiteUrl: "https://warforkranked.com",
+    });
+    expect(nextCookie).toContain("__Host-wf_login_next=%2Fadmin");
+    expect(nextCookie).toContain("Path=/");
+    expect(nextCookie).toContain("Secure");
   });
 
   it("hashes session tokens deterministically and enforces 4h idle / 12h absolute TTL", () => {

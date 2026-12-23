@@ -34,8 +34,14 @@ export {
   type EnsureBotRoleResult,
 } from "./ensureBotRole.js";
 export {
+  adminUnlinkDiscordAccount,
+  DEFAULT_DISCORD_LINK_TOKEN_RETENTION_MS,
+  PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL,
   redeemDiscordLinkToken,
+  sweepExpiredDiscordLinkTokens,
   unlinkDiscordAccountByDiscordId,
+  unlinkOwnDiscordAccount,
   type RedeemDiscordLinkTokenFailureReason,
   type RedeemDiscordLinkTokenResult,
+  type ScopedDiscordUnlinkResult,
 } from "./discordLink.js";

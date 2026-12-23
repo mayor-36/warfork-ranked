@@ -1,7 +1,7 @@
 import type { APIRoute } from "astro";
 import { and, eq } from "drizzle-orm";
 import { matches, matchReviewFlags } from "@warfork-ranked/db";
-import { getPlayerDb } from "../../lib/db.js";
+import { getPlayerDb, withPlayerScope } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
 import { getActivePlayerBan } from "../../lib/playerProfileHelpers.js";
 import {
@@ -62,30 +62,35 @@ export const GET: APIRoute = async (context) => {
     );
   }
 
-  const [activeBan, existingFlags, matchRows] = await Promise.all([
-    getActivePlayerBan(playerDb, session.steamId),
-    playerDb
-      .select({
-        id: matchReviewFlags.id,
-        status: matchReviewFlags.status,
-      })
-      .from(matchReviewFlags)
-      .where(
-        and(
-          eq(matchReviewFlags.matchId, matchId),
-          eq(matchReviewFlags.reporterSteamId, session.steamId),
-        ),
-      )
-      .limit(1),
-    playerDb
-      .select({
-        id: matches.id,
-        isHidden: matches.isHidden,
-      })
-      .from(matches)
-      .where(eq(matches.id, matchId))
-      .limit(1),
-  ]);
+  const [activeBan, existingFlags, matchRows] = await withPlayerScope(
+    playerDb,
+    session.steamId,
+    async (tx) =>
+      Promise.all([
+        getActivePlayerBan(tx, session.steamId),
+        tx
+          .select({
+            id: matchReviewFlags.id,
+            status: matchReviewFlags.status,
+          })
+          .from(matchReviewFlags)
+          .where(
+            and(
+              eq(matchReviewFlags.matchId, matchId),
+              eq(matchReviewFlags.reporterSteamId, session.steamId),
+            ),
+          )
+          .limit(1),
+        tx
+          .select({
+            id: matches.id,
+            isHidden: matches.isHidden,
+          })
+          .from(matches)
+          .where(eq(matches.id, matchId))
+          .limit(1),
+      ]),
+  );
 
   const isBanned = activeBan !== null;
   const existing = existingFlags[0] ?? null;

@@ -1,17 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
+  adminProfileClearSchema,
+  adminProfileLocksSchema,
   buildTwitchUrl,
   COUNTRY_CODES,
+  countVisibleGraphemes,
   DISCORD_LINK_ALPHABET,
   extractYoutubeSlurCheckText,
   generateDiscordLinkCode,
   getCountryName,
   hashDiscordLinkCode,
+  isReservedPreferredName,
   isValidCountryCode,
   matchReviewFlagCreateSchema,
   matchReviewFlagTriageSchema,
   normalizeCountryCode,
   normalizeDiscordLinkCode,
+  normalizeNameForComparison,
   normalizeTwitchInput,
   normalizeYoutubeInput,
   playerProfileUpdateSchema,
@@ -178,6 +183,70 @@ describe("playerProfileUpdateSchema & preferred display name validation", () => 
       playerProfileUpdateSchema.parse({ countryCode: "ZZ" }),
     ).toThrow();
   });
+
+  it("blocks invisible fillers, Zalgo text, line separators, reserved names, and counts graphemes (M1)", () => {
+    // Invisible fillers & soft hyphen
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "\u3164\u3164\u3164" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "\uffa0" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "\u00ad\u00ad" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "\u115f\u1160" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "\u2800\u2800" }),
+    ).toThrow();
+
+    // Line/paragraph separator & non-ASCII spaces
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "x\u2028y" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "x\u2029y" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "a\u00a0b" }),
+    ).toThrow();
+
+    // Zalgo & leading combining marks
+    expect(() =>
+      playerProfileUpdateSchema.parse({
+        preferredNameRaw: "a" + "\u0301".repeat(30),
+      }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "\u0301abc" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "^1\u0301abc" }),
+    ).toThrow();
+
+    // Reserved names
+    expect(isReservedPreferredName("[Redacted]")).toBe(true);
+    expect(isReservedPreferredName("  [REDACTED]  ")).toBe(true);
+    expect(isReservedPreferredName("Admin")).toBe(true);
+    expect(isReservedPreferredName("Moderator")).toBe(true);
+    expect(isReservedPreferredName("badminton")).toBe(false);
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "[Redacted]" }),
+    ).toThrow();
+    expect(() =>
+      playerProfileUpdateSchema.parse({ preferredNameRaw: "^1[Redacted]" }),
+    ).toThrow();
+
+    // Legitimate accented / Vietnamese characters & grapheme counting
+    const accented = playerProfileUpdateSchema.parse({
+      preferredNameRaw: "Café Việt",
+    });
+    expect(accented.preferredNameClean).toBe("Café Việt");
+    expect(countVisibleGraphemes("e\u0301")).toBe(1);
+    expect(normalizeNameForComparison("^1Ｒａｐｈａ")).toBe("rapha");
+  });
 });
 
 describe("resolvePublicPlayerName precedence", () => {
@@ -322,6 +391,7 @@ describe("Match review flag schemas", () => {
     ).toEqual({
       action: "void_and_resolve",
       resolutionNote: "Confirmed aimbot in demo.",
+      triggerRecalculate: false,
     });
 
     expect(() =>
@@ -329,5 +399,49 @@ describe("Match review flag schemas", () => {
         action: "delete_all",
       }),
     ).toThrow();
+
+    // L8: bidi controls rejected in details & resolutionNote, multiline newlines allowed
+    expect(
+      matchReviewFlagCreateSchema.parse({
+        reason: "other",
+        details: "Line 1\nLine 2",
+      }).details,
+    ).toBe("Line 1\nLine 2");
+
+    expect(() =>
+      matchReviewFlagCreateSchema.parse({
+        reason: "other",
+        details: "Spoofed \u202e text",
+      }),
+    ).toThrow();
+
+    expect(() =>
+      matchReviewFlagTriageSchema.parse({
+        action: "resolve",
+        resolutionNote: "Spoofed \u2066 note",
+      }),
+    ).toThrow();
+
+    // M4: adminProfileClearSchema with locks & adminProfileLocksSchema
+    expect(
+      adminProfileClearSchema.parse({
+        steamId: "76561198000000001",
+        lockSocials: true,
+      }).lockSocials,
+    ).toBe(true);
+
+    expect(
+      adminProfileLocksSchema.parse({
+        steamId: "76561198000000001",
+        lockSocials: true,
+        lockProfile: false,
+        note: "Repeated abusive links",
+      }),
+    ).toEqual({
+      steamId: "76561198000000001",
+      lockSocials: true,
+      lockProfile: false,
+      note: "Repeated abusive links",
+    });
   });
 });

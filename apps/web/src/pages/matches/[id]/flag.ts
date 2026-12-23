@@ -10,7 +10,7 @@ import {
   matchReviewFlagCreateSchema,
 } from "@warfork-ranked/shared";
 import { formString } from "../../../lib/admin/pageHelpers.js";
-import { getPlayerDb } from "../../../lib/db.js";
+import { getPlayerDb, withPlayerScope } from "../../../lib/db.js";
 import { getWebEnv } from "../../../lib/env.js";
 import { getActivePlayerBan } from "../../../lib/playerProfileHelpers.js";
 import {
@@ -23,6 +23,14 @@ import {
 function wantsJson(request: Request): boolean {
   const accept = request.headers.get("accept") ?? "";
   return accept.includes("application/json");
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function respondError(
@@ -42,12 +50,13 @@ function respondError(
       { status, headers },
     );
   }
-  if (status === 401 || status === 403 || status === 404 || status === 429) {
-    headers.set("Content-Type", "text/plain; charset=utf-8");
-    return new Response(message, { status, headers });
-  }
-  headers.set("Location", `/matches/${matchId}`);
-  return new Response(null, { status: 303, headers });
+  const returnHref = matchId > 0 ? `/matches/${matchId}` : "/matches";
+  const returnLabel = matchId > 0 ? `Return to Match #${matchId}` : "Return to Matches";
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Match Report Error</title></head><body><h1>Unable to Submit Match Report</h1><p>${escapeHtml(message)}</p><p><a href="${returnHref}">${returnLabel}</a></p></body></html>`,
+    { status, headers },
+  );
 }
 
 export const POST: APIRoute = async (context) => {
@@ -146,80 +155,90 @@ export const POST: APIRoute = async (context) => {
 
   let outcome: FlagInsertOutcome;
   try {
-    outcome = await playerDb.transaction(async (tx): Promise<FlagInsertOutcome> => {
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtext(${`match_flag:${session.steamId}`}))`,
-      );
-
-      const existing = await tx
-        .select({ id: matchReviewFlags.id, status: matchReviewFlags.status })
-        .from(matchReviewFlags)
-        .where(
-          and(
-            eq(matchReviewFlags.matchId, matchId),
-            eq(matchReviewFlags.reporterSteamId, session.steamId),
-          ),
-        )
-        .limit(1);
-
-      if (existing[0]) {
-        return {
-          ok: false,
-          code: "duplicate",
-          flagStatus: existing[0].status,
-        };
-      }
-
-      const recentCountRows = await tx
-        .select({ total: sql<number>`count(*)::int` })
-        .from(matchReviewFlags)
-        .where(
-          and(
-            eq(matchReviewFlags.reporterSteamId, session.steamId),
-            gt(matchReviewFlags.createdAt, sql`now() - interval '24 hours'`),
-          ),
+    outcome = await withPlayerScope(
+      playerDb,
+      session.steamId,
+      async (tx): Promise<FlagInsertOutcome> => {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`match_flag:${session.steamId}`}))`,
         );
 
-      if ((recentCountRows[0]?.total ?? 0) >= MATCH_REVIEW_DAILY_CAP) {
-        return { ok: false, code: "daily_cap" };
-      }
+        const existing = await tx
+          .select({ id: matchReviewFlags.id, status: matchReviewFlags.status })
+          .from(matchReviewFlags)
+          .where(
+            and(
+              eq(matchReviewFlags.matchId, matchId),
+              eq(matchReviewFlags.reporterSteamId, session.steamId),
+            ),
+          )
+          .limit(1);
 
-      const participantRows = await tx
-        .select({ id: matchParticipants.id })
-        .from(matchParticipants)
-        .where(
-          and(
-            eq(matchParticipants.matchId, matchId),
-            eq(matchParticipants.steamId, session.steamId),
-          ),
-        )
-        .limit(1);
+        if (existing[0]) {
+          return {
+            ok: false,
+            code: "duplicate",
+            flagStatus: existing[0].status,
+          };
+        }
 
-      const isParticipant = participantRows.length > 0;
+        const recentCountRows = await tx
+          .select({ total: sql<number>`count(*)::int` })
+          .from(matchReviewFlags)
+          .where(
+            and(
+              eq(matchReviewFlags.reporterSteamId, session.steamId),
+              gt(matchReviewFlags.createdAt, sql`now() - interval '24 hours'`),
+            ),
+          );
 
-      const [inserted] = await tx
-        .insert(matchReviewFlags)
-        .values({
-          matchId,
-          reporterSteamId: session.steamId,
-          isParticipant,
-          reason: parsed.data.reason,
-          details: parsed.data.details,
-          status: "open",
-        })
-        .returning({ id: matchReviewFlags.id, status: matchReviewFlags.status });
+        if ((recentCountRows[0]?.total ?? 0) >= MATCH_REVIEW_DAILY_CAP) {
+          return { ok: false, code: "daily_cap" };
+        }
 
-      return {
-        ok: true,
-        flagId: inserted!.id,
-        status: inserted!.status,
-      };
-    });
+        const participantRows = await tx
+          .select({ id: matchParticipants.id })
+          .from(matchParticipants)
+          .where(
+            and(
+              eq(matchParticipants.matchId, matchId),
+              eq(matchParticipants.steamId, session.steamId),
+            ),
+          )
+          .limit(1);
+
+        const isParticipant = participantRows.length > 0;
+
+        const [inserted] = await tx
+          .insert(matchReviewFlags)
+          .values({
+            matchId,
+            reporterSteamId: session.steamId,
+            isParticipant,
+            reason: parsed.data.reason,
+            details: parsed.data.details,
+            status: "open",
+          })
+          .returning({ id: matchReviewFlags.id, status: matchReviewFlags.status });
+
+        return {
+          ok: true,
+          flagId: inserted!.id,
+          status: inserted!.status,
+        };
+      },
+    );
   } catch (err: unknown) {
+    const rec =
+      typeof err === "object" && err !== null
+        ? (err as { code?: unknown; cause?: { code?: unknown } })
+        : null;
     const pgCode =
-      typeof err === "object" && err !== null && "code" in err
-        ? String((err as { code?: unknown }).code)
-        : "";
+      typeof rec?.code === "string"
+        ? rec.code
+        : typeof rec?.cause?.code === "string"
+          ? rec.cause.code
+          : "";
     if (pgCode === "23505") {
       return respondError(
         context.request,

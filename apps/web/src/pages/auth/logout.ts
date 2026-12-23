@@ -7,6 +7,7 @@ import {
   parseCookies,
   resolveAdminSession,
   revokeSessionByHash,
+  verifyCsrfToken,
 } from "../../lib/admin/session.js";
 import { getAdminDb, getPlayerDb } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
@@ -23,12 +24,16 @@ export const POST: APIRoute = async (context) => {
   const ip = getAdminClientIp(context, env);
 
   let returnTo: string | null;
+  let csrfToken: string | null = null;
   try {
     const formData = await context.request.formData();
     const raw = formData.get("return_to");
     returnTo = sanitizeNextPath(typeof raw === "string" ? raw : null);
+    const rawCsrf = formData.get("_csrf");
+    csrfToken = typeof rawCsrf === "string" ? rawCsrf : null;
   } catch {
     returnTo = null;
+    csrfToken = null;
   }
 
   const cookies = parseCookies(context.request.headers.get("cookie"));
@@ -40,8 +45,9 @@ export const POST: APIRoute = async (context) => {
     );
   }
 
+  let revokedAdmin = false;
   const adminSession = await resolveAdminSession(adminDb, context.request, env);
-  if (adminSession) {
+  if (adminSession && verifyCsrfToken(adminSession, csrfToken)) {
     await revokeSessionByHash(adminDb, adminSession.tokenHash);
     await writeAuditLog(adminDb, {
       actorSteamId: adminSession.steamId,
@@ -51,6 +57,7 @@ export const POST: APIRoute = async (context) => {
       targetId: adminSession.steamId,
       ipAddress: ip,
     });
+    revokedAdmin = true;
   }
 
   const safeReturnTo =
@@ -66,6 +73,8 @@ export const POST: APIRoute = async (context) => {
     "Cache-Control": "no-store, private",
   });
   appendClearPlayerCookies(headers, env);
-  headers.append("Set-Cookie", buildClearSessionCookieHeader(env));
+  if (revokedAdmin) {
+    headers.append("Set-Cookie", buildClearSessionCookieHeader(env));
+  }
   return new Response(null, { status: 303, headers });
 };

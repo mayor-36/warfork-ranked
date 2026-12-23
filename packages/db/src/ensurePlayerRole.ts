@@ -92,7 +92,7 @@ export async function ensurePlayerWebRole(
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
         EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA public TO %I', v_user);
         EXECUTE format(
-          'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO %I',
+          'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM %I',
           v_user
         );
 
@@ -149,26 +149,102 @@ export async function ensurePlayerWebRole(
           END IF;
         END LOOP;
 
-        -- Players can submit match review flags and read their own rows, never UPDATE/DELETE
-        IF to_regclass('public.match_review_flags') IS NOT NULL THEN
+        -- Row-level security on player_profiles: public read, write strictly own row
+        IF to_regclass('public.player_profiles') IS NOT NULL THEN
+          EXECUTE 'ALTER TABLE public.player_profiles ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS player_profiles_player_select ON public.player_profiles';
+          EXECUTE 'DROP POLICY IF EXISTS player_profiles_player_insert ON public.player_profiles';
+          EXECUTE 'DROP POLICY IF EXISTS player_profiles_player_update ON public.player_profiles';
           EXECUTE format(
-            'GRANT SELECT, INSERT ON TABLE public.match_review_flags TO %I',
+            'CREATE POLICY player_profiles_player_select ON public.player_profiles FOR SELECT TO %I USING (true)',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY player_profiles_player_insert ON public.player_profiles FOR INSERT TO %I WITH CHECK (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY player_profiles_player_update ON public.player_profiles FOR UPDATE TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')) WITH CHECK (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
             v_user
           );
         END IF;
 
-        -- Players generate fresh Discord link codes and revoke their own prior pending codes
+        -- Players can submit match review flags and read only their own rows;
+        -- exclude staff-only resolution_note and resolved_by_steam_id at column level
+        IF to_regclass('public.match_review_flags') IS NOT NULL THEN
+          EXECUTE format('REVOKE ALL ON TABLE public.match_review_flags FROM %I', v_user);
+          EXECUTE format(
+            'GRANT SELECT (id, match_id, reporter_steam_id, is_participant, reason, details, status, resolved_at, created_at, updated_at) ON TABLE public.match_review_flags TO %I',
+            v_user
+          );
+          EXECUTE format(
+            'GRANT INSERT (match_id, reporter_steam_id, is_participant, reason, details, status) ON TABLE public.match_review_flags TO %I',
+            v_user
+          );
+          EXECUTE 'ALTER TABLE public.match_review_flags ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS match_review_flags_player_select ON public.match_review_flags';
+          EXECUTE 'DROP POLICY IF EXISTS match_review_flags_player_insert ON public.match_review_flags';
+          EXECUTE format(
+            'CREATE POLICY match_review_flags_player_select ON public.match_review_flags FOR SELECT TO %I USING (reporter_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY match_review_flags_player_insert ON public.match_review_flags FOR INSERT TO %I WITH CHECK (reporter_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+        END IF;
+
+        -- Players generate fresh Discord link codes and revoke only their own pending codes
         IF to_regclass('public.discord_link_tokens') IS NOT NULL THEN
+          EXECUTE format('REVOKE ALL ON TABLE public.discord_link_tokens FROM %I', v_user);
           EXECUTE format(
             'GRANT SELECT, INSERT, DELETE ON TABLE public.discord_link_tokens TO %I',
             v_user
           );
+          EXECUTE 'ALTER TABLE public.discord_link_tokens ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS discord_link_tokens_player_select ON public.discord_link_tokens';
+          EXECUTE 'DROP POLICY IF EXISTS discord_link_tokens_player_insert ON public.discord_link_tokens';
+          EXECUTE 'DROP POLICY IF EXISTS discord_link_tokens_player_delete ON public.discord_link_tokens';
+          EXECUTE format(
+            'CREATE POLICY discord_link_tokens_player_select ON public.discord_link_tokens FOR SELECT TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY discord_link_tokens_player_insert ON public.discord_link_tokens FOR INSERT TO %I WITH CHECK (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY discord_link_tokens_player_delete ON public.discord_link_tokens FOR DELETE TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
         END IF;
 
-        -- Players can view their own Discord link and unlink it; only the bot/owner inserts or updates
+        -- Players can view only their own Discord link; unlinking goes strictly through
+        -- SECURITY DEFINER player_unlink_own_discord() so active-pickup checks & queue cleanup run atomically
         IF to_regclass('public.discord_links') IS NOT NULL THEN
+          EXECUTE format('REVOKE ALL ON TABLE public.discord_links FROM %I', v_user);
           EXECUTE format(
-            'GRANT SELECT, DELETE ON TABLE public.discord_links TO %I',
+            'GRANT SELECT ON TABLE public.discord_links TO %I',
+            v_user
+          );
+          EXECUTE 'ALTER TABLE public.discord_links ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS discord_links_player_select ON public.discord_links';
+          EXECUTE format(
+            'CREATE POLICY discord_links_player_select ON public.discord_links FOR SELECT TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+        END IF;
+
+        IF to_regprocedure('public.player_unlink_own_discord()') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT EXECUTE ON FUNCTION public.player_unlink_own_discord() TO %I',
+            v_user
+          );
+        END IF;
+
+        IF to_regprocedure('public.admin_unlink_player_discord(varchar)') IS NOT NULL THEN
+          EXECUTE format(
+            'REVOKE ALL ON FUNCTION public.admin_unlink_player_discord(varchar) FROM %I',
             v_user
           );
         END IF;

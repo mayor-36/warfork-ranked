@@ -740,9 +740,10 @@ describe("ingestMatch transactional pg_notify", () => {
 
     const res = await ingestMatch(fakeDb, unrankedMatch);
     expect(res.status).toBe("ingested");
-    expect(executeSpy).toHaveBeenCalledTimes(1);
+    expect(executeSpy).toHaveBeenCalledTimes(2);
 
-    const sqlArg = executeSpy.mock.calls[0]?.[0] as {
+    // 1st call acquires shared advisory lock; 2nd call emits pg_notify
+    const sqlArg = executeSpy.mock.calls[1]?.[0] as {
       queryChunks?: unknown[];
     };
     expect(sqlArg.queryChunks).toBeDefined();

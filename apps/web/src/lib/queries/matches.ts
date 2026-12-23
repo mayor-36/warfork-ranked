@@ -31,6 +31,10 @@ import {
   type PlayerItems,
   type PlayerWeapons,
 } from "@warfork-ranked/shared";
+import {
+  resolvePublicDemoMetadata,
+  type DemoPrivacyParticipant,
+} from "../demoPrivacy.js";
 import { escapeLikePattern, sanitizeSearchQuery } from "../format.js";
 import {
   getMatchAchievements,
@@ -82,6 +86,7 @@ export interface MatchListItem {
   unrankedReason: string | null;
   demoFilename: string | null;
   demoR2Key: string | null;
+  demoUrl: string | null;
   demoSizeBytes: number | null;
   server: {
     id: number;
@@ -144,6 +149,7 @@ export interface MatchDetail {
   unrankedReason: string | null;
   demoFilename: string | null;
   demoR2Key: string | null;
+  demoUrl: string | null;
   demoSizeBytes: number | null;
   server: {
     id: number;
@@ -200,7 +206,104 @@ export async function getMatches(
   }
 
   if (playerFilter.length > 0) {
+    const searchModCtx = await loadPublicModerationContext(db, []);
+    if (searchModCtx.isTextSlur(playerFilter)) {
+      return {
+        items: [],
+        total: 0,
+        gametype,
+        region: regionFilter,
+        map: mapFilter,
+        player: playerFilter,
+        rankedOnly,
+        limit,
+        offset,
+      };
+    }
+
     const pattern = `%${escapeLikePattern(playerFilter)}%`;
+    // Pre-filter candidate preferred/latest/alias/match-time names against active slur rules
+    // at read time so slur-redacted names can never be matched even via a non-slur substring.
+    const [
+      candidateProfiles,
+      candidatePlayers,
+      candidateAliases,
+      candidatePartNames,
+    ] = await Promise.all([
+      db
+        .select({
+          steamId: playerProfiles.steamId,
+          preferredNameRaw: playerProfiles.preferredNameRaw,
+          preferredNameClean: playerProfiles.preferredNameClean,
+        })
+        .from(playerProfiles)
+        .where(ilike(playerProfiles.preferredNameClean, pattern)),
+      db
+        .select({
+          steamId: players.steamId,
+          latestName: players.latestName,
+          latestNameRaw: players.latestNameRaw,
+        })
+        .from(players)
+        .where(ilike(players.latestName, pattern)),
+      db
+        .select({
+          steamId: playerAliases.steamId,
+          name: playerAliases.name,
+          nameRaw: playerAliases.nameRaw,
+        })
+        .from(playerAliases)
+        .where(ilike(playerAliases.name, pattern)),
+      db
+        .selectDistinct({
+          nameRaw: matchParticipants.nameRaw,
+          nameClean: matchParticipants.nameClean,
+        })
+        .from(matchParticipants)
+        .where(ilike(matchParticipants.nameClean, pattern)),
+    ]);
+
+    const validIdentitySteamIds = new Set<string>();
+    for (const row of candidateProfiles) {
+      if (
+        row.preferredNameRaw &&
+        row.preferredNameClean &&
+        !searchModCtx.isTextSlur(row.preferredNameRaw) &&
+        !searchModCtx.isTextSlur(row.preferredNameClean)
+      ) {
+        validIdentitySteamIds.add(row.steamId);
+      }
+    }
+    for (const row of candidatePlayers) {
+      if (
+        !searchModCtx.isTextSlur(row.latestNameRaw) &&
+        !searchModCtx.isTextSlur(row.latestName)
+      ) {
+        validIdentitySteamIds.add(row.steamId);
+      }
+    }
+    for (const row of candidateAliases) {
+      if (
+        !searchModCtx.isTextSlur(row.nameRaw) &&
+        !searchModCtx.isTextSlur(row.name)
+      ) {
+        validIdentitySteamIds.add(row.steamId);
+      }
+    }
+
+    const validParticipantCleanNames = Array.from(
+      new Set(
+        candidatePartNames
+          .filter(
+            (row) =>
+              !searchModCtx.isTextSlur(row.nameRaw) &&
+              !searchModCtx.isTextSlur(row.nameClean),
+          )
+          .map((row) => row.nameClean),
+      ),
+    );
+    const validSteamIdList = Array.from(validIdentitySteamIds);
+
     // Exclude hidden-profile banned players and obscured original names/aliases from public match search.
     const notObscuredSql = sql`NOT EXISTS (
       SELECT 1 FROM player_moderation pm
@@ -214,16 +317,31 @@ export async function getMatches(
         AND COALESCE(NULLIF(btrim(pm.display_name_override), ''), '[Redacted]') ILIKE ${pattern}
     )`;
 
+    const nonObscuredNamePreds: SQL[] = [];
+    if (validSteamIdList.length > 0) {
+      nonObscuredNamePreds.push(
+        inArray(matchParticipants.steamId, validSteamIdList),
+      );
+    }
+    if (validParticipantCleanNames.length > 0) {
+      nonObscuredNamePreds.push(
+        inArray(matchParticipants.nameClean, validParticipantCleanNames),
+      );
+    }
+
+    const matchPreds: SQL[] = [
+      ilike(matchParticipants.steamId, pattern),
+      obscuredOverrideMatchSql,
+    ];
+    if (nonObscuredNamePreds.length > 0) {
+      matchPreds.push(and(notObscuredSql, or(...nonObscuredNamePreds)) as SQL);
+    }
+
     conditions.push(
       exists(
         db
           .select({ one: sql`1` })
           .from(matchParticipants)
-          .leftJoin(players, eq(matchParticipants.steamId, players.steamId))
-          .leftJoin(
-            playerProfiles,
-            eq(matchParticipants.steamId, playerProfiles.steamId),
-          )
           .where(
             and(
               eq(matchParticipants.matchId, matches.id),
@@ -231,29 +349,7 @@ export async function getMatches(
                 isNull(matchParticipants.steamId),
                 notHiddenProfileSql(matchParticipants.steamId),
               ),
-              or(
-                ilike(matchParticipants.steamId, pattern),
-                obscuredOverrideMatchSql,
-                and(
-                  notObscuredSql,
-                  or(
-                    ilike(matchParticipants.nameClean, pattern),
-                    ilike(players.latestName, pattern),
-                    ilike(playerProfiles.preferredNameClean, pattern),
-                    exists(
-                      db
-                        .select({ one: sql`1` })
-                        .from(playerAliases)
-                        .where(
-                          and(
-                            eq(playerAliases.steamId, matchParticipants.steamId),
-                            ilike(playerAliases.name, pattern),
-                          ),
-                        ),
-                    ),
-                  ),
-                ),
-              ),
+              or(...matchPreds),
             ),
           ),
       ),
@@ -370,8 +466,13 @@ export async function getMatches(
   }
 
   const participantsByMatch = new Map<number, MatchParticipantSummary[]>();
+  const privacyParticipantsByMatch = new Map<
+    number,
+    DemoPrivacyParticipant[]
+  >();
   for (const p of participantRows) {
     const resolved = modCtx.resolveName(p.steamId, p.nameRaw, p.nameClean);
+    const profileHidden = modCtx.isProfileHidden(p.steamId);
     const list = participantsByMatch.get(p.matchId) ?? [];
     list.push({
       id: p.id,
@@ -380,7 +481,7 @@ export async function getMatches(
       nameClean: resolved.nameClean,
       nameRaw: resolved.nameRaw,
       isBot: p.isBot,
-      profileHidden: modCtx.isProfileHidden(p.steamId),
+      profileHidden,
       score: p.score,
       frags: p.frags,
       deaths: p.deaths,
@@ -391,34 +492,59 @@ export async function getMatches(
           : null,
     });
     participantsByMatch.set(p.matchId, list);
+
+    const pList = privacyParticipantsByMatch.get(p.matchId) ?? [];
+    pList.push({
+      nameClean: resolved.nameClean,
+      isObscured: resolved.isObscured,
+      isSlurRedacted: resolved.isSlurRedacted,
+      profileHidden,
+    });
+    privacyParticipantsByMatch.set(p.matchId, pList);
   }
 
-  const items: MatchListItem[] = matchRows.map((row) => ({
-    id: row.id,
-    matchUuid: row.matchUuid,
-    region: row.region,
-    gametype: row.gametype,
-    gametypeVariant: row.gametypeVariant,
-    mapName: normalizeMapSlug(row.mapName),
-    startedAt: row.startedAt,
-    endedAt: row.endedAt,
-    durationSeconds: row.durationSeconds,
-    overtimeSeconds: row.overtimeSeconds,
-    forfeit: row.forfeit,
-    winnerTeam: row.winnerTeam,
-    isRanked: row.isRanked,
-    unrankedReason: row.unrankedReason,
-    demoFilename: row.demoFilename,
-    demoR2Key: row.demoR2Key,
-    demoSizeBytes: row.demoSizeBytes,
-    server: {
-      id: row.serverId,
-      slug: row.serverSlug,
-      name: row.serverName,
-      region: row.serverRegion,
-    },
-    participants: participantsByMatch.get(row.id) ?? [],
-  }));
+  const items: MatchListItem[] = matchRows.map((row) => {
+    const normalizedMap = normalizeMapSlug(row.mapName);
+    const demoMeta = resolvePublicDemoMetadata({
+      matchId: row.id,
+      matchUuid: row.matchUuid,
+      startedAt: row.startedAt,
+      gametype: row.gametype,
+      mapName: normalizedMap,
+      rawDemoFilename: row.demoFilename,
+      rawDemoR2Key: row.demoR2Key,
+      participants: privacyParticipantsByMatch.get(row.id) ?? [],
+      isTextSlur: (t) => modCtx.isTextSlur(t),
+    });
+
+    return {
+      id: row.id,
+      matchUuid: row.matchUuid,
+      region: row.region,
+      gametype: row.gametype,
+      gametypeVariant: row.gametypeVariant,
+      mapName: normalizedMap,
+      startedAt: row.startedAt,
+      endedAt: row.endedAt,
+      durationSeconds: row.durationSeconds,
+      overtimeSeconds: row.overtimeSeconds,
+      forfeit: row.forfeit,
+      winnerTeam: row.winnerTeam,
+      isRanked: row.isRanked,
+      unrankedReason: row.unrankedReason,
+      demoFilename: demoMeta.demoFilename,
+      demoR2Key: demoMeta.isSanitized ? null : row.demoR2Key,
+      demoUrl: demoMeta.demoUrl,
+      demoSizeBytes: row.demoSizeBytes,
+      server: {
+        id: row.serverId,
+        slug: row.serverSlug,
+        name: row.serverName,
+        region: row.serverRegion,
+      },
+      participants: participantsByMatch.get(row.id) ?? [],
+    };
+  });
 
   return {
     items,
@@ -591,8 +717,16 @@ export async function getMatchDetail(
     playerCountryRows.map((r) => [r.steamId, r.countryCode] as const),
   );
 
+  const detailPrivacyParticipants: DemoPrivacyParticipant[] = [];
   const participants: MatchDetailParticipant[] = participantRows.map((p) => {
     const resolved = detailModCtx.resolveName(p.steamId, p.nameRaw, p.nameClean);
+    const profileHidden = detailModCtx.isProfileHidden(p.steamId);
+    detailPrivacyParticipants.push({
+      nameClean: resolved.nameClean,
+      isObscured: resolved.isObscured,
+      isSlurRedacted: resolved.isSlurRedacted,
+      profileHidden,
+    });
     const profileCountry = detailModCtx.getProfile(p.steamId)?.countryCode ?? null;
     const fallbackCountry = p.steamId
       ? (fallbackCountryBySteam.get(p.steamId) ?? null)
@@ -605,7 +739,7 @@ export async function getMatchDetail(
       nameRaw: resolved.nameRaw,
       countryCode: normalizeCountryCode(profileCountry ?? fallbackCountry),
       isBot: p.isBot,
-      profileHidden: detailModCtx.isProfileHidden(p.steamId),
+      profileHidden,
       score: p.score,
       frags: p.frags,
       deaths: p.deaths,
@@ -621,6 +755,18 @@ export async function getMatchDetail(
       mapRatingDelta:
         p.steamId !== null ? (mapHistoryBySteamId.get(p.steamId) ?? null) : null,
     };
+  });
+
+  const detailDemoMeta = resolvePublicDemoMetadata({
+    matchId: row.id,
+    matchUuid: row.matchUuid,
+    startedAt: row.startedAt,
+    gametype: row.gametype,
+    mapName: normalizedMapName,
+    rawDemoFilename: row.demoFilename,
+    rawDemoR2Key: row.demoR2Key,
+    participants: detailPrivacyParticipants,
+    isTextSlur: (t) => detailModCtx.isTextSlur(t),
   });
 
   return {
@@ -639,8 +785,9 @@ export async function getMatchDetail(
     winnerTeam: row.winnerTeam,
     isRanked: row.isRanked,
     unrankedReason: row.unrankedReason,
-    demoFilename: row.demoFilename,
-    demoR2Key: row.demoR2Key,
+    demoFilename: detailDemoMeta.demoFilename,
+    demoR2Key: detailDemoMeta.isSanitized ? null : row.demoR2Key,
+    demoUrl: detailDemoMeta.demoUrl,
     demoSizeBytes: row.demoSizeBytes,
     server: {
       id: row.serverId,

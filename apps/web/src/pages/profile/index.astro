@@ -1,5 +1,5 @@
 ---
-import { and, desc, eq, gt, isNull } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import {
   discordLinks,
   discordLinkTokens,
@@ -15,6 +15,7 @@ import {
   extractYoutubeSlurCheckText,
   getRegionLabel,
   MATCH_REVIEW_REASON_LABELS,
+  normalizeNameForComparison,
   playerProfileUpdateSchema,
   type MatchReviewReason,
 } from "@warfork-ranked/shared";
@@ -22,14 +23,19 @@ import BaseLayout from "../../layouts/BaseLayout.astro";
 import CountryFlag from "../../components/CountryFlag.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import { formString } from "../../lib/admin/pageHelpers.js";
-import { getPlayerDb } from "../../lib/db.js";
+import { getPlayerDb, withPlayerScope } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
 import { formatUtcDate, formatUtcTimestamp } from "../../lib/format.js";
 import {
   getActivePlayerBan,
-  isPlayerNameObscured,
+  getPlayerModerationLocks,
   loadActiveSlurMatcher,
 } from "../../lib/playerProfileHelpers.js";
+import {
+  mapProfileValidationErrorToCode,
+  resolveProfileError,
+  resolveProfileNotice,
+} from "../../lib/profileMessages.js";
 import {
   appendClearPlayerCookies,
   buildClearPlayerRegionCookieHeader,
@@ -77,18 +83,181 @@ if (Astro.request.method === "POST") {
     });
   }
 
-  const [activeBan, obscured, existingRows, slurMatcher] = await Promise.all([
-    getActivePlayerBan(playerDb, session.steamId),
-    isPlayerNameObscured(playerDb, session.steamId),
-    playerDb
-      .select()
-      .from(playerProfiles)
-      .where(eq(playerProfiles.steamId, session.steamId))
-      .limit(1),
-    loadActiveSlurMatcher(playerDb),
-  ]);
+  const postResult = await withPlayerScope(playerDb, session.steamId, async (tx) => {
+    const [activeBan, locks, existingRows, slurMatcher] = await Promise.all([
+      getActivePlayerBan(tx, session.steamId),
+      getPlayerModerationLocks(tx, session.steamId),
+      tx
+        .select()
+        .from(playerProfiles)
+        .where(eq(playerProfiles.steamId, session.steamId))
+        .limit(1),
+      loadActiveSlurMatcher(tx),
+    ]);
 
-  if (activeBan) {
+    if (activeBan) {
+      return { kind: "banned" as const };
+    }
+
+    if (locks.lockProfile) {
+      return { kind: "error" as const, code: "profile_locked" };
+    }
+
+    const existing = existingRows[0] ?? null;
+    const submittedPreferredRaw = formData.has("preferredNameRaw")
+      ? formString(formData, "preferredNameRaw")
+      : null;
+
+    if (locks.obscureName && submittedPreferredRaw !== null) {
+      const existingRaw = existing?.preferredNameRaw ?? "";
+      if (submittedPreferredRaw !== existingRaw) {
+        return { kind: "error" as const, code: "name_locked" };
+      }
+    }
+
+    const submittedTwitch = formData.has("twitchInput")
+      ? formString(formData, "twitchInput")
+      : null;
+    const submittedYoutube = formData.has("youtubeInput")
+      ? formString(formData, "youtubeInput")
+      : null;
+
+    if (locks.lockSocials) {
+      if (
+        (submittedTwitch !== null &&
+          submittedTwitch !== (existing?.twitchHandle ?? "")) ||
+        (submittedYoutube !== null &&
+          submittedYoutube !== (existing?.youtubeUrl ?? ""))
+      ) {
+        return { kind: "error" as const, code: "socials_locked" };
+      }
+    }
+
+    const parsed = playerProfileUpdateSchema.safeParse({
+      countryCode: formString(formData, "countryCode") || null,
+      preferredNameRaw: locks.obscureName
+        ? null
+        : (submittedPreferredRaw ?? null),
+      twitchInput: locks.lockSocials ? null : (submittedTwitch || null),
+      youtubeInput: locks.lockSocials ? null : (submittedYoutube || null),
+      defaultRegion: formString(formData, "defaultRegion") || null,
+    });
+
+    if (!parsed.success) {
+      const code = mapProfileValidationErrorToCode(
+        parsed.error.issues[0]?.path,
+      );
+      return { kind: "error" as const, code };
+    }
+
+    const data = parsed.data;
+    const { rules, allowlist } = slurMatcher;
+
+    if (
+      !locks.obscureName &&
+      data.preferredNameRaw !== null &&
+      data.preferredNameClean !== null &&
+      (containsSlur(data.preferredNameRaw, rules, allowlist) ||
+        containsSlur(data.preferredNameClean, rules, allowlist))
+    ) {
+      return { kind: "error" as const, code: "slur_name" };
+    }
+
+    if (
+      !locks.lockSocials &&
+      data.twitchHandle !== null &&
+      containsSlur(data.twitchHandle, rules, allowlist)
+    ) {
+      return { kind: "error" as const, code: "slur_twitch" };
+    }
+
+    if (
+      !locks.lockSocials &&
+      data.youtubeUrl !== null &&
+      containsSlur(extractYoutubeSlurCheckText(data.youtubeUrl), rules, allowlist)
+    ) {
+      return { kind: "error" as const, code: "slur_youtube" };
+    }
+
+    // M1: Reject preferred names that collide (after NFKC case-folding) with another player's
+    // latest in-game name or preferred display name.
+    if (!locks.obscureName && data.preferredNameClean !== null) {
+      const normalizedTarget = normalizeNameForComparison(
+        data.preferredNameClean,
+      );
+      const [conflictingProfile, conflictingPlayer] = await Promise.all([
+        tx
+          .select({ steamId: playerProfiles.steamId })
+          .from(playerProfiles)
+          .where(
+            and(
+              ne(playerProfiles.steamId, session.steamId),
+              isNotNull(playerProfiles.preferredNameClean),
+              sql`lower(regexp_replace(btrim(normalize(${playerProfiles.preferredNameClean}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
+            ),
+          )
+          .limit(1),
+        tx
+          .select({ steamId: players.steamId })
+          .from(players)
+          .where(
+            and(
+              ne(players.steamId, session.steamId),
+              sql`lower(regexp_replace(btrim(normalize(${players.latestName}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
+            ),
+          )
+          .limit(1),
+      ]);
+
+      if (conflictingProfile.length > 0 || conflictingPlayer.length > 0) {
+        return { kind: "error" as const, code: "name_taken" };
+      }
+    }
+
+    const now = new Date();
+    const finalPreferredRaw = locks.obscureName
+      ? (existing?.preferredNameRaw ?? null)
+      : data.preferredNameRaw;
+    const finalPreferredClean = locks.obscureName
+      ? (existing?.preferredNameClean ?? null)
+      : data.preferredNameClean;
+    const finalTwitchHandle = locks.lockSocials
+      ? (existing?.twitchHandle ?? null)
+      : data.twitchHandle;
+    const finalYoutubeUrl = locks.lockSocials
+      ? (existing?.youtubeUrl ?? null)
+      : data.youtubeUrl;
+
+    await tx
+      .insert(playerProfiles)
+      .values({
+        steamId: session.steamId,
+        countryCode: data.countryCode,
+        preferredNameRaw: finalPreferredRaw,
+        preferredNameClean: finalPreferredClean,
+        twitchHandle: finalTwitchHandle,
+        youtubeUrl: finalYoutubeUrl,
+        defaultRegion: data.defaultRegion,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: playerProfiles.steamId,
+        set: {
+          countryCode: data.countryCode,
+          preferredNameRaw: finalPreferredRaw,
+          preferredNameClean: finalPreferredClean,
+          twitchHandle: finalTwitchHandle,
+          youtubeUrl: finalYoutubeUrl,
+          defaultRegion: data.defaultRegion,
+          updatedAt: now,
+        },
+      });
+
+    return { kind: "saved" as const, defaultRegion: data.defaultRegion };
+  });
+
+  if (postResult.kind === "banned") {
     return new Response(
       "Your account is currently banned from Warfork Ranked.",
       {
@@ -101,150 +270,24 @@ if (Astro.request.method === "POST") {
     );
   }
 
-  const existing = existingRows[0] ?? null;
-  const submittedPreferredRaw = formData.has("preferredNameRaw")
-    ? formString(formData, "preferredNameRaw")
-    : null;
-
-  if (obscured && submittedPreferredRaw !== null) {
-    const existingRaw = existing?.preferredNameRaw ?? "";
-    if (submittedPreferredRaw !== existingRaw) {
-      return new Response(null, {
-        status: 303,
-        headers: {
-          Location:
-            "/profile?error=" +
-            encodeURIComponent(
-              "Your display name is currently locked by staff moderation and cannot be changed.",
-            ),
-          "Cache-Control": "no-store, private",
-        },
-      });
-    }
-  }
-
-  const parsed = playerProfileUpdateSchema.safeParse({
-    countryCode: formString(formData, "countryCode") || null,
-    preferredNameRaw: obscured
-      ? (existing?.preferredNameRaw ?? null)
-      : (submittedPreferredRaw ?? null),
-    twitchInput: formString(formData, "twitchInput") || null,
-    youtubeInput: formString(formData, "youtubeInput") || null,
-    defaultRegion: formString(formData, "defaultRegion") || null,
-  });
-
-  if (!parsed.success) {
-    const firstMsg =
-      parsed.error.issues[0]?.message ?? "Invalid profile settings.";
+  if (postResult.kind === "error") {
     return new Response(null, {
       status: 303,
       headers: {
-        Location: `/profile?error=${encodeURIComponent(firstMsg)}`,
+        Location: `/profile?error=${encodeURIComponent(postResult.code)}`,
         "Cache-Control": "no-store, private",
       },
     });
   }
-
-  const data = parsed.data;
-  const { rules, allowlist } = slurMatcher;
-
-  if (
-    !obscured &&
-    data.preferredNameRaw !== null &&
-    data.preferredNameClean !== null &&
-    (containsSlur(data.preferredNameRaw, rules, allowlist) ||
-      containsSlur(data.preferredNameClean, rules, allowlist))
-  ) {
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location:
-          "/profile?error=" +
-          encodeURIComponent(
-            "Preferred display name contains restricted language and could not be saved.",
-          ),
-        "Cache-Control": "no-store, private",
-      },
-    });
-  }
-
-  if (
-    data.twitchHandle !== null &&
-    containsSlur(data.twitchHandle, rules, allowlist)
-  ) {
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location:
-          "/profile?error=" +
-          encodeURIComponent(
-            "Twitch handle contains restricted language and could not be saved.",
-          ),
-        "Cache-Control": "no-store, private",
-      },
-    });
-  }
-
-  if (
-    data.youtubeUrl !== null &&
-    containsSlur(extractYoutubeSlurCheckText(data.youtubeUrl), rules, allowlist)
-  ) {
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location:
-          "/profile?error=" +
-          encodeURIComponent(
-            "YouTube channel handle contains restricted language and could not be saved.",
-          ),
-        "Cache-Control": "no-store, private",
-      },
-    });
-  }
-
-  const now = new Date();
-  await playerDb
-    .insert(playerProfiles)
-    .values({
-      steamId: session.steamId,
-      countryCode: data.countryCode,
-      preferredNameRaw: obscured
-        ? (existing?.preferredNameRaw ?? null)
-        : data.preferredNameRaw,
-      preferredNameClean: obscured
-        ? (existing?.preferredNameClean ?? null)
-        : data.preferredNameClean,
-      twitchHandle: data.twitchHandle,
-      youtubeUrl: data.youtubeUrl,
-      defaultRegion: data.defaultRegion,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: playerProfiles.steamId,
-      set: {
-        countryCode: data.countryCode,
-        preferredNameRaw: obscured
-          ? (existing?.preferredNameRaw ?? null)
-          : data.preferredNameRaw,
-        preferredNameClean: obscured
-          ? (existing?.preferredNameClean ?? null)
-          : data.preferredNameClean,
-        twitchHandle: data.twitchHandle,
-        youtubeUrl: data.youtubeUrl,
-        defaultRegion: data.defaultRegion,
-        updatedAt: now,
-      },
-    });
 
   const headers = new Headers({
-    Location: "/profile?notice=" + encodeURIComponent("Profile settings saved."),
+    Location: "/profile?notice=saved",
     "Cache-Control": "no-store, private",
   });
-  if (data.defaultRegion) {
+  if (postResult.defaultRegion) {
     headers.append(
       "Set-Cookie",
-      buildPlayerRegionCookieHeader(data.defaultRegion, env),
+      buildPlayerRegionCookieHeader(postResult.defaultRegion, env),
     );
   } else {
     headers.append("Set-Cookie", buildClearPlayerRegionCookieHeader(env));
@@ -259,74 +302,79 @@ const [
   pendingTokenRows,
   submittedFlags,
   activeBan,
-  obscured,
-] = await Promise.all([
-  playerDb
-    .select()
-    .from(playerProfiles)
-    .where(eq(playerProfiles.steamId, session.steamId))
-    .limit(1),
-  playerDb
-    .select({
-      steamId: players.steamId,
-      latestName: players.latestName,
-      latestNameRaw: players.latestNameRaw,
-      countryCode: players.countryCode,
-    })
-    .from(players)
-    .where(eq(players.steamId, session.steamId))
-    .limit(1),
-  playerDb
-    .select({
-      steamId: discordLinks.steamId,
-      discordUserId: discordLinks.discordUserId,
-      discordUsername: discordLinks.discordUsername,
-      linkedAt: discordLinks.linkedAt,
-    })
-    .from(discordLinks)
-    .where(eq(discordLinks.steamId, session.steamId))
-    .limit(1),
-  playerDb
-    .select({
-      expiresAt: discordLinkTokens.expiresAt,
-    })
-    .from(discordLinkTokens)
-    .where(
-      and(
-        eq(discordLinkTokens.steamId, session.steamId),
-        isNull(discordLinkTokens.consumedAt),
-        gt(discordLinkTokens.expiresAt, new Date()),
-      ),
-    )
-    .orderBy(desc(discordLinkTokens.createdAt))
-    .limit(1),
-  playerDb
-    .select({
-      id: matchReviewFlags.id,
-      matchId: matchReviewFlags.matchId,
-      reason: matchReviewFlags.reason,
-      status: matchReviewFlags.status,
-      createdAt: matchReviewFlags.createdAt,
-      mapName: matches.mapName,
-      endedAt: matches.endedAt,
-    })
-    .from(matchReviewFlags)
-    .innerJoin(matches, eq(matchReviewFlags.matchId, matches.id))
-    .where(eq(matchReviewFlags.reporterSteamId, session.steamId))
-    .orderBy(desc(matchReviewFlags.createdAt))
-    .limit(25),
-  getActivePlayerBan(playerDb, session.steamId),
-  isPlayerNameObscured(playerDb, session.steamId),
-]);
+  locks,
+] = await withPlayerScope(playerDb, session.steamId, async (tx) =>
+  Promise.all([
+    tx
+      .select()
+      .from(playerProfiles)
+      .where(eq(playerProfiles.steamId, session.steamId))
+      .limit(1),
+    tx
+      .select({
+        steamId: players.steamId,
+        latestName: players.latestName,
+        latestNameRaw: players.latestNameRaw,
+        countryCode: players.countryCode,
+      })
+      .from(players)
+      .where(eq(players.steamId, session.steamId))
+      .limit(1),
+    tx
+      .select({
+        steamId: discordLinks.steamId,
+        discordUserId: discordLinks.discordUserId,
+        discordUsername: discordLinks.discordUsername,
+        linkedAt: discordLinks.linkedAt,
+      })
+      .from(discordLinks)
+      .where(eq(discordLinks.steamId, session.steamId))
+      .limit(1),
+    tx
+      .select({
+        expiresAt: discordLinkTokens.expiresAt,
+      })
+      .from(discordLinkTokens)
+      .where(
+        and(
+          eq(discordLinkTokens.steamId, session.steamId),
+          isNull(discordLinkTokens.consumedAt),
+          gt(discordLinkTokens.expiresAt, new Date()),
+        ),
+      )
+      .orderBy(desc(discordLinkTokens.createdAt))
+      .limit(1),
+    tx
+      .select({
+        id: matchReviewFlags.id,
+        matchId: matchReviewFlags.matchId,
+        reason: matchReviewFlags.reason,
+        status: matchReviewFlags.status,
+        createdAt: matchReviewFlags.createdAt,
+        mapName: matches.mapName,
+        endedAt: matches.endedAt,
+      })
+      .from(matchReviewFlags)
+      .innerJoin(matches, eq(matchReviewFlags.matchId, matches.id))
+      .where(eq(matchReviewFlags.reporterSteamId, session.steamId))
+      .orderBy(desc(matchReviewFlags.createdAt))
+      .limit(25),
+    getActivePlayerBan(tx, session.steamId),
+    getPlayerModerationLocks(tx, session.steamId),
+  ]),
+);
 
 const profile = profileRows[0] ?? null;
 const player = playerRows[0] ?? null;
 const discordLink = discordLinkRows[0] ?? null;
 const pendingToken = pendingTokenRows[0] ?? null;
 const isBanned = activeBan !== null;
+const obscured = locks.obscureName;
+const socialsLocked = locks.lockSocials;
+const profileLocked = locks.lockProfile;
 
-const notice = Astro.url.searchParams.get("notice");
-const errorMsg = Astro.url.searchParams.get("error");
+const notice = resolveProfileNotice(Astro.url.searchParams.get("notice"));
+const errorMsg = resolveProfileError(Astro.url.searchParams.get("error"));
 const effectiveCountry = profile?.countryCode ?? player?.countryCode ?? null;
 const previewNameRaw =
   profile?.preferredNameRaw ?? player?.latestNameRaw ?? session.steamId;
@@ -392,6 +440,17 @@ const previewNameRaw =
       </div>
     )}
 
+    {profileLocked && !isBanned && (
+      <div class="border-war/70 bg-war/10 text-war border px-4 py-3 text-sm">
+        <div class="font-semibold">
+          Your profile settings are currently locked by staff moderation.
+        </div>
+        <p class="mt-1 text-xs">
+          Public profile editing (display name, country flag, default region, and social links) is disabled until lifted by staff.
+        </p>
+      </div>
+    )}
+
     {!player && !isBanned && (
       <div class="border-border bg-surface text-muted border px-4 py-3 text-sm">
         You haven&apos;t completed a ranked Duel match yet. Any country flag, preferred display name, default region, social links, or Discord link you configure here will apply automatically as soon as your first match is recorded.
@@ -421,11 +480,11 @@ const previewNameRaw =
               type="text"
               maxlength={64}
               value={profile?.preferredNameRaw ?? ""}
-              disabled={isBanned || obscured}
+              disabled={isBanned || profileLocked || obscured}
               placeholder="Optional (e.g. ^1Player^7Name)"
               class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-3 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
             />
-            {obscured ? (
+            {obscured || profileLocked ? (
               <p class="text-war mt-1 text-xs">
                 Your display name is currently locked by staff moderation and cannot be edited.
               </p>
@@ -444,7 +503,7 @@ const previewNameRaw =
               <select
                 id="profile-country"
                 name="countryCode"
-                disabled={isBanned}
+                disabled={isBanned || profileLocked}
                 class="border-border bg-canvas text-ink focus:border-fork mt-1 w-full border px-2.5 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <option value="">-- None --</option>
@@ -466,7 +525,7 @@ const previewNameRaw =
               <select
                 id="profile-default-region"
                 name="defaultRegion"
-                disabled={isBanned}
+                disabled={isBanned || profileLocked}
                 class="border-border bg-canvas text-ink focus:border-fork mt-1 w-full border px-2.5 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <option value="">-- Site Default --</option>
@@ -496,7 +555,7 @@ const previewNameRaw =
                 type="text"
                 maxlength={120}
                 value={profile?.twitchHandle ?? ""}
-                disabled={isBanned}
+                disabled={isBanned || profileLocked || socialsLocked}
                 placeholder="username or https://www.twitch.tv/username"
                 class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-3 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               />
@@ -512,17 +571,22 @@ const previewNameRaw =
                 type="text"
                 maxlength={160}
                 value={profile?.youtubeUrl ?? ""}
-                disabled={isBanned}
+                disabled={isBanned || profileLocked || socialsLocked}
                 placeholder="@handle or https://www.youtube.com/@handle"
                 class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-3 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               />
             </div>
           </div>
+          {socialsLocked && !profileLocked && (
+            <p class="text-war text-xs">
+              Your social links are currently locked by staff moderation and cannot be edited.
+            </p>
+          )}
 
           <div class="pt-1">
             <button
               type="submit"
-              disabled={isBanned}
+              disabled={isBanned || profileLocked}
               class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50"
             >
               Save Profile Settings

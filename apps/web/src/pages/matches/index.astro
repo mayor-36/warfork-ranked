@@ -317,10 +317,10 @@ const [matchResult, availableMaps] = await Promise.all([
                             href={`/matches/${match.id}`}
                             class:list={[
                               "no-underline hover:underline",
-                              match.demoR2Key ? "text-positive" : "text-muted",
+                              match.demoUrl ? "text-positive" : "text-muted",
                             ]}
                             title={
-                              match.demoR2Key
+                              match.demoUrl
                                 ? `Downloadable demo: ${match.demoFilename}`
                                 : `Matched demo (awaiting R2): ${match.demoFilename}`
                             }

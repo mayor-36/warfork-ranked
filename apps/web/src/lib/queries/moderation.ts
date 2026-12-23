@@ -49,6 +49,7 @@ export interface PublicModerationContext {
   ): ResolvedPublicPlayerName;
   getProfile(steamId: string | null | undefined): PublicPlayerProfileInfo | null;
   isNameObscured(steamId: string | null | undefined): boolean;
+  areSocialsSuppressed(steamId: string | null | undefined): boolean;
   isProfileHidden(steamId: string | null | undefined): boolean;
   getActiveBan(steamId: string | null | undefined): PublicActiveBanInfo | null;
   isTextSlur(text: string): boolean;
@@ -80,6 +81,52 @@ export function notHiddenProfileSql(steamIdCol: unknown): SQL {
       AND pb.revoked_at IS NULL
       AND (pb.expires_at IS NULL OR pb.expires_at > NOW())
   )`;
+}
+
+const MAX_SLUR_CACHE_ENTRIES = 10_000;
+let cachedSlurSignature = "";
+const slurCheckLruCache = new Map<string, boolean>();
+
+function computeSlurRulesSignature(
+  rules: readonly SlurRuleLike[],
+  allowlist: readonly string[],
+): string {
+  const rulePart = rules
+    .map((r) => `${r.id}:${r.matchMode}:${r.normalizedTerm}`)
+    .sort()
+    .join("|");
+  const allowPart = [...allowlist].sort().join("|");
+  return `${rulePart}\0${allowPart}`;
+}
+
+function cachedContainsSlur(
+  signature: string,
+  text: string,
+  rules: readonly SlurRuleLike[],
+  allowlist: readonly string[],
+): boolean {
+  if (signature !== cachedSlurSignature) {
+    slurCheckLruCache.clear();
+    cachedSlurSignature = signature;
+  }
+
+  const existing = slurCheckLruCache.get(text);
+  if (existing !== undefined) {
+    // Refresh LRU recency
+    slurCheckLruCache.delete(text);
+    slurCheckLruCache.set(text, existing);
+    return existing;
+  }
+
+  const matched = containsSlur(text, rules, allowlist);
+  if (slurCheckLruCache.size >= MAX_SLUR_CACHE_ENTRIES) {
+    const oldestKey = slurCheckLruCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      slurCheckLruCache.delete(oldestKey);
+    }
+  }
+  slurCheckLruCache.set(text, matched);
+  return matched;
 }
 
 /**
@@ -118,6 +165,8 @@ export async function loadPublicModerationContext(
           .select({
             steamId: playerModeration.steamId,
             obscureName: playerModeration.obscureName,
+            lockSocials: playerModeration.lockSocials,
+            lockProfile: playerModeration.lockProfile,
             displayNameOverride: playerModeration.displayNameOverride,
           })
           .from(playerModeration)
@@ -164,11 +213,17 @@ export async function loadPublicModerationContext(
     matchMode: r.matchMode === "word" ? ("word" as SlurMatchMode) : "substring",
   }));
   const allowlist = allowRows.map((a) => a.normalizedTerm);
+  const slurSignature = computeSlurRulesSignature(rules, allowlist);
 
-  const modBySteam = new Map<string, PlayerModerationOverride>();
+  const modBySteam = new Map<
+    string,
+    PlayerModerationOverride & { lockSocials: boolean; lockProfile: boolean }
+  >();
   for (const row of modRows) {
     modBySteam.set(row.steamId, {
       obscureName: row.obscureName,
+      lockSocials: row.lockSocials,
+      lockProfile: row.lockProfile,
       displayNameOverride: row.displayNameOverride,
     });
   }
@@ -227,6 +282,12 @@ export async function loadPublicModerationContext(
       if (!steamId) return false;
       return modBySteam.get(steamId)?.obscureName === true;
     },
+    areSocialsSuppressed(steamId) {
+      if (!steamId) return false;
+      const mod = modBySteam.get(steamId);
+      if (!mod) return false;
+      return mod.obscureName || mod.lockSocials || mod.lockProfile;
+    },
     isProfileHidden(steamId) {
       if (!steamId) return false;
       return banBySteam.get(steamId)?.hideProfile === true;
@@ -236,7 +297,7 @@ export async function loadPublicModerationContext(
       return banBySteam.get(steamId) ?? null;
     },
     isTextSlur(text) {
-      return containsSlur(text, rules, allowlist);
+      return cachedContainsSlur(slurSignature, text, rules, allowlist);
     },
   };
 }

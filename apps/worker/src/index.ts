@@ -1,5 +1,9 @@
-import { and, eq } from "drizzle-orm";
-import { createDb, servers } from "@warfork-ranked/db";
+import { and, eq, isNull } from "drizzle-orm";
+import {
+  createDb,
+  servers,
+  sweepExpiredDiscordLinkTokens,
+} from "@warfork-ranked/db";
 import { isMainModule, loadWorkspaceEnv, parseWorkerEnv } from "./env.js";
 import {
   createInternalApiServer,
@@ -14,7 +18,10 @@ import {
 } from "./sftp/poller.js";
 import { createR2Uploader } from "./storage/r2.js";
 import { pollActiveServersUdp } from "./udp/query.js";
-import { processPendingAdminJobs } from "./admin/jobRunner.js";
+import {
+  processPendingAdminJobs,
+  reapStaleAdminJobsAndUploads,
+} from "./admin/jobRunner.js";
 import {
   ingestClipsForMatchById,
   sweepPendingMatchClips,
@@ -161,7 +168,13 @@ export async function startWorkerDaemon(
               sftpHostKeyFingerprint: servers.sftpHostKeyFingerprint,
             })
             .from(servers)
-            .where(and(eq(servers.isActive, true), eq(servers.sftpEnabled, true)));
+            .where(
+              and(
+                eq(servers.isActive, true),
+                eq(servers.sftpEnabled, true),
+                isNull(servers.archivedAt),
+              ),
+            );
 
       if (sftpServers.length === 0) {
         logger.info("sftp_no_active_servers");
@@ -169,6 +182,21 @@ export async function startWorkerDaemon(
       }
 
       for (const server of sftpServers) {
+        const hasPinnedHostKey =
+          Boolean(server.sftpHostKeyFingerprint?.trim()) ||
+          Boolean(
+            env.sftpHost &&
+              env.sftpHostKeyFingerprint &&
+              server.host.trim().toLowerCase() ===
+                env.sftpHost.trim().toLowerCase(),
+          );
+        if (!hasPinnedHostKey) {
+          logger.warn("sftp_unpinned_host_key_skipping_poll", {
+            serverSlug: server.slug,
+            host: server.host,
+          });
+          continue;
+        }
         if (!hasSftpConfig(sftpAuth, server)) {
           logger.warn("sftp_unconfigured_skipping_poll", {
             serverSlug: server.slug,
@@ -238,6 +266,20 @@ export async function startWorkerDaemon(
       )
     : null;
 
+  const adminJobReaperLoop = !cliArgs.dryRun
+    ? startNonOverlappingLoop(
+        "admin_job_reaper",
+        600_000,
+        async () => {
+          await reapStaleAdminJobsAndUploads(db, {
+            uploadDir: env.adminUploadDir,
+            logger,
+          });
+        },
+        logger,
+      )
+    : null;
+
   const clipIngestLoop = !cliArgs.dryRun
     ? startNonOverlappingLoop(
         "clip_ingestor",
@@ -269,6 +311,20 @@ export async function startWorkerDaemon(
       )
     : null;
 
+  const discordTokenCleanupLoop = !cliArgs.dryRun
+    ? startNonOverlappingLoop(
+        "discord_token_cleanup",
+        3_600_000,
+        async () => {
+          const deleted = await sweepExpiredDiscordLinkTokens(db);
+          if (deleted > 0) {
+            logger.info("discord_link_tokens_swept", { deleted });
+          }
+        },
+        logger,
+      )
+    : null;
+
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) {
@@ -281,8 +337,12 @@ export async function startWorkerDaemon(
       udpLoop.stop(),
       sftpLoop.stop(),
       adminJobsLoop ? adminJobsLoop.stop() : Promise.resolve(),
+      adminJobReaperLoop ? adminJobReaperLoop.stop() : Promise.resolve(),
       clipIngestLoop ? clipIngestLoop.stop() : Promise.resolve(),
       clipRetentionLoop ? clipRetentionLoop.stop() : Promise.resolve(),
+      discordTokenCleanupLoop
+        ? discordTokenCleanupLoop.stop()
+        : Promise.resolve(),
       internalApiServer
         ? stopInternalApiServer(internalApiServer)
         : Promise.resolve(),

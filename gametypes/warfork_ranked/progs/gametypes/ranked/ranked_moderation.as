@@ -37,6 +37,8 @@ class WfModSlurRule
 WfModBanEntry[] g_wfModBans;
 WfModSlurRule[] g_wfModSlurRules;
 String[] g_wfModAllowlist;
+String[] g_wfModAllowlistCollapsed;
+uint g_wfModMaxAllowWords = 1;
 String g_wfModVersion = "";
 
 int64 g_wfLastModReloadTime = 0;
@@ -57,6 +59,8 @@ void WF_Ranked_Moderation_Init()
     g_wfModBans.resize( 0 );
     g_wfModSlurRules.resize( 0 );
     g_wfModAllowlist.resize( 0 );
+    g_wfModAllowlistCollapsed.resize( 0 );
+    g_wfModMaxAllowWords = 1;
     g_wfModVersion = "";
     g_wfLastModReloadTime = 0;
     g_wfLastModEnforceTime = 0;
@@ -121,6 +125,8 @@ void WF_Ranked_ReloadModerationIfChanged( bool force )
     WfModBanEntry[] nextBans;
     WfModSlurRule[] nextRules;
     String[] nextAllow;
+    String[] nextAllowCollapsed;
+    uint nextMaxAllowWords = 1;
     String nextVersion = diskVer;
 
     int idx = 0;
@@ -159,9 +165,24 @@ void WF_Ranked_ReloadModerationIfChanged( bool force )
             if ( tokTerm.empty() )
                 break;
 
+            String lowerTerm = tokTerm.tolower();
+            String collapsedTerm = "";
+            uint wordCount = 1;
+            for ( uint c = 0; c < lowerTerm.len(); c++ )
+            {
+                if ( lowerTerm[c] == 32 )
+                    wordCount++;
+                else
+                    collapsedTerm += lowerTerm.substr( c, 1 );
+            }
+            if ( wordCount > nextMaxAllowWords )
+                nextMaxAllowWords = wordCount;
+
             uint pos = nextAllow.length();
             nextAllow.resize( pos + 1 );
-            nextAllow[pos] = tokTerm.tolower();
+            nextAllow[pos] = lowerTerm;
+            nextAllowCollapsed.resize( pos + 1 );
+            nextAllowCollapsed[pos] = collapsedTerm;
         }
         else if ( tag == "SLUR" )
         {
@@ -189,6 +210,8 @@ void WF_Ranked_ReloadModerationIfChanged( bool force )
     g_wfModBans = nextBans;
     g_wfModSlurRules = nextRules;
     g_wfModAllowlist = nextAllow;
+    g_wfModAllowlistCollapsed = nextAllowCollapsed;
+    g_wfModMaxAllowWords = nextMaxAllowWords;
     if ( !nextVersion.empty() )
         g_wfModVersion = nextVersion;
 
@@ -896,8 +919,78 @@ bool WF_Mod_IsAllowlisted( const String &in candidate )
     {
         if ( g_wfModAllowlist[i] == candidate )
             return true;
+        if ( i < g_wfModAllowlistCollapsed.length() && g_wfModAllowlistCollapsed[i] == candidate )
+            return true;
     }
     return false;
+}
+
+String WF_Mod_GetAllowCandidateToken( const String &in tok, bool isWildcard )
+{
+    if ( !isWildcard || !WF_Mod_ContainsByte( tok, 42 ) )
+        return tok;
+    String trimmed = WF_Mod_TrimOuterStars( tok );
+    if ( trimmed.empty() || WF_Mod_ContainsByte( trimmed, 42 ) )
+        return "";
+    return trimmed;
+}
+
+void WF_Mod_MaskAllowlistedTokens( const String[] &in tokens, String[] &out unmasked, bool isWildcard )
+{
+    unmasked.resize( 0 );
+    uint tokCount = tokens.length();
+    uint i = 0;
+    while ( i < tokCount )
+    {
+        uint matchedSpanLen = 0;
+        if ( g_wfModMaxAllowWords > 1 )
+        {
+            uint rem = tokCount - i;
+            uint limit = ( g_wfModMaxAllowWords < rem ) ? g_wfModMaxAllowWords : rem;
+            for ( uint spanLen = limit; spanLen >= 2; spanLen-- )
+            {
+                String spanJoined = "";
+                String spanCollapsed = "";
+                bool allValid = true;
+                for ( uint k = 0; k < spanLen; k++ )
+                {
+                    String cand = WF_Mod_GetAllowCandidateToken( tokens[i + k], isWildcard );
+                    if ( cand.empty() )
+                    {
+                        allValid = false;
+                        break;
+                    }
+                    if ( k > 0 )
+                        spanJoined += " ";
+                    spanJoined += cand;
+                    spanCollapsed += cand;
+                }
+                if ( allValid && ( WF_Mod_IsAllowlisted( spanJoined ) || WF_Mod_IsAllowlisted( spanCollapsed ) ) )
+                {
+                    matchedSpanLen = spanLen;
+                    break;
+                }
+            }
+        }
+
+        if ( matchedSpanLen > 0 )
+        {
+            i += matchedSpanLen;
+            continue;
+        }
+
+        String singleCand = WF_Mod_GetAllowCandidateToken( tokens[i], isWildcard );
+        if ( !singleCand.empty() && WF_Mod_IsAllowlisted( singleCand ) )
+        {
+            i += 1;
+            continue;
+        }
+
+        uint pos = unmasked.length();
+        unmasked.resize( pos + 1 );
+        unmasked[pos] = tokens[i];
+        i += 1;
+    }
 }
 
 bool WF_Mod_MatchesTokenStretched( const String &in token, const String &in needle )
@@ -1285,16 +1378,10 @@ WfModSlurRule @WF_Mod_EvaluateVariant( const String &in variant )
             return null;
 
         String[] unmasked;
+        WF_Mod_MaskAllowlistedTokens( tokens, unmasked, false );
         String collapsed = "";
-        for ( uint i = 0; i < tokCount; i++ )
-        {
-            if ( WF_Mod_IsAllowlisted( tokens[i] ) )
-                continue;
-            uint pos = unmasked.length();
-            unmasked.resize( pos + 1 );
-            unmasked[pos] = tokens[i];
-            collapsed += tokens[i];
-        }
+        for ( uint i = 0; i < unmasked.length(); i++ )
+            collapsed += unmasked[i];
 
         uint uCount = unmasked.length();
         if ( uCount > 0 )
@@ -1422,24 +1509,7 @@ WfModSlurRule @WF_Mod_EvaluateVariant( const String &in variant )
         return null;
 
     String[] unmaskedW;
-    for ( uint i = 0; i < wTokens.length(); i++ )
-    {
-        String tok = wTokens[i];
-        if ( !WF_Mod_ContainsByte( tok, 42 ) )
-        {
-            if ( WF_Mod_IsAllowlisted( tok ) )
-                continue;
-        }
-        else
-        {
-            String trimmed = WF_Mod_TrimOuterStars( tok );
-            if ( !trimmed.empty() && !WF_Mod_ContainsByte( trimmed, 42 ) && WF_Mod_IsAllowlisted( trimmed ) )
-                continue;
-        }
-        uint pos = unmaskedW.length();
-        unmaskedW.resize( pos + 1 );
-        unmaskedW[pos] = tok;
-    }
+    WF_Mod_MaskAllowlistedTokens( wTokens, unmaskedW, true );
 
     uint uwCount = unmaskedW.length();
     if ( uwCount == 0 )
@@ -1600,7 +1670,9 @@ String WF_Mod_MaskAllowlistedCasePreserving( const String &in caseBase )
     if ( WF_Mod_IsAllowlisted( fullJoined ) || WF_Mod_IsAllowlisted( fullCollapsed ) )
         return "";
 
-    String outStr = "";
+    uint[] wordStarts;
+    uint[] wordEnds;
+    String[] wordLowers;
     uint length = caseBase.len();
     uint i = 0;
     while ( i < length )
@@ -1609,7 +1681,6 @@ String WF_Mod_MaskAllowlistedCasePreserving( const String &in caseBase )
         bool isAlnum = ( ch >= 65 && ch <= 90 ) || ( ch >= 97 && ch <= 122 ) || ( ch >= 48 && ch <= 57 );
         if ( !isAlnum )
         {
-            outStr += caseBase.substr( i, 1 );
             i++;
             continue;
         }
@@ -1622,12 +1693,70 @@ String WF_Mod_MaskAllowlistedCasePreserving( const String &in caseBase )
             else
                 break;
         }
-        String word = caseBase.substr( start, i - start );
-        if ( WF_Mod_IsAllowlisted( word.tolower() ) )
-            outStr += " ";
-        else
-            outStr += word;
+        uint pos = wordStarts.length();
+        wordStarts.resize( pos + 1 );
+        wordEnds.resize( pos + 1 );
+        wordLowers.resize( pos + 1 );
+        wordStarts[pos] = start;
+        wordEnds[pos] = i;
+        wordLowers[pos] = caseBase.substr( start, i - start ).tolower();
     }
+
+    uint wCount = wordStarts.length();
+    if ( wCount == 0 )
+        return caseBase;
+
+    bool[] masked( wCount );
+    for ( uint m = 0; m < wCount; m++ ) masked[m] = false;
+
+    uint wi = 0;
+    while ( wi < wCount )
+    {
+        uint matchedLen = 0;
+        if ( g_wfModMaxAllowWords > 1 )
+        {
+            uint rem = wCount - wi;
+            uint limit = ( g_wfModMaxAllowWords < rem ) ? g_wfModMaxAllowWords : rem;
+            for ( uint spanLen = limit; spanLen >= 2; spanLen-- )
+            {
+                String spanJoined = "";
+                String spanCollapsed = "";
+                for ( uint k = 0; k < spanLen; k++ )
+                {
+                    if ( k > 0 ) spanJoined += " ";
+                    spanJoined += wordLowers[wi + k];
+                    spanCollapsed += wordLowers[wi + k];
+                }
+                if ( WF_Mod_IsAllowlisted( spanJoined ) || WF_Mod_IsAllowlisted( spanCollapsed ) )
+                {
+                    matchedLen = spanLen;
+                    break;
+                }
+            }
+        }
+        if ( matchedLen > 0 )
+        {
+            for ( uint k = 0; k < matchedLen; k++ ) masked[wi + k] = true;
+            wi += matchedLen;
+            continue;
+        }
+        if ( WF_Mod_IsAllowlisted( wordLowers[wi] ) )
+            masked[wi] = true;
+        wi += 1;
+    }
+
+    String outStr = "";
+    uint cursor = 0;
+    for ( uint m = 0; m < wCount; m++ )
+    {
+        if ( !masked[m] ) continue;
+        if ( wordStarts[m] > cursor )
+            outStr += caseBase.substr( cursor, wordStarts[m] - cursor );
+        outStr += " ";
+        cursor = wordEnds[m];
+    }
+    if ( cursor < length )
+        outStr += caseBase.substr( cursor, length - cursor );
     return outStr;
 }
 
@@ -1769,6 +1898,50 @@ bool WF_Mod_IsSteamIdBanned( const String &in steamId )
     return false;
 }
 
+String WF_Mod_TruncateUtf8Bytes( const String &in s, uint maxBytes )
+{
+    uint length = s.len();
+    if ( length <= maxBytes )
+        return s;
+
+    uint i = 0;
+    uint safeEnd = 0;
+    while ( i < length && i < maxBytes )
+    {
+        uint8 b0 = s[i];
+        uint seqLen = 1;
+        if ( ( b0 & 0x80 ) == 0x00 )
+            seqLen = 1;
+        else if ( ( b0 & 0xE0 ) == 0xC0 )
+            seqLen = 2;
+        else if ( ( b0 & 0xF0 ) == 0xE0 )
+            seqLen = 3;
+        else if ( ( b0 & 0xF8 ) == 0xF0 )
+            seqLen = 4;
+        else
+            break; // Stray continuation or invalid lead byte
+
+        if ( i + seqLen > maxBytes || i + seqLen > length )
+            break;
+
+        bool validSeq = true;
+        for ( uint k = 1; k < seqLen; k++ )
+        {
+            if ( ( s[i + k] & 0xC0 ) != 0x80 )
+            {
+                validSeq = false;
+                break;
+            }
+        }
+        if ( !validSeq )
+            break;
+
+        i += seqLen;
+        safeEnd = i;
+    }
+    return s.substr( 0, safeEnd );
+}
+
 void WF_Mod_EmitEvent(
     const String &in eventType,
     const String &in steamId,
@@ -1783,14 +1956,10 @@ void WF_Mod_EmitEvent(
     if ( cleanName.empty() )
         cleanName = "Player";
     String safeRawName = playerNameRaw.empty() ? "Player" : playerNameRaw;
-    if ( safeRawName.len() > 128 )
-        safeRawName = safeRawName.substr( 0, 128 );
-    if ( cleanName.len() > 128 )
-        cleanName = cleanName.substr( 0, 128 );
+    safeRawName = WF_Mod_TruncateUtf8Bytes( safeRawName, 128 );
+    cleanName = WF_Mod_TruncateUtf8Bytes( cleanName, 128 );
 
-    String safeOffending = offendingText;
-    if ( safeOffending.len() > 512 )
-        safeOffending = safeOffending.substr( 0, 512 );
+    String safeOffending = WF_Mod_TruncateUtf8Bytes( offendingText, 512 );
 
     String json = "{";
     json += "\"eventType\":" + WF_Ranked_JsonString( eventType );
@@ -1864,10 +2033,9 @@ String WF_Mod_SanitizeChatText( const String &in rawArgs )
     if ( text.len() >= 2 && text[0] == 34 && text[text.len() - 1] == 34 )
         text = text.substr( 1, text.len() - 2 );
 
+    text = WF_Mod_TruncateUtf8Bytes( text, WF_RANKED_CHAT_MAX_BYTES );
     String outStr = "";
     uint length = text.len();
-    if ( length > WF_RANKED_CHAT_MAX_BYTES )
-        length = WF_RANKED_CHAT_MAX_BYTES;
 
     for ( uint i = 0; i < length; i++ )
     {
@@ -1914,6 +2082,36 @@ bool WF_Ranked_Moderation_OnChatCommand( Client @client, const String &in cmdStr
     Entity @senderEnt = @client.getEnt();
     if ( @senderEnt == null )
         return true;
+
+    int senderSlot = senderEnt.playerNum;
+    if ( !client.isBot() )
+    {
+        String senderSteamId = WF_Ranked_ExtractSteamId( @client );
+        if ( !senderSteamId.empty() && WF_Mod_IsSteamIdBanned( senderSteamId ) )
+        {
+            if ( senderSlot >= 0 && uint( senderSlot ) < g_wfModLastKickTime.length() )
+                g_wfModLastKickTime[senderSlot] = levelTime;
+            WF_Mod_EmitEvent( "ban_kick", senderSteamId, client.name, cmdString, "", 0, "" );
+            G_Print( "[warfork-ranked] Kicking banned SteamID " + senderSteamId + " on " + cmdString + "\n" );
+            client.dropClient( "You are banned from Warfork Ranked servers." );
+            return true;
+        }
+
+        WfModSlurRule @nameMatched = @WF_Mod_MatchSlur( client.name );
+        if ( @nameMatched != null )
+        {
+            if ( senderSlot >= 0 && uint( senderSlot ) < g_wfModLastKickTime.length() )
+            {
+                g_wfModLastKickTime[senderSlot] = levelTime;
+                g_wfModLastCheckedName[senderSlot] = client.name;
+            }
+            WF_Mod_EmitEvent( "slur_name_kick", senderSteamId, client.name, "name", client.name, nameMatched.id, nameMatched.normalizedTerm );
+            G_Print( "[warfork-ranked] Kicked client slot " + senderSlot + " for prohibited language in player name on " + cmdString + " (rule #" + nameMatched.id + ")\n" );
+            G_PrintMsg( null, "^5[Warfork Ranked]^7 A player was kicked for prohibited language\n" );
+            client.dropClient( "Kicked: Prohibited language in player name." );
+            return true;
+        }
+    }
 
     String text = WF_Mod_SanitizeChatText( argsString );
     if ( text.empty() )

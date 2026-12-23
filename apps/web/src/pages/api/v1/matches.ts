@@ -1,7 +1,7 @@
 import type { APIRoute } from "astro";
 import { ENABLED_REGIONS, isEnabledRegion } from "@warfork-ranked/shared";
 import { getDb } from "../../../lib/db.js";
-import { buildR2PublicUrl, getWebEnv } from "../../../lib/env.js";
+import { getWebEnv } from "../../../lib/env.js";
 import {
   ALLOWED_GAMETYPES,
   isAllowedGametype,
@@ -49,11 +49,15 @@ export const GET: APIRoute = async ({ url }) => {
       offset,
     });
 
+    const siteOrigin = new URL(env.publicSiteUrl).origin;
     return jsonResponse({
       ...result,
-      items: result.items.map((item) => ({
+      items: result.items.map(({ demoR2Key: _omitted, ...item }) => ({
         ...item,
-        demoUrl: buildR2PublicUrl(item.demoR2Key, env),
+        demoUrl:
+          item.demoUrl && item.demoUrl.startsWith("/")
+            ? `${siteOrigin}${item.demoUrl}`
+            : item.demoUrl,
       })),
     });
   } catch (err) {

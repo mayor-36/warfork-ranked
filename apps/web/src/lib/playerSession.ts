@@ -158,14 +158,27 @@ export function hasPlayerSessionCookie(
   return typeof raw === "string" && raw.length >= 32;
 }
 
+export function getLoginStateCookieName(publicSiteUrl: string): string {
+  return publicSiteUrl.startsWith("https://")
+    ? "__Host-wf_login_state"
+    : LOGIN_STATE_COOKIE_NAME;
+}
+
+export function getLoginNextCookieName(publicSiteUrl: string): string {
+  return publicSiteUrl.startsWith("https://")
+    ? "__Host-wf_login_next"
+    : LOGIN_NEXT_COOKIE_NAME;
+}
+
 export function buildLoginStateCookieHeader(
   state: string,
   env: EnvUrl,
   maxAgeSeconds = LOGIN_NEXT_MAX_AGE_SECONDS,
 ): string {
+  const cookieName = getLoginStateCookieName(env.publicSiteUrl);
   const parts = [
-    `${LOGIN_STATE_COOKIE_NAME}=${encodeURIComponent(state)}`,
-    "Path=/auth",
+    `${cookieName}=${encodeURIComponent(state)}`,
+    "Path=/",
     "HttpOnly",
     "SameSite=Lax",
     `Max-Age=${maxAgeSeconds}`,
@@ -204,9 +217,10 @@ export function buildLoginNextCookieHeader(
   env: EnvUrl,
   maxAgeSeconds = LOGIN_NEXT_MAX_AGE_SECONDS,
 ): string {
+  const cookieName = getLoginNextCookieName(env.publicSiteUrl);
   const parts = [
-    `${LOGIN_NEXT_COOKIE_NAME}=${encodeURIComponent(next)}`,
-    "Path=/auth",
+    `${cookieName}=${encodeURIComponent(next)}`,
+    "Path=/",
     "HttpOnly",
     "SameSite=Lax",
     `Max-Age=${maxAgeSeconds}`,

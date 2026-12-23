@@ -252,10 +252,17 @@ docker compose -p warfork-ranked-smoke \
 ## 7. Operations & Multi-Region Server Management
 
 ```bash
-# Re-run migrations, seed, or read-only web role provisioning idempotently
-docker compose -f docker-compose.prod.yml run --rm worker db:migrate
-docker compose -f docker-compose.prod.yml run --rm worker db:seed
-docker compose -f docker-compose.prod.yml run --rm worker db:ensure-ro-role
+# Preferred: run migrations, seed, and all four DB role-provisioning scripts idempotently
+docker compose -f docker-compose.prod.yml run --rm migrate
+
+# Or run individual migration / seed / role-provisioning steps via the migrate service
+# (migrate carries POSTGRES_WEB_PASSWORD, POSTGRES_ADMIN_PASSWORD, POSTGRES_PLAYER_PASSWORD, and POSTGRES_BOT_PASSWORD)
+docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:migrate
+docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:seed
+docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-ro-role
+docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-admin-role
+docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-player-role
+docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-bot-role
 
 # Deterministic full OpenSkill rating replay
 docker compose -f docker-compose.prod.yml run --rm worker rating:recalculate --gametype=duel

@@ -1,7 +1,7 @@
 import dgram from "node:dgram";
 import dns from "node:dns/promises";
 import net from "node:net";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { stripWarforkColors } from "@warfork-ranked/shared";
 import {
   liveServerSnapshots,
@@ -536,7 +536,7 @@ export async function pollActiveServersUdp(
       udpPort: servers.udpPort,
     })
     .from(servers)
-    .where(eq(servers.isActive, true));
+    .where(and(eq(servers.isActive, true), isNull(servers.archivedAt)));
 
   const outcomes: PollUdpServerOutcome[] = [];
 

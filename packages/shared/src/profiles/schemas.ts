@@ -9,25 +9,100 @@ export const PREFERRED_NAME_MAX_RAW_LENGTH = 64;
 export const PREFERRED_NAME_MIN_VISIBLE_LENGTH = 1;
 export const PREFERRED_NAME_MAX_VISIBLE_LENGTH = 32;
 
+const DISALLOWED_UNICODE_CATEGORY_REGEX =
+  /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u;
+const NON_ASCII_SPACE_REGEX = /(?! )\p{Zs}/u;
+const DISALLOWED_COMBINING_MARK_REGEX = /(?:^\p{M}|\s\p{M}|\p{M}{3,})/u;
+const DISALLOWED_MULTILINE_UNICODE_REGEX = /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+const HAS_VISIBLE_BASE_CHAR_REGEX = /[^\s\p{M}]/u;
+
+const DISALLOWED_INVISIBLE_CODE_POINTS = new Set<number>([
+  0x034f, // combining grapheme joiner
+  0x115f, // hangul choseong filler
+  0x1160, // hangul jungseong filler
+  0x17b4, // khmer vowel inherent aq
+  0x17b5, // khmer vowel inherent aa
+  0x180e, // mongolian vowel separator
+  0x2800, // braille pattern blank
+  0x3164, // hangul filler
+  0xffa0, // halfwidth hangul filler
+]);
+
+const GRAPHEME_SEGMENTER = new Intl.Segmenter("en", {
+  granularity: "grapheme",
+});
+
+const RESERVED_PREFERRED_NAMES = new Set<string>([
+  "redacted",
+  "deleted",
+  "removed",
+  "banned",
+  "obscured",
+  "anonymous",
+  "admin",
+  "administrator",
+  "moderator",
+  "staff",
+  "system",
+  "warfork ranked",
+  "warforkranked",
+]);
+
+function isDisallowedInvisibleOrTagCodePoint(cp: number): boolean {
+  return (
+    DISALLOWED_INVISIBLE_CODE_POINTS.has(cp) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xe0000 && cp <= 0xe007f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  );
+}
+
+export function countVisibleGraphemes(value: string): number {
+  let count = 0;
+  for (const _ of GRAPHEME_SEGMENTER.segment(value)) {
+    count++;
+  }
+  return count;
+}
+
+export function normalizeNameForComparison(value: string): string {
+  return stripWarforkColors(value)
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+export function isReservedPreferredName(clean: string): boolean {
+  const core = clean
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/^[\s[\](){}<>._-]+|[\s[\](){}<>._-]+$/g, "")
+    .replace(/\s+/g, " ");
+  return RESERVED_PREFERRED_NAMES.has(core);
+}
+
 export function hasDisallowedPreferredNameChars(value: string): boolean {
+  if (
+    DISALLOWED_UNICODE_CATEGORY_REGEX.test(value) ||
+    NON_ASCII_SPACE_REGEX.test(value) ||
+    DISALLOWED_COMBINING_MARK_REGEX.test(value)
+  ) {
+    return true;
+  }
   for (const ch of value) {
     const cp = ch.codePointAt(0);
-    if (cp === undefined) continue;
-    if (
-      (cp >= 0x0000 && cp <= 0x001f) ||
-      cp === 0x007f ||
-      (cp >= 0x200b && cp <= 0x200f) ||
-      (cp >= 0x202a && cp <= 0x202e) ||
-      (cp >= 0x2060 && cp <= 0x206f) ||
-      cp === 0xfeff
-    ) {
+    if (cp !== undefined && isDisallowedInvisibleOrTagCodePoint(cp)) {
       return true;
     }
   }
   return false;
 }
 
-function hasDisallowedMultilineControlChars(value: string): boolean {
+export function hasDisallowedMultilineControlChars(value: string): boolean {
+  if (DISALLOWED_MULTILINE_UNICODE_REGEX.test(value)) {
+    return true;
+  }
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (
@@ -35,7 +110,7 @@ function hasDisallowedMultilineControlChars(value: string): boolean {
       code === 11 ||
       code === 12 ||
       (code >= 14 && code <= 31) ||
-      code === 127
+      (code >= 127 && code <= 159)
     ) {
       return true;
     }
@@ -60,17 +135,31 @@ export function validatePreferredName(
   }
   if (hasDisallowedPreferredNameChars(trimmed)) {
     throw new Error(
-      "Preferred display name contains disallowed control or invisible characters.",
+      "Preferred display name contains disallowed control, invisible, or excessive combining characters.",
     );
   }
   const clean = stripWarforkColors(trimmed).trim();
+  if (hasDisallowedPreferredNameChars(clean)) {
+    throw new Error(
+      "Preferred display name contains disallowed control, invisible, or excessive combining characters.",
+    );
+  }
+  if (!HAS_VISIBLE_BASE_CHAR_REGEX.test(clean)) {
+    throw new Error(
+      `Preferred display name must be ${PREFERRED_NAME_MIN_VISIBLE_LENGTH}–${PREFERRED_NAME_MAX_VISIBLE_LENGTH} visible characters after stripping ^0–^9 color codes.`,
+    );
+  }
+  const graphemeCount = countVisibleGraphemes(clean);
   if (
-    clean.length < PREFERRED_NAME_MIN_VISIBLE_LENGTH ||
-    clean.length > PREFERRED_NAME_MAX_VISIBLE_LENGTH
+    graphemeCount < PREFERRED_NAME_MIN_VISIBLE_LENGTH ||
+    graphemeCount > PREFERRED_NAME_MAX_VISIBLE_LENGTH
   ) {
     throw new Error(
       `Preferred display name must be ${PREFERRED_NAME_MIN_VISIBLE_LENGTH}–${PREFERRED_NAME_MAX_VISIBLE_LENGTH} visible characters after stripping ^0–^9 color codes.`,
     );
+  }
+  if (isReservedPreferredName(clean)) {
+    throw new Error("That preferred display name is reserved.");
   }
   return { raw: trimmed, clean };
 }
@@ -244,6 +333,7 @@ export const matchReviewFlagTriageSchema = z
         (v) => v === null || !hasDisallowedMultilineControlChars(v),
         "Resolution note contains disallowed control characters.",
       ),
+    triggerRecalculate: z.boolean().default(false),
   })
   .strict();
 
@@ -262,6 +352,8 @@ export const adminProfileClearSchema = z
     clearSocials: z.boolean().default(false),
     clearDefaultRegion: z.boolean().default(false),
     clearAll: z.boolean().default(false),
+    lockSocials: z.boolean().default(false),
+    lockProfile: z.boolean().default(false),
     note: z
       .string()
       .trim()
@@ -277,12 +369,32 @@ export const adminProfileClearSchema = z
       d.clearPreferredName ||
       d.clearCountry ||
       d.clearSocials ||
-      d.clearDefaultRegion,
-    "Select at least one profile field to clear.",
+      d.clearDefaultRegion ||
+      d.lockSocials ||
+      d.lockProfile,
+    "Select at least one profile field to clear or lock to apply.",
   );
 
 export type AdminProfileClearInput = z.input<typeof adminProfileClearSchema>;
 export type AdminProfileClear = z.output<typeof adminProfileClearSchema>;
+
+export const adminProfileLocksSchema = z
+  .object({
+    steamId: steamId64Schema,
+    lockSocials: z.boolean(),
+    lockProfile: z.boolean(),
+    note: z
+      .string()
+      .trim()
+      .max(500, "Note must be at most 500 characters.")
+      .nullable()
+      .optional()
+      .transform((v) => (!v || v.length === 0 ? null : v)),
+  })
+  .strict();
+
+export type AdminProfileLocksInput = z.input<typeof adminProfileLocksSchema>;
+export type AdminProfileLocks = z.output<typeof adminProfileLocksSchema>;
 
 export const adminDiscordUnlinkSchema = z
   .object({

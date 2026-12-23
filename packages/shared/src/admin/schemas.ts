@@ -105,7 +105,10 @@ export const matchModerationSchema = z
       .max(500, "Admin note must be at most 500 characters")
       .nullable()
       .optional()
-      .transform((v) => (!v || v.length === 0 ? null : v)),
+      .transform((v) => {
+        if (v === undefined) return undefined;
+        return !v || v.length === 0 ? null : v;
+      }),
   })
   .strict();
 

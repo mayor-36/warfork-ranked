@@ -21,6 +21,8 @@ if (!auth.ok) {
 }
 
 const session = auth.ok ? auth.session : auth.session;
+const canViewAllJobs =
+  auth.ok && hasPermission(auth.session.role, "admin:audit_read");
 
 const [serverStats, mapStats, matchStats, openFlagStats, activeBanStats, recentJobs] = auth.ok
   ? await Promise.all([
@@ -73,22 +75,18 @@ const [serverStats, mapStats, matchStats, openFlagStats, activeBanStats, recentJ
           finishedAt: adminJobs.finishedAt,
         })
         .from(adminJobs)
+        .where(
+          canViewAllJobs
+            ? undefined
+            : eq(adminJobs.requestedBySteamId, auth.session.steamId),
+        )
         .orderBy(desc(adminJobs.createdAt), desc(adminJobs.id))
         .limit(20),
     ])
   : [[{ total: 0 }], [{ total: 0 }], [{ total: 0 }], [{ total: 0 }], [{ total: 0 }], []];
 
 const openFlagCount = Number(openFlagStats[0]?.total ?? 0);
-
-const canViewAllJobs =
-  auth.ok && hasPermission(auth.session.role, "admin:audit_read");
-const visibleJobs = auth.ok
-  ? canViewAllJobs
-    ? recentJobs
-    : recentJobs.filter(
-        (j) => j.requestedBySteamId === auth.session.steamId,
-      )
-  : [];
+const visibleJobs = auth.ok ? recentJobs : [];
 ---
 
 <AdminLayout title="Overview" session={session}>

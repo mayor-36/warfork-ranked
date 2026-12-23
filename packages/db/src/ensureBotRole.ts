@@ -191,6 +191,30 @@ export async function ensureBotRole(
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
           END IF;
         END LOOP;
+
+        -- RLS policies allowing warfork_bot access on RLS-enabled Phase 3 tables
+        IF to_regclass('public.player_profiles') IS NOT NULL THEN
+          EXECUTE 'DROP POLICY IF EXISTS player_profiles_bot_select ON public.player_profiles';
+          EXECUTE format(
+            'CREATE POLICY player_profiles_bot_select ON public.player_profiles FOR SELECT TO %I USING (true)',
+            v_user
+          );
+        END IF;
+
+        FOREACH tbl IN ARRAY ARRAY[
+          'discord_links',
+          'discord_link_tokens'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_bot_all', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR ALL TO %I USING (true) WITH CHECK (true)',
+              tbl || '_bot_all',
+              tbl,
+              v_user
+            );
+          END IF;
+        END LOOP;
       END
       $$;
     `);

@@ -20,6 +20,7 @@ import { isMainModule, loadWorkspaceEnv } from "../env.js";
 import {
   applyDuelMatchRatingsForScopes,
   DEFAULT_SEASON_ID,
+  RATING_REPLAY_ADVISORY_LOCK_KEY,
 } from "../ingest/applyDuelRating.js";
 import { recalculateAchievementsTx } from "../ingest/achievements.js";
 
@@ -122,8 +123,10 @@ export async function recalculateRatings(
   }
 
   return db.transaction(async (tx) => {
-    // Prevent concurrent deterministic rating replays from racing
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(74291042)`);
+    // Prevent concurrent deterministic rating replays and live ingestions from racing
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,
+    );
 
     // 1. Clear existing ratings & history for (gametype, seasonId) across all regions
     await tx
@@ -144,12 +147,17 @@ export async function recalculateRatings(
         ),
       );
 
-    // 2. Fetch registered maps for this gametype and all ranked matches ordered by ended_at ASC, id ASC
+    // 2. Fetch active registered maps for this gametype and all ranked matches ordered by ended_at ASC, id ASC
     const [registeredMapRows, rankedMatches] = await Promise.all([
       tx
         .select({ slug: maps.slug })
         .from(maps)
-        .where(sql`${gametype} = ANY(${maps.gametypes})`),
+        .where(
+          and(
+            eq(maps.isActive, true),
+            sql`${gametype} = ANY(${maps.gametypes})`,
+          ),
+        ),
       tx
         .select({
           id: matches.id,

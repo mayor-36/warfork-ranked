@@ -1,7 +1,26 @@
+import { timingSafeEqual } from "node:crypto";
+
 export const STEAM_OPENID_ENDPOINT = "https://steamcommunity.com/openid/login";
 export const STEAM_OPENID_NS = "http://specs.openid.net/auth/2.0";
 export const STEAM_CLAIMED_ID_REGEX =
   /^https:\/\/steamcommunity\.com\/openid\/id\/(7656\d{13})$/;
+
+const REQUIRED_SIGNED_FIELDS = [
+  "op_endpoint",
+  "claimed_id",
+  "identity",
+  "return_to",
+  "response_nonce",
+] as const;
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length || bufA.length === 0) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
 
 export function buildSteamLoginUrl(
   publicSiteUrl: string,
@@ -38,6 +57,7 @@ export async function verifySteamCallback(
   searchParams: URLSearchParams,
   publicSiteUrl: string,
   fetchFn: typeof fetch = fetch,
+  expectedState?: string,
 ): Promise<SteamCallbackVerifyResult> {
   const mode = searchParams.get("openid.mode");
   if (mode !== "id_res") {
@@ -53,6 +73,30 @@ export async function verifySteamCallback(
       ok: false,
       reason: "Invalid openid.op_endpoint.",
     };
+  }
+
+  const responseNonce = searchParams.get("openid.response_nonce")?.trim() ?? "";
+  if (!responseNonce) {
+    return {
+      ok: false,
+      reason: "Missing openid.response_nonce.",
+    };
+  }
+
+  const signedRaw = searchParams.get("openid.signed") ?? "";
+  const signedFields = new Set(
+    signedRaw
+      .split(",")
+      .map((field) => field.trim())
+      .filter(Boolean),
+  );
+  for (const requiredField of REQUIRED_SIGNED_FIELDS) {
+    if (!signedFields.has(requiredField)) {
+      return {
+        ok: false,
+        reason: `openid.signed is missing required field "${requiredField}".`,
+      };
+    }
   }
 
   const expectedReturnTo = `${new URL(publicSiteUrl).origin}/auth/steam/callback`;
@@ -71,6 +115,16 @@ export async function verifySteamCallback(
       ok: false,
       reason: "openid.return_to origin/path mismatch.",
     };
+  }
+
+  if (expectedState !== undefined) {
+    const signedState = parsedReturnTo.searchParams.get("state") ?? "";
+    if (!safeEqualStrings(expectedState, signedState)) {
+      return {
+        ok: false,
+        reason: "openid.return_to state nonce mismatch.",
+      };
+    }
   }
 
   const claimedId = searchParams.get("openid.claimed_id") ?? "";

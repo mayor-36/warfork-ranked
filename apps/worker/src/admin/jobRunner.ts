@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { readFile, unlink } from "node:fs/promises";
+import { readdir, readFile, stat, unlink } from "node:fs/promises";
 import { basename, resolve } from "node:path";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lt, ne, sql } from "drizzle-orm";
 import {
   getRequiredPermissionForJob,
   hasBotParticipant,
@@ -67,6 +67,144 @@ async function unlinkStagedFiles(paths: readonly string[]): Promise<void> {
   for (const filePath of paths) {
     await unlink(filePath).catch(() => {});
   }
+}
+
+export function collectStagedUploadPaths(
+  uploadDir: string,
+  paramsJson: Record<string, unknown> | null | undefined,
+): string[] {
+  if (!paramsJson || typeof paramsJson !== "object") {
+    return [];
+  }
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(paramsJson)) {
+    if (key.endsWith("StagedFile") && typeof value === "string" && value.trim()) {
+      try {
+        seen.add(resolveStagedUploadPath(uploadDir, value));
+      } catch {
+        // Skip invalid path names without blocking cleanup of valid staged files
+      }
+    }
+  }
+  return [...seen];
+}
+
+export const DEFAULT_STALE_ADMIN_JOB_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
+export const DEFAULT_ORPHAN_UPLOAD_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
+
+export interface ReapAdminJobsAndUploadsResult {
+  staleJobsFailed: number;
+  orphanFilesDeleted: number;
+}
+
+/**
+ * Recovers `admin_jobs` left stuck in `running` (e.g. after a worker crash/restart)
+ * and removes orphaned staged upload files older than `orphanFileMaxAgeMs` that are
+ * not referenced by any `pending` or `running` job.
+ */
+export async function reapStaleAdminJobsAndUploads(
+  db: Database,
+  options: {
+    uploadDir: string;
+    staleJobTimeoutMs?: number;
+    orphanFileMaxAgeMs?: number;
+    logger?: Logger;
+    now?: () => number;
+  },
+): Promise<ReapAdminJobsAndUploadsResult> {
+  const logger = options.logger ?? defaultLogger;
+  const nowMs = (options.now ?? (() => Date.now()))();
+  const staleJobTimeoutMs =
+    options.staleJobTimeoutMs ?? DEFAULT_STALE_ADMIN_JOB_TIMEOUT_MS;
+  const orphanFileMaxAgeMs =
+    options.orphanFileMaxAgeMs ?? DEFAULT_ORPHAN_UPLOAD_MAX_AGE_MS;
+
+  const staleCutoff = new Date(nowMs - staleJobTimeoutMs);
+  const nowDate = new Date(nowMs);
+
+  const staleRows = await db
+    .update(adminJobs)
+    .set({
+      status: "failed",
+      errorText: "Job timed out or worker restarted mid-execution.",
+      finishedAt: nowDate,
+    })
+    .where(
+      and(
+        eq(adminJobs.status, "running"),
+        lt(adminJobs.startedAt, staleCutoff),
+      ),
+    )
+    .returning({
+      id: adminJobs.id,
+      paramsJson: adminJobs.paramsJson,
+    });
+
+  for (const stale of staleRows) {
+    const paths = collectStagedUploadPaths(options.uploadDir, stale.paramsJson);
+    await unlinkStagedFiles(paths);
+    logger.warn("admin_stale_job_failed", {
+      jobId: stale.id,
+      cleanedFiles: paths.length,
+    });
+  }
+
+  const activeJobs = await db
+    .select({ paramsJson: adminJobs.paramsJson })
+    .from(adminJobs)
+    .where(inArray(adminJobs.status, ["pending", "running"]));
+
+  const activeStagedNames = new Set<string>();
+  for (const activeJob of activeJobs) {
+    const params = activeJob.paramsJson;
+    if (!params || typeof params !== "object") continue;
+    for (const [key, value] of Object.entries(params)) {
+      if (key.endsWith("StagedFile") && typeof value === "string" && value.trim()) {
+        activeStagedNames.add(basename(value));
+      }
+    }
+  }
+
+  let orphanFilesDeleted = 0;
+  const baseDir = resolve(options.uploadDir);
+  let entries: string[] = [];
+  try {
+    entries = await readdir(baseDir);
+  } catch {
+    return {
+      staleJobsFailed: staleRows.length,
+      orphanFilesDeleted: 0,
+    };
+  }
+
+  const orphanCutoffMs = nowMs - orphanFileMaxAgeMs;
+  for (const entryName of entries) {
+    if (activeStagedNames.has(entryName)) {
+      continue;
+    }
+    const fullPath = resolve(baseDir, entryName);
+    if (!fullPath.startsWith(baseDir)) {
+      continue;
+    }
+    try {
+      const info = await stat(fullPath);
+      if (info.isFile() && info.mtimeMs < orphanCutoffMs) {
+        await unlink(fullPath);
+        orphanFilesDeleted += 1;
+        logger.warn("admin_orphan_upload_reaped", {
+          filename: entryName,
+          ageMs: Math.round(nowMs - info.mtimeMs),
+        });
+      }
+    } catch {
+      // Ignore files deleted concurrently
+    }
+  }
+
+  return {
+    staleJobsFailed: staleRows.length,
+    orphanFilesDeleted,
+  };
 }
 
 export async function claimNextAdminJob(
@@ -176,46 +314,50 @@ export async function executeClaimedAdminJob(
   deps: ProcessAdminJobDeps,
 ): Promise<void> {
   const logger = deps.logger ?? defaultLogger;
-  const authCheck = await verifyJobRequesterPermission(
-    db,
-    job,
-    deps.env.adminOwnerSteamIds,
+  // Collect all staged files upfront so permission denial or early errors always unlink them
+  const stagedFilesToClean = collectStagedUploadPaths(
+    deps.env.adminUploadDir,
+    job.paramsJson,
   );
 
-  if (!authCheck.allowed) {
-    await db
-      .update(adminJobs)
-      .set({
-        status: "failed",
-        errorText: authCheck.reason,
-        finishedAt: new Date(),
-      })
-      .where(eq(adminJobs.id, job.id));
-
-    await db.insert(adminAuditLogs).values({
-      actorSteamId: job.requestedBySteamId,
-      actorRole: authCheck.role,
-      action: "job.denied",
-      targetType: "job",
-      targetId: String(job.id),
-      payloadJson: {
-        jobType: job.type,
-        reason: authCheck.reason,
-      },
-    });
-
-    logger.warn("admin_job_permission_denied", {
-      jobId: job.id,
-      jobType: job.type,
-      requestedBySteamId: job.requestedBySteamId,
-      reason: authCheck.reason,
-    });
-    return;
-  }
-
-  const stagedFilesToClean: string[] = [];
-
   try {
+    const authCheck = await verifyJobRequesterPermission(
+      db,
+      job,
+      deps.env.adminOwnerSteamIds,
+    );
+
+    if (!authCheck.allowed) {
+      await db
+        .update(adminJobs)
+        .set({
+          status: "failed",
+          errorText: authCheck.reason,
+          finishedAt: new Date(),
+        })
+        .where(eq(adminJobs.id, job.id));
+
+      await db.insert(adminAuditLogs).values({
+        actorSteamId: job.requestedBySteamId,
+        actorRole: authCheck.role,
+        action: "job.denied",
+        targetType: "job",
+        targetId: String(job.id),
+        payloadJson: {
+          jobType: job.type,
+          reason: authCheck.reason,
+        },
+      });
+
+      logger.warn("admin_job_permission_denied", {
+        jobId: job.id,
+        jobType: job.type,
+        requestedBySteamId: job.requestedBySteamId,
+        reason: authCheck.reason,
+      });
+      return;
+    }
+
     const params = (job.paramsJson ?? {}) as Record<string, unknown>;
     let result: Record<string, unknown> = {};
 
@@ -447,6 +589,81 @@ export async function executeClaimedAdminJob(
         let demoSizeBytes: number | null = null;
         let demoR2Key: string | null = null;
 
+        // Check whether this matchUuid already exists before uploading any demo to R2
+        const existingMatchRows = await db
+          .select({
+            id: matches.id,
+            demoFilename: matches.demoFilename,
+            demoR2Key: matches.demoR2Key,
+          })
+          .from(matches)
+          .where(eq(matches.matchUuid, validated.matchUuid))
+          .limit(1);
+        const existingMatch = existingMatchRows[0] ?? null;
+
+        if (existingMatch) {
+          if (existingMatch.demoR2Key) {
+            result = {
+              status: "skipped_duplicate",
+              matchId: existingMatch.id,
+              matchUuid: validated.matchUuid,
+              demoR2Key: existingMatch.demoR2Key,
+              replayed: false,
+            };
+            break;
+          }
+
+          let attachedKey: string | null = null;
+          if (typeof params.demoStagedFile === "string") {
+            const requestedDemoName =
+              typeof params.demoOriginalFilename === "string"
+                ? params.demoOriginalFilename.trim()
+                : `${validated.matchUuid}.wfdz22`;
+            if (!/^[A-Za-z0-9._-]+\.wfdz22$/i.test(requestedDemoName)) {
+              throw new Error("Invalid .wfdz22 demo filename.");
+            }
+            const demoPath = resolveStagedUploadPath(
+              deps.env.adminUploadDir,
+              params.demoStagedFile,
+            );
+            const demoBuf = await readFile(demoPath);
+            const uploadedKey = await deps.r2Uploader.uploadDemo({
+              gametype: validated.gametype,
+              startedAt: validated.startedAt,
+              demoFilename: requestedDemoName,
+              matchUuid: validated.matchUuid,
+              body: demoBuf,
+            });
+            if (uploadedKey) {
+              const updatedRows = await db
+                .update(matches)
+                .set({
+                  demoFilename: requestedDemoName,
+                  demoSizeBytes: demoBuf.byteLength,
+                  demoR2Key: uploadedKey,
+                })
+                .where(
+                  and(eq(matches.id, existingMatch.id), isNull(matches.demoR2Key)),
+                )
+                .returning({ id: matches.id });
+              if (updatedRows.length > 0) {
+                attachedKey = uploadedKey;
+              } else {
+                await deps.r2Uploader.deleteObject(uploadedKey).catch(() => {});
+              }
+            }
+          }
+
+          result = {
+            status: "skipped_duplicate",
+            matchId: existingMatch.id,
+            matchUuid: validated.matchUuid,
+            demoR2Key: attachedKey,
+            replayed: false,
+          };
+          break;
+        }
+
         if (typeof params.demoStagedFile === "string") {
           const requestedDemoName =
             typeof params.demoOriginalFilename === "string"
@@ -459,7 +676,6 @@ export async function executeClaimedAdminJob(
             deps.env.adminUploadDir,
             params.demoStagedFile,
           );
-          stagedFilesToClean.push(demoPath);
           const demoBuf = await readFile(demoPath);
           demoFilename = requestedDemoName;
           demoSizeBytes = demoBuf.byteLength;
@@ -467,20 +683,47 @@ export async function executeClaimedAdminJob(
             gametype: validated.gametype,
             startedAt: validated.startedAt,
             demoFilename: requestedDemoName,
+            matchUuid: validated.matchUuid,
             body: demoBuf,
           });
         }
 
         const ingestFn = deps.ingestMatchFn ?? ingestMatch;
-        const ingestRes = await ingestFn(db, validated, {
-          demoFilename,
-          demoSizeBytes,
-          demoR2Key,
-        });
+        let ingestRes;
+        try {
+          ingestRes = await ingestFn(db, validated, {
+            demoFilename,
+            demoSizeBytes,
+            demoR2Key,
+          });
+        } catch (ingestErr: unknown) {
+          if (demoR2Key) {
+            await deps.r2Uploader.deleteObject(demoR2Key).catch(() => {});
+          }
+          throw ingestErr;
+        }
+
+        if (ingestRes.status === "skipped_duplicate" && demoR2Key) {
+          const updatedRows = await db
+            .update(matches)
+            .set({
+              demoFilename,
+              demoSizeBytes,
+              demoR2Key,
+            })
+            .where(
+              and(eq(matches.id, ingestRes.matchId), isNull(matches.demoR2Key)),
+            )
+            .returning({ id: matches.id });
+          if (updatedRows.length === 0) {
+            await deps.r2Uploader.deleteObject(demoR2Key).catch(() => {});
+            demoR2Key = null;
+          }
+        }
 
         let replayed = false;
         if (ingestRes.status === "ingested" && ingestRes.isRanked) {
-          // If this match ended before newer ranked matches, replay deterministically
+          // If this match ended at or before another ranked match, replay deterministically
           const newerRows = await db
             .select({ id: matches.id })
             .from(matches)
@@ -489,7 +732,8 @@ export async function executeClaimedAdminJob(
                 eq(matches.gametype, validated.gametype),
                 eq(matches.isRanked, true),
                 eq(matches.isHidden, false),
-                gt(matches.endedAt, new Date(validated.endedAt)),
+                ne(matches.id, ingestRes.matchId),
+                gte(matches.endedAt, new Date(validated.endedAt)),
               ),
             )
             .limit(1);
@@ -524,6 +768,9 @@ export async function executeClaimedAdminJob(
         if (!server) {
           throw new Error(`Server id=${job.targetServerId} not found.`);
         }
+        if (server.archivedAt) {
+          throw new Error(`Server "${server.slug}" is archived.`);
+        }
         const testFn = deps.testServerConnectionFn ?? testServerConnection;
         const testRes = await testFn(
           server,
@@ -546,6 +793,9 @@ export async function executeClaimedAdminJob(
         const server = serverRows[0];
         if (!server) {
           throw new Error(`Server id=${job.targetServerId} not found.`);
+        }
+        if (server.archivedAt) {
+          throw new Error(`Server "${server.slug}" is archived.`);
         }
 
         const deployFn = deps.deployServerAssetsFn ?? deployServerAssets;
@@ -594,6 +844,9 @@ export async function executeClaimedAdminJob(
         const server = serverRows[0];
         if (!server) {
           throw new Error(`Server id=${job.targetServerId} not found.`);
+        }
+        if (server.archivedAt) {
+          throw new Error(`Server "${server.slug}" is archived.`);
         }
 
         if (params.command === "ssh_restart") {
@@ -652,6 +905,9 @@ export async function executeClaimedAdminJob(
         const server = serverRows[0];
         if (!server) {
           throw new Error(`Server id=${job.targetServerId} not found.`);
+        }
+        if (server.archivedAt) {
+          throw new Error(`Server "${server.slug}" is archived.`);
         }
 
         if (params.clear === true) {

@@ -23,6 +23,10 @@ import {
   type EnabledRegionSlug,
   type WeaponKey,
 } from "@warfork-ranked/shared";
+import {
+  resolvePublicDemoMetadata,
+  type DemoPrivacyParticipant,
+} from "../demoPrivacy.js";
 import { DEFAULT_GAMETYPE, DEFAULT_SEASON_ID } from "./leaderboard.js";
 import {
   getRegisteredMapsForGametype,
@@ -103,6 +107,7 @@ export interface PlayerMatchHistoryItem {
   unrankedReason: string | null;
   demoFilename: string | null;
   demoR2Key: string | null;
+  demoUrl: string | null;
   outcome: "win" | "loss" | "draw";
   playerScore: number;
   opponentScore: number | null;
@@ -384,9 +389,11 @@ export async function getPlayerProfile(
       db
         .select({
           matchId: matches.id,
+          matchUuid: matches.matchUuid,
           region: matches.region,
           gametype: matches.gametype,
           mapName: matches.mapName,
+          startedAt: matches.startedAt,
           endedAt: matches.endedAt,
           durationSeconds: matches.durationSeconds,
           overtimeSeconds: matches.overtimeSeconds,
@@ -397,6 +404,8 @@ export async function getPlayerProfile(
           demoFilename: matches.demoFilename,
           demoR2Key: matches.demoR2Key,
           teamIndex: matchParticipants.teamIndex,
+          nameRaw: matchParticipants.nameRaw,
+          nameClean: matchParticipants.nameClean,
           score: matchParticipants.score,
         })
         .from(matchParticipants)
@@ -593,22 +602,59 @@ export async function getPlayerProfile(
           ? "win"
           : "loss";
 
+    const selfMatchResolved = selfModCtx.resolveName(
+      playerRow.steamId,
+      row.nameRaw,
+      row.nameClean,
+    );
     const oppResolved = opp
       ? oppModCtx.resolveName(opp.steamId, opp.nameRaw, opp.nameClean)
       : null;
+    const oppProfileHidden = opp ? oppModCtx.isProfileHidden(opp.steamId) : false;
+
+    const normalizedMap = normalizeMapSlug(row.mapName);
+    const privacyParticipants: DemoPrivacyParticipant[] = [
+      {
+        nameClean: selfMatchResolved.nameClean,
+        isObscured: selfMatchResolved.isObscured,
+        isSlurRedacted: selfMatchResolved.isSlurRedacted,
+        profileHidden: selfModCtx.isProfileHidden(playerRow.steamId),
+      },
+    ];
+    if (opp && oppResolved) {
+      privacyParticipants.push({
+        nameClean: oppResolved.nameClean,
+        isObscured: oppResolved.isObscured,
+        isSlurRedacted: oppResolved.isSlurRedacted,
+        profileHidden: oppProfileHidden,
+      });
+    }
+
+    const demoMeta = resolvePublicDemoMetadata({
+      matchId: row.matchId,
+      matchUuid: row.matchUuid,
+      startedAt: row.startedAt,
+      gametype: row.gametype,
+      mapName: normalizedMap,
+      rawDemoFilename: row.demoFilename,
+      rawDemoR2Key: row.demoR2Key,
+      participants: privacyParticipants,
+      isTextSlur: (t) => selfModCtx.isTextSlur(t),
+    });
 
     return {
       matchId: row.matchId,
       region: row.region,
-      mapName: normalizeMapSlug(row.mapName),
+      mapName: normalizedMap,
       endedAt: row.endedAt,
       durationSeconds: row.durationSeconds,
       overtimeSeconds: row.overtimeSeconds,
       forfeit: row.forfeit,
       isRanked: row.isRanked,
       unrankedReason: row.unrankedReason,
-      demoFilename: row.demoFilename,
-      demoR2Key: row.demoR2Key,
+      demoFilename: demoMeta.demoFilename,
+      demoR2Key: demoMeta.isSanitized ? null : row.demoR2Key,
+      demoUrl: demoMeta.demoUrl,
       outcome,
       playerScore: row.score,
       opponentScore: opp?.score ?? null,
@@ -619,7 +665,7 @@ export async function getPlayerProfile(
               nameClean: oppResolved.nameClean,
               nameRaw: oppResolved.nameRaw,
               isBot: opp.isBot,
-              profileHidden: oppModCtx.isProfileHidden(opp.steamId),
+              profileHidden: oppProfileHidden,
             }
           : null,
       ratingDelta: historyByMatchId.get(row.matchId) ?? null,
@@ -632,11 +678,15 @@ export async function getPlayerProfile(
     playerRow.latestName,
   );
 
+  const socialsSuppressed = selfModCtx.areSocialsSuppressed(trimmedSteamId);
   const safeTwitchHandle =
-    selfProfile?.twitchHandle && !selfModCtx.isTextSlur(selfProfile.twitchHandle)
+    !socialsSuppressed &&
+    selfProfile?.twitchHandle &&
+    !selfModCtx.isTextSlur(selfProfile.twitchHandle)
       ? selfProfile.twitchHandle
       : null;
   const safeYoutubeUrl =
+    !socialsSuppressed &&
     selfProfile?.youtubeUrl &&
     !selfModCtx.isTextSlur(extractYoutubeSlurCheckText(selfProfile.youtubeUrl))
       ? selfProfile.youtubeUrl
