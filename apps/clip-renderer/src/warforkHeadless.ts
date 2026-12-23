@@ -1306,11 +1306,14 @@ export async function captureHeadlessClip(
     const aviRootDir = join(homeBasewfDir, "avi");
     const passAStartMs = Date.now();
     const jumpMmss = formatDemoJumpTime(jumpSec);
-    await session.runCommands([`demojump ${jumpMmss}`, "wait", "demoavi"], {
-      timeoutMs: 25_000,
-      label: `demojump ${jumpMmss} + wait + start demoavi`,
-      retryable: false,
-    });
+    await session.runCommands(
+      [`demojump ${jumpMmss}`, "wait", "wait", "demoavi"],
+      {
+        timeoutMs: 25_000,
+        label: `demojump ${jumpMmss} + wait + wait + start demoavi`,
+        retryable: false,
+      },
+    );
 
     const getCaptureFps = (): number =>
       resolveEffectiveCaptureFps(session?.adjustedDemoAviFps, spec.fps);
