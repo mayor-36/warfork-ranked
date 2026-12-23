@@ -4,19 +4,16 @@ import {
   normalizeRegionSlug,
   type RegionSlug,
 } from "../warfork/regions.js";
+import { sanitizeEchoInput } from "./format.js";
 import {
+  KNOWN_UNSUPPORTED_GAMETYPES,
   PICKUP_MAPPOOL_SLUG_REGEX,
   RESERVED_MAPPOOL_SLUG_SET,
 } from "./schemas.js";
 
-const KNOWN_UNSUPPORTED_GAMETYPES: ReadonlySet<string> = new Set([
-  "tdm",
-  "ca",
-  "ctf",
-  "ffa",
-  "bomb",
-  "race",
-]);
+const KNOWN_UNSUPPORTED_GAMETYPE_SET: ReadonlySet<string> = new Set(
+  KNOWN_UNSUPPORTED_GAMETYPES,
+);
 
 export interface ParseQueueSpecDefaults {
   playerDefaultRegion?: string | null;
@@ -128,7 +125,7 @@ export function parseQueueSpec(
     return {
       ok: false,
       code: "unsupported_gametype",
-      error: `Unsupported gametype "${remaining[0]}". Only "duel" queues are supported.`,
+      error: `Unsupported gametype "${sanitizeEchoInput(remaining[0] ?? "", 32)}". Only "duel" queues are supported.`,
     };
   }
 
@@ -144,11 +141,11 @@ export function parseQueueSpec(
     if (maybeRegion) {
       resolvedRegion = maybeRegion;
       regionWasExplicit = true;
-    } else if (KNOWN_UNSUPPORTED_GAMETYPES.has(token)) {
+    } else if (KNOWN_UNSUPPORTED_GAMETYPE_SET.has(token)) {
       return {
         ok: false,
         code: "unsupported_gametype",
-        error: `Unsupported gametype "${token}". Only "duel" queues are supported.`,
+        error: `Unsupported gametype "${sanitizeEchoInput(token, 32)}". Only "duel" queues are supported.`,
       };
     } else if (isValidMappoolSlug(token)) {
       resolvedRegion = resolveDefaultRegion(defaults, enabledSet, allowedSet);
@@ -157,31 +154,31 @@ export function parseQueueSpec(
       return {
         ok: false,
         code: "invalid_mappool_slug",
-        error: `Unrecognized region or invalid mappool slug "${token}".`,
+        error: `Unrecognized region or invalid mappool slug "${sanitizeEchoInput(token, 32)}".`,
       };
     }
   } else {
     const [first, second] = remaining as [string, string];
     const maybeRegion = normalizeRegionSlug(first);
     if (!maybeRegion) {
-      if (KNOWN_UNSUPPORTED_GAMETYPES.has(first)) {
+      if (KNOWN_UNSUPPORTED_GAMETYPE_SET.has(first)) {
         return {
           ok: false,
           code: "unsupported_gametype",
-          error: `Unsupported gametype "${first}". Only "duel" queues are supported.`,
+          error: `Unsupported gametype "${sanitizeEchoInput(first, 32)}". Only "duel" queues are supported.`,
         };
       }
       return {
         ok: false,
         code: "invalid_region",
-        error: `Unrecognized region "${first}".`,
+        error: `Unrecognized region "${sanitizeEchoInput(first, 32)}".`,
       };
     }
     if (!isValidMappoolSlug(second)) {
       return {
         ok: false,
         code: "invalid_mappool_slug",
-        error: `Invalid mappool slug "${second}".`,
+        error: `Invalid mappool slug "${sanitizeEchoInput(second, 32)}".`,
       };
     }
     resolvedRegion = maybeRegion;

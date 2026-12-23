@@ -2,7 +2,6 @@ import { and, asc, eq, gt, inArray } from "drizzle-orm";
 import type { Client, TextBasedChannel } from "discord.js";
 import {
   discordChannelConfigs,
-  discordLinks,
   pickupMappools,
   pickupMatches,
   pickupMatchPlayers,
@@ -155,21 +154,8 @@ export async function loadScopeSnapshot(
     ]),
   );
 
-  const linkRows =
-    allSteamIds.length > 0
-      ? await db
-          .select({
-            steamId: discordLinks.steamId,
-            discordUsername: discordLinks.discordUsername,
-          })
-          .from(discordLinks)
-          .where(inArray(discordLinks.steamId, allSteamIds))
-      : [];
-  const discordUsernames = new Map(
-    linkRows.map((row) => [row.steamId, row.discordUsername]),
-  );
-
   // Resolve player contexts per region so regional ratings match each queue
+  // (never pass Discord usernames into public cross-guild panels)
   const regionsPresent = Array.from(
     new Set([
       ...filteredQueues.map((q) => q.region),
@@ -180,31 +166,32 @@ export async function loadScopeSnapshot(
     string,
     Awaited<ReturnType<typeof resolvePlayerContexts>>
   >();
-  await Promise.all(
-    regionsPresent.map(async (region) => {
-      const regionSteamIds = Array.from(
-        new Set([
-          ...filteredQueues
-            .filter((q) => q.region === region)
-            .map((q) => q.steamId),
-          ...filteredMatches
-            .filter((m) => m.region === region)
-            .flatMap((m) =>
-              matchPlayerRows
-                .filter((p) => p.pickupMatchId === m.id)
-                .map((p) => p.steamId),
-            ),
-        ]),
-      );
-      contextsByRegion.set(
-        region,
-        await resolvePlayerContexts(db, regionSteamIds, {
+  if (allSteamIds.length > 0) {
+    await Promise.all(
+      regionsPresent.map(async (region) => {
+        const regionSteamIds = Array.from(
+          new Set([
+            ...filteredQueues
+              .filter((q) => q.region === region)
+              .map((q) => q.steamId),
+            ...filteredMatches
+              .filter((m) => m.region === region)
+              .flatMap((m) =>
+                matchPlayerRows
+                  .filter((p) => p.pickupMatchId === m.id)
+                  .map((p) => p.steamId),
+              ),
+          ]),
+        );
+        contextsByRegion.set(
           region,
-          discordUsernames,
-        }),
-      );
-    }),
-  );
+          await resolvePlayerContexts(db, regionSteamIds, {
+            region,
+          }),
+        );
+      }),
+    );
+  }
 
   const bucketMap = new Map<string, StickyQueueBucketView>();
   for (const row of filteredQueues) {
@@ -253,29 +240,56 @@ export async function loadScopeSnapshot(
 
 export class StickyPanelManager {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly inFlight = new Set<string>();
+  private readonly firstScheduledAt = new Map<string, number>();
+  private readonly inFlight = new Map<
+    string,
+    Promise<{ ok: boolean; messageId?: string; error?: string }>
+  >();
+  private readonly dirty = new Set<string>();
+  private readonly pendingForceRepost = new Set<string>();
+  private readonly maxWaitMs: number;
 
   constructor(
     private readonly db: Database,
     private readonly client: Client,
     private readonly debounceMs: number = 2_000,
     private readonly logger: Logger = defaultLogger,
-  ) {}
+    maxWaitMs?: number,
+  ) {
+    this.maxWaitMs = maxWaitMs ?? Math.max(debounceMs * 4, 8_000);
+  }
 
   scheduleChannelRefresh(channelId: string): void {
+    if (this.inFlight.has(channelId)) {
+      this.dirty.add(channelId);
+      return;
+    }
+
+    const nowMs = Date.now();
+    let firstAt = this.firstScheduledAt.get(channelId);
+    if (firstAt === undefined) {
+      firstAt = nowMs;
+      this.firstScheduledAt.set(channelId, firstAt);
+    }
+
     const existing = this.timers.get(channelId);
     if (existing) {
       clearTimeout(existing);
     }
+
+    const remainingMax = Math.max(0, firstAt + this.maxWaitMs - nowMs);
+    const delay = Math.min(this.debounceMs, remainingMax);
+
     const timer = setTimeout(() => {
       this.timers.delete(channelId);
+      this.firstScheduledAt.delete(channelId);
       void this.refreshChannelPanel(channelId).catch((err: unknown) => {
         this.logger.warn("sticky_panel_refresh_failed", {
           channelId,
           error: serializeError(err),
         });
       });
-    }, this.debounceMs);
+    }, delay);
     this.timers.set(channelId, timer);
   }
 
@@ -307,90 +321,135 @@ export class StickyPanelManager {
     channelId: string,
     options: { forceRepost?: boolean } = {},
   ): Promise<{ ok: boolean; messageId?: string; error?: string }> {
-    if (this.inFlight.has(channelId) && !options.forceRepost) {
+    const existingTimer = this.timers.get(channelId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.timers.delete(channelId);
+      this.firstScheduledAt.delete(channelId);
+    }
+
+    const activePromise = this.inFlight.get(channelId);
+    if (activePromise) {
+      this.dirty.add(channelId);
+      if (options.forceRepost) {
+        this.pendingForceRepost.add(channelId);
+        // Serialize forceRepost behind the in-flight refresh so duplicate panels cannot be created
+        await activePromise.catch(() => {});
+        const nextPromise = this.inFlight.get(channelId);
+        if (nextPromise) {
+          return nextPromise;
+        }
+        if (this.pendingForceRepost.delete(channelId)) {
+          this.dirty.delete(channelId);
+          return this.refreshChannelPanel(channelId, { forceRepost: true });
+        }
+      }
       return { ok: true };
     }
-    this.inFlight.add(channelId);
+
+    const run = this.executeRefresh(channelId, options);
+    this.inFlight.set(channelId, run);
     try {
-      const rows = await this.db
-        .select()
-        .from(discordChannelConfigs)
-        .where(eq(discordChannelConfigs.channelId, channelId))
-        .limit(1);
-
-      const cfg: DiscordChannelConfig | undefined = rows[0];
-      if (
-        !cfg ||
-        !cfg.stickyPanelEnabled ||
-        (cfg.mode !== "pickup" && cfg.mode !== "both")
-      ) {
-        return {
-          ok: false,
-          error: "Sticky panel is not enabled for this channel.",
-        };
-      }
-
-      const channel = await this.client.channels.fetch(channelId).catch(() => null);
-      if (!isSendableChannel(channel)) {
-        return {
-          ok: false,
-          error: "Could not access Discord text channel for sticky panel.",
-        };
-      }
-
-      const scopeLabel: "global" | "private" =
-        cfg.queueScope === "private" ? "private" : "global";
-      const poolScope = computePoolScope(scopeLabel, cfg.discordServerId);
-      const snapshot = await loadScopeSnapshot(this.db, {
-        poolScope,
-        allowedRegions: cfg.allowedRegions,
-      });
-
-      const payload = buildStickyPanelMessage({
-        scopeLabel,
-        allowedRegions: cfg.allowedRegions,
-        activeMappools: snapshot.activeMappools,
-        buckets: snapshot.buckets,
-        activeMatches: snapshot.activeMatches,
-      });
-
-      if (cfg.stickyMessageId && !options.forceRepost) {
-        try {
-          const existingMsg = await channel.messages.fetch(cfg.stickyMessageId);
-          await existingMsg.edit({
-            embeds: payload.embeds,
-            components: payload.components,
-            allowedMentions: payload.allowedMentions,
-          });
-          return { ok: true, messageId: cfg.stickyMessageId };
-        } catch (err: unknown) {
-          if (!isUnknownMessageError(err)) {
-            throw err;
-          }
-          // Fall through to repost if message was deleted
-        }
-      } else if (cfg.stickyMessageId && options.forceRepost) {
-        try {
-          const oldMsg = await channel.messages.fetch(cfg.stickyMessageId);
-          await oldMsg.delete();
-        } catch {
-          // Ignore already deleted or missing permissions
-        }
-      }
-
-      const sent = await channel.send(payload);
-      await this.db
-        .update(discordChannelConfigs)
-        .set({
-          stickyMessageId: sent.id,
-          updatedAt: new Date(),
-        })
-        .where(eq(discordChannelConfigs.channelId, channelId));
-
-      return { ok: true, messageId: sent.id };
+      return await run;
     } finally {
-      this.inFlight.delete(channelId);
+      if (this.inFlight.get(channelId) === run) {
+        this.inFlight.delete(channelId);
+      }
+      const needsRepost = this.pendingForceRepost.delete(channelId);
+      const isDirty = this.dirty.delete(channelId);
+      if (needsRepost || isDirty) {
+        void this.refreshChannelPanel(channelId, {
+          forceRepost: needsRepost,
+        }).catch((err: unknown) => {
+          this.logger.warn("sticky_panel_dirty_refresh_failed", {
+            channelId,
+            error: serializeError(err),
+          });
+        });
+      }
     }
+  }
+
+  private async executeRefresh(
+    channelId: string,
+    options: { forceRepost?: boolean },
+  ): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+    const rows = await this.db
+      .select()
+      .from(discordChannelConfigs)
+      .where(eq(discordChannelConfigs.channelId, channelId))
+      .limit(1);
+
+    const cfg: DiscordChannelConfig | undefined = rows[0];
+    if (
+      !cfg ||
+      !cfg.stickyPanelEnabled ||
+      (cfg.mode !== "pickup" && cfg.mode !== "both")
+    ) {
+      return {
+        ok: false,
+        error: "Sticky panel is not enabled for this channel.",
+      };
+    }
+
+    const channel = await this.client.channels.fetch(channelId).catch(() => null);
+    if (!isSendableChannel(channel)) {
+      return {
+        ok: false,
+        error: "Could not access Discord text channel for sticky panel.",
+      };
+    }
+
+    const scopeLabel: "global" | "private" =
+      cfg.queueScope === "private" ? "private" : "global";
+    const poolScope = computePoolScope(scopeLabel, cfg.discordServerId);
+    const snapshot = await loadScopeSnapshot(this.db, {
+      poolScope,
+      allowedRegions: cfg.allowedRegions,
+    });
+
+    const payload = buildStickyPanelMessage({
+      scopeLabel,
+      allowedRegions: cfg.allowedRegions,
+      activeMappools: snapshot.activeMappools,
+      buckets: snapshot.buckets,
+      activeMatches: snapshot.activeMatches,
+    });
+
+    if (cfg.stickyMessageId && !options.forceRepost) {
+      try {
+        const existingMsg = await channel.messages.fetch(cfg.stickyMessageId);
+        await existingMsg.edit({
+          embeds: payload.embeds,
+          components: payload.components,
+          allowedMentions: payload.allowedMentions,
+        });
+        return { ok: true, messageId: cfg.stickyMessageId };
+      } catch (err: unknown) {
+        if (!isUnknownMessageError(err)) {
+          throw err;
+        }
+        // Fall through to repost if message was deleted
+      }
+    } else if (cfg.stickyMessageId && options.forceRepost) {
+      try {
+        const oldMsg = await channel.messages.fetch(cfg.stickyMessageId);
+        await oldMsg.delete();
+      } catch {
+        // Ignore already deleted or missing permissions
+      }
+    }
+
+    const sent = await channel.send(payload);
+    await this.db
+      .update(discordChannelConfigs)
+      .set({
+        stickyMessageId: sent.id,
+        updatedAt: new Date(),
+      })
+      .where(eq(discordChannelConfigs.channelId, channelId));
+
+    return { ok: true, messageId: sent.id };
   }
 
   shutdown(): void {
@@ -398,5 +457,8 @@ export class StickyPanelManager {
       clearTimeout(timer);
     }
     this.timers.clear();
+    this.firstScheduledAt.clear();
+    this.dirty.clear();
+    this.pendingForceRepost.clear();
   }
 }

@@ -2,10 +2,10 @@ import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm"
 import {
   discordChannelConfigs,
   discordFeedDeliveries,
-  discordLinks,
   maps,
   matches,
   matchParticipants,
+  pickupActivePlayers,
   pickupMatches,
   pickupMatchPlayers,
   playerRatings,
@@ -280,6 +280,7 @@ export async function correlateMatchToPickup(
       return { matched: false as const };
     }
 
+    const maxPickupStartedAt = new Date(match.startedAt.getTime() + 60_000);
     const activeCandidates = await tx
       .select()
       .from(pickupMatches)
@@ -290,6 +291,7 @@ export async function correlateMatchToPickup(
           eq(pickupMatches.region, match.region),
           isNull(pickupMatches.matchId),
           lte(pickupMatches.startedAt, match.endedAt),
+          lte(pickupMatches.startedAt, maxPickupStartedAt),
         ),
       )
       .orderBy(
@@ -342,6 +344,7 @@ export async function correlateMatchToPickup(
         status: "completed",
         matchId: match.id,
         completedAt: match.endedAt,
+        resultDeliveredAt: null,
         updatedAt: now,
       })
       .where(
@@ -357,6 +360,10 @@ export async function correlateMatchToPickup(
       return { matched: false as const };
     }
 
+    await tx
+      .delete(pickupActivePlayers)
+      .where(eq(pickupActivePlayers.pickupMatchId, chosenPickup.id));
+
     // Deduplicate against Ranked Match Feed for any pickup origin channel
     const uniqueOriginChannels = Array.from(
       new Set(updatedPickup.originChannelsJson.map((o) => o.channelId)),
@@ -369,6 +376,8 @@ export async function correlateMatchToPickup(
             channelId,
             matchId: match.id,
             deliveredAt: now,
+            deliveryStatus: "delivered",
+            updatedAt: now,
           })),
         )
         .onConflictDoNothing();
@@ -380,6 +389,38 @@ export async function correlateMatchToPickup(
       players: chosenPlayers,
     };
   });
+}
+
+export async function findPendingPickupResultForMatch(
+  db: Database,
+  matchId: number,
+): Promise<PickupMatch | null> {
+  const rows = await db
+    .select()
+    .from(pickupMatches)
+    .where(
+      and(
+        eq(pickupMatches.matchId, matchId),
+        eq(pickupMatches.status, "completed"),
+        isNull(pickupMatches.resultDeliveredAt),
+      ),
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+export async function markPickupResultDelivered(
+  db: Database,
+  pickupId: number,
+  now: Date = new Date(),
+): Promise<void> {
+  await db
+    .update(pickupMatches)
+    .set({
+      resultDeliveredAt: now,
+      updatedAt: now,
+    })
+    .where(eq(pickupMatches.id, pickupId));
 }
 
 /**
@@ -412,7 +453,7 @@ export async function loadMatchResultView(
       mapThumbnailR2Key: maps.thumbnailR2Key,
     })
     .from(matches)
-    .innerJoin(servers, eq(matches.serverId, servers.id))
+    .leftJoin(servers, eq(matches.serverId, servers.id))
     .leftJoin(maps, eq(maps.slug, matches.mapName))
     .where(eq(matches.id, matchId))
     .limit(1);
@@ -444,17 +485,8 @@ export async function loadMatchResultView(
     .map((p) => p.steamId)
     .filter((s): s is string => typeof s === "string" && s.length > 0);
 
-  const [discordLinkRows, historyRows, currentRatingRows, regionalLeaderboardRows] =
+  const [historyRows, currentRatingRows, regionalLeaderboardRows] =
     await Promise.all([
-      steamIds.length > 0
-        ? db
-            .select({
-              steamId: discordLinks.steamId,
-              discordUsername: discordLinks.discordUsername,
-            })
-            .from(discordLinks)
-            .where(inArray(discordLinks.steamId, steamIds))
-        : Promise.resolve([]),
       steamIds.length > 0
         ? db
             .select()
@@ -510,12 +542,8 @@ export async function loadMatchResultView(
         : Promise.resolve([]),
     ]);
 
-  const discordUsernames = new Map(
-    discordLinkRows.map((r) => [r.steamId, r.discordUsername]),
-  );
   const playerContexts = await resolvePlayerContexts(db, steamIds, {
     region: match.region,
-    discordUsernames,
   });
 
   const historyBySteam = new Map(historyRows.map((h) => [h.steamId, h]));
@@ -592,7 +620,7 @@ export async function loadMatchResultView(
       },
       env,
     ),
-    serverName: match.serverName,
+    serverName: match.serverName ?? "Warfork Ranked Server",
     durationSeconds: match.durationSeconds,
     overtimeSeconds: match.overtimeSeconds,
     forfeit: match.forfeit,
@@ -606,15 +634,19 @@ export async function loadMatchResultView(
   };
 }
 
+export const DEFAULT_FEED_STALE_PENDING_MS = 30_000;
+
 /**
  * Atomically claims all subscribed Ranked Match Feed channels for `(matchId, region)`
- * using `discord_feed_deliveries` (`ON CONFLICT DO NOTHING RETURNING channel_id`),
- * guaranteeing idempotent delivery and zero duplicates in `mode = 'both'` channels.
+ * using `discord_feed_deliveries` (`delivery_status = 'pending'`), and re-claims any
+ * stale `'pending'` rows older than `stalePendingMs` so transient Discord failures or
+ * crashes retry cleanly without double-posting.
  */
 export async function claimFeedChannelsForMatch(
   db: Database,
   matchId: number,
   region: string,
+  options: { now?: Date; stalePendingMs?: number } = {},
 ): Promise<string[]> {
   const subscribed = await db
     .select({ channelId: discordChannelConfigs.channelId })
@@ -630,25 +662,74 @@ export async function claimFeedChannelsForMatch(
     return [];
   }
 
-  const now = new Date();
+  const now = options.now ?? new Date();
+  const stalePendingMs =
+    options.stalePendingMs ?? DEFAULT_FEED_STALE_PENDING_MS;
+  const staleCutoff = new Date(now.getTime() - stalePendingMs);
+  const subscribedIds = subscribed.map((ch) => ch.channelId);
+
   const inserted = await db
     .insert(discordFeedDeliveries)
     .values(
-      subscribed.map((ch) => ({
-        channelId: ch.channelId,
+      subscribedIds.map((channelId) => ({
+        channelId,
         matchId,
         deliveredAt: now,
+        deliveryStatus: "pending",
+        updatedAt: now,
       })),
     )
     .onConflictDoNothing()
     .returning({ channelId: discordFeedDeliveries.channelId });
 
-  return inserted.map((r) => r.channelId);
+  const reclaimed = await db
+    .update(discordFeedDeliveries)
+    .set({
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(discordFeedDeliveries.matchId, matchId),
+        inArray(discordFeedDeliveries.channelId, subscribedIds),
+        eq(discordFeedDeliveries.deliveryStatus, "pending"),
+        lte(discordFeedDeliveries.updatedAt, staleCutoff),
+      ),
+    )
+    .returning({ channelId: discordFeedDeliveries.channelId });
+
+  return Array.from(
+    new Set([
+      ...inserted.map((r) => r.channelId),
+      ...reclaimed.map((r) => r.channelId),
+    ]),
+  );
+}
+
+export async function markFeedChannelDelivered(
+  db: Database,
+  channelId: string,
+  matchId: number,
+  now: Date = new Date(),
+): Promise<void> {
+  await db
+    .update(discordFeedDeliveries)
+    .set({
+      deliveryStatus: "delivered",
+      deliveredAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(discordFeedDeliveries.channelId, channelId),
+        eq(discordFeedDeliveries.matchId, matchId),
+      ),
+    );
 }
 
 /**
  * Fallback sweep query finding recent non-hidden Duel matches (default last 10m)
- * that may still need pickup correlation or Ranked Match Feed delivery.
+ * that still need pickup correlation (matching both SteamIDs in SQL), pending
+ * pickup result delivery, or Ranked Match Feed delivery/retry.
  */
 export async function findRecentUnprocessedMatchIds(
   db: Database,
@@ -658,6 +739,9 @@ export async function findRecentUnprocessedMatchIds(
   const windowMinutes = options.windowMinutes ?? 10;
   const limit = options.limit ?? 50;
   const cutoff = new Date(now.getTime() - windowMinutes * 60_000);
+  const staleFeedCutoff = new Date(
+    now.getTime() - DEFAULT_FEED_STALE_PENDING_MS,
+  );
 
   const rows = await db
     .select({ id: matches.id })
@@ -677,22 +761,48 @@ export async function findRecentUnprocessedMatchIds(
                 AND pm_act.gametype = 'duel'
                 AND pm_act.region = ${matches.region}
                 AND pm_act.match_id IS NULL
+                AND pm_act.started_at <= ${matches.endedAt}
+                AND pm_act.started_at <= (${matches.startedAt} + INTERVAL '60 seconds')
+                AND (
+                  SELECT COUNT(DISTINCT pmp.steam_id)
+                  FROM pickup_match_players pmp
+                  INNER JOIN match_participants mp
+                    ON mp.match_id = ${matches.id}
+                    AND mp.is_bot = false
+                    AND mp.steam_id = pmp.steam_id
+                  WHERE pmp.pickup_match_id = pm_act.id
+                ) = 2
             )
+          )
+          OR EXISTS (
+            SELECT 1 FROM pickup_matches pm_pend
+            WHERE pm_pend.match_id = ${matches.id}
+              AND pm_pend.status = 'completed'
+              AND pm_pend.result_delivered_at IS NULL
           )
           OR EXISTS (
             SELECT 1 FROM discord_channel_configs dcc
             WHERE dcc.mode IN ('feed', 'both')
               AND ${matches.region} = ANY(dcc.feed_regions)
-              AND NOT EXISTS (
-                SELECT 1 FROM discord_feed_deliveries dfd
-                WHERE dfd.channel_id = dcc.channel_id
-                  AND dfd.match_id = ${matches.id}
+              AND (
+                NOT EXISTS (
+                  SELECT 1 FROM discord_feed_deliveries dfd
+                  WHERE dfd.channel_id = dcc.channel_id
+                    AND dfd.match_id = ${matches.id}
+                )
+                OR EXISTS (
+                  SELECT 1 FROM discord_feed_deliveries dfd
+                  WHERE dfd.channel_id = dcc.channel_id
+                    AND dfd.match_id = ${matches.id}
+                    AND dfd.delivery_status = 'pending'
+                    AND dfd.updated_at <= ${staleFeedCutoff}
+                )
               )
           )
         )`,
       ),
     )
-    .orderBy(asc(matches.endedAt), asc(matches.id))
+    .orderBy(desc(matches.endedAt), desc(matches.id))
     .limit(limit);
 
   return rows.map((r) => r.id);

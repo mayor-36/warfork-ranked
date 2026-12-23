@@ -1,12 +1,28 @@
 import { z } from "zod";
 import { normalizeRegionSlug, REGIONS, type RegionSlug } from "../warfork/regions.js";
 
+export const KNOWN_UNSUPPORTED_GAMETYPES = [
+  "tdm",
+  "ca",
+  "ctf",
+  "ffa",
+  "bomb",
+  "race",
+] as const;
+
+export const KNOWN_GAMETYPE_SLUGS = [
+  "duel",
+  ...KNOWN_UNSUPPORTED_GAMETYPES,
+] as const;
+
 export const RESERVED_MAPPOOL_SLUGS = [
   "all",
   "default",
-  "duel",
   "eu",
   "na",
+  ...REGIONS,
+  ...REGIONS.map((region) => region.replace(/-/g, "_")),
+  ...KNOWN_GAMETYPE_SLUGS,
 ] as const;
 
 export const RESERVED_MAPPOOL_SLUG_SET: ReadonlySet<string> = new Set(
@@ -38,8 +54,10 @@ export const pickupMappoolUpsertSchema = z
         "Mappool slug must be 2-32 lowercase alphanumeric, underscore, or hyphen characters starting with a-z or 0-9",
       )
       .refine(
-        (val) => !RESERVED_MAPPOOL_SLUG_SET.has(val),
-        `Mappool slug cannot be a reserved token (${RESERVED_MAPPOOL_SLUGS.join(", ")})`,
+        (val) =>
+          !RESERVED_MAPPOOL_SLUG_SET.has(val) &&
+          normalizeRegionSlug(val) === null,
+        "Mappool slug cannot be a reserved region, gametype, or system token",
       ),
     displayName: z
       .string()

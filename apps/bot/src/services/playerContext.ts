@@ -110,6 +110,66 @@ export async function isSteamIdBanned(
   return rows.length > 0;
 }
 
+export async function getActiveBannedSteamIds(
+  db: Pick<Database, "select">,
+  steamIds: readonly string[],
+  now: Date = new Date(),
+): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(steamIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return new Set();
+  }
+  const rows = await db
+    .select({ steamId: playerBans.steamId })
+    .from(playerBans)
+    .where(
+      and(
+        inArray(playerBans.steamId, uniqueIds),
+        isNull(playerBans.revokedAt),
+        or(
+          isNull(playerBans.expiresAt),
+          sql`${playerBans.expiresAt} > ${now}`,
+        ),
+      ),
+    );
+  return new Set(rows.map((r) => r.steamId));
+}
+
+export async function getHiddenProfileSteamIds(
+  db: Pick<Database, "select">,
+  steamIds: readonly string[],
+  now: Date = new Date(),
+): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(steamIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return new Set();
+  }
+  const rows = await db
+    .select({ steamId: playerBans.steamId })
+    .from(playerBans)
+    .where(
+      and(
+        inArray(playerBans.steamId, uniqueIds),
+        eq(playerBans.hideProfile, true),
+        isNull(playerBans.revokedAt),
+        or(
+          isNull(playerBans.expiresAt),
+          sql`${playerBans.expiresAt} > ${now}`,
+        ),
+      ),
+    );
+  return new Set(rows.map((r) => r.steamId));
+}
+
+export async function isSteamIdProfileHidden(
+  db: Pick<Database, "select">,
+  steamId: string,
+  now: Date = new Date(),
+): Promise<boolean> {
+  const hidden = await getHiddenProfileSteamIds(db, [steamId], now);
+  return hidden.has(steamId);
+}
+
 export interface ResolvedPlayerContext {
   steamId: string;
   displayName: string;

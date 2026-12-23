@@ -8,6 +8,7 @@ import {
   parseQueueSpec,
   pickupMappoolUpsertSchema,
   RESERVED_MAPPOOL_SLUGS,
+  sanitizeEchoInput,
   sanitizeRconAnnouncementName,
 } from "../src/index.js";
 
@@ -29,7 +30,20 @@ describe("Pickup validation schemas", () => {
   });
 
   it("rejects reserved mappool slugs, control chars, empty pools, and unknown keys", () => {
-    for (const reserved of RESERVED_MAPPOOL_SLUGS) {
+    for (const reserved of [
+      ...RESERVED_MAPPOOL_SLUGS,
+      "eu-west",
+      "eu_west",
+      "na-east",
+      "na_east",
+      "ctf",
+      "tdm",
+      "ca",
+      "ffa",
+      "bomb",
+      "race",
+      "duel",
+    ]) {
       expect(
         pickupMappoolUpsertSchema.safeParse({
           slug: reserved,
@@ -255,11 +269,27 @@ describe("Pickup rating & text formatters", () => {
     expect(formatRatingDelta(1500, 1500)).toBe("1500 → 1500 (+0)");
   });
 
-  it("strips Warfork colors and escapes Discord markdown characters", () => {
+  it("strips Warfork colors and escapes Discord markdown, links, mentions, headings, and list bullets (M2)", () => {
     expect(escapeDiscordMarkdown("^1*evil*_~`|>\\^7name")).toBe(
       "\\*evil\\*\\_\\~\\`\\|\\>\\\\name",
     );
+    expect(escapeDiscordMarkdown("[Free Nitro](https://evil.example)")).toBe(
+      "\\[Free Nitro\\]\\(https://evil.example\\)",
+    );
+    expect(escapeDiscordMarkdown("<@123456> <#999> @everyone # Big")).toBe(
+      "\\<\\@123456\\> \\<\\#999\\> \\@everyone \\# Big",
+    );
+    expect(escapeDiscordMarkdown("- bullet\n- second")).toBe(
+      "\\- bullet\n\\- second",
+    );
     expect(escapeDiscordMarkdown("^2Normal Name")).toBe("Normal Name");
+  });
+
+  it("sanitizes echoed user input by stripping control chars, truncating, and escaping markdown (M3)", () => {
+    expect(
+      sanitizeEchoInput("[click](https://evil)\n@everyone", 20),
+    ).toBe("\\[click\\]\\(https://evil…");
+    expect(sanitizeEchoInput("  eu\t\r\nwest  ", 32)).toBe("eu west");
   });
 
   it("sanitizes player names for RCON say announcements", () => {

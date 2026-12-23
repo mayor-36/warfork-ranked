@@ -185,48 +185,52 @@ if (Astro.request.method === "POST") {
         );
       }
 
-      const existing = await writeAuth.db
-        .select({ id: pickupMappools.id })
-        .from(pickupMappools)
-        .where(eq(pickupMappools.slug, parsed.slug))
-        .limit(1);
-      const isCreate = existing.length === 0;
-      const now = new Date();
+      const isCreate = await writeAuth.db.transaction(async (tx) => {
+        const existing = await tx
+          .select({ id: pickupMappools.id })
+          .from(pickupMappools)
+          .where(eq(pickupMappools.slug, parsed.slug))
+          .limit(1);
+        const creating = existing.length === 0;
+        const now = new Date();
 
-      if (isCreate) {
-        await writeAuth.db.insert(pickupMappools).values({
-          slug: parsed.slug,
-          displayName: parsed.displayName,
-          gametype: parsed.gametype,
-          mapSlugs: parsed.mapSlugs,
-          isActive: parsed.isActive,
-          createdBySteamId: writeAuth.session.steamId,
-          updatedBySteamId: writeAuth.session.steamId,
-          createdAt: now,
-          updatedAt: now,
-        });
-      } else {
-        await writeAuth.db
-          .update(pickupMappools)
-          .set({
+        if (creating) {
+          await tx.insert(pickupMappools).values({
+            slug: parsed.slug,
             displayName: parsed.displayName,
             gametype: parsed.gametype,
             mapSlugs: parsed.mapSlugs,
             isActive: parsed.isActive,
+            createdBySteamId: writeAuth.session.steamId,
             updatedBySteamId: writeAuth.session.steamId,
+            createdAt: now,
             updatedAt: now,
-          })
-          .where(eq(pickupMappools.slug, parsed.slug));
-      }
+          });
+        } else {
+          await tx
+            .update(pickupMappools)
+            .set({
+              displayName: parsed.displayName,
+              gametype: parsed.gametype,
+              mapSlugs: parsed.mapSlugs,
+              isActive: parsed.isActive,
+              updatedBySteamId: writeAuth.session.steamId,
+              updatedAt: now,
+            })
+            .where(eq(pickupMappools.slug, parsed.slug));
+        }
 
-      await writeAuditLog(writeAuth.db, {
-        actorSteamId: writeAuth.session.steamId,
-        actorRole: writeAuth.session.role,
-        action: isCreate ? "mappool.create" : "mappool.update",
-        targetType: "pickup_mappool",
-        targetId: parsed.slug,
-        payload: parsed,
-        ipAddress: ip,
+        await writeAuditLog(tx, {
+          actorSteamId: writeAuth.session.steamId,
+          actorRole: writeAuth.session.role,
+          action: creating ? "mappool.create" : "mappool.update",
+          targetType: "pickup_mappool",
+          targetId: parsed.slug,
+          payload: parsed,
+          ipAddress: ip,
+        });
+
+        return creating;
       });
 
       return redirectWithStatus("/admin/maps", {
@@ -241,28 +245,30 @@ if (Astro.request.method === "POST") {
         throw new Error("Missing mappool slug.");
       }
 
-      const updated = await writeAuth.db
-        .update(pickupMappools)
-        .set({
-          isActive: nextActive,
-          updatedBySteamId: writeAuth.session.steamId,
-          updatedAt: new Date(),
-        })
-        .where(eq(pickupMappools.slug, slug))
-        .returning({ slug: pickupMappools.slug });
+      await writeAuth.db.transaction(async (tx) => {
+        const updated = await tx
+          .update(pickupMappools)
+          .set({
+            isActive: nextActive,
+            updatedBySteamId: writeAuth.session.steamId,
+            updatedAt: new Date(),
+          })
+          .where(eq(pickupMappools.slug, slug))
+          .returning({ slug: pickupMappools.slug });
 
-      if (updated.length === 0) {
-        throw new Error(`Pickup mappool "${slug}" not found.`);
-      }
+        if (updated.length === 0) {
+          throw new Error(`Pickup mappool "${slug}" not found.`);
+        }
 
-      await writeAuditLog(writeAuth.db, {
-        actorSteamId: writeAuth.session.steamId,
-        actorRole: writeAuth.session.role,
-        action: "mappool.update",
-        targetType: "pickup_mappool",
-        targetId: slug,
-        payload: { isActive: nextActive },
-        ipAddress: ip,
+        await writeAuditLog(tx, {
+          actorSteamId: writeAuth.session.steamId,
+          actorRole: writeAuth.session.role,
+          action: "mappool.update",
+          targetType: "pickup_mappool",
+          targetId: slug,
+          payload: { isActive: nextActive },
+          ipAddress: ip,
+        });
       });
 
       return redirectWithStatus("/admin/maps", {
@@ -276,31 +282,35 @@ if (Astro.request.method === "POST") {
         throw new Error("Missing mappool slug.");
       }
 
-      const deleted = await writeAuth.db
-        .delete(pickupMappools)
-        .where(eq(pickupMappools.slug, slug))
-        .returning({
-          slug: pickupMappools.slug,
-          displayName: pickupMappools.displayName,
-          mapSlugs: pickupMappools.mapSlugs,
+      const removed = await writeAuth.db.transaction(async (tx) => {
+        const deleted = await tx
+          .delete(pickupMappools)
+          .where(eq(pickupMappools.slug, slug))
+          .returning({
+            slug: pickupMappools.slug,
+            displayName: pickupMappools.displayName,
+            mapSlugs: pickupMappools.mapSlugs,
+          });
+
+        const row = deleted[0];
+        if (!row) {
+          throw new Error(`Pickup mappool "${slug}" not found.`);
+        }
+
+        await writeAuditLog(tx, {
+          actorSteamId: writeAuth.session.steamId,
+          actorRole: writeAuth.session.role,
+          action: "mappool.delete",
+          targetType: "pickup_mappool",
+          targetId: row.slug,
+          payload: {
+            displayName: row.displayName,
+            mapSlugs: row.mapSlugs,
+          },
+          ipAddress: ip,
         });
 
-      const removed = deleted[0];
-      if (!removed) {
-        throw new Error(`Pickup mappool "${slug}" not found.`);
-      }
-
-      await writeAuditLog(writeAuth.db, {
-        actorSteamId: writeAuth.session.steamId,
-        actorRole: writeAuth.session.role,
-        action: "mappool.delete",
-        targetType: "pickup_mappool",
-        targetId: removed.slug,
-        payload: {
-          displayName: removed.displayName,
-          mapSlugs: removed.mapSlugs,
-        },
-        ipAddress: ip,
+        return row;
       });
 
       return redirectWithStatus("/admin/maps", {

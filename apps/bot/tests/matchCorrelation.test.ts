@@ -23,6 +23,7 @@ import {
   computePostAndPreMatchRanks,
   correlateMatchToPickup,
   findRecentUnprocessedMatchIds,
+  markFeedChannelDelivered,
   type MatchResultView,
 } from "../src/services/matchCorrelation.js";
 import { parseMatchIngestedPayload } from "../src/services/matchListener.js";
@@ -521,13 +522,33 @@ describePg("Match correlation & Ranked Match Feed PostgreSQL integration", () =>
     const claimed = await claimFeedChannelsForMatch(db, match!.id, "eu-west");
     expect(claimed).toEqual([CH_FEED_EU]);
 
-    // Idempotent repeat claim -> empty
+    // Idempotent repeat claim immediately -> empty (still fresh pending)
     const claimedAgain = await claimFeedChannelsForMatch(
       db,
       match!.id,
       "eu-west",
     );
     expect(claimedAgain).toEqual([]);
+
+    // After stale pending window elapses without delivery, channel is reclaimed for retry (M5)
+    const reclaimed = await claimFeedChannelsForMatch(db, match!.id, "eu-west", {
+      now: new Date(Date.now() + 60_000),
+      stalePendingMs: 30_000,
+    });
+    expect(reclaimed).toEqual([CH_FEED_EU]);
+
+    // Once marked delivered, even future calls never reclaim it
+    await markFeedChannelDelivered(db, CH_FEED_EU, match!.id);
+    const afterDelivered = await claimFeedChannelsForMatch(
+      db,
+      match!.id,
+      "eu-west",
+      {
+        now: new Date(Date.now() + 120_000),
+        stalePendingMs: 30_000,
+      },
+    );
+    expect(afterDelivered).toEqual([]);
   });
 
   it("skips hidden matches in correlation and fallback sweep", async () => {

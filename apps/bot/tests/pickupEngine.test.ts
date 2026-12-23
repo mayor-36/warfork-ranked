@@ -27,6 +27,13 @@ import {
   updateUserAutoReady,
   voteCancelPickup,
 } from "../src/services/pickupEngine.js";
+import {
+  checkLinkRateLimit,
+  clearLinkFailures,
+  recordLinkFailure,
+  resetLinkRateLimitForTests,
+} from "../src/handlers/linkCommands.js";
+import { createJsonLogger, serializeError } from "../src/logger.js";
 import { resolveBotPlayerNames } from "../src/services/playerContext.js";
 
 describe("Pickup engine pure state machine helpers", () => {
@@ -197,6 +204,51 @@ describe("Pickup engine pure state machine helpers", () => {
         slurAllowlist: [],
       }).displayName,
     ).toBe("[Redacted]");
+  });
+
+  it("redacts sensitive keys, DB credentials, and Drizzle params in bot logger", () => {
+    const lines: string[] = [];
+    const logger = createJsonLogger({
+      writeStdout: (line) => lines.push(line),
+      writeStderr: (line) => lines.push(line),
+    });
+
+    logger.error("test_event", {
+      tokenHash: "secret_hash",
+      password: "pw",
+      params: ["secret_param"],
+      nested: { authorization: "Bearer abc123" },
+      error: serializeError(
+        new Error(
+          "Failed query: postgres://warfork_bot:supersecret@postgres:5432/db\nparams: secret1, secret2",
+        ),
+      ),
+    });
+
+    const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(parsed.tokenHash).toBe("[REDACTED]");
+    expect(parsed.password).toBe("[REDACTED]");
+    expect(parsed.params).toBe("[REDACTED]");
+    expect((parsed.nested as Record<string, unknown>).authorization).toBe(
+      "[REDACTED]",
+    );
+    const errMsg = (parsed.error as { message: string }).message;
+    expect(errMsg).not.toContain("supersecret");
+    expect(errMsg).not.toContain("secret1");
+  });
+
+  it("rate-limits repeated failed /link attempts per Discord user", () => {
+    resetLinkRateLimitForTests();
+    const uid = "user_rate_test";
+    const t0 = 1_000_000;
+    for (let i = 0; i < 5; i++) {
+      expect(checkLinkRateLimit(uid, t0 + i * 1000).allowed).toBe(true);
+      recordLinkFailure(uid, t0 + i * 1000);
+    }
+    const blocked = checkLinkRateLimit(uid, t0 + 6000);
+    expect(blocked.allowed).toBe(false);
+    clearLinkFailures(uid);
+    expect(checkLinkRateLimit(uid, t0 + 7000).allowed).toBe(true);
   });
 });
 
@@ -495,6 +547,194 @@ describePg("Pickup engine PostgreSQL integration", () => {
       await db
         .delete(pickupMatches)
         .where(eq(pickupMatches.id, startedRes.pickup.id));
+    }
+  });
+
+  it("prevents same-user double-join and cross-bucket races without 40P01 deadlocks (C1)", async () => {
+    const STEAM_C = "76561198300000003";
+    const DISCORD_C = "700000000000000003";
+    await db
+      .insert(discordLinks)
+      .values({
+        steamId: STEAM_C,
+        discordUserId: DISCORD_C,
+        discordUsername: "PlayerC",
+      })
+      .onConflictDoNothing();
+
+    const createdIds: number[] = [];
+    try {
+      const t0 = new Date("2026-12-23T08:00:00Z");
+
+      // (a) B and C wait in eu-west; A sends two concurrent joins into eu-west
+      await joinQueue(db, {
+        discordUserId: DISCORD_B,
+        guildId: GUILD_1,
+        channelId: CHANNEL_1,
+        poolScope: "global",
+        region: "eu-west",
+        mappoolSlug: null,
+        now: t0,
+      });
+      await joinQueue(db, {
+        discordUserId: DISCORD_C,
+        guildId: GUILD_1,
+        channelId: CHANNEL_1,
+        poolScope: "global",
+        region: "na-east",
+        mappoolSlug: null,
+        now: t0,
+      });
+
+      const [r1, r2] = await Promise.all([
+        joinQueue(db, {
+          discordUserId: DISCORD_A,
+          guildId: GUILD_1,
+          channelId: CHANNEL_2,
+          poolScope: "global",
+          region: "eu-west",
+          mappoolSlug: null,
+          now: t0,
+        }),
+        joinQueue(db, {
+          discordUserId: DISCORD_A,
+          guildId: GUILD_1,
+          channelId: CHANNEL_2,
+          poolScope: "global",
+          region: "na-east",
+          mappoolSlug: null,
+          now: t0,
+        }),
+      ]);
+
+      const started = [r1, r2].filter(
+        (r) => r.ok && (r.outcome === "started" || r.outcome === "check_in"),
+      );
+      expect(started).toHaveLength(1);
+      const rejected = [r1, r2].filter(
+        (r) => !r.ok && r.code === "already_in_match",
+      );
+      expect(rejected).toHaveLength(1);
+
+      for (const s of started) {
+        if (s.ok && (s.outcome === "started" || s.outcome === "check_in")) {
+          createdIds.push(s.pickup.id);
+        }
+      }
+    } finally {
+      if (createdIds.length > 0) {
+        await db
+          .delete(pickupMatches)
+          .where(inArray(pickupMatches.id, createdIds))
+          .catch(() => {});
+      }
+      await db
+        .delete(pickupQueueEntries)
+        .where(
+          inArray(pickupQueueEntries.discordUserId, [
+            DISCORD_A,
+            DISCORD_B,
+            DISCORD_C,
+          ]),
+        )
+        .catch(() => {});
+      await db
+        .delete(discordLinks)
+        .where(eq(discordLinks.discordUserId, DISCORD_C))
+        .catch(() => {});
+    }
+  });
+
+  it("rejects late confirmCheckInReady after check_in_expires_at and restores original joined_at + repop on timeout (M7)", async () => {
+    const STEAM_C = "76561198300000004";
+    const DISCORD_C = "700000000000000004";
+    await db
+      .insert(discordLinks)
+      .values({
+        steamId: STEAM_C,
+        discordUserId: DISCORD_C,
+        discordUsername: "PlayerC2",
+      })
+      .onConflictDoNothing();
+
+    const createdIds: number[] = [];
+    try {
+      await updateUserAutoReady(db, DISCORD_A, false);
+      const t0 = new Date("2026-12-23T09:00:00Z");
+      await joinQueue(db, {
+        discordUserId: DISCORD_A,
+        guildId: GUILD_1,
+        channelId: CHANNEL_1,
+        poolScope: "global",
+        region: "eu-west",
+        mappoolSlug: null,
+        now: t0,
+      });
+
+      // 3 min later B joins -> check_in (A unready, B ready)
+      const t3m = new Date(t0.getTime() + 3 * 60_000);
+      const pop = await joinQueue(db, {
+        discordUserId: DISCORD_B,
+        guildId: GUILD_1,
+        channelId: CHANNEL_2,
+        poolScope: "global",
+        region: "eu-west",
+        mappoolSlug: null,
+        now: t3m,
+      });
+      expect(pop.ok && pop.outcome === "check_in").toBe(true);
+      if (!pop.ok || pop.outcome !== "check_in") return;
+      createdIds.push(pop.pickup.id);
+
+      // Late Ready after 65s must be rejected
+      const late = await confirmCheckInReady(db, pop.pickup.id, DISCORD_A, {
+        now: new Date(t3m.getTime() + 65_000),
+      });
+      expect(late).toEqual({ ok: false, code: "check_in_expired" });
+
+      // While check-in is open, C queues into eu-west
+      await joinQueue(db, {
+        discordUserId: DISCORD_C,
+        guildId: GUILD_1,
+        channelId: CHANNEL_1,
+        poolScope: "global",
+        region: "eu-west",
+        mappoolSlug: null,
+        now: new Date(t3m.getTime() + 30_000),
+      });
+
+      // Check-in times out -> B is restored through locked join path and immediately pops with C!
+      const timeout = await cancelCheckIn(db, pop.pickup.id, {
+        reason: "check_in_timeout",
+        now: new Date(t3m.getTime() + 65_000),
+      });
+      expect(timeout.ok).toBe(true);
+      if (!timeout.ok) return;
+      expect(timeout.repoppedPickups).toHaveLength(1);
+      if (timeout.repoppedPickups[0]) {
+        createdIds.push(timeout.repoppedPickups[0].pickup.id);
+      }
+    } finally {
+      if (createdIds.length > 0) {
+        await db
+          .delete(pickupMatches)
+          .where(inArray(pickupMatches.id, createdIds))
+          .catch(() => {});
+      }
+      await db
+        .delete(pickupQueueEntries)
+        .where(
+          inArray(pickupQueueEntries.discordUserId, [
+            DISCORD_A,
+            DISCORD_B,
+            DISCORD_C,
+          ]),
+        )
+        .catch(() => {});
+      await db
+        .delete(discordLinks)
+        .where(eq(discordLinks.discordUserId, DISCORD_C))
+        .catch(() => {});
     }
   });
 });

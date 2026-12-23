@@ -9,6 +9,7 @@ import {
 } from "../src/http/server.js";
 import {
   isAllowedBotSourceIp,
+  resetBotServerLeasesForTests,
   verifyBotInternalToken,
   type BotCandidateServer,
 } from "../src/http/botInternal.js";
@@ -74,20 +75,25 @@ describe("Bot-internal IP & token guards", () => {
     expect(isAllowedBotSourceIp(undefined)).toBe(false);
   });
 
-  it("returns 503 when BOT_INTERNAL_API_TOKEN is unset and 401 on wrong/missing tokens", () => {
+  it("returns 503 when BOT_INTERNAL_API_TOKEN is unset or too short and 401 on wrong/missing tokens", () => {
+    const strongToken = "a".repeat(32);
     expect(verifyBotInternalToken("Bearer anything", undefined)).toMatchObject({
       ok: false,
       status: 503,
     });
-    expect(verifyBotInternalToken(undefined, "secret-token")).toMatchObject({
+    expect(verifyBotInternalToken("Bearer short", "short-token")).toMatchObject({
+      ok: false,
+      status: 503,
+    });
+    expect(verifyBotInternalToken(undefined, strongToken)).toMatchObject({
       ok: false,
       status: 401,
     });
-    expect(verifyBotInternalToken("Bearer wrong", "secret-token")).toMatchObject({
+    expect(verifyBotInternalToken("Bearer wrong", strongToken)).toMatchObject({
       ok: false,
       status: 401,
     });
-    expect(verifyBotInternalToken("Bearer secret-token", "secret-token")).toEqual({
+    expect(verifyBotInternalToken(`Bearer ${strongToken}`, strongToken)).toEqual({
       ok: true,
     });
   });
@@ -101,6 +107,7 @@ describe("Worker /api/bot-internal/* endpoints", () => {
   let regionalServers: BotCandidateServer[] = [];
   let activeDuelMaps = new Set<string>(["wfdm12", "wfdm2", "36dm22"]);
   let probeResults = new Map<string, UdpServerQueryResult>();
+  let ownedPickupServers = new Map<number, { serverId: number; region: string }>();
 
   const rconCalls: Array<{
     serverSlug: string;
@@ -135,6 +142,18 @@ describe("Worker /api/bot-internal/* endpoints", () => {
           rconCalls.push({ serverSlug: srv.slug, command: input });
           return rconHandler(srv, input as never);
         },
+        verifyPickupServerOwnershipFn: async ({
+          pickupId,
+          serverId,
+          serverRegion,
+        }) => {
+          const owned = ownedPickupServers.get(pickupId);
+          return (
+            owned !== undefined &&
+            owned.serverId === serverId &&
+            owned.region === serverRegion
+          );
+        },
       },
     });
     const port = await startInternalApiServer(server, "127.0.0.1", 0);
@@ -156,6 +175,7 @@ describe("Worker /api/bot-internal/* endpoints", () => {
   });
 
   beforeEach(() => {
+    resetBotServerLeasesForTests();
     currentRemoteIp = "::ffff:172.18.0.5";
     activeDuelMaps = new Set(["wfdm12", "wfdm2", "36dm22"]);
     regionalServers = [
@@ -164,6 +184,7 @@ describe("Worker /api/bot-internal/* endpoints", () => {
       makeCandidate({ id: 3, slug: "eu-duel-3" }),
     ];
     probeResults = new Map();
+    ownedPickupServers = new Map([[50, { serverId: 1, region: "eu-west" }]]);
     rconCalls.length = 0;
     rconHandler = async (srv, input) => ({
       ok: true,
@@ -408,15 +429,100 @@ describe("Worker /api/bot-internal/* endpoints", () => {
     });
 
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({
-      ok: true,
+    const json = (await res.json()) as {
+      ok: boolean;
+      server: { id: number; slug: string } | null;
+      mapSwitched: boolean;
+      warning?: string;
+    };
+    expect(json).toMatchObject({
+      ok: false,
       server: { id: 1, slug: "eu-duel-1" },
       mapSwitched: false,
-      warning: "UDP RCON timed out",
     });
+    // Must return generic warning without leaking internal RCON/IP details
+    expect(json.warning).toMatch(/automatic map switch failed/i);
+    expect(json.warning).not.toContain("10.99.0.1");
+    expect(json.warning).not.toContain("UDP RCON timed out");
   });
 
-  it("supports /api/bot-internal/servers/reroll with 404/400/200 responses", async () => {
+  it("prevents two concurrent /provision calls from assigning the same idle server (H1)", async () => {
+    probeResults.set("203.0.113.1:44400", makeOnlineProbe([], 10));
+    probeResults.set("203.0.113.2:44400", makeOnlineProbe([], 20));
+
+    const [r1, r2] = await Promise.all([
+      fetch(`${baseUrl}/api/bot-internal/servers/provision`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          pickupId: 201,
+          region: "eu-west",
+          mapSlug: "wfdm12",
+          playerNames: ["A1", "A2"],
+        }),
+      }),
+      fetch(`${baseUrl}/api/bot-internal/servers/provision`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          pickupId: 202,
+          region: "eu-west",
+          mapSlug: "wfdm2",
+          playerNames: ["B1", "B2"],
+        }),
+      }),
+    ]);
+
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    const b1 = (await r1.json()) as { server: { id: number } | null };
+    const b2 = (await r2.json()) as { server: { id: number } | null };
+    expect(b1.server).not.toBeNull();
+    expect(b2.server).not.toBeNull();
+    expect(b1.server?.id).not.toBe(b2.server?.id);
+  });
+
+  it("rejects proxied requests carrying X-Forwarded-For or CF-Connecting-IP (M12)", async () => {
+    const xffRes = await fetch(`${baseUrl}/api/bot-internal/servers/provision`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${botToken}`,
+        "Content-Type": "application/json",
+        "X-Forwarded-For": "1.2.3.4",
+      },
+      body: JSON.stringify({
+        pickupId: 300,
+        region: "eu-west",
+        mapSlug: "wfdm12",
+        playerNames: ["A", "B"],
+      }),
+    });
+    expect(xffRes.status).toBe(403);
+
+    const cfRes = await fetch(`${baseUrl}/api/bot-internal/servers/provision`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${botToken}`,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "1.2.3.4",
+      },
+      body: JSON.stringify({
+        pickupId: 300,
+        region: "eu-west",
+        mapSlug: "wfdm12",
+        playerNames: ["A", "B"],
+      }),
+    });
+    expect(cfRes.status).toBe(403);
+  });
+
+  it("supports /api/bot-internal/servers/reroll and denies unowned serverId with 409 (H3)", async () => {
     const missingServer = await fetch(
       `${baseUrl}/api/bot-internal/servers/reroll`,
       {
@@ -434,6 +540,46 @@ describe("Worker /api/bot-internal/* endpoints", () => {
       },
     );
     expect(missingServer.status).toBe(404);
+
+    // Pickup 50 owns server 1, NOT server 2 -> must return 409 and send zero RCON
+    const wrongServer = await fetch(
+      `${baseUrl}/api/bot-internal/servers/reroll`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          pickupId: 50,
+          serverId: 2,
+          mapSlug: "36dm22",
+          playerNames: ["P1", "P2"],
+        }),
+      },
+    );
+    expect(wrongServer.status).toBe(409);
+    expect(rconCalls).toHaveLength(0);
+
+    // Inactive/unknown pickup 999 -> must return 409
+    const unknownPickup = await fetch(
+      `${baseUrl}/api/bot-internal/servers/reroll`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          pickupId: 999,
+          serverId: 1,
+          mapSlug: "36dm22",
+          playerNames: ["P1", "P2"],
+        }),
+      },
+    );
+    expect(unknownPickup.status).toBe(409);
+    expect(rconCalls).toHaveLength(0);
 
     const badMap = await fetch(`${baseUrl}/api/bot-internal/servers/reroll`, {
       method: "POST",

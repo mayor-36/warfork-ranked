@@ -87,9 +87,8 @@ export async function ensureBotRole(
         EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
 
-        -- Public & shared read-only tables
+        -- Public & shared read-only tables (excluding servers, granted column-level below)
         FOREACH tbl IN ARRAY ARRAY[
-          'servers',
           'live_server_snapshots',
           'players',
           'player_aliases',
@@ -111,6 +110,14 @@ export async function ensureBotRole(
           END IF;
         END LOOP;
 
+        -- Column-level SELECT on servers (never expose RCON, SFTP, or API token columns)
+        IF to_regclass('public.servers') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT (id, slug, name, host, udp_port, region, is_active, archived_at, created_at, updated_at) ON TABLE public.servers TO %I',
+            v_user
+          );
+        END IF;
+
         -- Bot-owned & Discord link tables (full CRUD)
         FOREACH tbl IN ARRAY ARRAY[
           'discord_links',
@@ -121,6 +128,7 @@ export async function ensureBotRole(
           'pickup_queue_entries',
           'pickup_matches',
           'pickup_match_players',
+          'pickup_active_players',
           'discord_feed_deliveries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN

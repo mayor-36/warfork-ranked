@@ -171,6 +171,7 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
       "pickup_queue_entries",
       "pickup_matches",
       "pickup_match_players",
+      "pickup_active_players",
       "discord_feed_deliveries",
     ];
 
@@ -254,6 +255,19 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
         botPool.query(`SELECT * FROM ${tbl} LIMIT 1`),
       ).rejects.toThrow(/permission denied/i);
     }
+
+    // warfork_bot allowed safe server columns, denied RCON/SFTP/API secret columns
+    await expect(
+      botPool.query(
+        "SELECT id, slug, name, host, udp_port, region FROM servers LIMIT 1",
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      botPool.query("SELECT rcon_password_enc FROM servers LIMIT 1"),
+    ).rejects.toThrow(/permission denied/i);
+    await expect(
+      botPool.query("SELECT api_token_hash FROM servers LIMIT 1"),
+    ).rejects.toThrow(/permission denied/i);
 
     // warfork_bot denied INSERT on discord_link_tokens & UPDATE on worker-owned tables
     await expect(

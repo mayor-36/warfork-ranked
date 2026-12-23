@@ -72,7 +72,7 @@ export type AuditTargetType =
   | "pickup_match";
 
 export async function writeAuditLog(
-  db: Database,
+  db: Pick<Database, "insert">,
   entry: {
     actorSteamId: string;
     actorRole: AdminRole | "denied";

@@ -38,6 +38,7 @@ function makePickup(overrides: Partial<PickupMatch> = {}): PickupMatch {
     checkInExpiresAt: null,
     startedAt: now,
     completedAt: null,
+    resultDeliveredAt: null,
     expiresAt: new Date(now.getTime() + 45 * 60_000),
     cancelReason: null,
     originChannelsJson: [],
@@ -65,6 +66,8 @@ function makePlayer(
     isProvisionalBefore: false,
     originServerId: "100",
     originChannelId: "200",
+    queueJoinedAt: null,
+    savedQueuesJson: [],
     ...overrides,
   };
 }

@@ -5,12 +5,14 @@ import {
   discordLinks,
   discordServerConfigs,
   maps,
+  pickupActivePlayers,
   pickupMappools,
   pickupMatches,
   pickupMatchPlayers,
   pickupQueueEntries,
   pickupUserPrefs,
   playerRatings,
+  servers,
   type Database,
   type DiscordChannelConfig,
   type DiscordServerConfig,
@@ -18,6 +20,7 @@ import {
   type PickupMatch,
   type PickupMatchPlayer,
   type PickupOriginChannel,
+  type PickupSavedQueueEntry,
 } from "@warfork-ranked/db";
 import type { AdminRole } from "@warfork-ranked/shared";
 import { writeBotAuditLog } from "../audit.js";
@@ -122,9 +125,58 @@ export function selectNextRerollMap(params: {
   };
 }
 
+export const GLOBAL_MATCHMAKING_LOCK_KEY = "warfork:pickup:matchmaking:v1";
+
 export function computeBucketLockKeys(bucketKey: string): [number, number] {
   const digest = createHash("sha256").update(bucketKey, "utf8").digest();
   return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}
+
+async function acquireMatchmakingLock(
+  tx: Pick<Database, "execute">,
+): Promise<void> {
+  const [lockHi, lockLo] = computeBucketLockKeys(GLOBAL_MATCHMAKING_LOCK_KEY);
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(${lockHi}, ${lockLo})`);
+}
+
+async function findActivePickupIdForPlayer(
+  tx: Pick<Database, "select">,
+  discordUserId: string,
+  steamId: string,
+): Promise<number | null> {
+  const activeFast = await tx
+    .select({ pickupMatchId: pickupActivePlayers.pickupMatchId })
+    .from(pickupActivePlayers)
+    .where(
+      or(
+        eq(pickupActivePlayers.discordUserId, discordUserId),
+        eq(pickupActivePlayers.steamId, steamId),
+      ),
+    )
+    .limit(1);
+  if (activeFast[0]) {
+    return activeFast[0].pickupMatchId;
+  }
+
+  const activeMatchRows = await tx
+    .select({ pickupMatchId: pickupMatchPlayers.pickupMatchId })
+    .from(pickupMatchPlayers)
+    .innerJoin(
+      pickupMatches,
+      eq(pickupMatchPlayers.pickupMatchId, pickupMatches.id),
+    )
+    .where(
+      and(
+        or(
+          eq(pickupMatchPlayers.discordUserId, discordUserId),
+          eq(pickupMatchPlayers.steamId, steamId),
+        ),
+        inArray(pickupMatches.status, ["check_in", "active"]),
+      ),
+    )
+    .limit(1);
+
+  return activeMatchRows[0]?.pickupMatchId ?? null;
 }
 
 export interface ChannelQueueContext {
@@ -246,6 +298,22 @@ function dedupeOriginChannels(
   return out;
 }
 
+export type RepoppedPickup =
+  | {
+      outcome: "check_in";
+      pickup: PickupMatch;
+      players: PickupMatchPlayer[];
+      affectedScopes: string[];
+    }
+  | {
+      outcome: "started";
+      pickup: PickupMatch;
+      players: PickupMatchPlayer[];
+      pickedMap: GameMap;
+      candidateMapCount: number;
+      affectedScopes: string[];
+    };
+
 export type JoinQueueResult =
   | {
       ok: false;
@@ -268,22 +336,503 @@ export type JoinQueueResult =
       queueSize: number;
       affectedScopes: string[];
     }
-  | {
-      ok: true;
-      outcome: "check_in";
-      pickup: PickupMatch;
-      players: PickupMatchPlayer[];
-      affectedScopes: string[];
+  | ({ ok: true } & RepoppedPickup);
+
+type PgTx = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+function buildSavedQueuesForPlayer(
+  deletedRows: ReadonlyArray<{
+    discordUserId: string;
+    poolScope: string;
+    region: string;
+    mappoolSlug: string | null;
+    originServerId: string;
+    originChannelId: string;
+    joinedAt: Date;
+  }>,
+  discordUserId: string,
+  extraEntry?: {
+    poolScope: string;
+    region: string;
+    mappoolSlug: string | null;
+    originServerId: string;
+    originChannelId: string;
+    joinedAt: Date;
+  },
+): PickupSavedQueueEntry[] {
+  const out: PickupSavedQueueEntry[] = [];
+  const seen = new Set<string>();
+  const add = (row: {
+    poolScope: string;
+    region: string;
+    mappoolSlug: string | null;
+    originServerId: string;
+    originChannelId: string;
+    joinedAt: Date;
+  }) => {
+    const key = `${row.poolScope}|${row.region}|${row.mappoolSlug ?? ""}`;
+    if (seen.has(key)) {
+      return;
     }
-  | {
-      ok: true;
-      outcome: "started";
-      pickup: PickupMatch;
-      players: PickupMatchPlayer[];
-      pickedMap: GameMap;
-      candidateMapCount: number;
-      affectedScopes: string[];
+    seen.add(key);
+    out.push({
+      poolScope: row.poolScope,
+      region: row.region,
+      mappoolSlug: row.mappoolSlug,
+      originServerId: row.originServerId,
+      originChannelId: row.originChannelId,
+      joinedAt: row.joinedAt.toISOString(),
+    });
+  };
+
+  for (const row of deletedRows) {
+    if (row.discordUserId === discordUserId) {
+      add(row);
+    }
+  }
+  if (extraEntry) {
+    add(extraEntry);
+  }
+  return out;
+}
+
+/**
+ * Core matchmaking & queue insertion helper. MUST be called inside a
+ * transaction that already holds `acquireMatchmakingLock(tx)`.
+ */
+async function tryMatchOrInsertInLockedTx(
+  tx: PgTx,
+  params: {
+    discordUserId: string;
+    steamId: string;
+    guildId: string;
+    channelId: string;
+    poolScope: string;
+    region: string;
+    mappoolSlug: string | null;
+    candidateMaps: GameMap[];
+    joinedAt: Date;
+    now: Date;
+    rng: RandomIntFn;
+  },
+): Promise<JoinQueueResult> {
+  const activeId = await findActivePickupIdForPlayer(
+    tx,
+    params.discordUserId,
+    params.steamId,
+  );
+  if (activeId !== null) {
+    return {
+      ok: false as const,
+      code: "already_in_match" as const,
+      pickupId: activeId,
     };
+  }
+
+  const mappoolCond = params.mappoolSlug
+    ? eq(pickupQueueEntries.mappoolSlug, params.mappoolSlug)
+    : isNull(pickupQueueEntries.mappoolSlug);
+
+  // Purge expired entries in this bucket
+  await tx
+    .delete(pickupQueueEntries)
+    .where(
+      and(
+        eq(pickupQueueEntries.poolScope, params.poolScope),
+        eq(pickupQueueEntries.gametype, "duel"),
+        eq(pickupQueueEntries.region, params.region),
+        mappoolCond,
+        lte(pickupQueueEntries.expiresAt, params.now),
+      ),
+    );
+
+  const prefRows = await tx
+    .select()
+    .from(pickupUserPrefs)
+    .where(eq(pickupUserPrefs.discordUserId, params.discordUserId))
+    .limit(1);
+  const expireMinutes = Math.min(
+    MAX_EXPIRE_MINUTES,
+    Math.max(
+      MIN_EXPIRE_MINUTES,
+      prefRows[0]?.expireMinutes ?? DEFAULT_EXPIRE_MINUTES,
+    ),
+  );
+  const expiresAt = new Date(params.now.getTime() + expireMinutes * 60_000);
+
+  const bucketEntries = await tx
+    .select()
+    .from(pickupQueueEntries)
+    .where(
+      and(
+        eq(pickupQueueEntries.poolScope, params.poolScope),
+        eq(pickupQueueEntries.gametype, "duel"),
+        eq(pickupQueueEntries.region, params.region),
+        mappoolCond,
+      ),
+    )
+    .orderBy(asc(pickupQueueEntries.joinedAt))
+    .for("update");
+
+  const existingSelf = bucketEntries.find(
+    (e) => e.discordUserId === params.discordUserId,
+  );
+  if (existingSelf) {
+    await tx
+      .update(pickupQueueEntries)
+      .set({
+        expiresAt,
+        originServerId: params.guildId,
+        originChannelId: params.channelId,
+      })
+      .where(eq(pickupQueueEntries.id, existingSelf.id));
+
+    return {
+      ok: true as const,
+      outcome: "already_queued" as const,
+      steamId: params.steamId,
+      poolScope: params.poolScope,
+      region: params.region,
+      mappoolSlug: params.mappoolSlug,
+      expiresAt,
+      queueSize: bucketEntries.length,
+      affectedScopes: [params.poolScope],
+    };
+  }
+
+  // Find oldest valid waiting opponent
+  let waitingEntry = null;
+  for (const candidate of bucketEntries) {
+    if (
+      candidate.discordUserId === params.discordUserId ||
+      candidate.steamId === params.steamId
+    ) {
+      continue;
+    }
+    if (await isSteamIdBanned(tx, candidate.steamId, params.now)) {
+      await tx
+        .delete(pickupQueueEntries)
+        .where(eq(pickupQueueEntries.discordUserId, candidate.discordUserId));
+      continue;
+    }
+    const candidateActiveId = await findActivePickupIdForPlayer(
+      tx,
+      candidate.discordUserId,
+      candidate.steamId,
+    );
+    if (candidateActiveId !== null) {
+      await tx
+        .delete(pickupQueueEntries)
+        .where(eq(pickupQueueEntries.discordUserId, candidate.discordUserId));
+      continue;
+    }
+    waitingEntry = candidate;
+    break;
+  }
+
+  if (!waitingEntry) {
+    await tx.insert(pickupQueueEntries).values({
+      poolScope: params.poolScope,
+      gametype: "duel",
+      region: params.region,
+      mappoolSlug: params.mappoolSlug,
+      discordUserId: params.discordUserId,
+      steamId: params.steamId,
+      originServerId: params.guildId,
+      originChannelId: params.channelId,
+      joinedAt: params.joinedAt,
+      expiresAt,
+    });
+
+    return {
+      ok: true as const,
+      outcome: "queued" as const,
+      steamId: params.steamId,
+      poolScope: params.poolScope,
+      region: params.region,
+      mappoolSlug: params.mappoolSlug,
+      expiresAt,
+      queueSize: 1,
+      affectedScopes: [params.poolScope],
+    };
+  }
+
+  // Atomically remove BOTH players from ALL queues across all scopes/mappools
+  const deletedEntries = await tx
+    .delete(pickupQueueEntries)
+    .where(
+      inArray(pickupQueueEntries.discordUserId, [
+        waitingEntry.discordUserId,
+        params.discordUserId,
+      ]),
+    )
+    .returning({
+      id: pickupQueueEntries.id,
+      discordUserId: pickupQueueEntries.discordUserId,
+      poolScope: pickupQueueEntries.poolScope,
+      region: pickupQueueEntries.region,
+      mappoolSlug: pickupQueueEntries.mappoolSlug,
+      originServerId: pickupQueueEntries.originServerId,
+      originChannelId: pickupQueueEntries.originChannelId,
+      joinedAt: pickupQueueEntries.joinedAt,
+    });
+
+  if (!deletedEntries.some((row) => row.id === waitingEntry.id)) {
+    await tx.insert(pickupQueueEntries).values({
+      poolScope: params.poolScope,
+      gametype: "duel",
+      region: params.region,
+      mappoolSlug: params.mappoolSlug,
+      discordUserId: params.discordUserId,
+      steamId: params.steamId,
+      originServerId: params.guildId,
+      originChannelId: params.channelId,
+      joinedAt: params.joinedAt,
+      expiresAt,
+    });
+
+    return {
+      ok: true as const,
+      outcome: "queued" as const,
+      steamId: params.steamId,
+      poolScope: params.poolScope,
+      region: params.region,
+      mappoolSlug: params.mappoolSlug,
+      expiresAt,
+      queueSize: 1,
+      affectedScopes: [params.poolScope],
+    };
+  }
+
+  const affectedScopes = Array.from(
+    new Set([
+      params.poolScope,
+      ...deletedEntries.map((row) => row.poolScope),
+    ]),
+  );
+
+  const waitingSavedQueues = buildSavedQueuesForPlayer(
+    deletedEntries,
+    waitingEntry.discordUserId,
+  );
+  const joiningSavedQueues = buildSavedQueuesForPlayer(
+    deletedEntries,
+    params.discordUserId,
+    {
+      poolScope: params.poolScope,
+      region: params.region,
+      mappoolSlug: params.mappoolSlug,
+      originServerId: params.guildId,
+      originChannelId: params.channelId,
+      joinedAt: params.joinedAt,
+    },
+  );
+
+  const [waitingPrefRows, ratingRows] = await Promise.all([
+    tx
+      .select({ autoReady: pickupUserPrefs.autoReady })
+      .from(pickupUserPrefs)
+      .where(eq(pickupUserPrefs.discordUserId, waitingEntry.discordUserId))
+      .limit(1),
+    tx
+      .select({
+        steamId: playerRatings.steamId,
+        displayRating: playerRatings.displayRating,
+        isProvisional: playerRatings.isProvisional,
+      })
+      .from(playerRatings)
+      .where(
+        and(
+          inArray(playerRatings.steamId, [waitingEntry.steamId, params.steamId]),
+          eq(playerRatings.gametype, "duel"),
+          eq(playerRatings.seasonId, "all-time"),
+          eq(playerRatings.region, params.region),
+          eq(playerRatings.mapName, "all"),
+        ),
+      ),
+  ]);
+
+  const ratingBySteam = new Map(ratingRows.map((r) => [r.steamId, r]));
+  const readyDecision = evaluateSmartReadyCheck({
+    waitingJoinedAt: waitingEntry.joinedAt,
+    waitingAutoReady: waitingPrefRows[0]?.autoReady ?? false,
+    now: params.now,
+  });
+
+  const originChannelsJson = dedupeOriginChannels([
+    {
+      serverId: waitingEntry.originServerId,
+      channelId: waitingEntry.originChannelId,
+    },
+    {
+      serverId: params.guildId,
+      channelId: params.channelId,
+    },
+  ]);
+
+  if (readyDecision.immediateStart) {
+    const pickedMap = params.candidateMaps[params.rng(0, params.candidateMaps.length)]!;
+    const [pickup] = await tx
+      .insert(pickupMatches)
+      .values({
+        poolScope: params.poolScope,
+        gametype: "duel",
+        teamCount: 2,
+        playersPerTeam: 1,
+        region: params.region,
+        mappoolSlug: params.mappoolSlug,
+        status: "active",
+        pickedMapSlug: pickedMap.slug,
+        excludedMapSlugs: [],
+        rerollCount: 0,
+        startedAt: params.now,
+        expiresAt: new Date(params.now.getTime() + ACTIVE_PICKUP_TTL_MS),
+        originChannelsJson,
+        createdAt: params.now,
+        updatedAt: params.now,
+      })
+      .returning();
+
+    const wRating = ratingBySteam.get(waitingEntry.steamId);
+    const jRating = ratingBySteam.get(params.steamId);
+
+    const insertedPlayers = await tx
+      .insert(pickupMatchPlayers)
+      .values([
+        {
+          pickupMatchId: pickup!.id,
+          discordUserId: waitingEntry.discordUserId,
+          steamId: waitingEntry.steamId,
+          teamIndex: 0,
+          isReady: true,
+          wantsReroll: false,
+          wantsCancel: false,
+          ratingBefore: wRating?.displayRating ?? null,
+          isProvisionalBefore: wRating?.isProvisional ?? null,
+          originServerId: waitingEntry.originServerId,
+          originChannelId: waitingEntry.originChannelId,
+          queueJoinedAt: waitingEntry.joinedAt,
+          savedQueuesJson: waitingSavedQueues,
+        },
+        {
+          pickupMatchId: pickup!.id,
+          discordUserId: params.discordUserId,
+          steamId: params.steamId,
+          teamIndex: 1,
+          isReady: true,
+          wantsReroll: false,
+          wantsCancel: false,
+          ratingBefore: jRating?.displayRating ?? null,
+          isProvisionalBefore: jRating?.isProvisional ?? null,
+          originServerId: params.guildId,
+          originChannelId: params.channelId,
+          queueJoinedAt: params.joinedAt,
+          savedQueuesJson: joiningSavedQueues,
+        },
+      ])
+      .returning();
+
+    await tx.insert(pickupActivePlayers).values([
+      {
+        discordUserId: waitingEntry.discordUserId,
+        steamId: waitingEntry.steamId,
+        pickupMatchId: pickup!.id,
+      },
+      {
+        discordUserId: params.discordUserId,
+        steamId: params.steamId,
+        pickupMatchId: pickup!.id,
+      },
+    ]);
+
+    return {
+      ok: true as const,
+      outcome: "started" as const,
+      pickup: pickup!,
+      players: insertedPlayers,
+      pickedMap,
+      candidateMapCount: params.candidateMaps.length,
+      affectedScopes,
+    };
+  }
+
+  const [pickup] = await tx
+    .insert(pickupMatches)
+    .values({
+      poolScope: params.poolScope,
+      gametype: "duel",
+      teamCount: 2,
+      playersPerTeam: 1,
+      region: params.region,
+      mappoolSlug: params.mappoolSlug,
+      status: "check_in",
+      checkInExpiresAt: new Date(params.now.getTime() + CHECK_IN_TIMEOUT_MS),
+      originChannelsJson,
+      createdAt: params.now,
+      updatedAt: params.now,
+    })
+    .returning();
+
+  const wRating = ratingBySteam.get(waitingEntry.steamId);
+  const jRating = ratingBySteam.get(params.steamId);
+
+  const insertedPlayers = await tx
+    .insert(pickupMatchPlayers)
+    .values([
+      {
+        pickupMatchId: pickup!.id,
+        discordUserId: waitingEntry.discordUserId,
+        steamId: waitingEntry.steamId,
+        teamIndex: 0,
+        isReady: false,
+        wantsReroll: false,
+        wantsCancel: false,
+        ratingBefore: wRating?.displayRating ?? null,
+        isProvisionalBefore: wRating?.isProvisional ?? null,
+        originServerId: waitingEntry.originServerId,
+        originChannelId: waitingEntry.originChannelId,
+        queueJoinedAt: waitingEntry.joinedAt,
+        savedQueuesJson: waitingSavedQueues,
+      },
+      {
+        pickupMatchId: pickup!.id,
+        discordUserId: params.discordUserId,
+        steamId: params.steamId,
+        teamIndex: 1,
+        isReady: true,
+        wantsReroll: false,
+        wantsCancel: false,
+        ratingBefore: jRating?.displayRating ?? null,
+        isProvisionalBefore: jRating?.isProvisional ?? null,
+        originServerId: params.guildId,
+        originChannelId: params.channelId,
+        queueJoinedAt: params.joinedAt,
+        savedQueuesJson: joiningSavedQueues,
+      },
+    ])
+    .returning();
+
+  await tx.insert(pickupActivePlayers).values([
+    {
+      discordUserId: waitingEntry.discordUserId,
+      steamId: waitingEntry.steamId,
+      pickupMatchId: pickup!.id,
+    },
+    {
+      discordUserId: params.discordUserId,
+      steamId: params.steamId,
+      pickupMatchId: pickup!.id,
+    },
+  ]);
+
+  return {
+    ok: true as const,
+    outcome: "check_in" as const,
+    pickup: pickup!,
+    players: insertedPlayers,
+    affectedScopes,
+  };
+}
 
 export async function joinQueue(
   db: Database,
@@ -317,32 +866,6 @@ export async function joinQueue(
       return { ok: false as const, code: "banned" as const };
     }
 
-    const activeMatchRows = await tx
-      .select({ pickupMatchId: pickupMatchPlayers.pickupMatchId })
-      .from(pickupMatchPlayers)
-      .innerJoin(
-        pickupMatches,
-        eq(pickupMatchPlayers.pickupMatchId, pickupMatches.id),
-      )
-      .where(
-        and(
-          or(
-            eq(pickupMatchPlayers.discordUserId, params.discordUserId),
-            eq(pickupMatchPlayers.steamId, link.steamId),
-          ),
-          inArray(pickupMatches.status, ["check_in", "active"]),
-        ),
-      )
-      .limit(1);
-
-    if (activeMatchRows[0]) {
-      return {
-        ok: false as const,
-        code: "already_in_match" as const,
-        pickupId: activeMatchRows[0].pickupMatchId,
-      };
-    }
-
     const { maps: candidateMaps, mappoolNotFound } =
       await loadCandidateDuelMaps(tx, params.mappoolSlug);
     if (mappoolNotFound) {
@@ -352,366 +875,23 @@ export async function joinQueue(
       return { ok: false as const, code: "no_active_maps" as const };
     }
 
-    const bucketKey = `${params.poolScope}|duel|${params.region}|${params.mappoolSlug ?? ""}`;
-    const [lockHi, lockLo] = computeBucketLockKeys(bucketKey);
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(${lockHi}, ${lockLo})`);
+    // Acquire global matchmaking advisory lock BEFORE checking active matches
+    // or mutating queue entries so double-joins & cross-bucket pops serialize cleanly.
+    await acquireMatchmakingLock(tx);
 
-    const mappoolCond = params.mappoolSlug
-      ? eq(pickupQueueEntries.mappoolSlug, params.mappoolSlug)
-      : isNull(pickupQueueEntries.mappoolSlug);
-
-    // Purge expired entries in this bucket
-    await tx
-      .delete(pickupQueueEntries)
-      .where(
-        and(
-          eq(pickupQueueEntries.poolScope, params.poolScope),
-          eq(pickupQueueEntries.gametype, "duel"),
-          eq(pickupQueueEntries.region, params.region),
-          mappoolCond,
-          lte(pickupQueueEntries.expiresAt, now),
-        ),
-      );
-
-    const prefRows = await tx
-      .select()
-      .from(pickupUserPrefs)
-      .where(eq(pickupUserPrefs.discordUserId, params.discordUserId))
-      .limit(1);
-    const expireMinutes = Math.min(
-      MAX_EXPIRE_MINUTES,
-      Math.max(
-        MIN_EXPIRE_MINUTES,
-        prefRows[0]?.expireMinutes ?? DEFAULT_EXPIRE_MINUTES,
-      ),
-    );
-    const expiresAt = new Date(now.getTime() + expireMinutes * 60_000);
-
-    const bucketEntries = await tx
-      .select()
-      .from(pickupQueueEntries)
-      .where(
-        and(
-          eq(pickupQueueEntries.poolScope, params.poolScope),
-          eq(pickupQueueEntries.gametype, "duel"),
-          eq(pickupQueueEntries.region, params.region),
-          mappoolCond,
-        ),
-      )
-      .orderBy(asc(pickupQueueEntries.joinedAt))
-      .for("update");
-
-    const existingSelf = bucketEntries.find(
-      (e) => e.discordUserId === params.discordUserId,
-    );
-    if (existingSelf) {
-      await tx
-        .update(pickupQueueEntries)
-        .set({
-          expiresAt,
-          originServerId: params.guildId,
-          originChannelId: params.channelId,
-        })
-        .where(eq(pickupQueueEntries.id, existingSelf.id));
-
-      return {
-        ok: true as const,
-        outcome: "already_queued" as const,
-        steamId: link.steamId,
-        poolScope: params.poolScope,
-        region: params.region,
-        mappoolSlug: params.mappoolSlug,
-        expiresAt,
-        queueSize: bucketEntries.length,
-        affectedScopes: [params.poolScope],
-      };
-    }
-
-    // Find oldest valid waiting opponent
-    let waitingEntry = null;
-    for (const candidate of bucketEntries) {
-      if (
-        candidate.discordUserId === params.discordUserId ||
-        candidate.steamId === link.steamId
-      ) {
-        continue;
-      }
-      if (await isSteamIdBanned(tx, candidate.steamId, now)) {
-        await tx
-          .delete(pickupQueueEntries)
-          .where(eq(pickupQueueEntries.discordUserId, candidate.discordUserId));
-        continue;
-      }
-      const busyRows = await tx
-        .select({ pickupMatchId: pickupMatchPlayers.pickupMatchId })
-        .from(pickupMatchPlayers)
-        .innerJoin(
-          pickupMatches,
-          eq(pickupMatchPlayers.pickupMatchId, pickupMatches.id),
-        )
-        .where(
-          and(
-            eq(pickupMatchPlayers.discordUserId, candidate.discordUserId),
-            inArray(pickupMatches.status, ["check_in", "active"]),
-          ),
-        )
-        .limit(1);
-      if (busyRows.length > 0) {
-        await tx
-          .delete(pickupQueueEntries)
-          .where(eq(pickupQueueEntries.discordUserId, candidate.discordUserId));
-        continue;
-      }
-      waitingEntry = candidate;
-      break;
-    }
-
-    if (!waitingEntry) {
-      await tx.insert(pickupQueueEntries).values({
-        poolScope: params.poolScope,
-        gametype: "duel",
-        region: params.region,
-        mappoolSlug: params.mappoolSlug,
-        discordUserId: params.discordUserId,
-        steamId: link.steamId,
-        originServerId: params.guildId,
-        originChannelId: params.channelId,
-        joinedAt: now,
-        expiresAt,
-      });
-
-      return {
-        ok: true as const,
-        outcome: "queued" as const,
-        steamId: link.steamId,
-        poolScope: params.poolScope,
-        region: params.region,
-        mappoolSlug: params.mappoolSlug,
-        expiresAt,
-        queueSize: 1,
-        affectedScopes: [params.poolScope],
-      };
-    }
-
-    // Atomically remove BOTH players from ALL queues across all scopes/mappools
-    const deletedEntries = await tx
-      .delete(pickupQueueEntries)
-      .where(
-        inArray(pickupQueueEntries.discordUserId, [
-          waitingEntry.discordUserId,
-          params.discordUserId,
-        ]),
-      )
-      .returning({
-        id: pickupQueueEntries.id,
-        poolScope: pickupQueueEntries.poolScope,
-      });
-
-    // Verify waitingEntry was actually still present (guards multi-queue pop race)
-    if (!deletedEntries.some((row) => row.id === waitingEntry.id)) {
-      await tx.insert(pickupQueueEntries).values({
-        poolScope: params.poolScope,
-        gametype: "duel",
-        region: params.region,
-        mappoolSlug: params.mappoolSlug,
-        discordUserId: params.discordUserId,
-        steamId: link.steamId,
-        originServerId: params.guildId,
-        originChannelId: params.channelId,
-        joinedAt: now,
-        expiresAt,
-      });
-
-      return {
-        ok: true as const,
-        outcome: "queued" as const,
-        steamId: link.steamId,
-        poolScope: params.poolScope,
-        region: params.region,
-        mappoolSlug: params.mappoolSlug,
-        expiresAt,
-        queueSize: 1,
-        affectedScopes: [params.poolScope],
-      };
-    }
-
-    const affectedScopes = Array.from(
-      new Set([
-        params.poolScope,
-        ...deletedEntries.map((row) => row.poolScope),
-      ]),
-    );
-
-    const [waitingPrefRows, ratingRows] = await Promise.all([
-      tx
-        .select({ autoReady: pickupUserPrefs.autoReady })
-        .from(pickupUserPrefs)
-        .where(eq(pickupUserPrefs.discordUserId, waitingEntry.discordUserId))
-        .limit(1),
-      tx
-        .select({
-          steamId: playerRatings.steamId,
-          displayRating: playerRatings.displayRating,
-          isProvisional: playerRatings.isProvisional,
-        })
-        .from(playerRatings)
-        .where(
-          and(
-            inArray(playerRatings.steamId, [waitingEntry.steamId, link.steamId]),
-            eq(playerRatings.gametype, "duel"),
-            eq(playerRatings.seasonId, "all-time"),
-            eq(playerRatings.region, params.region),
-            eq(playerRatings.mapName, "all"),
-          ),
-        ),
-    ]);
-
-    const ratingBySteam = new Map(ratingRows.map((r) => [r.steamId, r]));
-    const readyDecision = evaluateSmartReadyCheck({
-      waitingJoinedAt: waitingEntry.joinedAt,
-      waitingAutoReady: waitingPrefRows[0]?.autoReady ?? false,
+    return tryMatchOrInsertInLockedTx(tx, {
+      discordUserId: params.discordUserId,
+      steamId: link.steamId,
+      guildId: params.guildId,
+      channelId: params.channelId,
+      poolScope: params.poolScope,
+      region: params.region,
+      mappoolSlug: params.mappoolSlug,
+      candidateMaps,
+      joinedAt: now,
       now,
+      rng,
     });
-
-    const originChannelsJson = dedupeOriginChannels([
-      {
-        serverId: waitingEntry.originServerId,
-        channelId: waitingEntry.originChannelId,
-      },
-      {
-        serverId: params.guildId,
-        channelId: params.channelId,
-      },
-    ]);
-
-    if (readyDecision.immediateStart) {
-      const pickedMap = candidateMaps[rng(0, candidateMaps.length)]!;
-      const [pickup] = await tx
-        .insert(pickupMatches)
-        .values({
-          poolScope: params.poolScope,
-          gametype: "duel",
-          teamCount: 2,
-          playersPerTeam: 1,
-          region: params.region,
-          mappoolSlug: params.mappoolSlug,
-          status: "active",
-          pickedMapSlug: pickedMap.slug,
-          excludedMapSlugs: [],
-          rerollCount: 0,
-          startedAt: now,
-          expiresAt: new Date(now.getTime() + ACTIVE_PICKUP_TTL_MS),
-          originChannelsJson,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .returning();
-
-      const wRating = ratingBySteam.get(waitingEntry.steamId);
-      const jRating = ratingBySteam.get(link.steamId);
-
-      const insertedPlayers = await tx
-        .insert(pickupMatchPlayers)
-        .values([
-          {
-            pickupMatchId: pickup!.id,
-            discordUserId: waitingEntry.discordUserId,
-            steamId: waitingEntry.steamId,
-            teamIndex: 0,
-            isReady: true,
-            wantsReroll: false,
-            wantsCancel: false,
-            ratingBefore: wRating?.displayRating ?? null,
-            isProvisionalBefore: wRating?.isProvisional ?? null,
-            originServerId: waitingEntry.originServerId,
-            originChannelId: waitingEntry.originChannelId,
-          },
-          {
-            pickupMatchId: pickup!.id,
-            discordUserId: params.discordUserId,
-            steamId: link.steamId,
-            teamIndex: 1,
-            isReady: true,
-            wantsReroll: false,
-            wantsCancel: false,
-            ratingBefore: jRating?.displayRating ?? null,
-            isProvisionalBefore: jRating?.isProvisional ?? null,
-            originServerId: params.guildId,
-            originChannelId: params.channelId,
-          },
-        ])
-        .returning();
-
-      return {
-        ok: true as const,
-        outcome: "started" as const,
-        pickup: pickup!,
-        players: insertedPlayers,
-        pickedMap,
-        candidateMapCount: candidateMaps.length,
-        affectedScopes,
-      };
-    }
-
-    const [pickup] = await tx
-      .insert(pickupMatches)
-      .values({
-        poolScope: params.poolScope,
-        gametype: "duel",
-        teamCount: 2,
-        playersPerTeam: 1,
-        region: params.region,
-        mappoolSlug: params.mappoolSlug,
-        status: "check_in",
-        checkInExpiresAt: new Date(now.getTime() + CHECK_IN_TIMEOUT_MS),
-        originChannelsJson,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-
-    const wRating = ratingBySteam.get(waitingEntry.steamId);
-    const jRating = ratingBySteam.get(link.steamId);
-
-    const insertedPlayers = await tx
-      .insert(pickupMatchPlayers)
-      .values([
-        {
-          pickupMatchId: pickup!.id,
-          discordUserId: waitingEntry.discordUserId,
-          steamId: waitingEntry.steamId,
-          teamIndex: 0,
-          isReady: false,
-          wantsReroll: false,
-          wantsCancel: false,
-          ratingBefore: wRating?.displayRating ?? null,
-          isProvisionalBefore: wRating?.isProvisional ?? null,
-          originServerId: waitingEntry.originServerId,
-          originChannelId: waitingEntry.originChannelId,
-        },
-        {
-          pickupMatchId: pickup!.id,
-          discordUserId: params.discordUserId,
-          steamId: link.steamId,
-          teamIndex: 1,
-          isReady: true,
-          wantsReroll: false,
-          wantsCancel: false,
-          ratingBefore: jRating?.displayRating ?? null,
-          isProvisionalBefore: jRating?.isProvisional ?? null,
-          originServerId: params.guildId,
-          originChannelId: params.channelId,
-        },
-      ])
-      .returning();
-
-    return {
-      ok: true as const,
-      outcome: "check_in" as const,
-      pickup: pickup!,
-      players: insertedPlayers,
-      affectedScopes,
-    };
   });
 }
 
@@ -774,6 +954,7 @@ export type ConfirmCheckInResult =
       code:
         | "not_found"
         | "not_in_check_in"
+        | "check_in_expired"
         | "not_participant"
         | "already_ready"
         | "no_active_maps";
@@ -816,6 +997,12 @@ export async function confirmCheckInReady(
     if (pickup.status !== "check_in") {
       return { ok: false as const, code: "not_in_check_in" as const };
     }
+    if (
+      pickup.checkInExpiresAt &&
+      pickup.checkInExpiresAt.getTime() <= now.getTime()
+    ) {
+      return { ok: false as const, code: "check_in_expired" as const };
+    }
 
     const playerRows = await tx
       .select()
@@ -831,6 +1018,21 @@ export async function confirmCheckInReady(
       return { ok: false as const, code: "already_ready" as const };
     }
 
+    const updatedPlayers = playerRows.map((p) =>
+      p.discordUserId === discordUserId ? { ...p, isReady: true } : p,
+    );
+    const allReady = updatedPlayers.every((p) => p.isReady);
+
+    let candidateMaps: GameMap[] = [];
+    if (allReady) {
+      // Load candidate maps BEFORE mutating isReady so no_active_maps never commits partial state
+      const loaded = await loadCandidateDuelMaps(tx, pickup.mappoolSlug);
+      if (loaded.maps.length === 0) {
+        return { ok: false as const, code: "no_active_maps" as const };
+      }
+      candidateMaps = loaded.maps;
+    }
+
     await tx
       .update(pickupMatchPlayers)
       .set({ isReady: true })
@@ -841,25 +1043,13 @@ export async function confirmCheckInReady(
         ),
       );
 
-    const updatedPlayers = playerRows.map((p) =>
-      p.discordUserId === discordUserId ? { ...p, isReady: true } : p,
-    );
-
-    if (!updatedPlayers.every((p) => p.isReady)) {
+    if (!allReady) {
       return {
         ok: true as const,
         outcome: "waiting_for_other" as const,
         pickup,
         players: updatedPlayers,
       };
-    }
-
-    const { maps: candidateMaps } = await loadCandidateDuelMaps(
-      tx,
-      pickup.mappoolSlug,
-    );
-    if (candidateMaps.length === 0) {
-      return { ok: false as const, code: "no_active_maps" as const };
     }
 
     const pickedMap = candidateMaps[rng(0, candidateMaps.length)]!;
@@ -897,6 +1087,8 @@ export type CancelCheckInResult =
       pickup: PickupMatch;
       droppedPlayers: PickupMatchPlayer[];
       restoredPlayers: PickupMatchPlayer[];
+      repoppedPickups: RepoppedPickup[];
+      affectedScopes: string[];
     };
 
 export async function cancelCheckIn(
@@ -906,11 +1098,15 @@ export async function cancelCheckIn(
     reason: "check_in_declined" | "check_in_timeout";
     decliningDiscordUserId?: string;
     now?: Date;
+    randomIntFn?: RandomIntFn;
   },
 ): Promise<CancelCheckInResult> {
   const now = options.now ?? new Date();
+  const rng = options.randomIntFn ?? randomInt;
 
   return db.transaction(async (tx) => {
+    await acquireMatchmakingLock(tx);
+
     const pickupRows = await tx
       .select()
       .from(pickupMatches)
@@ -951,6 +1147,10 @@ export async function cancelCheckIn(
       .where(eq(pickupMatches.id, pickupId))
       .returning();
 
+    await tx
+      .delete(pickupActivePlayers)
+      .where(eq(pickupActivePlayers.pickupMatchId, pickupId));
+
     const droppedPlayers: PickupMatchPlayer[] = [];
     const restoredPlayers: PickupMatchPlayer[] = [];
 
@@ -967,35 +1167,84 @@ export async function cancelCheckIn(
       }
     }
 
-    // Restore ready/non-declining players to the original queue (zero cooldown for dropped player)
+    const repoppedPickups: RepoppedPickup[] = [];
+    const affectedScopeSet = new Set<string>([pickup.poolScope]);
+
+    // Restore ready/non-declining players through the locked matchmaking path,
+    // preserving their original joined_at AND any other saved queues.
     for (const player of restoredPlayers) {
-      const prefRows = await tx
-        .select({ expireMinutes: pickupUserPrefs.expireMinutes })
-        .from(pickupUserPrefs)
-        .where(eq(pickupUserPrefs.discordUserId, player.discordUserId))
-        .limit(1);
-      const expireMinutes = Math.min(
-        MAX_EXPIRE_MINUTES,
-        Math.max(
-          MIN_EXPIRE_MINUTES,
-          prefRows[0]?.expireMinutes ?? DEFAULT_EXPIRE_MINUTES,
-        ),
-      );
-      await tx
-        .insert(pickupQueueEntries)
-        .values({
+      if (await isSteamIdBanned(tx, player.steamId, now)) {
+        continue;
+      }
+
+      const primaryJoinedAt = player.queueJoinedAt ?? pickup.createdAt;
+      const bucketsToRestore: Array<{
+        poolScope: string;
+        region: string;
+        mappoolSlug: string | null;
+        originServerId: string;
+        originChannelId: string;
+        joinedAt: Date;
+      }> = [
+        {
           poolScope: pickup.poolScope,
-          gametype: pickup.gametype,
           region: pickup.region,
           mappoolSlug: pickup.mappoolSlug,
-          discordUserId: player.discordUserId,
-          steamId: player.steamId,
           originServerId: player.originServerId,
           originChannelId: player.originChannelId,
-          joinedAt: pickup.createdAt,
-          expiresAt: new Date(now.getTime() + expireMinutes * 60_000),
-        })
-        .onConflictDoNothing();
+          joinedAt: primaryJoinedAt,
+        },
+      ];
+
+      const primaryKey = `${pickup.poolScope}|${pickup.region}|${pickup.mappoolSlug ?? ""}`;
+      for (const saved of player.savedQueuesJson ?? []) {
+        const key = `${saved.poolScope}|${saved.region}|${saved.mappoolSlug ?? ""}`;
+        if (key === primaryKey) {
+          continue;
+        }
+        const parsedJoined = new Date(saved.joinedAt);
+        bucketsToRestore.push({
+          poolScope: saved.poolScope,
+          region: saved.region,
+          mappoolSlug: saved.mappoolSlug,
+          originServerId: saved.originServerId,
+          originChannelId: saved.originChannelId,
+          joinedAt: Number.isNaN(parsedJoined.getTime())
+            ? primaryJoinedAt
+            : parsedJoined,
+        });
+      }
+
+      for (const bucket of bucketsToRestore) {
+        const loaded = await loadCandidateDuelMaps(tx, bucket.mappoolSlug);
+        if (loaded.mappoolNotFound || loaded.maps.length === 0) {
+          continue;
+        }
+        const res = await tryMatchOrInsertInLockedTx(tx, {
+          discordUserId: player.discordUserId,
+          steamId: player.steamId,
+          guildId: bucket.originServerId,
+          channelId: bucket.originChannelId,
+          poolScope: bucket.poolScope,
+          region: bucket.region,
+          mappoolSlug: bucket.mappoolSlug,
+          candidateMaps: loaded.maps,
+          joinedAt: bucket.joinedAt,
+          now,
+          rng,
+        });
+        if (!res.ok) {
+          break;
+        }
+        for (const s of res.affectedScopes) {
+          affectedScopeSet.add(s);
+        }
+        if (res.outcome === "check_in" || res.outcome === "started") {
+          repoppedPickups.push(res);
+          // Player is now in a new match; stop restoring additional queues
+          break;
+        }
+      }
     }
 
     return {
@@ -1003,9 +1252,17 @@ export async function cancelCheckIn(
       pickup: updatedPickup!,
       droppedPlayers,
       restoredPlayers,
+      repoppedPickups,
+      affectedScopes: Array.from(affectedScopeSet),
     };
   });
 }
+
+const inFlightProvisionPickups = new Set<number>();
+
+export type ProvisionAndAssignServerResult = BotProvisionResponse & {
+  alreadyInProgress?: boolean;
+};
 
 export async function provisionAndAssignServer(
   db: Database,
@@ -1016,48 +1273,191 @@ export async function provisionAndAssignServer(
     mapSlug: string;
     playerNames: [string, string];
   },
-): Promise<BotProvisionResponse> {
-  const reservedRows = await db
-    .select({ serverId: pickupMatches.serverId })
-    .from(pickupMatches)
-    .where(
-      and(
-        eq(pickupMatches.status, "active"),
-        isNotNull(pickupMatches.serverId),
-        ne(pickupMatches.id, params.pickupId),
-      ),
-    );
-
-  const reservedServerIds = reservedRows
-    .map((r) => r.serverId)
-    .filter((id): id is number => typeof id === "number");
-
-  const response = await workerClient.provisionServer({
-    pickupId: params.pickupId,
-    region: params.region as Parameters<
-      WorkerBotClient["provisionServer"]
-    >[0]["region"],
-    mapSlug: params.mapSlug,
-    playerNames: params.playerNames,
-    reservedServerIds,
-  });
-
-  if (response.server) {
-    await db
-      .update(pickupMatches)
-      .set({
-        serverId: response.server.id,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(pickupMatches.id, params.pickupId),
-          eq(pickupMatches.status, "active"),
-        ),
-      );
+): Promise<ProvisionAndAssignServerResult> {
+  if (inFlightProvisionPickups.has(params.pickupId)) {
+    return {
+      ok: false,
+      server: null,
+      mapSwitched: false,
+      alreadyInProgress: true,
+      warning: "Server assignment is already in progress for this pickup.",
+    };
   }
 
-  return response;
+  inFlightProvisionPickups.add(params.pickupId);
+  try {
+    // Check inside a locked transaction whether pickup is still active and unassigned
+    const precheck = await db.transaction(async (tx) => {
+      const rows = await tx
+        .select({
+          status: pickupMatches.status,
+          serverId: pickupMatches.serverId,
+        })
+        .from(pickupMatches)
+        .where(eq(pickupMatches.id, params.pickupId))
+        .for("update");
+
+      const row = rows[0];
+      if (!row || row.status !== "active") {
+        return { kind: "not_active" as const };
+      }
+      if (row.serverId !== null) {
+        const srvRows = await tx
+          .select({
+            id: servers.id,
+            slug: servers.slug,
+            name: servers.name,
+            host: servers.host,
+            udpPort: servers.udpPort,
+          })
+          .from(servers)
+          .where(eq(servers.id, row.serverId))
+          .limit(1);
+        const srv = srvRows[0];
+        return {
+          kind: "already_assigned" as const,
+          server: srv
+            ? { ...srv, connectAddress: `${srv.host}:${srv.udpPort}` }
+            : null,
+        };
+      }
+      return { kind: "unassigned" as const };
+    });
+
+    if (precheck.kind === "not_active") {
+      return {
+        ok: false,
+        server: null,
+        mapSwitched: false,
+        warning: "Pickup is no longer active.",
+      };
+    }
+
+    if (precheck.kind === "already_assigned") {
+      return {
+        ok: true,
+        server: precheck.server,
+        mapSwitched: true,
+      };
+    }
+
+    const reservedRows = await db
+      .select({ serverId: pickupMatches.serverId })
+      .from(pickupMatches)
+      .where(
+        and(
+          eq(pickupMatches.status, "active"),
+          isNotNull(pickupMatches.serverId),
+          ne(pickupMatches.id, params.pickupId),
+        ),
+      );
+
+    const reservedServerIds = reservedRows
+      .map((r) => r.serverId)
+      .filter((id): id is number => typeof id === "number");
+
+    const response = await workerClient.provisionServer({
+      pickupId: params.pickupId,
+      region: params.region as Parameters<
+        WorkerBotClient["provisionServer"]
+      >[0]["region"],
+      mapSlug: params.mapSlug,
+      playerNames: params.playerNames,
+      reservedServerIds,
+    });
+
+    if (response.server) {
+      try {
+        await db
+          .update(pickupMatches)
+          .set({
+            serverId: response.server.id,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(pickupMatches.id, params.pickupId),
+              eq(pickupMatches.status, "active"),
+              or(
+                isNull(pickupMatches.serverId),
+                eq(pickupMatches.serverId, response.server.id),
+              ),
+            ),
+          );
+      } catch {
+        // Worker already atomically claimed server_id in DB; ignore duplicate races
+      }
+    }
+
+    return response;
+  } finally {
+    inFlightProvisionPickups.delete(params.pickupId);
+  }
+}
+
+/**
+ * Atomically merges non-null `messageId`s into `pickup_matches.origin_channels_json`
+ * inside a `FOR UPDATE` transaction so concurrent check-in posts and fast Ready clicks
+ * never overwrite each other's recorded message IDs.
+ */
+export async function mergeOriginChannelMessageIds(
+  db: Database,
+  pickupId: number,
+  updates: ReadonlyArray<{ channelId: string; messageId: string | null }>,
+  options: { expectedStatuses?: readonly string[] } = {},
+): Promise<PickupOriginChannel[]> {
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .select({
+        status: pickupMatches.status,
+        originChannelsJson: pickupMatches.originChannelsJson,
+      })
+      .from(pickupMatches)
+      .where(eq(pickupMatches.id, pickupId))
+      .for("update");
+
+    const row = rows[0];
+    if (!row) {
+      return [];
+    }
+    if (
+      options.expectedStatuses &&
+      options.expectedStatuses.length > 0 &&
+      !options.expectedStatuses.includes(row.status)
+    ) {
+      return row.originChannelsJson;
+    }
+
+    const updateByChannel = new Map<string, string>();
+    for (const u of updates) {
+      if (u.messageId) {
+        updateByChannel.set(u.channelId, u.messageId);
+      }
+    }
+
+    if (updateByChannel.size === 0) {
+      return row.originChannelsJson;
+    }
+
+    const merged: PickupOriginChannel[] = row.originChannelsJson.map(
+      (origin) => {
+        const nextMsgId = updateByChannel.get(origin.channelId);
+        return nextMsgId
+          ? { ...origin, messageId: nextMsgId }
+          : origin;
+      },
+    );
+
+    await tx
+      .update(pickupMatches)
+      .set({
+        originChannelsJson: merged,
+        updatedAt: new Date(),
+      })
+      .where(eq(pickupMatches.id, pickupId));
+
+    return merged;
+  });
 }
 
 export type ToggleRerollResult =
@@ -1234,6 +1634,8 @@ export type VoteCancelResult =
       pickup: PickupMatch;
       players: PickupMatchPlayer[];
       restoredPlayers?: PickupMatchPlayer[];
+      repoppedPickups?: RepoppedPickup[];
+      affectedScopes?: string[];
     };
 
 export async function voteCancelPickup(
@@ -1302,6 +1704,8 @@ export async function voteCancelPickup(
       pickup: res.pickup,
       players: [...res.droppedPlayers, ...res.restoredPlayers],
       restoredPlayers: res.restoredPlayers,
+      repoppedPickups: res.repoppedPickups,
+      affectedScopes: res.affectedScopes,
     };
   }
 
@@ -1372,12 +1776,17 @@ export async function voteCancelPickup(
       .where(eq(pickupMatches.id, targetPickupId))
       .returning();
 
+    await tx
+      .delete(pickupActivePlayers)
+      .where(eq(pickupActivePlayers.pickupMatchId, targetPickupId));
+
     return {
       ok: true as const,
       cancelled: true as const,
       reason: "mutual_cancel" as const,
       pickup: updatedPickup!,
       players: updatedPlayers,
+      affectedScopes: [updatedPickup!.poolScope],
     };
   });
 }
@@ -1432,6 +1841,10 @@ export async function forceCancelPickup(
       })
       .where(eq(pickupMatches.id, params.pickupId))
       .returning();
+
+    await tx
+      .delete(pickupActivePlayers)
+      .where(eq(pickupActivePlayers.pickupMatchId, params.pickupId));
 
     await writeBotAuditLog(tx, {
       actorSteamId: params.actorSteamId,
@@ -1523,6 +1936,7 @@ export interface SweepExpiredResult {
     pickup: PickupMatch;
     droppedPlayers: PickupMatchPlayer[];
     restoredPlayers: PickupMatchPlayer[];
+    repoppedPickups: RepoppedPickup[];
   }>;
   expiredActivePickups: Array<{
     pickup: PickupMatch;
@@ -1564,29 +1978,46 @@ export async function sweepExpiredPickups(
       now,
     });
     if (res.ok) {
-      affectedScopeSet.add(res.pickup.poolScope);
+      for (const s of res.affectedScopes) {
+        affectedScopeSet.add(s);
+      }
       timedOutCheckIns.push({
         pickup: res.pickup,
         droppedPlayers: res.droppedPlayers,
         restoredPlayers: res.restoredPlayers,
+        repoppedPickups: res.repoppedPickups,
       });
     }
   }
 
   // 3. Expire unplayed active pickups (45m TTL)
-  const expiredActiveRows = await db
-    .update(pickupMatches)
-    .set({
-      status: "expired",
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(pickupMatches.status, "active"),
-        lte(pickupMatches.expiresAt, now),
-      ),
-    )
-    .returning();
+  const expiredActiveRows = await db.transaction(async (tx) => {
+    const rows = await tx
+      .update(pickupMatches)
+      .set({
+        status: "expired",
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(pickupMatches.status, "active"),
+          lte(pickupMatches.expiresAt, now),
+        ),
+      )
+      .returning();
+
+    if (rows.length > 0) {
+      await tx
+        .delete(pickupActivePlayers)
+        .where(
+          inArray(
+            pickupActivePlayers.pickupMatchId,
+            rows.map((r) => r.id),
+          ),
+        );
+    }
+    return rows;
+  });
 
   const expiredActivePickups: SweepExpiredResult["expiredActivePickups"] = [];
   for (const pickup of expiredActiveRows) {

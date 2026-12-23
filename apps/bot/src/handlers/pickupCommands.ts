@@ -1,4 +1,4 @@
-import { asc, eq, inArray } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import {
   MessageFlags,
   type ButtonInteraction,
@@ -16,12 +16,12 @@ import {
   type GameMap,
   type PickupMatch,
   type PickupMatchPlayer,
-  type PickupOriginChannel,
 } from "@warfork-ranked/db";
 import {
   escapeDiscordMarkdown,
   normalizeRegionSlug,
   parseQueueSpec,
+  sanitizeEchoInput,
 } from "@warfork-ranked/shared";
 import { serializeError } from "../logger.js";
 import {
@@ -38,6 +38,7 @@ import {
   joinQueue,
   loadCandidateDuelMaps,
   MAX_REROLLS,
+  mergeOriginChannelMessageIds,
   provisionAndAssignServer,
   removeFromQueue,
   resolveChannelContext,
@@ -45,6 +46,7 @@ import {
   updateUserAutoReady,
   updateUserExpireMinutes,
   voteCancelPickup,
+  type RepoppedPickup,
 } from "../services/pickupEngine.js";
 import {
   BANNED_PLAYER_NOTICE,
@@ -74,23 +76,6 @@ function isSendableChannel(
     typeof c.messages === "object" &&
     c.messages !== null
   );
-}
-
-async function loadDiscordUsernamesMap(
-  ctx: BotRuntimeContext,
-  steamIds: readonly string[],
-): Promise<Map<string, string | null>> {
-  if (steamIds.length === 0) {
-    return new Map();
-  }
-  const rows = await ctx.db
-    .select({
-      steamId: discordLinks.steamId,
-      discordUsername: discordLinks.discordUsername,
-    })
-    .from(discordLinks)
-    .where(inArray(discordLinks.steamId, [...steamIds]));
-  return new Map(rows.map((r) => [r.steamId, r.discordUsername]));
 }
 
 async function loadServerInfoById(
@@ -127,10 +112,8 @@ export async function postCheckInMessages(
   players: readonly PickupMatchPlayer[],
 ): Promise<void> {
   const steamIds = players.map((p) => p.steamId);
-  const discordUsernames = await loadDiscordUsernamesMap(ctx, steamIds);
   const playerContexts = await resolvePlayerContexts(ctx.db, steamIds, {
     region: pickup.region,
-    discordUsernames,
   });
 
   const payload = buildCheckInMessage({
@@ -139,16 +122,20 @@ export async function postCheckInMessages(
     playerContexts,
   });
 
-  const updatedOrigins: PickupOriginChannel[] = [];
   for (const origin of pickup.originChannelsJson) {
-    let messageId = origin.messageId ?? null;
     try {
       const channel = await ctx.client.channels
         .fetch(origin.channelId)
         .catch(() => null);
       if (isSendableChannel(channel)) {
         const sent = await channel.send(payload);
-        messageId = sent.id;
+        // Merge each messageId immediately under FOR UPDATE so a fast Ready click cannot overwrite it
+        await mergeOriginChannelMessageIds(
+          ctx.db,
+          pickup.id,
+          [{ channelId: origin.channelId, messageId: sent.id }],
+          { expectedStatuses: ["check_in"] },
+        );
       }
     } catch (err: unknown) {
       ctx.logger.warn("checkin_post_failed", {
@@ -157,20 +144,7 @@ export async function postCheckInMessages(
         error: serializeError(err),
       });
     }
-    updatedOrigins.push({
-      serverId: origin.serverId,
-      channelId: origin.channelId,
-      messageId,
-    });
   }
-
-  await ctx.db
-    .update(pickupMatches)
-    .set({
-      originChannelsJson: updatedOrigins,
-      updatedAt: new Date(),
-    })
-    .where(eq(pickupMatches.id, pickup.id));
 }
 
 export async function provisionAndAnnounceMatchStart(
@@ -183,11 +157,9 @@ export async function provisionAndAnnounceMatchStart(
   },
 ): Promise<void> {
   const steamIds = params.players.map((p) => p.steamId);
-  const discordUsernames = await loadDiscordUsernamesMap(ctx, steamIds);
   const playerContexts = await resolvePlayerContexts(ctx.db, steamIds, {
     region: params.pickup.region,
     mapSlug: params.pickedMap.slug,
-    discordUsernames,
   });
 
   const p0 = params.players[0]!;
@@ -197,26 +169,51 @@ export async function provisionAndAnnounceMatchStart(
     playerContexts.get(p1.steamId)?.rconName ?? "Player 2",
   ];
 
-  const provisionRes = await provisionAndAssignServer(
-    ctx.db,
-    ctx.workerClient,
-    {
+  let provisionRes: Awaited<ReturnType<typeof provisionAndAssignServer>>;
+  try {
+    provisionRes = await provisionAndAssignServer(
+      ctx.db,
+      ctx.workerClient,
+      {
+        pickupId: params.pickup.id,
+        region: params.pickup.region,
+        mapSlug: params.pickedMap.slug,
+        playerNames: rconNames,
+      },
+    );
+  } catch (err: unknown) {
+    ctx.logger.error("match_start_provision_threw", {
       pickupId: params.pickup.id,
-      region: params.pickup.region,
-      mapSlug: params.pickedMap.slug,
-      playerNames: rconNames,
-    },
-  );
+      error: serializeError(err),
+    });
+    provisionRes = {
+      ok: false,
+      server: null,
+      mapSwitched: false,
+      warning: "Server assignment failed temporarily. Use Retry Server Assign shortly.",
+    };
+  }
 
   const maxRerolls = Math.min(
     MAX_REROLLS,
     Math.max(0, params.candidateMapCount - 1),
   );
 
+  // Re-read latest origin_channels_json so any messageId written concurrently by
+  // postCheckInMessages is seen and edited in place
+  const latestRows = await ctx.db
+    .select({ originChannelsJson: pickupMatches.originChannelsJson })
+    .from(pickupMatches)
+    .where(eq(pickupMatches.id, params.pickup.id))
+    .limit(1);
+  const originChannels =
+    latestRows[0]?.originChannelsJson ?? params.pickup.originChannelsJson;
+
   const payload = buildMatchStartedMessage({
     pickup: {
       ...params.pickup,
       serverId: provisionRes.server?.id ?? params.pickup.serverId,
+      originChannelsJson: originChannels,
     },
     players: params.players,
     playerContexts,
@@ -228,9 +225,8 @@ export async function provisionAndAnnounceMatchStart(
     includePings: true,
   });
 
-  const updatedOrigins: PickupOriginChannel[] = [];
-  for (const origin of params.pickup.originChannelsJson) {
-    let messageId = origin.messageId ?? null;
+  const sentUpdates: Array<{ channelId: string; messageId: string }> = [];
+  for (const origin of originChannels) {
     try {
       const channel = await ctx.client.channels
         .fetch(origin.channelId)
@@ -250,8 +246,7 @@ export async function provisionAndAnnounceMatchStart(
               content: payload.content,
               allowedMentions: payload.allowedMentions,
             });
-            updatedOrigins.push({
-              serverId: origin.serverId,
+            sentUpdates.push({
               channelId: origin.channelId,
               messageId: origin.messageId,
             });
@@ -261,7 +256,10 @@ export async function provisionAndAnnounceMatchStart(
           }
         }
         const sent = await channel.send(payload);
-        messageId = sent.id;
+        sentUpdates.push({
+          channelId: origin.channelId,
+          messageId: sent.id,
+        });
       }
     } catch (err: unknown) {
       ctx.logger.warn("match_start_post_failed", {
@@ -270,20 +268,27 @@ export async function provisionAndAnnounceMatchStart(
         error: serializeError(err),
       });
     }
-    updatedOrigins.push({
-      serverId: origin.serverId,
-      channelId: origin.channelId,
-      messageId,
-    });
   }
 
-  await ctx.db
-    .update(pickupMatches)
-    .set({
-      originChannelsJson: updatedOrigins,
-      updatedAt: new Date(),
-    })
-    .where(eq(pickupMatches.id, params.pickup.id));
+  if (sentUpdates.length > 0) {
+    await mergeOriginChannelMessageIds(ctx.db, params.pickup.id, sentUpdates);
+  }
+}
+
+export async function announceRepoppedPickup(
+  ctx: BotRuntimeContext,
+  repopped: RepoppedPickup,
+): Promise<void> {
+  if (repopped.outcome === "check_in") {
+    await postCheckInMessages(ctx, repopped.pickup, repopped.players);
+  } else {
+    await provisionAndAnnounceMatchStart(ctx, {
+      pickup: repopped.pickup,
+      players: repopped.players,
+      pickedMap: repopped.pickedMap,
+      candidateMapCount: repopped.candidateMapCount,
+    });
+  }
 }
 
 async function editActiveMatchEmbeds(
@@ -298,11 +303,9 @@ async function editActiveMatchEmbeds(
   },
 ): Promise<void> {
   const steamIds = params.players.map((p) => p.steamId);
-  const discordUsernames = await loadDiscordUsernamesMap(ctx, steamIds);
   const playerContexts = await resolvePlayerContexts(ctx.db, steamIds, {
     region: params.pickup.region,
     mapSlug: params.pickedMap.slug,
-    discordUsernames,
   });
 
   const payload = buildMatchStartedMessage({
@@ -578,6 +581,8 @@ export async function handleRemoveCommand(
     return;
   }
 
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
   const regionOpt = interaction.options.getString("region")?.trim() ?? "";
   const poolOpt = interaction.options.getString("pool")?.trim() ?? "";
   const rawQueueInput = [regionOpt, poolOpt].filter(Boolean).join(" ");
@@ -589,9 +594,8 @@ export async function handleRemoveCommand(
     rawQueueInput,
   });
 
-  await interaction.reply({
+  await interaction.editReply({
     content: res.replyText,
-    flags: MessageFlags.Ephemeral,
     allowedMentions: NO_MENTIONS,
   });
 }
@@ -609,21 +613,24 @@ export async function handleWhoCommand(
     return;
   }
 
-  const chCtx = await resolveChannelContext(
-    ctx.db,
-    interaction.guildId,
-    interaction.channelId,
-  );
   const rawRegion = interaction.options.getString("region");
   const regionFilter = rawRegion ? normalizeRegionSlug(rawRegion) : null;
   if (rawRegion && !regionFilter) {
     await interaction.reply({
-      content: `Unrecognized region "${rawRegion}".`,
+      content: `Unrecognized region "${sanitizeEchoInput(rawRegion, 32)}".`,
       flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
   }
+
+  await interaction.deferReply();
+
+  const chCtx = await resolveChannelContext(
+    ctx.db,
+    interaction.guildId,
+    interaction.channelId,
+  );
 
   const snapshot = await loadScopeSnapshot(ctx.db, {
     poolScope: chCtx.poolScope,
@@ -638,7 +645,7 @@ export async function handleWhoCommand(
     activeMatches: snapshot.activeMatches,
   });
 
-  await interaction.reply({
+  await interaction.editReply({
     embeds: [embed],
     allowedMentions: NO_MENTIONS,
   });
@@ -648,6 +655,8 @@ export async function handleExpireCommand(
   interaction: ChatInputCommandInteraction,
   ctx: BotRuntimeContext,
 ): Promise<void> {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
   const linkRows = await ctx.db
     .select({ steamId: discordLinks.steamId })
     .from(discordLinks)
@@ -655,9 +664,8 @@ export async function handleExpireCommand(
     .limit(1);
 
   if (!linkRows[0]) {
-    await interaction.reply({
+    await interaction.editReply({
       content: `Link your Steam account first via ${ctx.env.publicSiteUrl}/profile and \`/link\`.`,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -670,13 +678,12 @@ export async function handleExpireCommand(
     minutes,
   );
 
-  await interaction.reply({
+  await interaction.editReply({
     content: `✅ Set your queue auto-expiry to **${res.expireMinutes} minutes**${
       res.updatedQueues > 0
         ? ` and updated ${res.updatedQueues} active queue entry(s).`
         : "."
     }`,
-    flags: MessageFlags.Ephemeral,
     allowedMentions: NO_MENTIONS,
   });
 }
@@ -685,6 +692,8 @@ export async function handleAutoReadyCommand(
   interaction: ChatInputCommandInteraction,
   ctx: BotRuntimeContext,
 ): Promise<void> {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
   const linkRows = await ctx.db
     .select({ steamId: discordLinks.steamId })
     .from(discordLinks)
@@ -692,9 +701,8 @@ export async function handleAutoReadyCommand(
     .limit(1);
 
   if (!linkRows[0]) {
-    await interaction.reply({
+    await interaction.editReply({
       content: `Link your Steam account first via ${ctx.env.publicSiteUrl}/profile and \`/link\`.`,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -703,11 +711,10 @@ export async function handleAutoReadyCommand(
   const enabled = interaction.options.getBoolean("enabled", true);
   await updateUserAutoReady(ctx.db, interaction.user.id, enabled);
 
-  await interaction.reply({
+  await interaction.editReply({
     content: enabled
       ? "✅ **Auto-ready enabled.** Your pickups will start immediately even if you have been waiting longer than 2 minutes."
       : "✅ **Auto-ready disabled.** You will receive a 60-second check-in prompt if a pickup pops after 2+ minutes of waiting.",
-    flags: MessageFlags.Ephemeral,
     allowedMentions: NO_MENTIONS,
   });
 }
@@ -760,7 +767,12 @@ export async function executeCancelAction(
       `❌ **Pickup #${res.pickup.id}** cancelled. ${detail}`,
       res.players.map((p) => p.discordUserId),
     );
-    await ctx.stickyPanels.scheduleRefreshForScopes([res.pickup.poolScope]);
+    for (const repopped of res.repoppedPickups ?? []) {
+      await announceRepoppedPickup(ctx, repopped);
+    }
+    await ctx.stickyPanels.scheduleRefreshForScopes(
+      res.affectedScopes ?? [res.pickup.poolScope],
+    );
 
     return {
       ok: true,
@@ -885,6 +897,7 @@ export async function handlePickupButtonInteraction(
         const msgs: Record<typeof res.code, string> = {
           not_found: `Pickup #${pickupId} was not found.`,
           not_in_check_in: `Pickup #${pickupId} is no longer in check-in.`,
+          check_in_expired: `Check-in for Pickup #${pickupId} has expired.`,
           not_participant: "Only matched players can click Ready.",
           already_ready: "You are already marked Ready!",
           no_active_maps: "No active Duel maps are configured.",
@@ -952,7 +965,10 @@ export async function handlePickupButtonInteraction(
         `❌ **Pickup #${res.pickup.id}** check-in declined. ${detail}`,
         res.restoredPlayers.map((p) => p.discordUserId),
       );
-      await ctx.stickyPanels.scheduleRefreshForScopes([res.pickup.poolScope]);
+      for (const repopped of res.repoppedPickups) {
+        await announceRepoppedPickup(ctx, repopped);
+      }
+      await ctx.stickyPanels.scheduleRefreshForScopes(res.affectedScopes);
 
       await interaction.editReply({
         content: "✅ Declined check-in and left the queue (no cooldown).",
@@ -1039,10 +1055,8 @@ export async function handlePickupButtonInteraction(
       let serverWarning: string | null = null;
       if (res.pickup.serverId !== null) {
         const steamIds = res.players.map((p) => p.steamId);
-        const discordUsernames = await loadDiscordUsernamesMap(ctx, steamIds);
         const playerContexts = await resolvePlayerContexts(ctx.db, steamIds, {
           region: res.pickup.region,
-          discordUsernames,
         });
         const p0 = res.players[0]!;
         const p1 = res.players[1]!;
@@ -1147,11 +1161,9 @@ export async function handlePickupButtonInteraction(
       }
 
       const steamIds = playerRows.map((p) => p.steamId);
-      const discordUsernames = await loadDiscordUsernamesMap(ctx, steamIds);
       const playerContexts = await resolvePlayerContexts(ctx.db, steamIds, {
         region: pickup.region,
         mapSlug: pickup.pickedMapSlug,
-        discordUsernames,
       });
 
       const p0 = playerRows[0]!;
@@ -1170,9 +1182,18 @@ export async function handlePickupButtonInteraction(
         },
       );
 
+      if (provisionRes.alreadyInProgress) {
+        await interaction.editReply({
+          content:
+            "⏳ Server assignment is already in progress for this pickup. Please wait a moment.",
+          allowedMentions: NO_MENTIONS,
+        });
+        return;
+      }
+
       if (!provisionRes.server) {
         await interaction.editReply({
-          content: `⚠️ Still unable to assign a server: ${provisionRes.warning ?? "All regional servers are busy or offline."}`,
+          content: `⚠️ Still unable to assign a server: ${escapeDiscordMarkdown(provisionRes.warning ?? "All regional servers are busy or offline.")}`,
           allowedMentions: NO_MENTIONS,
         });
         return;

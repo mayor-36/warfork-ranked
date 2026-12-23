@@ -2,6 +2,7 @@ import type {
   BotInternalProvision,
   BotInternalReroll,
 } from "@warfork-ranked/shared";
+import { defaultLogger, serializeError, type Logger } from "../logger.js";
 
 export interface ProvisionedServerInfo {
   id: number;
@@ -29,9 +30,12 @@ export interface WorkerBotClientOptions {
   token?: string;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
+  logger?: Logger;
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const GENERIC_WORKER_UNAVAILABLE =
+  "Server control service is temporarily unavailable.";
 
 function normalizeResponse(raw: unknown): BotProvisionResponse {
   if (!raw || typeof raw !== "object") {
@@ -83,6 +87,7 @@ export function createWorkerBotClient(
   const token = options.token?.trim();
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchFn = options.fetchFn ?? fetch;
+  const logger = options.logger ?? defaultLogger;
 
   async function postJson(
     path: string,
@@ -118,23 +123,30 @@ export function createWorkerBotClient(
           typeof body?.error === "string"
             ? body.error
             : `Worker API returned HTTP ${response.status}.`;
+        logger.warn("worker_bot_client_http_error", {
+          path,
+          status: response.status,
+          error: errMsg,
+        });
         return {
           ok: false,
           server: null,
           mapSwitched: false,
-          warning: errMsg,
+          warning: GENERIC_WORKER_UNAVAILABLE,
         };
       }
 
       return normalizeResponse(body);
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "Unknown network error";
+      logger.warn("worker_bot_client_network_error", {
+        path,
+        error: serializeError(err),
+      });
       return {
         ok: false,
         server: null,
         mapSwitched: false,
-        warning: `Failed to reach worker server-control API: ${message}`,
+        warning: GENERIC_WORKER_UNAVAILABLE,
       };
     }
   }

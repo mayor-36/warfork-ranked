@@ -1,8 +1,11 @@
+import dgram from "node:dgram";
 import { describe, expect, it } from "vitest";
 import {
+  detectRconErrorResponse,
   MAX_UDP_PACKET_BYTES,
   MAX_UDP_PLAYERS,
   parseStatusResponse,
+  sendRconCommand,
 } from "../src/udp/query.js";
 
 function buildOobPacket(body: string): Buffer {
@@ -194,5 +197,108 @@ describe("parseStatusResponse", () => {
       ["statusResponse", "\\sv_hostname\\Flood\\mapname\\wfdm12", ...manyPlayers].join("\n"),
     );
     expect(() => parseStatusResponse(packet)).toThrow(/player count exceeds/i);
+  });
+});
+
+describe("RCON response validation & source verification (H4)", () => {
+  it("detects Warfork/Qfusion RCON error responses", () => {
+    expect(detectRconErrorResponse("Bad rcon_password.\n")).toMatch(
+      /bad rcon_password/i,
+    );
+    expect(
+      detectRconErrorResponse(
+        "You must set 'rcon_password' before issuing an rcon command.\n",
+      ),
+    ).toMatch(/not configured/i);
+    expect(detectRconErrorResponse("Bad rcon_address.\n")).toMatch(
+      /bad rcon_address/i,
+    );
+    expect(detectRconErrorResponse("Couldn't find map: nope123\n")).toMatch(
+      /not found/i,
+    );
+    expect(detectRconErrorResponse('Unknown command "foo"\n')).toMatch(
+      /unknown/i,
+    );
+    expect(detectRconErrorResponse("Changing map to wfdm12...\n")).toBeNull();
+    expect(detectRconErrorResponse("")).toBeNull();
+  });
+
+  it("rejects Bad rcon_password and Couldn't find map replies over UDP and ignores wrong source ports", async () => {
+    const server = dgram.createSocket("udp4");
+    const spoofer = dgram.createSocket("udp4");
+    await new Promise<void>((resolve) => server.bind(0, "127.0.0.1", resolve));
+    await new Promise<void>((resolve) => spoofer.bind(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    try {
+      server.on("message", (msg, rinfo) => {
+        const text = msg.subarray(4).toString("utf8");
+        if (text.includes("wrongpass")) {
+          // Send spoofed "ok" from wrong port first — must be ignored
+          spoofer.send(
+            buildOobPacket("print\nok\n"),
+            rinfo.port,
+            "127.0.0.1",
+          );
+          setTimeout(() => {
+            server.send(
+              buildOobPacket("print\nBad rcon_password.\n"),
+              rinfo.port,
+              rinfo.address,
+            );
+          }, 25);
+          return;
+        }
+        if (text.includes("missing_map")) {
+          server.send(
+            buildOobPacket("print\nCouldn't find map: missing_map\n"),
+            rinfo.port,
+            rinfo.address,
+          );
+          return;
+        }
+        server.send(
+          buildOobPacket("print\nChanging map to wfdm12\n"),
+          rinfo.port,
+          rinfo.address,
+        );
+      });
+
+      const badPass = await sendRconCommand(
+        "127.0.0.1",
+        port,
+        "wrongpass",
+        "map wfdm12",
+        1000,
+      );
+      expect(badPass.ok).toBe(false);
+      if (!badPass.ok) {
+        expect(badPass.error).toMatch(/bad rcon_password/i);
+      }
+
+      const badMap = await sendRconCommand(
+        "127.0.0.1",
+        port,
+        "goodpass",
+        "map missing_map",
+        1000,
+      );
+      expect(badMap.ok).toBe(false);
+      if (!badMap.ok) {
+        expect(badMap.error).toMatch(/not found/i);
+      }
+
+      const okRes = await sendRconCommand(
+        "127.0.0.1",
+        port,
+        "goodpass",
+        "map wfdm12",
+        1000,
+      );
+      expect(okRes.ok).toBe(true);
+    } finally {
+      server.close();
+      spoofer.close();
+    }
   });
 });

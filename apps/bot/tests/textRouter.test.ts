@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { parseTextPickupCommand } from "../src/handlers/textRouter.js";
+import { describe, expect, it, vi } from "vitest";
+import type { Message } from "discord.js";
+import type { BotRuntimeContext } from "../src/handlers/context.js";
+import {
+  handleTextMessage,
+  invalidateChannelConfigCache,
+  parseTextPickupCommand,
+} from "../src/handlers/textRouter.js";
 
 describe("parseTextPickupCommand (PUBobot2-safe text router)", () => {
   const defaultCfg = { textPrefix: "!", shorthandEnabled: true };
@@ -115,5 +121,106 @@ describe("parseTextPickupCommand (PUBobot2-safe text router)", () => {
     expect(parseTextPickupCommand("!cap", defaultCfg)).toBeNull();
     expect(parseTextPickupCommand("!", defaultCfg)).toBeNull();
     expect(parseTextPickupCommand("hello world", defaultCfg)).toBeNull();
+  });
+
+  it("rejects shorthand false positives like '- na is lagging' and '+ eu anyone?'", () => {
+    expect(parseTextPickupCommand("- na is lagging", defaultCfg)).toBeNull();
+    expect(parseTextPickupCommand("+ eu anyone?", defaultCfg)).toBeNull();
+    expect(parseTextPickupCommand("+eu anyone?", defaultCfg)).toBeNull();
+    expect(parseTextPickupCommand("+hello", defaultCfg)).toBeNull();
+    expect(parseTextPickupCommand("-world", defaultCfg)).toBeNull();
+    expect(parseTextPickupCommand("+duel eu wintercup", defaultCfg)).toEqual({
+      type: "add",
+      args: "duel eu wintercup",
+    });
+  });
+});
+
+describe("handleTextMessage resilience, filtering & channel config caching (H5)", () => {
+  it("catches DB errors during channel-config lookup without throwing", async () => {
+    invalidateChannelConfigCache();
+    const errorLog = vi.fn();
+    const failingDb = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => {
+              throw new Error("connection terminated unexpectedly");
+            },
+          }),
+        }),
+      }),
+    };
+    const ctx = {
+      db: failingDb,
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: errorLog },
+    } as unknown as BotRuntimeContext;
+
+    const msg = {
+      author: { bot: false, id: "123" },
+      webhookId: null,
+      system: false,
+      guildId: "guild1",
+      channelId: "chan_err",
+      content: "++",
+    } as unknown as Message;
+
+    await expect(handleTextMessage(msg, ctx)).resolves.toBeUndefined();
+    expect(errorLog).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores webhook and system messages and caches channel configs", async () => {
+    invalidateChannelConfigCache();
+    const limitSpy = vi.fn(async () => []);
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: limitSpy,
+          }),
+        }),
+      }),
+    };
+    const ctx = {
+      db,
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as BotRuntimeContext;
+
+    const webhookMsg = {
+      author: { bot: false, id: "1" },
+      webhookId: "wh1",
+      system: false,
+      guildId: "g1",
+      channelId: "ch_cache",
+      content: "++",
+    } as unknown as Message;
+    const systemMsg = {
+      author: { bot: false, id: "1" },
+      webhookId: null,
+      system: true,
+      guildId: "g1",
+      channelId: "ch_cache",
+      content: "++",
+    } as unknown as Message;
+
+    await handleTextMessage(webhookMsg, ctx);
+    await handleTextMessage(systemMsg, ctx);
+    expect(limitSpy).toHaveBeenCalledTimes(0);
+
+    const normalMsg = {
+      author: { bot: false, id: "1" },
+      webhookId: null,
+      system: false,
+      guildId: "g1",
+      channelId: "ch_cache",
+      content: "hello",
+    } as unknown as Message;
+    await handleTextMessage(normalMsg, ctx);
+    await handleTextMessage(normalMsg, ctx);
+    expect(limitSpy).toHaveBeenCalledTimes(1);
+
+    invalidateChannelConfigCache("ch_cache");
+    await handleTextMessage(normalMsg, ctx);
+    expect(limitSpy).toHaveBeenCalledTimes(2);
   });
 });

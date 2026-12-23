@@ -1,7 +1,12 @@
 import { eq } from "drizzle-orm";
 import type { Message } from "discord.js";
-import { discordChannelConfigs, discordLinks } from "@warfork-ranked/db";
-import { normalizeRegionSlug } from "@warfork-ranked/shared";
+import {
+  discordChannelConfigs,
+  discordLinks,
+  type Database,
+  type DiscordChannelConfig,
+} from "@warfork-ranked/db";
+import { normalizeRegionSlug, sanitizeEchoInput } from "@warfork-ranked/shared";
 import { serializeError } from "../logger.js";
 import { buildWhoEmbed, NO_MENTIONS } from "../services/embeds.js";
 import {
@@ -47,7 +52,75 @@ export interface TextRouterConfig {
   shorthandEnabled: boolean;
 }
 
-const PURE_NUMBER_REGEX = /^\d+$/;
+const SHORTHAND_ARG_TOKEN_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const CHANNEL_CONFIG_CACHE_TTL_MS = 60_000;
+const CHANNEL_CONFIG_CACHE_MAX_SIZE = 5_000;
+
+interface CachedChannelConfig {
+  cfg: DiscordChannelConfig | null;
+  expiresAtMs: number;
+}
+
+const channelConfigCache = new Map<string, CachedChannelConfig>();
+
+export function invalidateChannelConfigCache(channelId?: string): void {
+  if (channelId) {
+    channelConfigCache.delete(channelId);
+  } else {
+    channelConfigCache.clear();
+  }
+}
+
+async function getCachedChannelConfig(
+  db: Database,
+  channelId: string,
+  nowMs: number = Date.now(),
+): Promise<DiscordChannelConfig | null> {
+  const cached = channelConfigCache.get(channelId);
+  if (cached && cached.expiresAtMs > nowMs) {
+    return cached.cfg;
+  }
+
+  const rows = await db
+    .select()
+    .from(discordChannelConfigs)
+    .where(eq(discordChannelConfigs.channelId, channelId))
+    .limit(1);
+
+  const cfg = rows[0] ?? null;
+  if (channelConfigCache.size >= CHANNEL_CONFIG_CACHE_MAX_SIZE) {
+    const oldestKey = channelConfigCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      channelConfigCache.delete(oldestKey);
+    }
+  }
+  channelConfigCache.set(channelId, {
+    cfg,
+    expiresAtMs: nowMs + CHANNEL_CONFIG_CACHE_TTL_MS,
+  });
+  return cfg;
+}
+
+function parseSingleCharShorthandArgs(rest: string): string | null {
+  // Require NO whitespace immediately after '+' or '-' (avoids "- na is lagging", "+ eu anyone?")
+  if (!rest || /^\s/.test(rest)) {
+    return null;
+  }
+  const tokens = rest.trim().split(/\s+/);
+  if (tokens.length === 0 || tokens.length > 3) {
+    return null;
+  }
+  const first = tokens[0]!.toLowerCase();
+  if (first !== "duel" && normalizeRegionSlug(first) === null) {
+    return null;
+  }
+  for (let i = 1; i < tokens.length; i++) {
+    if (!SHORTHAND_ARG_TOKEN_REGEX.test(tokens[i]!)) {
+      return null;
+    }
+  }
+  return tokens.join(" ");
+}
 
 /**
  * Pure parser for opt-in classic text pickup shortcuts.
@@ -78,18 +151,15 @@ export function parseTextPickupCommand(
       return { type: "remove", args: trimmed.slice(2).trim() };
     }
     if (trimmed.startsWith("+") && !trimmed.startsWith("++")) {
-      const rest = trimmed.slice(1).trim();
-      const firstToken = rest.split(/\s+/)[0] ?? "";
-      // Ignore "+1" / "+100" chat reactions
-      if (firstToken && !PURE_NUMBER_REGEX.test(firstToken) && /^[a-z]/i.test(firstToken)) {
-        return { type: "add", args: rest };
+      const parsedArgs = parseSingleCharShorthandArgs(trimmed.slice(1));
+      if (parsedArgs !== null) {
+        return { type: "add", args: parsedArgs };
       }
     }
     if (trimmed.startsWith("-") && !trimmed.startsWith("--")) {
-      const rest = trimmed.slice(1).trim();
-      const firstToken = rest.split(/\s+/)[0] ?? "";
-      if (firstToken && !PURE_NUMBER_REGEX.test(firstToken) && /^[a-z]/i.test(firstToken)) {
-        return { type: "remove", args: rest };
+      const parsedArgs = parseSingleCharShorthandArgs(trimmed.slice(1));
+      if (parsedArgs !== null) {
+        return { type: "remove", args: parsedArgs };
       }
     }
   }
@@ -149,7 +219,12 @@ export async function handleTextMessage(
   message: Message,
   ctx: BotRuntimeContext,
 ): Promise<void> {
-  if (message.author.bot || !message.guildId) {
+  if (
+    message.author.bot ||
+    message.webhookId ||
+    message.system ||
+    !message.guildId
+  ) {
     return;
   }
 
@@ -158,30 +233,26 @@ export async function handleTextMessage(
     return;
   }
 
-  const rows = await ctx.db
-    .select()
-    .from(discordChannelConfigs)
-    .where(eq(discordChannelConfigs.channelId, message.channelId))
-    .limit(1);
-
-  const cfg = rows[0];
-  if (
-    !cfg ||
-    !cfg.textCommandsEnabled ||
-    (cfg.mode !== "pickup" && cfg.mode !== "both")
-  ) {
-    return;
-  }
-
-  const parsed = parseTextPickupCommand(content, {
-    textPrefix: cfg.textPrefix,
-    shorthandEnabled: cfg.shorthandEnabled,
-  });
-  if (!parsed) {
-    return;
-  }
-
+  let commandType: string | undefined;
   try {
+    const cfg = await getCachedChannelConfig(ctx.db, message.channelId);
+    if (
+      !cfg ||
+      !cfg.textCommandsEnabled ||
+      (cfg.mode !== "pickup" && cfg.mode !== "both")
+    ) {
+      return;
+    }
+
+    const parsed = parseTextPickupCommand(content, {
+      textPrefix: cfg.textPrefix,
+      shorthandEnabled: cfg.shorthandEnabled,
+    });
+    if (!parsed) {
+      return;
+    }
+    commandType = parsed.type;
+
     if (parsed.type === "add") {
       const res = await executeJoinQueueAction(ctx, {
         discordUserId: message.author.id,
@@ -221,7 +292,7 @@ export async function handleTextMessage(
         : null;
       if (parsed.args && !regionFilter) {
         await message.reply({
-          content: `Unrecognized region "${parsed.args}".`,
+          content: `Unrecognized region "${sanitizeEchoInput(parsed.args, 32)}".`,
           allowedMentions: NO_MENTIONS,
         });
         return;
@@ -414,7 +485,7 @@ export async function handleTextMessage(
   } catch (err: unknown) {
     ctx.logger.error("text_command_handler_error", {
       channelId: message.channelId,
-      command: parsed.type,
+      command: commandType ?? "lookup",
       error: serializeError(err),
     });
   }

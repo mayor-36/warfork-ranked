@@ -1,8 +1,10 @@
+import { unlink, writeFile } from "node:fs/promises";
 import { Client, Events, GatewayIntentBits } from "discord.js";
 import { createDb } from "@warfork-ranked/db";
 import { isMainModule, loadWorkspaceEnv, parseBotEnv } from "./env.js";
 import type { BotRuntimeContext } from "./handlers/context.js";
 import { handleInteraction } from "./handlers/interactions.js";
+import { announceRepoppedPickup } from "./handlers/pickupCommands.js";
 import { handleTextMessage } from "./handlers/textRouter.js";
 import { defaultLogger, serializeError } from "./logger.js";
 import { MatchIngestListener } from "./services/matchListener.js";
@@ -11,6 +13,8 @@ import { PickupSweeper } from "./services/sweeper.js";
 import { createWebApiClient } from "./services/webClient.js";
 import { createWorkerBotClient } from "./services/workerClient.js";
 
+const HEALTH_HEARTBEAT_INTERVAL_MS = 15_000;
+
 export async function startBot(): Promise<void> {
   loadWorkspaceEnv();
   const env = parseBotEnv();
@@ -18,6 +22,21 @@ export async function startBot(): Promise<void> {
   if (!env.discordBotToken) {
     throw new Error("DISCORD_BOT_TOKEN is required to start @warfork-ranked/bot.");
   }
+  if (!env.databaseUrl) {
+    throw new Error("DATABASE_URL is required to start @warfork-ranked/bot.");
+  }
+
+  process.on("unhandledRejection", (reason) => {
+    defaultLogger.error("unhandled_rejection", {
+      error: serializeError(reason),
+    });
+  });
+
+  process.on("uncaughtException", (err) => {
+    defaultLogger.error("uncaught_exception", {
+      error: serializeError(err),
+    });
+  });
 
   const dbConn = createDb(env.databaseUrl);
   const client = new Client({
@@ -35,20 +54,13 @@ export async function startBot(): Promise<void> {
   const workerClient = createWorkerBotClient({
     baseUrl: env.workerInternalBaseUrl,
     token: env.botInternalApiToken,
+    logger: defaultLogger,
   });
 
   const stickyPanels = new StickyPanelManager(
     dbConn.db,
     client,
     env.stickyDebounceMs,
-    defaultLogger,
-  );
-
-  const sweeper = new PickupSweeper(
-    dbConn.db,
-    client,
-    stickyPanels,
-    env.sweeperIntervalMs,
     defaultLogger,
   );
 
@@ -70,13 +82,51 @@ export async function startBot(): Promise<void> {
     logger: defaultLogger,
   };
 
+  const sweeper = new PickupSweeper(
+    dbConn.db,
+    client,
+    stickyPanels,
+    env.sweeperIntervalMs,
+    defaultLogger,
+    (repopped) => announceRepoppedPickup(ctx, repopped),
+  );
+
+  const touchHealthFile = async () => {
+    if (!client.isReady()) {
+      return;
+    }
+    try {
+      await writeFile(env.healthFilePath, `${Date.now()}\n`, "utf8");
+    } catch {
+      // Non-fatal on environments without writable /tmp
+    }
+  };
+
+  const removeHealthFile = async () => {
+    await unlink(env.healthFilePath).catch(() => {});
+  };
+
+  let healthTimer: ReturnType<typeof setInterval> | null = null;
+
   client.once(Events.ClientReady, (readyClient) => {
     defaultLogger.info("discord_bot_ready", {
       userTag: readyClient.user.tag,
       guildCount: readyClient.guilds.cache.size,
     });
+    void touchHealthFile();
+    healthTimer = setInterval(() => {
+      void touchHealthFile();
+    }, HEALTH_HEARTBEAT_INTERVAL_MS);
     sweeper.start();
     matchListener.start();
+  });
+
+  client.on(Events.ShardDisconnect, () => {
+    void removeHealthFile();
+  });
+
+  client.on(Events.ShardResume, () => {
+    void touchHealthFile();
   });
 
   client.on(Events.InteractionCreate, (interaction) => {
@@ -100,6 +150,11 @@ export async function startBot(): Promise<void> {
     }
     shuttingDown = true;
     defaultLogger.info("discord_bot_shutting_down", { signal });
+    if (healthTimer) {
+      clearInterval(healthTimer);
+      healthTimer = null;
+    }
+    await removeHealthFile();
     sweeper.stop();
     await matchListener.stop().catch(() => {});
     stickyPanels.shutdown();

@@ -126,7 +126,8 @@ describe("WorkerBotClient (/api/bot-internal/*)", () => {
       reservedServerIds: [],
     });
     expect(errRes.ok).toBe(false);
-    expect(errRes.warning).toContain("Forbidden");
+    expect(errRes.warning).toMatch(/temporarily unavailable/i);
+    expect(errRes.warning).not.toContain("Forbidden");
 
     const networkClient = createWorkerBotClient({
       baseUrl: "http://worker:4322",
@@ -143,6 +144,7 @@ describe("WorkerBotClient (/api/bot-internal/*)", () => {
       reservedServerIds: [],
     });
     expect(netRes.ok).toBe(false);
-    expect(netRes.warning).toContain("ECONNREFUSED");
+    expect(netRes.warning).toMatch(/temporarily unavailable/i);
+    expect(netRes.warning).not.toContain("ECONNREFUSED");
   });
 });

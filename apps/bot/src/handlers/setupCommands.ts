@@ -14,6 +14,7 @@ import {
 } from "@warfork-ranked/shared";
 import { NO_MENTIONS } from "../services/embeds.js";
 import type { BotRuntimeContext } from "./context.js";
+import { invalidateChannelConfigCache } from "./textRouter.js";
 
 function hasChannelAdminPermission(
   interaction: ChatInputCommandInteraction,
@@ -25,6 +26,19 @@ function hasChannelAdminPermission(
   return (
     perms.has(PermissionFlagsBits.ManageGuild) ||
     perms.has(PermissionFlagsBits.ManageChannels) ||
+    perms.has(PermissionFlagsBits.Administrator)
+  );
+}
+
+function hasGuildAdminPermission(
+  interaction: ChatInputCommandInteraction,
+): boolean {
+  const perms = interaction.memberPermissions;
+  if (!perms) {
+    return false;
+  }
+  return (
+    perms.has(PermissionFlagsBits.ManageGuild) ||
     perms.has(PermissionFlagsBits.Administrator)
   );
 }
@@ -97,6 +111,83 @@ export async function handleSetupCommand(
 
   const sub = interaction.options.getSubcommand(true);
 
+  if (sub === "promote-role") {
+    if (!hasGuildAdminPermission(interaction)) {
+      await interaction.reply({
+        content:
+          "You need the **Manage Server** permission to configure the guild-wide `/promote` role.",
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    const role = interaction.options.getRole("role", true);
+    const cooldownMinutes =
+      interaction.options.getInteger("cooldown_minutes") ?? 15;
+
+    if (role.id === interaction.guildId) {
+      await interaction.reply({
+        content:
+          "Cannot configure `@everyone` as the `/promote` role. Please choose a dedicated pickup role.",
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    if ("managed" in role && role.managed) {
+      await interaction.reply({
+        content:
+          "Cannot configure a bot/integration-managed role as the `/promote` role. Please choose a regular pickup role.",
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    if ("mentionable" in role && !role.mentionable) {
+      await interaction.reply({
+        content:
+          "That role is not mentionable. Enable **Allow anyone to @mention this role** or pick a mentionable pickup role.",
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const cooldownSec = Math.min(3600, Math.max(300, cooldownMinutes * 60));
+    const now = new Date();
+
+    await ctx.db
+      .insert(discordServerConfigs)
+      .values({
+        discordServerId: interaction.guildId,
+        promoteRoleId: role.id,
+        promoteCooldownSec: cooldownSec,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: discordServerConfigs.discordServerId,
+        set: {
+          promoteRoleId: role.id,
+          promoteCooldownSec: cooldownSec,
+          updatedAt: now,
+        },
+      });
+
+    await interaction.editReply({
+      content: `✅ Configured \`/promote\` role to <@&${role.id}> with a **${Math.round(cooldownSec / 60)}-minute** cooldown.`,
+      allowedMentions: NO_MENTIONS,
+    });
+    return;
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
   if (sub === "channel") {
     const mode = interaction.options.getString("mode", true) as
       | "pickup"
@@ -116,9 +207,8 @@ export async function handleSetupCommand(
     if (regionsRaw !== null) {
       const parsed = parseRegionsList(regionsRaw, false);
       if (!parsed.ok) {
-        await interaction.reply({
+        await interaction.editReply({
           content: parsed.error,
-          flags: MessageFlags.Ephemeral,
           allowedMentions: NO_MENTIONS,
         });
         return;
@@ -130,9 +220,8 @@ export async function handleSetupCommand(
     if (prefixRaw !== null) {
       const trimmed = prefixRaw.trim();
       if (trimmed.length === 0 || trimmed.length > 8 || /\s/.test(trimmed)) {
-        await interaction.reply({
+        await interaction.editReply({
           content: "Text prefix must be 1-8 non-whitespace characters.",
-          flags: MessageFlags.Ephemeral,
           allowedMentions: NO_MENTIONS,
         });
         return;
@@ -192,11 +281,13 @@ export async function handleSetupCommand(
         },
       });
 
+    invalidateChannelConfigCache(interaction.channelId);
+
     if (finalStickyPanel && (mode === "pickup" || mode === "both")) {
       await ctx.stickyPanels.refreshChannelPanel(interaction.channelId);
     }
 
-    await interaction.reply({
+    await interaction.editReply({
       content: [
         "✅ Updated channel configuration for this channel:",
         `• Mode: **${mode}**`,
@@ -209,51 +300,6 @@ export async function handleSetupCommand(
         `• Text Commands: **${finalTextCommands ? `Enabled (prefix \`${finalPrefix}\`, shorthand ${finalShorthand ? "on" : "off"})` : "Disabled (PUBobot2-safe)"}**`,
         `• Live Sticky Queue Panel: **${finalStickyPanel ? "Enabled" : "Disabled"}**`,
       ].join("\n"),
-      flags: MessageFlags.Ephemeral,
-      allowedMentions: NO_MENTIONS,
-    });
-    return;
-  }
-
-  if (sub === "promote-role") {
-    const role = interaction.options.getRole("role", true);
-    const cooldownMinutes =
-      interaction.options.getInteger("cooldown_minutes") ?? 15;
-
-    if (role.id === interaction.guildId) {
-      await interaction.reply({
-        content:
-          "Cannot configure `@everyone` as the `/promote` role. Please choose a dedicated pickup role.",
-        flags: MessageFlags.Ephemeral,
-        allowedMentions: NO_MENTIONS,
-      });
-      return;
-    }
-
-    const cooldownSec = Math.min(3600, Math.max(300, cooldownMinutes * 60));
-    const now = new Date();
-
-    await ctx.db
-      .insert(discordServerConfigs)
-      .values({
-        discordServerId: interaction.guildId,
-        promoteRoleId: role.id,
-        promoteCooldownSec: cooldownSec,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: discordServerConfigs.discordServerId,
-        set: {
-          promoteRoleId: role.id,
-          promoteCooldownSec: cooldownSec,
-          updatedAt: now,
-        },
-      });
-
-    await interaction.reply({
-      content: `✅ Configured \`/promote\` role to <@&${role.id}> with a **${Math.round(cooldownSec / 60)}-minute** cooldown.`,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -263,9 +309,8 @@ export async function handleSetupCommand(
     const regionsRaw = interaction.options.getString("regions", true);
     const parsed = parseRegionsList(regionsRaw, true);
     if (!parsed.ok) {
-      await interaction.reply({
+      await interaction.editReply({
         content: parsed.error,
-        flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS,
       });
       return;
@@ -317,12 +362,13 @@ export async function handleSetupCommand(
         },
       });
 
-    await interaction.reply({
+    invalidateChannelConfigCache(interaction.channelId);
+
+    await interaction.editReply({
       content:
         feedRegions.length === 0
           ? "✅ Disabled Ranked Match Feed delivery for this channel."
           : `✅ Subscribed this channel to Ranked Match Feeds for: **${feedRegions.map((r) => getRegionLabel(r)).join(", ")}** (channel mode: \`${nextMode}\`).`,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -334,19 +380,17 @@ export async function handleSetupCommand(
       { forceRepost: true },
     );
     if (!res.ok) {
-      await interaction.reply({
+      await interaction.editReply({
         content:
           res.error ??
           "Sticky panel is not enabled in this channel. Run `/setup channel mode:pickup sticky_panel:true` first.",
-        flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS,
       });
       return;
     }
 
-    await interaction.reply({
+    await interaction.editReply({
       content: "✅ Reposted the Live Sticky Queue Panel in this channel.",
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
   }

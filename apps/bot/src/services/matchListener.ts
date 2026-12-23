@@ -1,14 +1,18 @@
+import { eq } from "drizzle-orm";
 import { Client as PgClient } from "pg";
 import type { Client as DiscordClient, TextBasedChannel } from "discord.js";
-import type { Database } from "@warfork-ranked/db";
+import { matches, type Database } from "@warfork-ranked/db";
 import type { BotEnv } from "../env.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import { buildMatchEndedEdit, buildMatchResultEmbed } from "./embeds.js";
 import {
   claimFeedChannelsForMatch,
   correlateMatchToPickup,
+  findPendingPickupResultForMatch,
   findRecentUnprocessedMatchIds,
   loadMatchResultView,
+  markFeedChannelDelivered,
+  markPickupResultDelivered,
   MATCH_INGESTED_NOTIFY_CHANNEL,
 } from "./matchCorrelation.js";
 import type { StickyPanelManager } from "./stickyPanel.js";
@@ -16,6 +20,15 @@ import { updateOriginMessages } from "./sweeper.js";
 
 const INITIAL_RECONNECT_MS = 1_000;
 const MAX_RECONNECT_MS = 30_000;
+const PERMANENT_DISCORD_ERROR_CODES = new Set([10003, 50001, 50013]);
+
+function isPermanentDiscordError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "number" && PERMANENT_DISCORD_ERROR_CODES.has(code);
+}
 
 function isSendableChannel(
   channel: unknown,
@@ -138,7 +151,11 @@ export class MatchIngestListener {
       return;
     }
 
-    const client = new PgClient({ connectionString });
+    const client = new PgClient({
+      connectionString,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 30_000,
+    });
     this.pgClient = client;
 
     client.on("notification", (msg) => {
@@ -222,20 +239,55 @@ export class MatchIngestListener {
     }
     this.inFlightMatches.add(matchId);
     try {
+      // Cheap pre-check before loading full regional leaderboard
+      const matchMetaRows = await this.db
+        .select({
+          region: matches.region,
+          gametype: matches.gametype,
+          isHidden: matches.isHidden,
+          unrankedReason: matches.unrankedReason,
+        })
+        .from(matches)
+        .where(eq(matches.id, matchId))
+        .limit(1);
+
+      const meta = matchMetaRows[0];
+      if (
+        !meta ||
+        meta.isHidden ||
+        meta.gametype !== "duel" ||
+        meta.unrankedReason === "bot_present"
+      ) {
+        return;
+      }
+
       const correlation = await correlateMatchToPickup(this.db, matchId);
+      const pickupToDeliver = correlation.matched
+        ? correlation.pickup
+        : await findPendingPickupResultForMatch(this.db, matchId);
+
+      const claimedFeedChannels = await claimFeedChannelsForMatch(
+        this.db,
+        matchId,
+        meta.region,
+      );
+
+      if (!pickupToDeliver && claimedFeedChannels.length === 0) {
+        return;
+      }
+
       const view = await loadMatchResultView(this.db, matchId, this.env);
       if (!view) {
         return;
       }
 
-      if (correlation.matched) {
-        const pickup = correlation.pickup;
+      if (pickupToDeliver) {
         // Disable active buttons on original match-started message(s)
         await updateOriginMessages(
           this.discordClient,
-          pickup.originChannelsJson,
+          pickupToDeliver.originChannelsJson,
           buildMatchEndedEdit({
-            pickup,
+            pickup: pickupToDeliver,
             headline: "Completed",
             detail: `Match #${view.matchId} finished — see result below.`,
           }),
@@ -244,61 +296,71 @@ export class MatchIngestListener {
         // Post rich Match Result embed to every unique originating pickup channel
         const resultMsg = buildMatchResultEmbed({
           result: view,
-          pickup,
+          pickup: pickupToDeliver,
         });
         const uniqueChannelIds = Array.from(
-          new Set(pickup.originChannelsJson.map((o) => o.channelId)),
+          new Set(pickupToDeliver.originChannelsJson.map((o) => o.channelId)),
         );
+        let allHandled = true;
         for (const channelId of uniqueChannelIds) {
           try {
-            const channel = await this.discordClient.channels
-              .fetch(channelId)
-              .catch(() => null);
+            const channel = await this.discordClient.channels.fetch(channelId);
             if (isSendableChannel(channel)) {
               await channel.send(resultMsg);
             }
           } catch (err: unknown) {
+            if (!isPermanentDiscordError(err)) {
+              allHandled = false;
+            }
             this.logger.warn("pickup_result_post_failed", {
-              pickupId: pickup.id,
+              pickupId: pickupToDeliver.id,
               matchId,
               channelId,
+              permanent: isPermanentDiscordError(err),
               error: serializeError(err),
             });
           }
         }
 
-        await this.stickyPanels.scheduleRefreshForScopes([pickup.poolScope]);
+        if (allHandled) {
+          await markPickupResultDelivered(this.db, pickupToDeliver.id);
+        }
+
+        await this.stickyPanels.scheduleRefreshForScopes([
+          pickupToDeliver.poolScope,
+        ]);
         this.logger.info("pickup_match_completed", {
-          pickupId: pickup.id,
+          pickupId: pickupToDeliver.id,
           matchId,
           region: view.region,
           channelsNotified: uniqueChannelIds.length,
+          delivered: allHandled,
         });
       }
 
-      // Deliver to subscribed Ranked Match Feed channels (idempotent & deduplicated)
-      const claimedFeedChannels = await claimFeedChannelsForMatch(
-        this.db,
-        matchId,
-        view.region,
-      );
+      // Deliver to claimed Ranked Match Feed channels (retried on transient failure)
       if (claimedFeedChannels.length > 0) {
         const feedMsg = buildMatchResultEmbed({
           result: view,
           pickup: null,
         });
+        let deliveredCount = 0;
         for (const channelId of claimedFeedChannels) {
           try {
-            const channel = await this.discordClient.channels
-              .fetch(channelId)
-              .catch(() => null);
+            const channel = await this.discordClient.channels.fetch(channelId);
             if (isSendableChannel(channel)) {
               await channel.send(feedMsg);
             }
+            await markFeedChannelDelivered(this.db, channelId, matchId);
+            deliveredCount += 1;
           } catch (err: unknown) {
+            if (isPermanentDiscordError(err)) {
+              await markFeedChannelDelivered(this.db, channelId, matchId);
+            }
             this.logger.warn("match_feed_post_failed", {
               matchId,
               channelId,
+              permanent: isPermanentDiscordError(err),
               error: serializeError(err),
             });
           }
@@ -306,7 +368,8 @@ export class MatchIngestListener {
         this.logger.info("match_feed_delivered", {
           matchId,
           region: view.region,
-          channelCount: claimedFeedChannels.length,
+          channelCount: deliveredCount,
+          claimedCount: claimedFeedChannels.length,
         });
       }
     } catch (err: unknown) {

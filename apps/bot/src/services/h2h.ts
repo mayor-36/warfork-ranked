@@ -1,6 +1,7 @@
 import { and, desc, eq, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { matches, matchParticipants, type Database } from "@warfork-ranked/db";
+import { getHiddenProfileSteamIds } from "./playerContext.js";
 
 export interface HeadToHeadMatchRow {
   matchId: number;
@@ -159,6 +160,14 @@ export async function queryHeadToHead(
     region?: string | null;
   },
 ): Promise<HeadToHeadSummary> {
+  const hiddenSet = await getHiddenProfileSteamIds(db, [
+    params.steamIdA,
+    params.steamIdB,
+  ]);
+  if (hiddenSet.size > 0) {
+    return aggregateHeadToHead([]);
+  }
+
   const mpA = alias(matchParticipants, "mp_a");
   const mpB = alias(matchParticipants, "mp_b");
 

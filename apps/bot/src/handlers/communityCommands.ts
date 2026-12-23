@@ -26,6 +26,8 @@ import {
   normalizeMapSlug,
   normalizeRegionSlug,
   parseQueueSpec,
+  sanitizeEchoInput,
+  STEAM_ID_64_REGEX,
 } from "@warfork-ranked/shared";
 import {
   formatQueueLabel,
@@ -39,6 +41,7 @@ import {
 import {
   BANNED_PLAYER_NOTICE,
   isSteamIdBanned,
+  isSteamIdProfileHidden,
   resolvePlayerContexts,
 } from "../services/playerContext.js";
 import { resolvePlayerTarget } from "../services/playerLookup.js";
@@ -47,12 +50,35 @@ import type { BotRuntimeContext } from "./context.js";
 const COLOR_BRAND = 0x3b82f6;
 const COLOR_PROMOTE = 0xf59e0b;
 const SPECTATOR_SCORE = -9999;
+const DISCORD_MENTION_REGEX = /^<@!?(\d{17,20})>$/;
 
 export interface CommandReplyPayload {
   content?: string;
   embeds?: EmbedBuilder[];
   ephemeral?: boolean;
   allowedMentions?: MessageCreateOptions["allowedMentions"];
+}
+
+async function sendDeferredCommandPayload(
+  interaction: ChatInputCommandInteraction,
+  payload: CommandReplyPayload,
+): Promise<void> {
+  if (payload.ephemeral) {
+    await interaction.deleteReply().catch(() => {});
+    await interaction.followUp({
+      content: payload.content,
+      embeds: payload.embeds,
+      flags: MessageFlags.Ephemeral,
+      allowedMentions: payload.allowedMentions ?? NO_MENTIONS,
+    });
+    return;
+  }
+
+  await interaction.editReply({
+    content: payload.content,
+    embeds: payload.embeds,
+    allowedMentions: payload.allowedMentions ?? NO_MENTIONS,
+  });
 }
 
 async function resolveDefaultRegionForUser(
@@ -112,7 +138,7 @@ export async function executeTopAction(
     const norm = normalizeRegionSlug(params.rawRegion);
     if (!norm || !isEnabledRegion(norm)) {
       return {
-        content: `Unknown region "${params.rawRegion}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
+        content: `Unknown region "${sanitizeEchoInput(params.rawRegion, 32)}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
         ephemeral: true,
         allowedMentions: NO_MENTIONS,
       };
@@ -139,8 +165,12 @@ export async function executeTopAction(
   });
 
   if (!res.ok) {
+    ctx.logger.warn("web_api_leaderboard_error", {
+      status: res.status,
+      error: res.error,
+    });
     return {
-      content: `Could not load leaderboard: ${res.error}`,
+      content: "Could not load leaderboard right now. Please try again shortly.",
       ephemeral: true,
       allowedMentions: NO_MENTIONS,
     };
@@ -192,11 +222,7 @@ export async function handleTopCommand(
     rawMap: interaction.options.getString("map"),
     page: interaction.options.getInteger("page") ?? 1,
   });
-  await interaction.editReply({
-    content: payload.content,
-    embeds: payload.embeds,
-    allowedMentions: NO_MENTIONS,
-  });
+  await sendDeferredCommandPayload(interaction, payload);
 }
 
 // ============================================================================
@@ -217,7 +243,7 @@ export async function executeStatsAction(
     const norm = normalizeRegionSlug(params.rawRegion);
     if (!norm || !isEnabledRegion(norm)) {
       return {
-        content: `Unknown region "${params.rawRegion}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
+        content: `Unknown region "${sanitizeEchoInput(params.rawRegion, 32)}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
         ephemeral: true,
         allowedMentions: NO_MENTIONS,
       };
@@ -245,16 +271,27 @@ export async function executeStatsAction(
 
   if (!res.ok) {
     if (res.status === 404) {
+      if (await isSteamIdProfileHidden(ctx.db, target.steamId)) {
+        return {
+          content: "No matching Warfork Ranked player was found.",
+          ephemeral: true,
+          allowedMentions: NO_MENTIONS,
+        };
+      }
       const contexts = await resolvePlayerContexts(ctx.db, [target.steamId]);
       const pCtx = contexts.get(target.steamId);
-      const name = pCtx?.escapedDisplayName ?? `\`${target.steamId}\``;
+      const name = pCtx?.escapedDisplayName ?? "Player";
       return {
         content: `**${name}** is currently **Unranked** (0 Duel matches played on Warfork Ranked).`,
         allowedMentions: NO_MENTIONS,
       };
     }
+    ctx.logger.warn("web_api_player_profile_error", {
+      status: res.status,
+      error: res.error,
+    });
     return {
-      content: `Could not fetch player stats: ${res.error}`,
+      content: "Could not fetch player stats right now. Please try again shortly.",
       ephemeral: true,
       allowedMentions: NO_MENTIONS,
     };
@@ -363,11 +400,7 @@ export async function handleStatsCommand(
     rawPlayer: interaction.options.getString("player"),
     rawRegion: interaction.options.getString("region"),
   });
-  await interaction.editReply({
-    content: payload.content,
-    embeds: payload.embeds,
-    allowedMentions: NO_MENTIONS,
-  });
+  await sendDeferredCommandPayload(interaction, payload);
 }
 
 // ============================================================================
@@ -388,7 +421,7 @@ export async function executeLastGamesAction(
     const norm = normalizeRegionSlug(params.rawRegion);
     if (!norm || !isEnabledRegion(norm)) {
       return {
-        content: `Unknown region "${params.rawRegion}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
+        content: `Unknown region "${sanitizeEchoInput(params.rawRegion, 32)}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
         ephemeral: true,
         allowedMentions: NO_MENTIONS,
       };
@@ -399,24 +432,32 @@ export async function executeLastGamesAction(
   let playerQuery: string | undefined;
   let titleSuffix = "";
   if (params.rawPlayer && params.rawPlayer.trim().length > 0) {
+    const trimmedRaw = params.rawPlayer.trim();
     const resolved = await resolvePlayerTarget(
       ctx.db,
-      params.rawPlayer,
+      trimmedRaw,
       params.discordUserId,
     );
     if (resolved.ok) {
       playerQuery = resolved.steamId;
       const contexts = await resolvePlayerContexts(ctx.db, [resolved.steamId]);
-      titleSuffix = ` — ${contexts.get(resolved.steamId)?.displayName ?? params.rawPlayer.trim()}`;
-    } else if (resolved.code === "mention_not_linked") {
+      const safeName =
+        contexts.get(resolved.steamId)?.escapedDisplayName ??
+        sanitizeEchoInput(trimmedRaw, 40);
+      titleSuffix = ` — ${safeName}`;
+    } else if (
+      resolved.code === "mention_not_linked" ||
+      STEAM_ID_64_REGEX.test(trimmedRaw) ||
+      DISCORD_MENTION_REGEX.test(trimmedRaw)
+    ) {
       return {
         content: resolved.error,
         ephemeral: true,
         allowedMentions: NO_MENTIONS,
       };
     } else {
-      playerQuery = params.rawPlayer.trim();
-      titleSuffix = ` — ${playerQuery}`;
+      playerQuery = trimmedRaw;
+      titleSuffix = ` — ${sanitizeEchoInput(trimmedRaw, 40)}`;
     }
   }
 
@@ -428,8 +469,12 @@ export async function executeLastGamesAction(
   });
 
   if (!res.ok) {
+    ctx.logger.warn("web_api_matches_error", {
+      status: res.status,
+      error: res.error,
+    });
     return {
-      content: `Could not fetch recent matches: ${res.error}`,
+      content: "Could not fetch recent matches right now. Please try again shortly.",
       ephemeral: true,
       allowedMentions: NO_MENTIONS,
     };
@@ -499,11 +544,7 @@ export async function handleLastGamesCommand(
     rawRegion: interaction.options.getString("region"),
     count: interaction.options.getInteger("count") ?? 5,
   });
-  await interaction.editReply({
-    content: payload.content,
-    embeds: payload.embeds,
-    allowedMentions: NO_MENTIONS,
-  });
+  await sendDeferredCommandPayload(interaction, payload);
 }
 
 // ============================================================================
@@ -524,7 +565,7 @@ export async function executeH2hAction(
     const norm = normalizeRegionSlug(params.rawRegion);
     if (!norm || !isEnabledRegion(norm)) {
       return {
-        content: `Unknown region "${params.rawRegion}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
+        content: `Unknown region "${sanitizeEchoInput(params.rawRegion, 32)}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
         ephemeral: true,
         allowedMentions: NO_MENTIONS,
       };
@@ -646,11 +687,7 @@ export async function handleH2hCommand(
     rawPlayer2: interaction.options.getString("player2"),
     rawRegion: interaction.options.getString("region"),
   });
-  await interaction.editReply({
-    content: payload.content,
-    embeds: payload.embeds,
-    allowedMentions: NO_MENTIONS,
-  });
+  await sendDeferredCommandPayload(interaction, payload);
 }
 
 // ============================================================================
@@ -666,7 +703,7 @@ export async function executeServersAction(
     const norm = normalizeRegionSlug(params.rawRegion);
     if (!norm || !isEnabledRegion(norm)) {
       return {
-        content: `Unknown region "${params.rawRegion}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
+        content: `Unknown region "${sanitizeEchoInput(params.rawRegion, 32)}". Enabled regions: ${ENABLED_REGIONS.map((r) => getRegionLabel(r)).join(", ")}.`,
         ephemeral: true,
         allowedMentions: NO_MENTIONS,
       };
@@ -676,8 +713,12 @@ export async function executeServersAction(
 
   const res = await ctx.webClient.getServers();
   if (!res.ok) {
+    ctx.logger.warn("web_api_servers_error", {
+      status: res.status,
+      error: res.error,
+    });
     return {
-      content: `Could not fetch live servers: ${res.error}`,
+      content: "Could not fetch live servers right now. Please try again shortly.",
       ephemeral: true,
       allowedMentions: NO_MENTIONS,
     };
@@ -741,11 +782,7 @@ export async function handleServersCommand(
   const payload = await executeServersAction(ctx, {
     rawRegion: interaction.options.getString("region"),
   });
-  await interaction.editReply({
-    content: payload.content,
-    embeds: payload.embeds,
-    allowedMentions: NO_MENTIONS,
-  });
+  await sendDeferredCommandPayload(interaction, payload);
 }
 
 // ============================================================================
@@ -867,15 +904,11 @@ export async function handleMapsCommand(
   interaction: ChatInputCommandInteraction,
   ctx: BotRuntimeContext,
 ): Promise<void> {
+  await interaction.deferReply();
   const payload = await executeMapsAction(ctx, {
     rawPool: interaction.options.getString("pool"),
   });
-  await interaction.reply({
-    content: payload.content,
-    embeds: payload.embeds,
-    flags: payload.ephemeral ? MessageFlags.Ephemeral : undefined,
-    allowedMentions: NO_MENTIONS,
-  });
+  await sendDeferredCommandPayload(interaction, payload);
 }
 
 // ============================================================================
@@ -996,6 +1029,17 @@ export async function executePromoteAction(
       .where(eq(playerProfiles.steamId, link.steamId))
       .limit(1),
   ]);
+
+  if (
+    !chCtx.channelConfig ||
+    (chCtx.mode !== "pickup" && chCtx.mode !== "both")
+  ) {
+    return {
+      content: "`/promote` can only be used in a configured pickup channel.",
+      ephemeral: true,
+      allowedMentions: NO_MENTIONS,
+    };
+  }
 
   const parsed = parseQueueSpec(params.rawQueueInput, {
     playerDefaultRegion: profileRows[0]?.defaultRegion ?? null,
@@ -1130,6 +1174,8 @@ export async function handlePromoteCommand(
     return;
   }
 
+  await interaction.deferReply();
+
   const regionOpt = interaction.options.getString("region")?.trim() ?? "";
   const poolOpt = interaction.options.getString("pool")?.trim() ?? "";
   const rawQueueInput = [regionOpt, poolOpt].filter(Boolean).join(" ");
@@ -1141,10 +1187,5 @@ export async function handlePromoteCommand(
     rawQueueInput,
   });
 
-  await interaction.reply({
-    content: payload.content,
-    embeds: payload.embeds,
-    flags: payload.ephemeral ? MessageFlags.Ephemeral : undefined,
-    allowedMentions: payload.allowedMentions ?? NO_MENTIONS,
-  });
+  await sendDeferredCommandPayload(interaction, payload);
 }

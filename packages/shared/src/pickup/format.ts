@@ -1,6 +1,7 @@
 import { stripWarforkColors } from "../warfork/colors.js";
 
-const DISCORD_MARKDOWN_REGEX = /[\\*_~`|>]/g;
+const DISCORD_MARKDOWN_REGEX = /[\\*_~`|>\[\]()<#@]/g;
+const LEADING_LIST_DASH_REGEX = /(^|\n)-/g;
 const RCON_ANNOUNCEMENT_MAX_NAME_LENGTH = 24;
 
 /**
@@ -34,12 +35,39 @@ export function formatRatingDelta(
 }
 
 /**
- * Strips Warfork color codes and escapes Discord markdown control characters
- * (`\`, `*`, `_`, `~`, `` ` ``, `|`, `>`).
+ * Strips Warfork color codes and escapes Discord markdown, masked-link,
+ * mention-pill, heading, and list-bullet control characters
+ * (`\`, `*`, `_`, `~`, `` ` ``, `|`, `>`, `[`, `]`, `(`, `)`, `<`, `#`, `@`, and leading `-`).
  */
 export function escapeDiscordMarkdown(text: string): string {
   const plain = stripWarforkColors(text);
-  return plain.replace(DISCORD_MARKDOWN_REGEX, (ch) => `\\${ch}`);
+  return plain
+    .replace(DISCORD_MARKDOWN_REGEX, (ch) => `\\${ch}`)
+    .replace(LEADING_LIST_DASH_REGEX, "$1\\-");
+}
+
+/**
+ * Sanitizes raw user-supplied text before echoing it back into a Discord
+ * message: collapses control characters/newlines to spaces, trims, truncates
+ * to `maxLen`, and escapes Discord markdown/mention syntax.
+ */
+export function sanitizeEchoInput(text: string, maxLen = 40): string {
+  let cleaned = "";
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      cleaned += " ";
+    } else {
+      cleaned += text[i];
+    }
+  }
+  const collapsed = cleaned.replace(/\s+/g, " ").trim();
+  const limit = Math.max(1, maxLen);
+  const truncated =
+    collapsed.length > limit
+      ? `${collapsed.slice(0, limit).trimEnd()}…`
+      : collapsed;
+  return escapeDiscordMarkdown(truncated);
 }
 
 /**

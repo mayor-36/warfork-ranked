@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-alpine AS base
+FROM node:22-slim AS base
 WORKDIR /app
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
@@ -36,7 +36,7 @@ COPY apps/clip-renderer/package.json ./apps/clip-renderer/
 
 RUN pnpm install --frozen-lockfile --prod --filter @warfork-ranked/bot...
 
-FROM node:22-alpine AS runtime
+FROM node:22-slim AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production
@@ -56,7 +56,7 @@ COPY --chown=node:node --from=builder /app/apps/bot/dist ./apps/bot/dist
 
 USER node
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD ["sh", "-c", "kill -0 1"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["node", "-e", "const fs=require('node:fs'); const st=fs.statSync(process.env.BOT_HEALTH_FILE||'/tmp/bot-healthy'); if (Date.now()-st.mtimeMs > 60000) process.exit(1);"]
 
 CMD ["node", "apps/bot/dist/index.js"]

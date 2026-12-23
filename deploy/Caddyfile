@@ -24,6 +24,10 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		-X-Powered-By
 	}
 
+	handle /api/bot-internal* {
+		respond 404
+	}
+
 	handle /api/internal/* {
 		request_body {
 			max_size 256KB

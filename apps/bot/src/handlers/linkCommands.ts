@@ -32,10 +32,75 @@ import {
 } from "../services/playerContext.js";
 import type { BotRuntimeContext } from "./context.js";
 
+const LINK_RATE_LIMIT_MAX_FAILURES = 5;
+const LINK_RATE_LIMIT_WINDOW_MS = 10 * 60_000;
+const linkFailureTimestamps = new Map<string, number[]>();
+
+export function checkLinkRateLimit(
+  discordUserId: string,
+  nowMs: number = Date.now(),
+): { allowed: true } | { allowed: false; retryAfterSec: number } {
+  const cutoff = nowMs - LINK_RATE_LIMIT_WINDOW_MS;
+  const recent = (linkFailureTimestamps.get(discordUserId) ?? []).filter(
+    (ts) => ts > cutoff,
+  );
+  if (recent.length === 0) {
+    linkFailureTimestamps.delete(discordUserId);
+    return { allowed: true };
+  }
+  linkFailureTimestamps.set(discordUserId, recent);
+  if (recent.length >= LINK_RATE_LIMIT_MAX_FAILURES) {
+    const oldest = recent[0]!;
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((oldest + LINK_RATE_LIMIT_WINDOW_MS - nowMs) / 1000),
+    );
+    return { allowed: false, retryAfterSec };
+  }
+  return { allowed: true };
+}
+
+export function recordLinkFailure(
+  discordUserId: string,
+  nowMs: number = Date.now(),
+): void {
+  const cutoff = nowMs - LINK_RATE_LIMIT_WINDOW_MS;
+  const recent = (linkFailureTimestamps.get(discordUserId) ?? []).filter(
+    (ts) => ts > cutoff,
+  );
+  recent.push(nowMs);
+  if (linkFailureTimestamps.size > 5_000) {
+    const oldestKey = linkFailureTimestamps.keys().next().value;
+    if (oldestKey !== undefined) {
+      linkFailureTimestamps.delete(oldestKey);
+    }
+  }
+  linkFailureTimestamps.set(discordUserId, recent);
+}
+
+export function clearLinkFailures(discordUserId: string): void {
+  linkFailureTimestamps.delete(discordUserId);
+}
+
+export function resetLinkRateLimitForTests(): void {
+  linkFailureTimestamps.clear();
+}
+
 export async function handleLinkCommand(
   interaction: ChatInputCommandInteraction,
   ctx: BotRuntimeContext,
 ): Promise<void> {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const limit = checkLinkRateLimit(interaction.user.id);
+  if (!limit.allowed) {
+    await interaction.editReply({
+      content: `⏳ Too many failed \`/link\` attempts. Please wait **${Math.ceil(limit.retryAfterSec / 60)} minute(s)** before trying again.`,
+      allowedMentions: NO_MENTIONS,
+    });
+    return;
+  }
+
   const rawCode = interaction.options.getString("code", true);
 
   const result = await redeemDiscordLinkToken(ctx.db, {
@@ -45,6 +110,7 @@ export async function handleLinkCommand(
   });
 
   if (!result.ok) {
+    recordLinkFailure(interaction.user.id);
     const messages: Record<typeof result.reason, string> = {
       invalid_discord_id: "Could not validate your Discord user ID.",
       invalid_code:
@@ -59,13 +125,14 @@ export async function handleLinkCommand(
         "Your Discord account is already linked to a Steam account. Run `/unlink` first if you want to switch.",
     };
 
-    await interaction.reply({
+    await interaction.editReply({
       content: messages[result.reason],
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
   }
+
+  clearLinkFailures(interaction.user.id);
 
   const contexts = await resolvePlayerContexts(ctx.db, [result.steamId], {
     region: ENABLED_REGIONS[0],
@@ -75,13 +142,12 @@ export async function handleLinkCommand(
   const name = playerCtx?.escapedDisplayName ?? escapeDiscordMarkdown(interaction.user.username);
   const ratingBadge = playerCtx?.regionalBadge ?? "Unranked";
 
-  await interaction.reply({
+  await interaction.editReply({
     content: [
       `✅ Linked your Discord account to **${name}** (\`${result.steamId}\`).`,
       `Current ${getRegionLabel(ENABLED_REGIONS[0])} Duel rating: **${ratingBadge}**`,
       "You can now join pickup queues with `/add` or the Live Sticky Queue Panel!",
     ].join("\n"),
-    flags: MessageFlags.Ephemeral,
     allowedMentions: NO_MENTIONS,
   });
 }
@@ -90,6 +156,8 @@ export async function handleUnlinkCommand(
   interaction: ChatInputCommandInteraction,
   ctx: BotRuntimeContext,
 ): Promise<void> {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
   const activeMatchRows = await ctx.db
     .select({ pickupMatchId: pickupMatchPlayers.pickupMatchId })
     .from(pickupMatchPlayers)
@@ -106,9 +174,8 @@ export async function handleUnlinkCommand(
     .limit(1);
 
   if (activeMatchRows[0]) {
-    await interaction.reply({
+    await interaction.editReply({
       content: `You are currently in Pickup **#${activeMatchRows[0].pickupMatchId}**. Finish or \`/cancel\` that match before unlinking.`,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -128,21 +195,19 @@ export async function handleUnlinkCommand(
   }
 
   if (!unlinkedSteamId) {
-    await interaction.reply({
+    await interaction.editReply({
       content: "Your Discord account is not currently linked to any Steam account.",
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
   }
 
-  await interaction.reply({
+  await interaction.editReply({
     content: `✅ Unlinked Steam account \`${unlinkedSteamId}\` from your Discord account.${
       removedQueue.removedCount > 0
         ? ` Also removed you from ${removedQueue.removedCount} active queue(s).`
         : ""
     }`,
-    flags: MessageFlags.Ephemeral,
     allowedMentions: NO_MENTIONS,
   });
 }
@@ -151,6 +216,8 @@ export async function handleWhoamiCommand(
   interaction: ChatInputCommandInteraction,
   ctx: BotRuntimeContext,
 ): Promise<void> {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
   const linkRows = await ctx.db
     .select()
     .from(discordLinks)
@@ -159,14 +226,13 @@ export async function handleWhoamiCommand(
 
   const link = linkRows[0];
   if (!link) {
-    await interaction.reply({
+    await interaction.editReply({
       content: [
         "Your Discord account is not linked to a Warfork Ranked Steam account yet.",
         `1. Sign in at ${ctx.env.publicSiteUrl}/profile`,
         "2. Generate a verification code (`WFR-XXXX-XXXX`)",
         "3. Run `/link code:<WFR-XXXX-XXXX>` here.",
       ].join("\n"),
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -266,9 +332,8 @@ export async function handleWhoamiCommand(
     )
     .setTimestamp();
 
-  await interaction.reply({
+  await interaction.editReply({
     embeds: [embed],
-    flags: MessageFlags.Ephemeral,
     allowedMentions: NO_MENTIONS,
   });
 }

@@ -118,6 +118,7 @@ export async function ensureReadOnlyWebRole(
           'pickup_queue_entries',
           'pickup_matches',
           'pickup_match_players',
+          'pickup_active_players',
           'discord_feed_deliveries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN

@@ -9,6 +9,7 @@ import { ENABLED_REGIONS, getRegionLabel } from "@warfork-ranked/shared";
 import { serializeError } from "../logger.js";
 import { NO_MENTIONS } from "../services/embeds.js";
 import { resolveChannelContext } from "../services/pickupEngine.js";
+import { resolveDiscordStaffActor } from "../services/playerContext.js";
 import {
   handleH2hCommand,
   handleLastGamesCommand,
@@ -78,6 +79,18 @@ async function handleAutocomplete(
 
   if (focused.name === "pool" || focused.name === "slug") {
     const activeOnly = focused.name === "pool";
+    if (!activeOnly) {
+      const auth = await resolveDiscordStaffActor(
+        ctx.db,
+        interaction.user.id,
+        ctx.env.adminOwnerSteamIds,
+        "maps:write",
+      );
+      if (!auth.ok) {
+        await interaction.respond([]);
+        return;
+      }
+    }
     const rows = await ctx.db
       .select({
         slug: pickupMappools.slug,
@@ -147,6 +160,17 @@ async function handleAutocomplete(
   }
 
   if (focused.name === "pickup_id") {
+    const auth = await resolveDiscordStaffActor(
+      ctx.db,
+      interaction.user.id,
+      ctx.env.adminOwnerSteamIds,
+      "matches:moderate",
+    );
+    if (!auth.ok) {
+      await interaction.respond([]);
+      return;
+    }
+
     const rows = await ctx.db
       .select({
         id: pickupMatches.id,

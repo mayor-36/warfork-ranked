@@ -554,6 +554,21 @@ export function createInternalApiServer(
           return;
         }
 
+        if (
+          req.headers["x-forwarded-for"] !== undefined ||
+          req.headers.forwarded !== undefined ||
+          req.headers["cf-connecting-ip"] !== undefined
+        ) {
+          logger.warn("bot_internal_api_proxied_request", {
+            pathname,
+            remoteIp: remoteIp ?? null,
+          });
+          sendJson(res, 403, {
+            error: "Forbidden: proxied requests are not allowed.",
+          });
+          return;
+        }
+
         const botAuth = verifyBotInternalToken(
           req.headers.authorization,
           deps.botInternalApiToken,
@@ -582,6 +597,7 @@ export function createInternalApiServer(
           db: deps.db,
           rconEncKey: deps.rconEncKey,
           allowPublicRcon: deps.allowPublicRcon,
+          logger,
           ...deps.botInternalDeps,
         };
 

@@ -9,6 +9,8 @@ export const DEFAULT_WORKER_INTERNAL_BASE_URL = "http://127.0.0.1:4322";
 export const DEFAULT_PUBLIC_SITE_URL = "https://warforkranked.com";
 export const DEFAULT_SWEEPER_INTERVAL_MS = 15_000;
 export const DEFAULT_STICKY_DEBOUNCE_MS = 2_000;
+export const DEFAULT_BOT_HEALTH_FILE = "/tmp/bot-healthy";
+export const MIN_BOT_INTERNAL_TOKEN_LENGTH = 32;
 
 export interface BotEnv {
   discordBotToken?: string;
@@ -23,6 +25,35 @@ export interface BotEnv {
   adminOwnerSteamIds: Set<string>;
   sweeperIntervalMs: number;
   stickyDebounceMs: number;
+  healthFilePath: string;
+}
+
+function validateHttpUrl(value: string, name: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${name} must be a valid URL.`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${name} must use http:// or https://.`);
+  }
+  return value;
+}
+
+function validatePostgresUrl(value: string): string {
+  if (
+    !value.startsWith("postgres://") &&
+    !value.startsWith("postgresql://")
+  ) {
+    throw new Error("DATABASE_URL must start with postgres:// or postgresql://.");
+  }
+  try {
+    new URL(value);
+  } catch {
+    throw new Error("DATABASE_URL must be a valid PostgreSQL connection URL.");
+  }
+  return value;
 }
 
 export function loadWorkspaceEnv(): void {
@@ -108,31 +139,64 @@ export function parseBotEnv(
 ): BotEnv {
   const rawPublicSite = readOptionalString(source, "PUBLIC_SITE_URL");
   const publicSiteUrl = stripTrailingSlash(
-    rawPublicSite && !isPlaceholderUrl(rawPublicSite)
-      ? rawPublicSite
-      : DEFAULT_PUBLIC_SITE_URL,
+    validateHttpUrl(
+      rawPublicSite && !isPlaceholderUrl(rawPublicSite)
+        ? rawPublicSite
+        : DEFAULT_PUBLIC_SITE_URL,
+      "PUBLIC_SITE_URL",
+    ),
   );
 
   const rawR2Base = readOptionalString(source, "R2_PUBLIC_BASE_URL");
   const r2PublicBaseUrl =
     rawR2Base && !isPlaceholderUrl(rawR2Base)
-      ? stripTrailingSlash(rawR2Base)
+      ? stripTrailingSlash(validateHttpUrl(rawR2Base, "R2_PUBLIC_BASE_URL"))
       : undefined;
+
+  const webInternalBaseUrl = stripTrailingSlash(
+    validateHttpUrl(
+      readOptionalString(source, "WEB_INTERNAL_BASE_URL") ??
+        DEFAULT_WEB_INTERNAL_BASE_URL,
+      "WEB_INTERNAL_BASE_URL",
+    ),
+  );
+
+  const workerInternalBaseUrl = stripTrailingSlash(
+    validateHttpUrl(
+      readOptionalString(source, "WORKER_INTERNAL_BASE_URL") ??
+        DEFAULT_WORKER_INTERNAL_BASE_URL,
+      "WORKER_INTERNAL_BASE_URL",
+    ),
+  );
+
+  const rawDatabaseUrl = readOptionalString(source, "DATABASE_URL");
+  const databaseUrl = rawDatabaseUrl
+    ? validatePostgresUrl(rawDatabaseUrl)
+    : undefined;
+
+  const botInternalApiToken = readOptionalString(
+    source,
+    "BOT_INTERNAL_API_TOKEN",
+  );
+  const isProd = (source.NODE_ENV ?? "").trim().toLowerCase() === "production";
+  if (
+    isProd &&
+    botInternalApiToken !== undefined &&
+    botInternalApiToken.length < MIN_BOT_INTERNAL_TOKEN_LENGTH
+  ) {
+    throw new Error(
+      `BOT_INTERNAL_API_TOKEN must be at least ${MIN_BOT_INTERNAL_TOKEN_LENGTH} characters in production.`,
+    );
+  }
 
   return {
     discordBotToken: readOptionalString(source, "DISCORD_BOT_TOKEN"),
     discordClientId: readOptionalString(source, "DISCORD_CLIENT_ID"),
     discordGuildId: readOptionalString(source, "DISCORD_GUILD_ID"),
-    databaseUrl: readOptionalString(source, "DATABASE_URL"),
-    webInternalBaseUrl: stripTrailingSlash(
-      readOptionalString(source, "WEB_INTERNAL_BASE_URL") ??
-        DEFAULT_WEB_INTERNAL_BASE_URL,
-    ),
-    workerInternalBaseUrl: stripTrailingSlash(
-      readOptionalString(source, "WORKER_INTERNAL_BASE_URL") ??
-        DEFAULT_WORKER_INTERNAL_BASE_URL,
-    ),
-    botInternalApiToken: readOptionalString(source, "BOT_INTERNAL_API_TOKEN"),
+    databaseUrl,
+    webInternalBaseUrl,
+    workerInternalBaseUrl,
+    botInternalApiToken,
     publicSiteUrl,
     r2PublicBaseUrl,
     adminOwnerSteamIds: parseOwnerSteamIds(
@@ -150,5 +214,7 @@ export function parseBotEnv(
       DEFAULT_STICKY_DEBOUNCE_MS,
       30_000,
     ),
+    healthFilePath:
+      readOptionalString(source, "BOT_HEALTH_FILE") ?? DEFAULT_BOT_HEALTH_FILE,
   };
 }

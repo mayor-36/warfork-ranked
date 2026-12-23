@@ -357,8 +357,46 @@ function parseRconResponse(buffer: Buffer): string {
 }
 
 /**
+ * Inspects a Warfork / Qfusion RCON `print` response for known error replies
+ * (bad password, unconfigured rcon_password, bad rcon_address, missing map,
+ * or unknown command). Returns a clean error message if an error was detected,
+ * or `null` when the reply looks successful.
+ */
+export function detectRconErrorResponse(response: string): string | null {
+  const clean = stripWarforkColors(response).trim();
+  if (!clean) {
+    return null;
+  }
+  if (/bad\s+rcon_password/i.test(clean) || /bad\s+rcon\b/i.test(clean)) {
+    return "RCON authentication failed (bad rcon_password)";
+  }
+  if (
+    /must\s+set\s+'?rcon_password'?/i.test(clean) ||
+    /no\s+rcon_?password/i.test(clean)
+  ) {
+    return "RCON password is not configured on game server";
+  }
+  if (/bad\s+rcon_address/i.test(clean)) {
+    return "RCON request rejected (bad rcon_address)";
+  }
+  if (
+    /couldn't\s+find\s+map/i.test(clean) ||
+    /can't\s+find\s+map/i.test(clean) ||
+    /no\s+such\s+map/i.test(clean) ||
+    /\bmap\b.*\bnot\s+found\b/i.test(clean)
+  ) {
+    return "Map not found on game server";
+  }
+  if (/^unknown\s+command\b/im.test(clean)) {
+    return "Unknown RCON command";
+  }
+  return null;
+}
+
+/**
  * Sends a lightweight Qfusion UDP RCON command (`\xff\xff\xff\xffrcon <password> <command>\n`)
  * and returns the response text cleanly without throwing on timeout/network failure.
+ * Validates the UDP reply source address/port and rejects known RCON error replies.
  */
 export async function sendRconCommand(
   host: string,
@@ -378,6 +416,21 @@ export async function sendRconCommand(
       ok: false,
       error: "RCON command is empty",
     };
+  }
+
+  let targetIp: string;
+  if (net.isIPv4(host)) {
+    targetIp = host;
+  } else {
+    try {
+      const resolved = await dns.lookup(host, { family: 4 });
+      targetIp = resolved.address;
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: `UDP RCON DNS lookup failed (${host}:${port}): ${serializeError(err).message}`,
+      };
+    }
   }
 
   const packet = Buffer.concat([
@@ -418,15 +471,27 @@ export async function sendRconCommand(
       });
     });
 
-    socket.on("message", (msg) => {
+    socket.on("message", (msg, rinfo) => {
+      if (rinfo.address !== targetIp || rinfo.port !== port) {
+        return;
+      }
+      const response = parseRconResponse(msg);
+      const rconError = detectRconErrorResponse(response);
+      if (rconError) {
+        finish({
+          ok: false,
+          error: rconError,
+        });
+        return;
+      }
       finish({
         ok: true,
-        response: parseRconResponse(msg),
+        response,
         latencyMs: Math.max(0, Date.now() - startedAt),
       });
     });
 
-    socket.send(packet, port, host, (err) => {
+    socket.send(packet, port, targetIp, (err) => {
       if (err) {
         finish({
           ok: false,

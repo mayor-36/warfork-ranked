@@ -39,6 +39,15 @@ export interface PickupOriginChannel {
   messageId?: string | null;
 }
 
+export interface PickupSavedQueueEntry {
+  poolScope: string;
+  region: string;
+  mappoolSlug: string | null;
+  originServerId: string;
+  originChannelId: string;
+  joinedAt: string;
+}
+
 // 1. servers
 export const servers = pgTable(
   "servers",
@@ -1087,6 +1096,7 @@ export const pickupMatches = pgTable(
     checkInExpiresAt: timestamp("check_in_expires_at", { withTimezone: true }),
     startedAt: timestamp("started_at", { withTimezone: true }),
     completedAt: timestamp("completed_at", { withTimezone: true }),
+    resultDeliveredAt: timestamp("result_delivered_at", { withTimezone: true }),
     expiresAt: timestamp("expires_at", { withTimezone: true }),
     cancelReason: text("cancel_reason"),
     originChannelsJson: jsonb("origin_channels_json")
@@ -1108,6 +1118,9 @@ export const pickupMatches = pgTable(
     ),
     index("pickup_matches_status_server_idx").on(table.status, table.serverId),
     index("pickup_matches_status_region_idx").on(table.status, table.region),
+    uniqueIndex("pickup_matches_active_server_uidx")
+      .on(table.serverId)
+      .where(sql`${table.status} = 'active' AND ${table.serverId} IS NOT NULL`),
   ],
 );
 
@@ -1128,6 +1141,11 @@ export const pickupMatchPlayers = pgTable(
     isProvisionalBefore: boolean("is_provisional_before"),
     originServerId: varchar("origin_server_id", { length: 32 }).notNull(),
     originChannelId: varchar("origin_channel_id", { length: 32 }).notNull(),
+    queueJoinedAt: timestamp("queue_joined_at", { withTimezone: true }),
+    savedQueuesJson: jsonb("saved_queues_json")
+      .$type<PickupSavedQueueEntry[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
   },
   (table) => [
     primaryKey({
@@ -1139,7 +1157,22 @@ export const pickupMatchPlayers = pgTable(
   ],
 );
 
-// 39. discord_feed_deliveries (Phase 4 Ranked Match Feed idempotency ledger)
+// 39. pickup_active_players (DB uniqueness guard: 1 check_in/active pickup per player)
+export const pickupActivePlayers = pgTable(
+  "pickup_active_players",
+  {
+    discordUserId: varchar("discord_user_id", { length: 32 }).primaryKey(),
+    steamId: varchar("steam_id", { length: 20 }).notNull().unique(),
+    pickupMatchId: integer("pickup_match_id")
+      .notNull()
+      .references(() => pickupMatches.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    index("pickup_active_players_pickup_idx").on(table.pickupMatchId),
+  ],
+);
+
+// 40. discord_feed_deliveries (Phase 4 Ranked Match Feed idempotency ledger)
 export const discordFeedDeliveries = pgTable(
   "discord_feed_deliveries",
   {
@@ -1148,6 +1181,10 @@ export const discordFeedDeliveries = pgTable(
       .notNull()
       .references(() => matches.id, { onDelete: "cascade" }),
     deliveredAt: timestamp("delivered_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    deliveryStatus: text("delivery_status").notNull().default("delivered"),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
   },
@@ -1476,6 +1513,9 @@ export type NewPickupMatch = typeof pickupMatches.$inferInsert;
 
 export type PickupMatchPlayer = typeof pickupMatchPlayers.$inferSelect;
 export type NewPickupMatchPlayer = typeof pickupMatchPlayers.$inferInsert;
+
+export type PickupActivePlayer = typeof pickupActivePlayers.$inferSelect;
+export type NewPickupActivePlayer = typeof pickupActivePlayers.$inferInsert;
 
 export type DiscordFeedDelivery = typeof discordFeedDeliveries.$inferSelect;
 export type NewDiscordFeedDelivery = typeof discordFeedDeliveries.$inferInsert;

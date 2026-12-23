@@ -189,7 +189,10 @@ services:
     pids_limit: 128
     logging: *default-logging
     networks:
-      - internal
+      internal:
+      bot_worker:
+        aliases:
+          - worker-bot
 
   bot:
     build:
@@ -208,13 +211,13 @@ services:
         condition: service_started
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_BOT_USER:-warfork_bot}:${POSTGRES_BOT_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
-      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      DATABASE_URL: postgresql://${POSTGRES_BOT_USER:-warfork_bot}:${POSTGRES_BOT_PASSWORD:?POSTGRES_BOT_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:?DISCORD_BOT_TOKEN must be set in .env}
       DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
       DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
       WEB_INTERNAL_BASE_URL: ${WEB_INTERNAL_BASE_URL:-http://web:4321}
-      WORKER_INTERNAL_BASE_URL: ${WORKER_INTERNAL_BASE_URL:-http://worker:4322}
-      BOT_INTERNAL_API_TOKEN: ${BOT_INTERNAL_API_TOKEN:-}
+      WORKER_INTERNAL_BASE_URL: ${WORKER_INTERNAL_BASE_URL:-http://worker-bot:4322}
+      BOT_INTERNAL_API_TOKEN: ${BOT_INTERNAL_API_TOKEN:?BOT_INTERNAL_API_TOKEN must be set in .env}
       PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-https://example.com}
       R2_PUBLIC_BASE_URL: ${R2_PUBLIC_BASE_URL:-https://files.example.com}
       ADMIN_OWNER_STEAM_IDS: ${ADMIN_OWNER_STEAM_IDS:-}
@@ -230,6 +233,7 @@ services:
     logging: *default-logging
     networks:
       - internal
+      - bot_worker
 
   clip-renderer:
     build:
@@ -357,6 +361,9 @@ services:
 networks:
   internal:
     driver: bridge
+  bot_worker:
+    driver: bridge
+    internal: true
 
 volumes:
   pg_data:

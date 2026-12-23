@@ -7,14 +7,16 @@ import {
   players,
   type Database,
 } from "@warfork-ranked/db";
-import { STEAM_ID_64_REGEX } from "@warfork-ranked/shared";
+import { sanitizeEchoInput, STEAM_ID_64_REGEX } from "@warfork-ranked/shared";
 import {
-  isSteamIdBanned,
+  getActiveBannedSteamIds,
+  isSteamIdProfileHidden,
   loadSlurContext,
   resolveBotPlayerNames,
 } from "./playerContext.js";
 
 const DISCORD_MENTION_REGEX = /^<@!?(\d{17,20})>$/;
+const GENERIC_NOT_FOUND_ERROR = "No matching Warfork Ranked player was found.";
 
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
@@ -75,6 +77,13 @@ export async function resolvePlayerTarget(
           "You have not linked a Warfork Ranked Steam account yet. Provide a player name/SteamID64, or run `/link` first.",
       };
     }
+    if (await isSteamIdProfileHidden(db, link.steamId)) {
+      return {
+        ok: false,
+        code: "not_found",
+        error: GENERIC_NOT_FOUND_ERROR,
+      };
+    }
     return { ok: true, steamId: link.steamId, source: "self" };
   }
 
@@ -94,11 +103,25 @@ export async function resolvePlayerTarget(
         error: "That Discord user has not linked their Warfork Ranked Steam account.",
       };
     }
+    if (await isSteamIdProfileHidden(db, link.steamId)) {
+      return {
+        ok: false,
+        code: "not_found",
+        error: GENERIC_NOT_FOUND_ERROR,
+      };
+    }
     return { ok: true, steamId: link.steamId, source: "mention" };
   }
 
   // 3. Direct SteamID64
   if (STEAM_ID_64_REGEX.test(trimmed)) {
+    if (await isSteamIdProfileHidden(db, trimmed)) {
+      return {
+        ok: false,
+        code: "not_found",
+        error: GENERIC_NOT_FOUND_ERROR,
+      };
+    }
     return { ok: true, steamId: trimmed, source: "steam_id" };
   }
 
@@ -165,12 +188,12 @@ export async function resolvePlayerTarget(
     return {
       ok: false,
       code: "not_found",
-      error: `No Warfork Ranked player found matching "${trimmed}".`,
+      error: `No Warfork Ranked player found matching "${sanitizeEchoInput(trimmed, 40)}".`,
     };
   }
 
   const candidateIds = candidates.map((c) => c.steamId);
-  const [slurCtx, modRows, aliasRows] = await Promise.all([
+  const [slurCtx, modRows, aliasRows, bannedSet] = await Promise.all([
     loadSlurContext(db),
     db
       .select({
@@ -188,6 +211,7 @@ export async function resolvePlayerTarget(
       })
       .from(playerAliases)
       .where(inArray(playerAliases.steamId, candidateIds)),
+    getActiveBannedSteamIds(db, candidateIds),
   ]);
 
   const modMap = new Map(modRows.map((m) => [m.steamId, m]));
@@ -206,7 +230,7 @@ export async function resolvePlayerTarget(
   }> = [];
 
   for (const cand of candidates) {
-    if (await isSteamIdBanned(db, cand.steamId)) {
+    if (bannedSet.has(cand.steamId)) {
       continue;
     }
 
@@ -265,7 +289,7 @@ export async function resolvePlayerTarget(
     return {
       ok: false,
       code: "not_found",
-      error: `No Warfork Ranked player found matching "${trimmed}".`,
+      error: `No Warfork Ranked player found matching "${sanitizeEchoInput(trimmed, 40)}".`,
     };
   }
 

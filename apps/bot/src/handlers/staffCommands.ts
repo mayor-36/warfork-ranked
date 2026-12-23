@@ -37,6 +37,8 @@ export async function handleMappoolCommand(
   interaction: ChatInputCommandInteraction,
   ctx: BotRuntimeContext,
 ): Promise<void> {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
   const auth = await resolveDiscordStaffActor(
     ctx.db,
     interaction.user.id,
@@ -44,9 +46,8 @@ export async function handleMappoolCommand(
     "maps:write",
   );
   if (!auth.ok) {
-    await interaction.reply({
+    await interaction.editReply({
       content: auth.error,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -61,9 +62,8 @@ export async function handleMappoolCommand(
       .orderBy(asc(pickupMappools.slug));
 
     if (rows.length === 0) {
-      await interaction.reply({
+      await interaction.editReply({
         content: "No global pickup mappools are configured yet.",
-        flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS,
       });
       return;
@@ -87,9 +87,8 @@ export async function handleMappoolCommand(
       )
       .setTimestamp();
 
-    await interaction.reply({
+    await interaction.editReply({
       embeds: [embed],
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -110,9 +109,8 @@ export async function handleMappoolCommand(
     });
 
     if (!validation.success) {
-      await interaction.reply({
+      await interaction.editReply({
         content: `Invalid mappool configuration: ${validation.error.issues[0]?.message ?? "validation failed"}`,
-        flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS,
       });
       return;
@@ -122,59 +120,64 @@ export async function handleMappoolCommand(
     const activeDuelSet = await getActiveDuelMapSlugSet(ctx);
     const invalidSlugs = parsed.mapSlugs.filter((s) => !activeDuelSet.has(s));
     if (invalidSlugs.length > 0) {
-      await interaction.reply({
+      await interaction.editReply({
         content: `Unregistered or inactive Duel map(s): ${invalidSlugs.map((s) => `\`${s}\``).join(", ")}.`,
-        flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS,
       });
       return;
     }
 
-    const existing = await ctx.db
-      .select({ id: pickupMappools.id })
-      .from(pickupMappools)
-      .where(eq(pickupMappools.slug, parsed.slug))
-      .limit(1);
-    if (existing.length > 0) {
-      await interaction.reply({
+    const created = await ctx.db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ id: pickupMappools.id })
+        .from(pickupMappools)
+        .where(eq(pickupMappools.slug, parsed.slug))
+        .limit(1);
+      if (existing.length > 0) {
+        return { duplicate: true as const };
+      }
+
+      const now = new Date();
+      await tx.insert(pickupMappools).values({
+        slug: parsed.slug,
+        displayName: parsed.displayName,
+        gametype: parsed.gametype,
+        mapSlugs: parsed.mapSlugs,
+        isActive: parsed.isActive,
+        createdBySteamId: auth.steamId,
+        updatedBySteamId: auth.steamId,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await writeBotAuditLog(tx, {
+        actorSteamId: auth.steamId,
+        actorRole: auth.role,
+        action: "mappool.create",
+        targetType: "pickup_mappool",
+        targetId: parsed.slug,
+        payload: {
+          ...parsed,
+          source: "discord",
+          discordUserId: interaction.user.id,
+        },
+      });
+
+      return { duplicate: false as const };
+    });
+
+    if (created.duplicate) {
+      await interaction.editReply({
         content: `Mappool \`${parsed.slug}\` already exists. Use \`/mappool edit\` instead.`,
-        flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS,
       });
       return;
     }
-
-    const now = new Date();
-    await ctx.db.insert(pickupMappools).values({
-      slug: parsed.slug,
-      displayName: parsed.displayName,
-      gametype: parsed.gametype,
-      mapSlugs: parsed.mapSlugs,
-      isActive: parsed.isActive,
-      createdBySteamId: auth.steamId,
-      updatedBySteamId: auth.steamId,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    await writeBotAuditLog(ctx.db, {
-      actorSteamId: auth.steamId,
-      actorRole: auth.role,
-      action: "mappool.create",
-      targetType: "pickup_mappool",
-      targetId: parsed.slug,
-      payload: {
-        ...parsed,
-        source: "discord",
-        discordUserId: interaction.user.id,
-      },
-    });
 
     await ctx.stickyPanels.scheduleRefreshForScopes(["global"]);
 
-    await interaction.reply({
+    await interaction.editReply({
       content: `✅ Created global mappool \`${parsed.slug}\` (**${escapeDiscordMarkdown(parsed.displayName)}**, ${parsed.mapSlugs.length} maps).`,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -193,9 +196,8 @@ export async function handleMappoolCommand(
       .limit(1);
     const existing = existingRows[0];
     if (!existing) {
-      await interaction.reply({
-        content: `Mappool \`${slug}\` not found.`,
-        flags: MessageFlags.Ephemeral,
+      await interaction.editReply({
+        content: `Mappool \`${escapeDiscordMarkdown(slug)}\` not found.`,
         allowedMentions: NO_MENTIONS,
       });
       return;
@@ -210,9 +212,8 @@ export async function handleMappoolCommand(
     });
 
     if (!validation.success) {
-      await interaction.reply({
+      await interaction.editReply({
         content: `Invalid mappool configuration: ${validation.error.issues[0]?.message ?? "validation failed"}`,
-        flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS,
       });
       return;
@@ -222,43 +223,43 @@ export async function handleMappoolCommand(
     const activeDuelSet = await getActiveDuelMapSlugSet(ctx);
     const invalidSlugs = parsed.mapSlugs.filter((s) => !activeDuelSet.has(s));
     if (invalidSlugs.length > 0) {
-      await interaction.reply({
+      await interaction.editReply({
         content: `Unregistered or inactive Duel map(s): ${invalidSlugs.map((s) => `\`${s}\``).join(", ")}.`,
-        flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS,
       });
       return;
     }
 
-    await ctx.db
-      .update(pickupMappools)
-      .set({
-        displayName: parsed.displayName,
-        mapSlugs: parsed.mapSlugs,
-        isActive: parsed.isActive,
-        updatedBySteamId: auth.steamId,
-        updatedAt: new Date(),
-      })
-      .where(eq(pickupMappools.slug, existing.slug));
+    await ctx.db.transaction(async (tx) => {
+      await tx
+        .update(pickupMappools)
+        .set({
+          displayName: parsed.displayName,
+          mapSlugs: parsed.mapSlugs,
+          isActive: parsed.isActive,
+          updatedBySteamId: auth.steamId,
+          updatedAt: new Date(),
+        })
+        .where(eq(pickupMappools.slug, existing.slug));
 
-    await writeBotAuditLog(ctx.db, {
-      actorSteamId: auth.steamId,
-      actorRole: auth.role,
-      action: "mappool.update",
-      targetType: "pickup_mappool",
-      targetId: parsed.slug,
-      payload: {
-        ...parsed,
-        source: "discord",
-        discordUserId: interaction.user.id,
-      },
+      await writeBotAuditLog(tx, {
+        actorSteamId: auth.steamId,
+        actorRole: auth.role,
+        action: "mappool.update",
+        targetType: "pickup_mappool",
+        targetId: parsed.slug,
+        payload: {
+          ...parsed,
+          source: "discord",
+          discordUserId: interaction.user.id,
+        },
+      });
     });
 
     await ctx.stickyPanels.scheduleRefreshForScopes(["global"]);
 
-    await interaction.reply({
+    await interaction.editReply({
       content: `✅ Updated mappool \`${parsed.slug}\` (**${escapeDiscordMarkdown(parsed.displayName)}**, ${parsed.isActive ? "active" : "inactive"}, ${parsed.mapSlugs.length} maps).`,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -304,9 +305,8 @@ export async function handleMappoolCommand(
     });
 
     if (!deleted) {
-      await interaction.reply({
-        content: `Mappool \`${slug}\` not found.`,
-        flags: MessageFlags.Ephemeral,
+      await interaction.editReply({
+        content: `Mappool \`${escapeDiscordMarkdown(slug)}\` not found.`,
         allowedMentions: NO_MENTIONS,
       });
       return;
@@ -314,9 +314,8 @@ export async function handleMappoolCommand(
 
     await ctx.stickyPanels.scheduleRefreshForScopes(deleted.affectedScopes);
 
-    await interaction.reply({
+    await interaction.editReply({
       content: `✅ Deleted mappool \`${slug}\`.`,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
   }
@@ -331,6 +330,8 @@ export async function handlePickupStaffCommand(
     return;
   }
 
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
   const auth = await resolveDiscordStaffActor(
     ctx.db,
     interaction.user.id,
@@ -338,9 +339,8 @@ export async function handlePickupStaffCommand(
     "matches:moderate",
   );
   if (!auth.ok) {
-    await interaction.reply({
+    await interaction.editReply({
       content: auth.error,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -359,12 +359,11 @@ export async function handlePickupStaffCommand(
   });
 
   if (!res.ok) {
-    await interaction.reply({
+    await interaction.editReply({
       content:
         res.code === "not_found"
           ? `Pickup **#${pickupId}** was not found.`
           : `Pickup **#${pickupId}** is already finished or cancelled.`,
-      flags: MessageFlags.Ephemeral,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -388,9 +387,8 @@ export async function handlePickupStaffCommand(
 
   await ctx.stickyPanels.scheduleRefreshForScopes([res.pickup.poolScope]);
 
-  await interaction.reply({
+  await interaction.editReply({
     content: `✅ Force-cancelled Pickup **#${res.pickup.id}** and logged the action to the admin audit log.`,
-    flags: MessageFlags.Ephemeral,
     allowedMentions: NO_MENTIONS,
   });
 }

@@ -2,8 +2,15 @@ import type { Client, TextBasedChannel } from "discord.js";
 import type { Database, PickupOriginChannel } from "@warfork-ranked/db";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import { buildMatchEndedEdit, formatQueueLabel } from "./embeds.js";
-import { sweepExpiredPickups } from "./pickupEngine.js";
+import {
+  sweepExpiredPickups,
+  type RepoppedPickup,
+} from "./pickupEngine.js";
 import type { StickyPanelManager } from "./stickyPanel.js";
+
+export type RepoppedPickupAnnouncer = (
+  repopped: RepoppedPickup,
+) => Promise<void>;
 
 function isSendableTextChannel(
   channel: unknown,
@@ -74,6 +81,7 @@ export class PickupSweeper {
     private readonly stickyPanels: StickyPanelManager,
     private readonly intervalMs: number = 15_000,
     private readonly logger: Logger = defaultLogger,
+    private readonly onRepoppedPickup?: RepoppedPickupAnnouncer,
   ) {}
 
   start(): void {
@@ -101,60 +109,96 @@ export class PickupSweeper {
       const result = await sweepExpiredPickups(this.db);
 
       for (const item of result.timedOutCheckIns) {
-        const label = formatQueueLabel(
-          item.pickup.region,
-          item.pickup.mappoolSlug,
-        );
-        const droppedMentions = item.droppedPlayers
-          .map((p) => `<@${p.discordUserId}>`)
-          .join(", ");
-        const restoredMentions = item.restoredPlayers
-          .map((p) => `<@${p.discordUserId}>`)
-          .join(", ");
+        try {
+          const label = formatQueueLabel(
+            item.pickup.region,
+            item.pickup.mappoolSlug,
+          );
+          const droppedMentions = item.droppedPlayers
+            .map((p) => `<@${p.discordUserId}>`)
+            .join(", ");
+          const restoredMentions = item.restoredPlayers
+            .map((p) => `<@${p.discordUserId}>`)
+            .join(", ");
 
-        const detail = [
-          droppedMentions
-            ? `${droppedMentions} did not ready up in time and was removed from queue (no cooldown).`
-            : "Check-in timed out.",
-          restoredMentions
-            ? `${restoredMentions} was returned to the **${label}** queue.`
-            : "",
-        ]
-          .filter(Boolean)
-          .join(" ");
+          const detail = [
+            droppedMentions
+              ? `${droppedMentions} did not ready up in time and was removed from queue (no cooldown).`
+              : "Check-in timed out.",
+            restoredMentions
+              ? `${restoredMentions} was returned to the **${label}** queue.`
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
 
-        await updateOriginMessages(
-          this.client,
-          item.pickup.originChannelsJson,
-          buildMatchEndedEdit({
-            pickup: item.pickup,
-            headline: "Check-In Timed Out",
-            detail,
-          }),
-          `⏱️ **Pickup #${item.pickup.id}** check-in timed out. ${detail}`,
-          [
-            ...item.droppedPlayers.map((p) => p.discordUserId),
-            ...item.restoredPlayers.map((p) => p.discordUserId),
-          ],
-        );
+          await updateOriginMessages(
+            this.client,
+            item.pickup.originChannelsJson,
+            buildMatchEndedEdit({
+              pickup: item.pickup,
+              headline: "Check-In Timed Out",
+              detail,
+            }),
+            `⏱️ **Pickup #${item.pickup.id}** check-in timed out. ${detail}`,
+            [
+              ...item.droppedPlayers.map((p) => p.discordUserId),
+              ...item.restoredPlayers.map((p) => p.discordUserId),
+            ],
+          );
+        } catch (err: unknown) {
+          this.logger.warn("pickup_sweeper_checkin_notice_failed", {
+            pickupId: item.pickup.id,
+            error: serializeError(err),
+          });
+        }
+
+        for (const repopped of item.repoppedPickups) {
+          if (!this.onRepoppedPickup) {
+            continue;
+          }
+          try {
+            await this.onRepoppedPickup(repopped);
+          } catch (err: unknown) {
+            this.logger.warn("pickup_sweeper_repop_announce_failed", {
+              pickupId: repopped.pickup.id,
+              error: serializeError(err),
+            });
+          }
+        }
       }
 
       for (const item of result.expiredActivePickups) {
-        await updateOriginMessages(
-          this.client,
-          item.pickup.originChannelsJson,
-          buildMatchEndedEdit({
-            pickup: item.pickup,
-            headline: "Expired",
-            detail:
-              "This pickup was not completed within 45 minutes and has expired. Any server reservation has been released.",
-          }),
-          `⏱️ **Pickup #${item.pickup.id}** expired after 45 minutes without a completed match.`,
-        );
+        try {
+          await updateOriginMessages(
+            this.client,
+            item.pickup.originChannelsJson,
+            buildMatchEndedEdit({
+              pickup: item.pickup,
+              headline: "Expired",
+              detail:
+                "This pickup was not completed within 45 minutes and has expired. Any server reservation has been released.",
+            }),
+            `⏱️ **Pickup #${item.pickup.id}** expired after 45 minutes without a completed match.`,
+          );
+        } catch (err: unknown) {
+          this.logger.warn("pickup_sweeper_expiry_notice_failed", {
+            pickupId: item.pickup.id,
+            error: serializeError(err),
+          });
+        }
       }
 
       if (result.affectedScopes.length > 0) {
-        await this.stickyPanels.scheduleRefreshForScopes(result.affectedScopes);
+        try {
+          await this.stickyPanels.scheduleRefreshForScopes(
+            result.affectedScopes,
+          );
+        } catch (err: unknown) {
+          this.logger.warn("pickup_sweeper_panel_refresh_failed", {
+            error: serializeError(err),
+          });
+        }
       }
 
       if (
