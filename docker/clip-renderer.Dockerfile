@@ -75,6 +75,9 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV LIBGL_ALWAYS_SOFTWARE=1
+ENV MESA_LOADER_DRIVER_OVERRIDE=zink
+ENV GALLIUM_DRIVER=zink
+ENV VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
@@ -83,6 +86,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pulseaudio \
     pulseaudio-utils \
     mesa-utils \
+    mesa-vulkan-drivers \
     libgl1-mesa-dri \
     libglx-mesa0 \
     libgl1 \

@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_CLIP_RENDER_PRESET_CFG } from "@warfork-ranked/shared";
 import {
   buildSafePresetCfgContent,
+  buildSoftwareGlEnv,
   computeIntegerDemoJumpWindow,
   ConsoleLogTailer,
   detectAudioCaptureStrategy,
@@ -278,5 +279,30 @@ describe("discoverDemoAviOutput & ConsoleLogTailer", () => {
     const graveMatches = src.match(/sendXdotoolKey\([^)]*"grave"\)/g) ?? [];
     expect(graveMatches).toHaveLength(1);
     expect(src).not.toContain("allowConsoleToggle");
+  });
+});
+
+describe("buildSoftwareGlEnv", () => {
+  it("routes OpenGL through Mesa Zink + Lavapipe when Lavapipe ICD exists", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "wf-lvp-icd-"));
+    try {
+      const icdPath = join(tmp, "lvp_icd.json");
+      writeFileSync(icdPath, "{}", "utf8");
+      expect(buildSoftwareGlEnv(icdPath)).toEqual({
+        LIBGL_ALWAYS_SOFTWARE: "1",
+        MESA_LOADER_DRIVER_OVERRIDE: "zink",
+        GALLIUM_DRIVER: "zink",
+        VK_ICD_FILENAMES: icdPath,
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to LIBGL_ALWAYS_SOFTWARE=1 when Lavapipe ICD is absent", () => {
+    const missingIcd = join(tmpdir(), `wf-missing-lvp-${Date.now()}.json`);
+    expect(buildSoftwareGlEnv(missingIcd)).toEqual({
+      LIBGL_ALWAYS_SOFTWARE: "1",
+    });
   });
 });

@@ -10,6 +10,7 @@ import {
 } from "@warfork-ranked/shared";
 import { syncPersistentAssetsFromR2 } from "./assets.js";
 import {
+  buildSanitizedChildEnv,
   encodeCapturedClip,
   execFileAsync,
   measureAudioLoudness,
@@ -24,7 +25,9 @@ import {
 import { createJsonLogger, serializeError } from "./logger.js";
 import { createClipR2Client } from "./r2.js";
 import {
+  buildSoftwareGlEnv,
   captureHeadlessClip,
+  LAVAPIPE_ICD_PATH,
   PATCHED_SND_OPENAL_PATH,
 } from "./warforkHeadless.js";
 
@@ -63,22 +66,32 @@ async function runPreflightChecks(
   results.push(await checkBinary("ffmpeg", ["-version"]));
   results.push(await checkBinary("ffprobe", ["-version"]));
 
-  // Check llvmpipe OpenGL via xvfb-run -a / glxinfo if available
+  // Check Mesa Zink + Lavapipe (or llvmpipe fallback) OpenGL via xvfb-run / glxinfo
   try {
+    const expectZink = existsSync(LAVAPIPE_ICD_PATH);
     const { stdout } = await execFileAsync(
       "sh",
       [
         "-c",
-        "LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 640x480x24 +extension GLX' glxinfo -B 2>/dev/null | grep -i -E 'OpenGL renderer|OpenGL version' || true",
+        "xvfb-run -a -s '-screen 0 640x480x24 +extension GLX' glxinfo -B 2>/dev/null | grep -i -E 'OpenGL renderer|OpenGL version' || true",
       ],
-      { timeout: 10_000 },
+      {
+        timeout: 10_000,
+        env: buildSanitizedChildEnv({
+          ...buildSoftwareGlEnv(),
+          MESA_SHADER_CACHE_DISABLE: "true",
+        }),
+      },
     );
     const trimmed = stdout.trim();
     const isMesaSoftware = /llvmpipe|mesa/i.test(trimmed);
+    const isZinkActive = !expectZink || /zink/i.test(trimmed);
     results.push({
       name: "gl:llvmpipe",
-      ok: trimmed.length > 0 && isMesaSoftware,
-      detail: trimmed || "glxinfo returned no Mesa/llvmpipe renderer (check mesa-utils / Xvfb)",
+      ok: trimmed.length > 0 && isMesaSoftware && isZinkActive,
+      detail:
+        trimmed ||
+        "glxinfo returned no Mesa/llvmpipe renderer (check mesa-utils / Xvfb)",
     });
   } catch (err: unknown) {
     results.push({

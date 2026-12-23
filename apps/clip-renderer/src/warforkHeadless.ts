@@ -46,6 +46,30 @@ const DEMO_LOADED_RE =
 export const PATCHED_SND_OPENAL_PATH =
   "/usr/local/lib/warfork-clip/libsnd_openal_x86_64.so";
 
+export const LAVAPIPE_ICD_PATH = "/usr/share/vulkan/icd.d/lvp_icd.json";
+
+/**
+ * Builds the Mesa software OpenGL environment for headless Warfork rendering.
+ * Routes OpenGL through Mesa Zink + Vulkan Lavapipe when the Lavapipe ICD is
+ * present to avoid the direct-llvmpipe black-triangle rendering artifact, and
+ * falls back cleanly to plain `LIBGL_ALWAYS_SOFTWARE=1` otherwise.
+ */
+export function buildSoftwareGlEnv(
+  lavapipeIcdPath: string = LAVAPIPE_ICD_PATH,
+): Record<string, string> {
+  if (existsSync(lavapipeIcdPath)) {
+    return {
+      LIBGL_ALWAYS_SOFTWARE: "1",
+      MESA_LOADER_DRIVER_OVERRIDE: "zink",
+      GALLIUM_DRIVER: "zink",
+      VK_ICD_FILENAMES: lavapipeIcdPath,
+    };
+  }
+  return {
+    LIBGL_ALWAYS_SOFTWARE: "1",
+  };
+}
+
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".tga"]);
 
 function delay(ms: number): Promise<void> {
@@ -945,7 +969,7 @@ class HeadlessWarforkSession {
         XDG_DATA_HOME: xdgDataHome,
         XDG_CACHE_HOME: xdgCacheHome,
         DISPLAY: this.opts.display,
-        LIBGL_ALWAYS_SOFTWARE: "1",
+        ...buildSoftwareGlEnv(),
         LP_NUM_THREADS: process.env.LP_NUM_THREADS ?? "2",
         SDL_VIDEODRIVER: "x11",
         ...(this.opts.extraEnv ?? {}),
