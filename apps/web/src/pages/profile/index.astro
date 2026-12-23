@@ -84,24 +84,22 @@ if (Astro.request.method === "POST") {
   }
 
   const postResult = await withPlayerScope(playerDb, session.steamId, async (tx) => {
-    const [activeBan, locks, existingRows, slurMatcher] = await Promise.all([
-      getActivePlayerBan(tx, session.steamId),
-      getPlayerModerationLocks(tx, session.steamId),
-      tx
-        .select()
-        .from(playerProfiles)
-        .where(eq(playerProfiles.steamId, session.steamId))
-        .limit(1),
-      loadActiveSlurMatcher(tx),
-    ]);
-
+    const activeBan = await getActivePlayerBan(tx, session.steamId);
     if (activeBan) {
       return { kind: "banned" as const };
     }
 
+    const locks = await getPlayerModerationLocks(tx, session.steamId);
     if (locks.lockProfile) {
       return { kind: "error" as const, code: "profile_locked" };
     }
+
+    const existingRows = await tx
+      .select()
+      .from(playerProfiles)
+      .where(eq(playerProfiles.steamId, session.steamId))
+      .limit(1);
+    const slurMatcher = await loadActiveSlurMatcher(tx);
 
     const existing = existingRows[0] ?? null;
     const submittedPreferredRaw = formData.has("preferredNameRaw")
@@ -185,31 +183,34 @@ if (Astro.request.method === "POST") {
       const normalizedTarget = normalizeNameForComparison(
         data.preferredNameClean,
       );
-      const [conflictingProfile, conflictingPlayer] = await Promise.all([
-        tx
-          .select({ steamId: playerProfiles.steamId })
-          .from(playerProfiles)
-          .where(
-            and(
-              ne(playerProfiles.steamId, session.steamId),
-              isNotNull(playerProfiles.preferredNameClean),
-              sql`lower(regexp_replace(btrim(normalize(${playerProfiles.preferredNameClean}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
-            ),
-          )
-          .limit(1),
-        tx
-          .select({ steamId: players.steamId })
-          .from(players)
-          .where(
-            and(
-              ne(players.steamId, session.steamId),
-              sql`lower(regexp_replace(btrim(normalize(${players.latestName}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
-            ),
-          )
-          .limit(1),
-      ]);
+      const conflictingProfile = await tx
+        .select({ steamId: playerProfiles.steamId })
+        .from(playerProfiles)
+        .where(
+          and(
+            ne(playerProfiles.steamId, session.steamId),
+            isNotNull(playerProfiles.preferredNameClean),
+            sql`lower(regexp_replace(btrim(normalize(${playerProfiles.preferredNameClean}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
+          ),
+        )
+        .limit(1);
 
-      if (conflictingProfile.length > 0 || conflictingPlayer.length > 0) {
+      if (conflictingProfile.length > 0) {
+        return { kind: "error" as const, code: "name_taken" };
+      }
+
+      const conflictingPlayer = await tx
+        .select({ steamId: players.steamId })
+        .from(players)
+        .where(
+          and(
+            ne(players.steamId, session.steamId),
+            sql`lower(regexp_replace(btrim(normalize(${players.latestName}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
+          ),
+        )
+        .limit(1);
+
+      if (conflictingPlayer.length > 0) {
         return { kind: "error" as const, code: "name_taken" };
       }
     }
@@ -295,7 +296,7 @@ if (Astro.request.method === "POST") {
   return new Response(null, { status: 303, headers });
 }
 
-const [
+const {
   profileRows,
   playerRows,
   discordLinkRows,
@@ -303,66 +304,74 @@ const [
   submittedFlags,
   activeBan,
   locks,
-] = await withPlayerScope(playerDb, session.steamId, async (tx) =>
-  Promise.all([
-    tx
-      .select()
-      .from(playerProfiles)
-      .where(eq(playerProfiles.steamId, session.steamId))
-      .limit(1),
-    tx
-      .select({
-        steamId: players.steamId,
-        latestName: players.latestName,
-        latestNameRaw: players.latestNameRaw,
-        countryCode: players.countryCode,
-      })
-      .from(players)
-      .where(eq(players.steamId, session.steamId))
-      .limit(1),
-    tx
-      .select({
-        steamId: discordLinks.steamId,
-        discordUserId: discordLinks.discordUserId,
-        discordUsername: discordLinks.discordUsername,
-        linkedAt: discordLinks.linkedAt,
-      })
-      .from(discordLinks)
-      .where(eq(discordLinks.steamId, session.steamId))
-      .limit(1),
-    tx
-      .select({
-        expiresAt: discordLinkTokens.expiresAt,
-      })
-      .from(discordLinkTokens)
-      .where(
-        and(
-          eq(discordLinkTokens.steamId, session.steamId),
-          isNull(discordLinkTokens.consumedAt),
-          gt(discordLinkTokens.expiresAt, new Date()),
-        ),
-      )
-      .orderBy(desc(discordLinkTokens.createdAt))
-      .limit(1),
-    tx
-      .select({
-        id: matchReviewFlags.id,
-        matchId: matchReviewFlags.matchId,
-        reason: matchReviewFlags.reason,
-        status: matchReviewFlags.status,
-        createdAt: matchReviewFlags.createdAt,
-        mapName: matches.mapName,
-        endedAt: matches.endedAt,
-      })
-      .from(matchReviewFlags)
-      .innerJoin(matches, eq(matchReviewFlags.matchId, matches.id))
-      .where(eq(matchReviewFlags.reporterSteamId, session.steamId))
-      .orderBy(desc(matchReviewFlags.createdAt))
-      .limit(25),
-    getActivePlayerBan(tx, session.steamId),
-    getPlayerModerationLocks(tx, session.steamId),
-  ]),
-);
+} = await withPlayerScope(playerDb, session.steamId, async (tx) => {
+  const profileRows = await tx
+    .select()
+    .from(playerProfiles)
+    .where(eq(playerProfiles.steamId, session.steamId))
+    .limit(1);
+  const playerRows = await tx
+    .select({
+      steamId: players.steamId,
+      latestName: players.latestName,
+      latestNameRaw: players.latestNameRaw,
+      countryCode: players.countryCode,
+    })
+    .from(players)
+    .where(eq(players.steamId, session.steamId))
+    .limit(1);
+  const discordLinkRows = await tx
+    .select({
+      steamId: discordLinks.steamId,
+      discordUserId: discordLinks.discordUserId,
+      discordUsername: discordLinks.discordUsername,
+      linkedAt: discordLinks.linkedAt,
+    })
+    .from(discordLinks)
+    .where(eq(discordLinks.steamId, session.steamId))
+    .limit(1);
+  const pendingTokenRows = await tx
+    .select({
+      expiresAt: discordLinkTokens.expiresAt,
+    })
+    .from(discordLinkTokens)
+    .where(
+      and(
+        eq(discordLinkTokens.steamId, session.steamId),
+        isNull(discordLinkTokens.consumedAt),
+        gt(discordLinkTokens.expiresAt, new Date()),
+      ),
+    )
+    .orderBy(desc(discordLinkTokens.createdAt))
+    .limit(1);
+  const submittedFlags = await tx
+    .select({
+      id: matchReviewFlags.id,
+      matchId: matchReviewFlags.matchId,
+      reason: matchReviewFlags.reason,
+      status: matchReviewFlags.status,
+      createdAt: matchReviewFlags.createdAt,
+      mapName: matches.mapName,
+      endedAt: matches.endedAt,
+    })
+    .from(matchReviewFlags)
+    .innerJoin(matches, eq(matchReviewFlags.matchId, matches.id))
+    .where(eq(matchReviewFlags.reporterSteamId, session.steamId))
+    .orderBy(desc(matchReviewFlags.createdAt))
+    .limit(25);
+  const activeBan = await getActivePlayerBan(tx, session.steamId);
+  const locks = await getPlayerModerationLocks(tx, session.steamId);
+
+  return {
+    profileRows,
+    playerRows,
+    discordLinkRows,
+    pendingTokenRows,
+    submittedFlags,
+    activeBan,
+    locks,
+  };
+});
 
 const profile = profileRows[0] ?? null;
 const player = playerRows[0] ?? null;

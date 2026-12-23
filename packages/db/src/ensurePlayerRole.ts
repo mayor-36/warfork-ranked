@@ -66,6 +66,7 @@ export async function ensurePlayerWebRole(
         v_db   text := current_database();
         tbl    text;
         seq    text;
+        col_list text;
       BEGIN
         IF v_user = current_user THEN
           RAISE EXCEPTION 'Refusing to alter current_user role %', v_user;
@@ -118,6 +119,80 @@ export async function ensurePlayerWebRole(
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
           END IF;
         END LOOP;
+
+        -- Column-level SELECT restrictions matching warfork_web (exclude staff-only & secret columns)
+        IF to_regclass('public.servers') IS NOT NULL THEN
+          EXECUTE format('REVOKE SELECT ON TABLE public.servers FROM %I', v_user);
+          SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+          INTO col_list
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'servers'
+            AND NOT (column_name = ANY(ARRAY[
+              'rcon_password_enc',
+              'api_token_hash',
+              'rcon_host',
+              'sftp_enabled',
+              'sftp_port',
+              'sftp_username',
+              'sftp_base_path',
+              'sftp_host_key_fingerprint'
+            ]));
+          IF col_list IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE public.servers TO %I', col_list, v_user);
+          END IF;
+        END IF;
+
+        IF to_regclass('public.player_bans') IS NOT NULL THEN
+          EXECUTE format('REVOKE SELECT ON TABLE public.player_bans FROM %I', v_user);
+          SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+          INTO col_list
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'player_bans'
+            AND NOT (column_name = ANY(ARRAY[
+              'reason',
+              'admin_note',
+              'created_by_steam_id',
+              'revoked_by_steam_id',
+              'revoke_reason'
+            ]));
+          IF col_list IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE public.player_bans TO %I', col_list, v_user);
+          END IF;
+        END IF;
+
+        IF to_regclass('public.player_moderation') IS NOT NULL THEN
+          EXECUTE format('REVOKE SELECT ON TABLE public.player_moderation FROM %I', v_user);
+          SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+          INTO col_list
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'player_moderation'
+            AND NOT (column_name = ANY(ARRAY[
+              'note',
+              'updated_by_steam_id'
+            ]));
+          IF col_list IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE public.player_moderation TO %I', col_list, v_user);
+          END IF;
+        END IF;
+
+        IF to_regclass('public.matches') IS NOT NULL THEN
+          EXECUTE format('REVOKE SELECT ON TABLE public.matches FROM %I', v_user);
+          SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+          INTO col_list
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'matches'
+            AND NOT (column_name = ANY(ARRAY[
+              'admin_note',
+              'raw_json'
+            ]));
+          IF col_list IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE public.matches TO %I', col_list, v_user);
+          END IF;
+        END IF;
 
         -- Scoped write grants strictly for Steam player sessions & clip actions
         IF to_regclass('public.player_sessions') IS NOT NULL THEN

@@ -113,18 +113,16 @@ const generateOutcome = await withPlayerScope(
   playerDb,
   session.steamId,
   async (tx) => {
-    const [activeBan, existingLinks] = await Promise.all([
-      getActivePlayerBan(tx, session.steamId),
-      tx
-        .select({ steamId: discordLinks.steamId })
-        .from(discordLinks)
-        .where(eq(discordLinks.steamId, session.steamId))
-        .limit(1),
-    ]);
-
+    const activeBan = await getActivePlayerBan(tx, session.steamId);
     if (activeBan) {
       return "banned" as const;
     }
+
+    const existingLinks = await tx
+      .select({ steamId: discordLinks.steamId })
+      .from(discordLinks)
+      .where(eq(discordLinks.steamId, session.steamId))
+      .limit(1);
     if (existingLinks.length > 0) {
       return "already_linked" as const;
     }

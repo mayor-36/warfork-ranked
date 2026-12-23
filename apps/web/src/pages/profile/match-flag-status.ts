@@ -62,34 +62,35 @@ export const GET: APIRoute = async (context) => {
     );
   }
 
-  const [activeBan, existingFlags, matchRows] = await withPlayerScope(
+  const { activeBan, existingFlags, matchRows } = await withPlayerScope(
     playerDb,
     session.steamId,
-    async (tx) =>
-      Promise.all([
-        getActivePlayerBan(tx, session.steamId),
-        tx
-          .select({
-            id: matchReviewFlags.id,
-            status: matchReviewFlags.status,
-          })
-          .from(matchReviewFlags)
-          .where(
-            and(
-              eq(matchReviewFlags.matchId, matchId),
-              eq(matchReviewFlags.reporterSteamId, session.steamId),
-            ),
-          )
-          .limit(1),
-        tx
-          .select({
-            id: matches.id,
-            isHidden: matches.isHidden,
-          })
-          .from(matches)
-          .where(eq(matches.id, matchId))
-          .limit(1),
-      ]),
+    async (tx) => {
+      const activeBan = await getActivePlayerBan(tx, session.steamId);
+      const existingFlags = await tx
+        .select({
+          id: matchReviewFlags.id,
+          status: matchReviewFlags.status,
+        })
+        .from(matchReviewFlags)
+        .where(
+          and(
+            eq(matchReviewFlags.matchId, matchId),
+            eq(matchReviewFlags.reporterSteamId, session.steamId),
+          ),
+        )
+        .limit(1);
+      const matchRows = await tx
+        .select({
+          id: matches.id,
+          isHidden: matches.isHidden,
+        })
+        .from(matches)
+        .where(eq(matches.id, matchId))
+        .limit(1);
+
+      return { activeBan, existingFlags, matchRows };
+    },
   );
 
   const isBanned = activeBan !== null;

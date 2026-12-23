@@ -85,19 +85,18 @@ export async function loadActiveSlurMatcher(db: SelectableDb): Promise<{
   rules: SlurRuleLike[];
   allowlist: string[];
 }> {
-  const [ruleRows, allowRows] = await Promise.all([
-    db
-      .select({
-        id: slurRules.id,
-        normalizedTerm: slurRules.normalizedTerm,
-        matchMode: slurRules.matchMode,
-      })
-      .from(slurRules)
-      .where(eq(slurRules.isActive, true)),
-    db
-      .select({ normalizedTerm: slurAllowlist.normalizedTerm })
-      .from(slurAllowlist),
-  ]);
+  const ruleRows = await db
+    .select({
+      id: slurRules.id,
+      normalizedTerm: slurRules.normalizedTerm,
+      matchMode: slurRules.matchMode,
+    })
+    .from(slurRules)
+    .where(eq(slurRules.isActive, true));
+
+  const allowRows = await db
+    .select({ normalizedTerm: slurAllowlist.normalizedTerm })
+    .from(slurAllowlist);
 
   return {
     rules: ruleRows.map((r) => ({
