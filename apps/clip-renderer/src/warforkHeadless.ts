@@ -991,7 +991,12 @@ class HeadlessWarforkSession {
     await this.runCommands([], {
       timeoutMs: 15_000,
       label: "boot ping",
-      allowConsoleToggle: true,
+      onRetry: async (retryCount) => {
+        if (retryCount % 3 === 0) {
+          await sendXdotoolKey(this.opts.display, "grave").catch(() => {});
+          await delay(80);
+        }
+      },
     });
   }
 
@@ -1003,14 +1008,14 @@ class HeadlessWarforkSession {
       abortMatchers?: ReadonlyArray<{ pattern: RegExp; message: string }>;
       retryable?: boolean;
       retryIntervalMs?: number;
-      allowConsoleToggle?: boolean;
+      onRetry?: (retryCount: number) => Promise<void>;
     } = {},
   ): Promise<void> {
     const timeoutMs = options.timeoutMs ?? 20_000;
     const label = options.label ?? "command";
     const retryable = options.retryable ?? true;
     const retryIntervalMs = options.retryIntervalMs ?? 2500;
-    const allowConsoleToggle = options.allowConsoleToggle ?? false;
+    const onRetry = options.onRetry;
     const token = `__WF_CLIP_ACK_${makeNonce()}__`;
     const cursor = this.tailer.getCursor();
     await writeFile(
@@ -1049,9 +1054,8 @@ class HeadlessWarforkSession {
           }
           retryCount += 1;
           void (async () => {
-            if (allowConsoleToggle && retryCount % 3 === 0) {
-              await sendXdotoolKey(this.opts.display, "grave").catch(() => {});
-              await delay(80);
+            if (onRetry) {
+              await onRetry(retryCount).catch(() => {});
             }
             await sendXdotoolKey(this.opts.display, "F8").catch(() => {});
           })();

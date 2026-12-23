@@ -266,4 +266,17 @@ describe("discoverDemoAviOutput & ConsoleLogTailer", () => {
       else process.env.R2_SECRET_ACCESS_KEY = prevR2;
     }
   });
+
+  it("restricts grave console toggle strictly to initial boot ping, never inside runCommands()", () => {
+    const srcPath = join(
+      import.meta.dirname,
+      "..",
+      "src",
+      "warforkHeadless.ts",
+    );
+    const src = readFileSync(srcPath, "utf8");
+    const graveMatches = src.match(/sendXdotoolKey\([^)]*"grave"\)/g) ?? [];
+    expect(graveMatches).toHaveLength(1);
+    expect(src).not.toContain("allowConsoleToggle");
+  });
 });

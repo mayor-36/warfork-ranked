@@ -173,6 +173,7 @@ async function runLiveSmokeTest(
     startSec?: number;
     endSec?: number;
     povName?: string;
+    keepScratch?: boolean;
   },
 ): Promise<void> {
   loadWorkspaceEnv();
@@ -248,6 +249,71 @@ async function runLiveSmokeTest(
       const captureElapsedSec =
         Math.round(((Date.now() - captureStartMs) / 1000) * 100) / 100;
 
+      let rawWavCodec: string | null = null;
+      let rawWavSampleRate: number | null = null;
+      let rawWavChannels: number | null = null;
+      let rawWavDurationSec: number | null = null;
+      let rawWavMeanVolumeDb: number | null = null;
+      let rawWavMaxVolumeDb: number | null = null;
+      try {
+        const { stdout: wavProbeOut } = await execFileAsync(
+          env.ffprobePath,
+          [
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+            capture.audioPath,
+          ],
+          { timeout: 30_000 },
+        );
+        const parsedWav = JSON.parse(wavProbeOut) as {
+          format?: { duration?: string };
+          streams?: Array<{
+            codec_type?: string;
+            codec_name?: string;
+            sample_rate?: string;
+            channels?: number;
+            duration?: string;
+          }>;
+        };
+        const aStream = parsedWav.streams?.find((s) => s.codec_type === "audio");
+        rawWavCodec = aStream?.codec_name ?? null;
+        const parsedRate = Number.parseInt(aStream?.sample_rate ?? "", 10);
+        rawWavSampleRate = Number.isFinite(parsedRate) ? parsedRate : null;
+        rawWavChannels =
+          typeof aStream?.channels === "number" ? aStream.channels : null;
+        const parsedDur = Number.parseFloat(
+          aStream?.duration ?? parsedWav.format?.duration ?? "",
+        );
+        rawWavDurationSec = Number.isFinite(parsedDur)
+          ? Math.round(parsedDur * 10000) / 10000
+          : null;
+      } catch {
+        // leave null if raw audio probe fails
+      }
+
+      const rawWavVol = await measureAudioMeanVolumeDb(capture.audioPath, {
+        ffmpegPath: env.ffmpegPath,
+      }).catch(() => ({ meanVolumeDb: null, maxVolumeDb: null }));
+      rawWavMeanVolumeDb = rawWavVol.meanVolumeDb;
+      rawWavMaxVolumeDb = rawWavVol.maxVolumeDb;
+
+      const expectedVideoDurationSec =
+        Math.round((capture.frameCount / capture.captureFps) * 10000) / 10000;
+      const avDurationDeltaMs =
+        rawWavDurationSec !== null
+          ? Math.round(
+              Math.abs(
+                rawWavDurationSec - capture.frameCount / capture.captureFps,
+              ) *
+                1000 *
+                100,
+            ) / 100
+          : null;
+
       const outVideo = join(tierDir, `smoke_${tier}.mp4`);
       const outThumb =
         tier === "720p60" ? join(tierDir, "smoke_poster.webp") : null;
@@ -311,6 +377,14 @@ async function runLiveSmokeTest(
         sizeOk,
         captureFps: capture.captureFps,
         frameCount: capture.frameCount,
+        expectedVideoDurationSec,
+        rawWavCodec,
+        rawWavSampleRate,
+        rawWavChannels,
+        rawWavDurationSec,
+        rawWavMeanVolumeDb,
+        rawWavMaxVolumeDb,
+        avDurationDeltaMs,
         captureElapsedSec,
         encodeElapsedSec,
         audioStrategy: capture.audioStrategy,
@@ -318,6 +392,7 @@ async function runLiveSmokeTest(
         integratedLufs: loudness?.integratedLufs ?? null,
         audioOk,
         thumbOk,
+        ...(options.keepScratch ? { scratchDir: tierDir } : {}),
       });
 
       if (!encoded.probe.hasVideo || !encoded.probe.hasAudio) {
@@ -345,7 +420,11 @@ async function runLiveSmokeTest(
       }
     }
   } finally {
-    await rm(smokeScratch, { recursive: true, force: true }).catch(() => {});
+    if (options.keepScratch) {
+      logger.info("doctor_live_scratch_kept", { scratchDir: smokeScratch });
+    } else {
+      await rm(smokeScratch, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
@@ -397,6 +476,7 @@ async function main(): Promise<void> {
     const startArg = argv.find((a) => a.startsWith("--start="))?.split("=")[1];
     const endArg = argv.find((a) => a.startsWith("--end="))?.split("=")[1];
     const povArg = argv.find((a) => a.startsWith("--pov="))?.split("=")[1];
+    const keepScratch = argv.includes("--keep-scratch");
 
     const startSec = startArg !== undefined ? Number(startArg) : undefined;
     const endSec = endArg !== undefined ? Number(endArg) : undefined;
@@ -419,6 +499,7 @@ async function main(): Promise<void> {
       startSec,
       endSec,
       povName: povArg,
+      keepScratch,
     });
     console.log(JSON.stringify({ liveSmokeTestOk: true, tiers }, null, 2));
   }

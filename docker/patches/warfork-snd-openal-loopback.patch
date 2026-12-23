@@ -105,7 +105,7 @@ diff --git a/source/snd_openal/snd_al.c b/source/snd_openal/snd_al.c
 index 3185a50..d9b7d28 100644
 --- a/source/snd_openal/snd_al.c
 +++ b/source/snd_openal/snd_al.c
-@@ -33,6 +33,100 @@ float s_attenuation_refdistance = 0;
+@@ -33,6 +33,104 @@ float s_attenuation_refdistance = 0;
  
  static bool snd_shutdown_bug = false;
  
@@ -193,11 +193,15 @@ index 3185a50..d9b7d28 100644
 +
 +		qalcRenderSamplesSOFT( alDevice, pcmBuf, chunk );
 +
-+		if( s_avi_bytes_written <= 0xFFFFFFFFu - 36u - bytes )
++		if( s_avi_bytes_written > 0xFFFFFFFFu - 36u - bytes )
 +		{
-+			trap_FS_Write( pcmBuf, bytes, s_avi_file );
-+			s_avi_bytes_written += bytes;
++			Com_Printf( "OpenAL demoavi WAV reached 4 GiB RIFF limit; finalizing avi/avi.wav.\n" );
++			S_StopAviDemo();
++			return;
 +		}
++
++		trap_FS_Write( pcmBuf, bytes, s_avi_file );
++		s_avi_bytes_written += bytes;
 +
 +		samplesToRender -= chunk;
 +	}
@@ -206,7 +210,7 @@ index 3185a50..d9b7d28 100644
  /*
  * Commands
  */
-@@ -50,16 +144,19 @@ static void S_ListDevices_f( void )
+@@ -50,16 +148,19 @@ static void S_ListDevices_f( void )
  	curDevice = ( char * )qalcGetString( alDevice, ALC_DEVICE_SPECIFIER );
  	device = ( char * )qalcGetString( NULL, ALC_DEVICE_SPECIFIER );
  
@@ -235,7 +239,7 @@ index 3185a50..d9b7d28 100644
  	}
  }
  
-@@ -136,76 +233,130 @@ const char *S_ErrorMessage( ALenum error )
+@@ -136,76 +237,130 @@ const char *S_ErrorMessage( ALenum error )
  */
  static bool S_Init( void *hwnd, int maxEntities, bool verbose )
  {
@@ -317,7 +321,7 @@ index 3185a50..d9b7d28 100644
 +		}
 +		else
 +		{
-+			Com_Printf( "OpenAL ALC_SOFT_loopback extension is not available; cl_demoavi_audio disabled.\n" );
++			Com_Printf( "OpenAL ALC_SOFT_loopback extension is not available; falling back to normal device (cl_demoavi_audio will be unavailable).\n" );
  		}
  	}
  
@@ -411,7 +415,7 @@ index 3185a50..d9b7d28 100644
  	}
  	qalcMakeContextCurrent( alContext );
  
-@@ -213,24 +364,32 @@ static bool S_Init( void *hwnd, int maxEntities, bool verbose )
+@@ -213,24 +368,32 @@ static bool S_Init( void *hwnd, int maxEntities, bool verbose )
  	{
  		Com_Printf( "OpenAL initialized\n" );
  
@@ -455,7 +459,7 @@ index 3185a50..d9b7d28 100644
  		Com_Printf( "  Vendor:     %s\n", qalGetString( AL_VENDOR ) );
  		Com_Printf( "  Version:    %s\n", qalGetString( AL_VERSION ) );
  		Com_Printf( "  Renderer:   %s\n", qalGetString( AL_RENDERER ) );
-@@ -271,6 +430,8 @@ static bool S_Init( void *hwnd, int maxEntities, bool verbose )
+@@ -271,6 +434,8 @@ static bool S_Init( void *hwnd, int maxEntities, bool verbose )
  */
  static void S_Shutdown( bool verbose )
  {
@@ -464,7 +468,7 @@ index 3185a50..d9b7d28 100644
  	S_StopStreams();
  	S_LockBackgroundTrack( false );
  	S_StopBackgroundTrack();
-@@ -292,6 +453,9 @@ static void S_Shutdown( bool verbose )
+@@ -292,6 +457,9 @@ static void S_Shutdown( bool verbose )
  		qalcCloseDevice( alDevice );
  		alDevice = NULL;
  	}
@@ -474,7 +478,7 @@ index 3185a50..d9b7d28 100644
  }
  
  /*
-@@ -407,6 +571,26 @@ void S_Activate( bool activate )
+@@ -407,6 +575,26 @@ void S_Activate( bool activate )
  */
  void S_BeginAviDemo( void )
  {
@@ -501,7 +505,7 @@ index 3185a50..d9b7d28 100644
  }
  
  /*
-@@ -414,6 +598,22 @@ void S_BeginAviDemo( void )
+@@ -414,6 +602,22 @@ void S_BeginAviDemo( void )
  */
  void S_StopAviDemo( void )
  {
@@ -524,7 +528,7 @@ index 3185a50..d9b7d28 100644
  }
  
  // =====================================================================
-@@ -506,6 +706,11 @@ static unsigned S_HandleSetListernerCmd( const sndCmdSetListener_t *cmd )
+@@ -506,6 +710,11 @@ static unsigned S_HandleSetListernerCmd( const sndCmdSetListener_t *cmd )
  	//Com_Printf("S_HandleSetListernerCmd\n");
  	S_SetListener( cmd->origin, cmd->velocity, cmd->axis );
  	S_UpdateSources();
@@ -536,7 +540,7 @@ index 3185a50..d9b7d28 100644
  	return sizeof( *cmd );
  }
  
-@@ -754,9 +959,16 @@ static int S_EnqueuedCmdsWaiter( sndCmdPipe_t *queue, pipeCmdHandler_t *cmdHandl
+@@ -754,9 +963,18 @@ static int S_EnqueuedCmdsWaiter( sndCmdPipe_t *queue, pipeCmdHandler_t *cmdHandl
  		return read;
  	}
  
@@ -546,10 +550,12 @@ index 3185a50..d9b7d28 100644
  		S_Update();
 +		if( s_loopback_active && alDevice && qalcRenderSamplesSOFT ) {
 +			int16_t discard[480 * 2];
-+			ALCsizei n = ( s_loopback_rate * UPDATE_MSEC ) / 1000;
-+			if( n > 480 )
-+				n = 480;
-+			qalcRenderSamplesSOFT( alDevice, discard, n );
++			ALCsizei remaining = ( s_loopback_rate * UPDATE_MSEC ) / 1000;
++			while( remaining > 0 ) {
++				ALCsizei chunk = remaining > 480 ? 480 : remaining;
++				qalcRenderSamplesSOFT( alDevice, discard, chunk );
++				remaining -= chunk;
++			}
 +		}
  	}
  
