@@ -22,6 +22,7 @@ import {
   processPendingAdminJobs,
   reapStaleAdminJobsAndUploads,
 } from "./admin/jobRunner.js";
+import { syncDemoKeysWithModeration } from "./cli/migrateDemoKeys.js";
 import {
   ingestClipsForMatchById,
   sweepPendingMatchClips,
@@ -280,6 +281,23 @@ export async function startWorkerDaemon(
       )
     : null;
 
+  const demoPrivacySyncLoop =
+    !cliArgs.dryRun && r2Uploader.enabled
+      ? startNonOverlappingLoop(
+          "demo_privacy_sync",
+          300_000,
+          async () => {
+            const res = await syncDemoKeysWithModeration(db, r2Uploader, {
+              logger,
+            });
+            if (res.migratedToNeutral > 0 || res.restoredToNormal > 0) {
+              logger.info("demo_privacy_sync_complete", { ...res });
+            }
+          },
+          logger,
+        )
+      : null;
+
   const clipIngestLoop = !cliArgs.dryRun
     ? startNonOverlappingLoop(
         "clip_ingestor",
@@ -338,6 +356,7 @@ export async function startWorkerDaemon(
       sftpLoop.stop(),
       adminJobsLoop ? adminJobsLoop.stop() : Promise.resolve(),
       adminJobReaperLoop ? adminJobReaperLoop.stop() : Promise.resolve(),
+      demoPrivacySyncLoop ? demoPrivacySyncLoop.stop() : Promise.resolve(),
       clipIngestLoop ? clipIngestLoop.stop() : Promise.resolve(),
       clipRetentionLoop ? clipRetentionLoop.stop() : Promise.resolve(),
       discordTokenCleanupLoop

@@ -491,6 +491,81 @@ describe("pollServerSftp", () => {
     );
   });
 
+  it("passes matchUuid to uploadDemo for neutral R2 keys only when participant/filename requires privacy", async () => {
+    const validMatch = createValidMatchLog();
+    const demoFilename = validMatch.demoFilename!;
+    const demoPayload = Buffer.from("moderated-demo-bytes");
+    const nowMs = Date.parse("2026-08-27T17:21:00Z");
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoFilename,
+            type: "-",
+            size: demoPayload.byteLength,
+            modifyTime: nowMs - 20_000,
+          },
+        ],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: `${validMatch.matchUuid}.json`,
+            type: "-",
+            size: 1200,
+            modifyTime: nowMs - 15_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/${validMatch.matchUuid}.json`]:
+          JSON.stringify(validMatch),
+        [`${BASE_PATH}/demos/server/${demoFilename}`]: demoPayload,
+      },
+    });
+
+    const uploadDemoSpy = vi.fn(
+      async () => `demos/duel/2026/08/${validMatch.matchUuid}.wfdz22`,
+    );
+    const r2Uploader: R2Uploader = {
+      enabled: true,
+      uploadDemo: uploadDemoSpy,
+    };
+
+    const ingestMatchSpy = vi.fn(
+      async (): Promise<IngestMatchResult> => ({
+        status: "ingested",
+        matchUuid: validMatch.matchUuid,
+        matchId: 43,
+        isRanked: true,
+        unrankedReason: null,
+        winnerTeam: 0,
+        demoFilename,
+        ratingResult: null,
+      }),
+    );
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: false,
+      r2Uploader,
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      findExistingMatchUuidsFn: async () => new Set(),
+      ingestMatchFn: ingestMatchSpy as unknown as typeof import("../src/ingest/processor.js").ingestMatch,
+      shouldUseNeutralDemoKeyFn: async () => true,
+      now: () => nowMs,
+    });
+
+    expect(summary.ingested).toBe(1);
+    expect(uploadDemoSpy).toHaveBeenCalledWith({
+      gametype: "duel",
+      startedAt: validMatch.startedAt,
+      demoFilename,
+      matchUuid: validMatch.matchUuid,
+      body: demoPayload,
+    });
+  });
+
   it("defers ingestion safely when matched demo was modified less than 15 seconds ago", async () => {
     const { logger, entries } = createTestLogger();
     const nowMs = 1_787_851_200_000;
@@ -630,7 +705,6 @@ describe("pollServerSftp", () => {
       gametype: "duel",
       startedAt: validMatch.startedAt,
       demoFilename,
-      matchUuid: validMatch.matchUuid,
       body: demoPayload,
     });
 

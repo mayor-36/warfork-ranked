@@ -9,7 +9,9 @@ import {
   type Database,
 } from "@warfork-ranked/db";
 import {
+  containsSlur,
   resolvePublicPlayerName,
+  stripWarforkColors,
   type InternalModerationEvent,
   type PlayerModerationOverride,
   type SlurMatchMode,
@@ -283,4 +285,98 @@ export async function redactMatchIngestNames(
     players: redactedPlayers,
     achievements: redactedAchievements,
   };
+}
+
+/**
+ * Returns true only when a match's R2 demo key must be neutral (`<matchUuid>.wfdz22`)
+ * because at least one participant has `obscure_name = true`, an active `hide_profile = true`
+ * ban, or a raw/clean name or demo filename matching an active slur rule.
+ * Normal unmoderated matches return false so they retain their original demo filename.
+ */
+export async function shouldUseNeutralDemoKey(
+  db: Database,
+  params: {
+    participants: readonly {
+      steamId: string | null;
+      rawName: string;
+      cleanName?: string;
+    }[];
+    demoFilename: string | null;
+  },
+): Promise<boolean> {
+  const steamIds = [
+    ...new Set(
+      params.participants
+        .map((p) => p.steamId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  ];
+
+  const [ruleRows, allowRows, obscuredRows, hiddenBanRows] = await Promise.all([
+    db
+      .select({
+        id: slurRules.id,
+        normalizedTerm: slurRules.normalizedTerm,
+        matchMode: slurRules.matchMode,
+      })
+      .from(slurRules)
+      .where(eq(slurRules.isActive, true)),
+    db
+      .select({ normalizedTerm: slurAllowlist.normalizedTerm })
+      .from(slurAllowlist),
+    steamIds.length > 0
+      ? db
+          .select({ steamId: playerModeration.steamId })
+          .from(playerModeration)
+          .where(
+            and(
+              inArray(playerModeration.steamId, steamIds),
+              eq(playerModeration.obscureName, true),
+            ),
+          )
+      : Promise.resolve([]),
+    steamIds.length > 0
+      ? db
+          .select({ steamId: playerBans.steamId })
+          .from(playerBans)
+          .where(
+            and(
+              inArray(playerBans.steamId, steamIds),
+              eq(playerBans.hideProfile, true),
+              isNull(playerBans.revokedAt),
+              or(
+                isNull(playerBans.expiresAt),
+                sql`${playerBans.expiresAt} > NOW()`,
+              ),
+            ),
+          )
+      : Promise.resolve([]),
+  ]);
+
+  if (obscuredRows.length > 0 || hiddenBanRows.length > 0) {
+    return true;
+  }
+
+  const rules: SlurRuleLike[] = ruleRows.map((r) => ({
+    id: r.id,
+    normalizedTerm: r.normalizedTerm,
+    matchMode: r.matchMode === "word" ? "word" : "substring",
+  }));
+  const allowlist = allowRows.map((a) => a.normalizedTerm);
+
+  for (const p of params.participants) {
+    const clean = p.cleanName ?? stripWarforkColors(p.rawName);
+    if (
+      containsSlur(p.rawName, rules, allowlist) ||
+      (clean !== p.rawName && containsSlur(clean, rules, allowlist))
+    ) {
+      return true;
+    }
+  }
+
+  if (params.demoFilename && containsSlur(params.demoFilename, rules, allowlist)) {
+    return true;
+  }
+
+  return false;
 }

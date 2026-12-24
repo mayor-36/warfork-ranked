@@ -11,6 +11,7 @@ import {
   isPlaceholderOrEmpty,
   type WorkerEnv,
 } from "../env.js";
+import { shouldUseNeutralDemoKey } from "../ingest/moderation.js";
 import { ingestMatch } from "../ingest/processor.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import type { R2Uploader } from "../storage/r2.js";
@@ -125,6 +126,10 @@ export interface PollServerSftpOptions {
     demoR2Key: string;
     demoBuffer: Buffer | null;
   }) => Promise<void>;
+  shouldUseNeutralDemoKeyFn?: (params: {
+    participants: readonly { steamId: string | null; rawName: string }[];
+    demoFilename: string;
+  }) => Promise<boolean>;
   logger?: Logger;
   now?: () => number;
   minDemoStableAgeMs?: number;
@@ -840,9 +845,31 @@ export async function pollServerSftp(
 
     const uploadMatchedDemo = async (
       filename: string,
-      parsedMatch: { matchUuid: string; gametype: string; startedAt: string },
+      parsedMatch: {
+        matchUuid: string;
+        gametype: string;
+        startedAt: string;
+        teams: readonly {
+          players: readonly { steamId: string | null; rawName: string }[];
+        }[];
+      },
       matchedDemo: DemoFileCandidate,
     ): Promise<{ r2Key: string | null; demoBuffer: Buffer | null }> => {
+      const participants = parsedMatch.teams.flatMap((t) =>
+        t.players.map((p) => ({ steamId: p.steamId, rawName: p.rawName })),
+      );
+      const useNeutralKey = options.shouldUseNeutralDemoKeyFn
+        ? await options.shouldUseNeutralDemoKeyFn({
+            participants,
+            demoFilename: matchedDemo.filename,
+          })
+        : db
+          ? await shouldUseNeutralDemoKey(db, {
+              participants,
+              demoFilename: matchedDemo.filename,
+            })
+          : false;
+
       if (options.r2Uploader.enabled) {
         if (
           matchedDemo.sizeBytes != null &&
@@ -877,7 +904,7 @@ export async function pollServerSftp(
           gametype: parsedMatch.gametype,
           startedAt: parsedMatch.startedAt,
           demoFilename: matchedDemo.filename,
-          matchUuid: parsedMatch.matchUuid,
+          ...(useNeutralKey ? { matchUuid: parsedMatch.matchUuid } : {}),
           body: demoBuffer,
         });
 
@@ -892,7 +919,7 @@ export async function pollServerSftp(
         gametype: parsedMatch.gametype,
         startedAt: parsedMatch.startedAt,
         demoFilename: matchedDemo.filename,
-        matchUuid: parsedMatch.matchUuid,
+        ...(useNeutralKey ? { matchUuid: parsedMatch.matchUuid } : {}),
         body: Buffer.alloc(0),
       });
       return { r2Key, demoBuffer: null };

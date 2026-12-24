@@ -25,6 +25,7 @@ import {
 } from "@warfork-ranked/db";
 import { recalculateRatings } from "../cli/recalculate.js";
 import type { WorkerEnv } from "../env.js";
+import { shouldUseNeutralDemoKey } from "../ingest/moderation.js";
 import { ingestMatch } from "../ingest/processor.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import type { SftpAuthConfig } from "../sftp/poller.js";
@@ -627,11 +628,20 @@ export async function executeClaimedAdminJob(
               params.demoStagedFile,
             );
             const demoBuf = await readFile(demoPath);
+            const useNeutralKey = await shouldUseNeutralDemoKey(db, {
+              participants: validated.teams.flatMap((t) =>
+                t.players.map((p) => ({
+                  steamId: p.steamId,
+                  rawName: p.rawName,
+                })),
+              ),
+              demoFilename: requestedDemoName,
+            });
             const uploadedKey = await deps.r2Uploader.uploadDemo({
               gametype: validated.gametype,
               startedAt: validated.startedAt,
               demoFilename: requestedDemoName,
-              matchUuid: validated.matchUuid,
+              ...(useNeutralKey ? { matchUuid: validated.matchUuid } : {}),
               body: demoBuf,
             });
             if (uploadedKey) {
@@ -677,13 +687,22 @@ export async function executeClaimedAdminJob(
             params.demoStagedFile,
           );
           const demoBuf = await readFile(demoPath);
+          const useNeutralKey = await shouldUseNeutralDemoKey(db, {
+            participants: validated.teams.flatMap((t) =>
+              t.players.map((p) => ({
+                steamId: p.steamId,
+                rawName: p.rawName,
+              })),
+            ),
+            demoFilename: requestedDemoName,
+          });
           demoFilename = requestedDemoName;
           demoSizeBytes = demoBuf.byteLength;
           demoR2Key = await deps.r2Uploader.uploadDemo({
             gametype: validated.gametype,
             startedAt: validated.startedAt,
             demoFilename: requestedDemoName,
-            matchUuid: validated.matchUuid,
+            ...(useNeutralKey ? { matchUuid: validated.matchUuid } : {}),
             body: demoBuf,
           });
         }
