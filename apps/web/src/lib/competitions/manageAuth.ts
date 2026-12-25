@@ -40,6 +40,7 @@ export const ACTIVE_COMPETITION_STATUSES: readonly CompetitionStatus[] = [
   "registration",
   "check_in",
   "check_in_closed",
+  "ceremonial_dm",
   "in_progress",
 ];
 
@@ -78,6 +79,17 @@ export const MANAGE_NOTICE_MESSAGES = {
     "Server provisioning requested. The bot listener will assign an available server in this cup's region.",
   vod_queued: "Full-series stitched VOD queued (renders behind highlight clips).",
   vod_cancelled: "VOD render cancelled.",
+  ceremonial_dm_started:
+    "Ceremonial DM launched. A regional server will be provisioned automatically if enabled.",
+  ceremonial_dm_provision_requested:
+    "Ceremonial DM server provisioning requested.",
+  ceremonial_dm_linked: "Existing DM match linked and Ceremonial DM standings saved.",
+  ceremonial_dm_scores_saved: "Manual Ceremonial DM standings saved.",
+  ceremonial_dm_skipped: "Ceremonial DM skipped. You can now generate the bracket.",
+  dm_seeds_computed:
+    "Bracket seeds applied from Ceremonial DM standings (with OpenSkill fallback for no-shows).",
+  veto_reset: "Match map veto reset to pending.",
+  veto_overridden: "Manual map veto override saved.",
 } as const;
 
 export type ManageNoticeCode = keyof typeof MANAGE_NOTICE_MESSAGES;
@@ -115,6 +127,11 @@ export const MANAGE_ERROR_MESSAGES = {
   vod_global_cap: "VOD render queue is at global capacity (2 active). Try again shortly.",
   vod_not_found: "VOD job not found.",
   provision_unavailable: "Only ready or in-progress matches with two players can be provisioned.",
+  ceremonial_dm_disabled: "Ceremonial DM is not enabled for this cup.",
+  ceremonial_dm_not_ready: "Ceremonial DM cannot be modified in the current competition status.",
+  linked_dm_invalid: "The linked match must be a Deathmatch (dm) match with at least one human player.",
+  linked_dm_used: "That DM match is already linked to another cup's Ceremonial DM.",
+  veto_not_enabled: "Map veto is not enabled for this cup.",
   server_error: "Something went wrong. Please try again.",
 } as const;
 

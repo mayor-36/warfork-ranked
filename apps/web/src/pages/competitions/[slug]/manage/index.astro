@@ -2,27 +2,42 @@
 import {
   COMPETITION_SUPER_REGIONS,
   CUP_BEST_OF_VALUES,
+  CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MAX_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MIN_TIME_LIMIT,
+  CUP_GRAND_FINAL_MODES,
+  CUP_VETO_MODES,
+  CUP_VETO_VENUES,
   SUPER_REGION_LABELS,
   SUPER_REGION_MEMBERS,
+  getMaxMapsForMatch,
   getRegionLabel,
   type AffectedDownstreamMatch,
+  type CupBestOf,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../../../layouts/BaseLayout.astro";
 import { writeAuditLog } from "../../../../lib/admin/audit.js";
 import { formBoolean, formString, getAdminClientIp } from "../../../../lib/admin/pageHelpers.js";
 import {
   applyAutoSeedsOp,
+  applyCeremonialDmResultOp,
+  applyCeremonialDmSeedsOp,
   applyCupMatchResultOp,
   applyManualSeedsOp,
   cancelCupVodRenderOp,
   computeAutoSeedPreviewOp,
+  computeCeremonialDmSeedPreviewOp,
   enqueueCupVodRenderOp,
   formatDateTimeLocalUtc,
   manageCoAdminOp,
   manageRosterOp,
+  overrideMatchVetoOp,
   parseBestOfRulesFromForm,
   parseUtcDateTimeInput,
+  requestCeremonialDmProvisionOp,
   requestMatchServerProvisionOp,
+  resetMatchVetoOp,
+  startCeremonialDmOp,
   transitionCupLifecycleOp,
   unbindDiscordChannelOp,
   updateCupSettingsOp,
@@ -41,12 +56,17 @@ import {
 import { loadManagedCupDetail } from "../../../../lib/competitions/manageQueries.js";
 import {
   formatExpiryCountdown,
+  getCeremonialDmStatusLabel,
   getCompetitionStatusLabel,
   getCupFormatLabel,
   getGameSourceLabel,
+  getGrandFinalModeLabel,
   getMatchStatusLabel,
   getRegistrationStatusLabel,
   getSafeExternalVodHref,
+  getVetoModeLabel,
+  getVetoRecordedVenueLabel,
+  getVetoVenueLabel,
   getVodStatusLabel,
 } from "../../../../lib/competitions/messages.js";
 import { buildR2PublicUrl } from "../../../../lib/env.js";
@@ -90,6 +110,9 @@ interface AutoSeedPreviewItem {
   rating: number | null;
   region: string | null;
   matchesPlayed: number;
+  dmScore?: number | null;
+  dmDamage?: number | null;
+  dmDeaths?: number | null;
 }
 
 let inlineNotice: string | null = resolveManageNotice(Astro.url.searchParams.get("notice"));
@@ -99,6 +122,7 @@ let inlineDetail: string | null =
 let cascadePrompt: CascadePromptState | null = null;
 let underMinPrompt: UnderMinPromptState | null = null;
 let autoSeedPreview: AutoSeedPreviewItem[] | null = null;
+let autoSeedPreviewSource: "openskill" | "ceremonial_dm" = "openskill";
 
 async function auditIfStaff(
   action: string,
@@ -127,7 +151,7 @@ function parseManualScoreRows(formData: FormData) {
     winnerSlot: 1 | 2;
     forfeit: boolean;
   }> = [];
-  for (let i = 1; i <= 5; i++) {
+  for (let i = 1; i <= 7; i++) {
     const winnerRaw = formString(formData, `g${i}_winner`);
     if (winnerRaw !== "1" && winnerRaw !== "2") continue;
     const mapName = formString(formData, `g${i}_map`).toLowerCase() || null;
@@ -226,7 +250,23 @@ if (Astro.request.method === "POST") {
         const seedingMode = formString(formData, "seedingMode");
         if (seedingMode) rawInput.seedingMode = seedingMode;
         rawInput.hasThirdPlaceMatch = formBoolean(formData, "hasThirdPlaceMatch");
-        rawInput.grandFinalReset = formBoolean(formData, "grandFinalReset");
+        const grandFinalMode = formString(formData, "grandFinalMode");
+        if (grandFinalMode) rawInput.grandFinalMode = grandFinalMode;
+        const dmEnabled = formBoolean(formData, "ceremonialDmEnabled");
+        rawInput.ceremonialDmEnabled = dmEnabled;
+        rawInput.ceremonialDmDeterminesSeeding = dmEnabled
+          ? formBoolean(formData, "ceremonialDmDeterminesSeeding")
+          : false;
+        rawInput.ceremonialDmMap = formString(formData, "ceremonialDmMap") || null;
+        const dmTimeRaw = formString(formData, "ceremonialDmTimeLimitMin");
+        if (dmTimeRaw) {
+          const dmTime = Number.parseInt(dmTimeRaw, 10);
+          if (Number.isFinite(dmTime)) rawInput.ceremonialDmTimeLimitMin = dmTime;
+        }
+        const vetoMode = formString(formData, "vetoMode");
+        if (vetoMode) rawInput.vetoMode = vetoMode;
+        const vetoVenue = formString(formData, "vetoVenue");
+        if (vetoVenue) rawInput.vetoVenue = vetoVenue;
       }
 
       const res = await runAsCompetitionManager(auth.access, (tx) =>
@@ -307,6 +347,137 @@ if (Astro.request.method === "POST") {
           notice: noticeMap[action],
         });
       }
+    } else if (action === "start_ceremonial_dm") {
+      activeTab = "lifecycle";
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        startCeremonialDmOp(tx, comp, settings),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "lifecycle",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("competition.ceremonial_dm.start", { mapName: res.data.mapName });
+      return redirectManage(managePath, {
+        tab: "lifecycle",
+        notice: "ceremonial_dm_started",
+      });
+    } else if (action === "provision_ceremonial_dm") {
+      activeTab = "lifecycle";
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        requestCeremonialDmProvisionOp(tx, comp),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "lifecycle",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("competition.ceremonial_dm.provision", { slug: comp.slug });
+      return redirectManage(managePath, {
+        tab: "lifecycle",
+        notice: "ceremonial_dm_provision_requested",
+      });
+    } else if (action === "skip_ceremonial_dm") {
+      activeTab = "lifecycle";
+      const adminNote = formString(formData, "adminNote") || null;
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        applyCeremonialDmResultOp(tx, comp, settings, { mode: "skip", adminNote }),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "lifecycle",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("competition.ceremonial_dm.skip", { slug: comp.slug });
+      return redirectManage(managePath, {
+        tab: "lifecycle",
+        notice: "ceremonial_dm_skipped",
+      });
+    } else if (action === "link_ceremonial_dm") {
+      activeTab = "lifecycle";
+      const matchId = Number.parseInt(formString(formData, "matchId"), 10);
+      const adminNote = formString(formData, "adminNote") || null;
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        applyCeremonialDmResultOp(tx, comp, settings, {
+          mode: "link_match",
+          matchId,
+          adminNote,
+        }),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "lifecycle",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("competition.ceremonial_dm.link", {
+        matchId,
+        resultCount: res.data.resultCount,
+      });
+      return redirectManage(managePath, {
+        tab: "lifecycle",
+        notice: "ceremonial_dm_linked",
+      });
+    } else if (action === "manual_ceremonial_dm") {
+      activeTab = "lifecycle";
+      const adminNote = formString(formData, "adminNote") || null;
+      const entries: Array<{
+        steamId: string;
+        score: number;
+        deaths: number;
+        damageGiven: number;
+      }> = [];
+      for (const reg of currentDetail.registrations) {
+        const scoreRaw = formString(formData, `dm_score_${reg.steamId}`);
+        if (scoreRaw === "") continue;
+        const score = Number.parseInt(scoreRaw, 10);
+        if (!Number.isFinite(score)) continue;
+        const deathsRaw = formString(formData, `dm_deaths_${reg.steamId}`);
+        const damageRaw = formString(formData, `dm_damage_${reg.steamId}`);
+        const deaths = deathsRaw !== "" ? Number.parseInt(deathsRaw, 10) : 0;
+        const damageGiven = damageRaw !== "" ? Number.parseInt(damageRaw, 10) : 0;
+        entries.push({
+          steamId: reg.steamId,
+          score,
+          deaths: Number.isFinite(deaths) && deaths >= 0 ? deaths : 0,
+          damageGiven: Number.isFinite(damageGiven) && damageGiven >= 0 ? damageGiven : 0,
+        });
+      }
+      if (entries.length === 0) {
+        return redirectManage(managePath, {
+          tab: "lifecycle",
+          error: "invalid_input",
+          detail: "Enter a score for at least one player.",
+        });
+      }
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        applyCeremonialDmResultOp(tx, comp, settings, {
+          mode: "manual_score",
+          entries,
+          adminNote,
+        }),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "lifecycle",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("competition.ceremonial_dm.manual", {
+        resultCount: res.data.resultCount,
+      });
+      return redirectManage(managePath, {
+        tab: "lifecycle",
+        notice: "ceremonial_dm_scores_saved",
+      });
     } else if (action === "unbind_channel") {
       activeTab = "lifecycle";
       const channelId = formString(formData, "channelId");
@@ -377,6 +548,7 @@ if (Astro.request.method === "POST") {
       const preview = await runAsCompetitionManager(auth.access, (tx) =>
         computeAutoSeedPreviewOp(tx, comp, settings),
       );
+      autoSeedPreviewSource = "openskill";
       autoSeedPreview = preview.participants.map((p) => ({
         seed: p.seed,
         steamId: p.steamId,
@@ -386,7 +558,7 @@ if (Astro.request.method === "POST") {
         region: p.seedRegionSnapshot,
         matchesPlayed: p.matchesPlayedSnapshot,
       }));
-      inlineNotice = "Preview computed below. Click Save Seed Order to apply it.";
+      inlineNotice = "Preview computed below. Click Apply Auto-Seed or Save Manual Seed Order to apply it.";
     } else if (action === "apply_auto_seed") {
       activeTab = "roster";
       const res = await runAsCompetitionManager(auth.access, (tx) =>
@@ -397,6 +569,38 @@ if (Astro.request.method === "POST") {
       }
       await auditIfStaff("competition.apply_auto_seed", { count: res.data.count });
       return redirectManage(managePath, { tab: "roster", notice: "seeds_computed" });
+    } else if (action === "preview_dm_seed") {
+      activeTab = "roster";
+      const preview = await runAsCompetitionManager(auth.access, (tx) =>
+        computeCeremonialDmSeedPreviewOp(tx, comp, settings),
+      );
+      autoSeedPreviewSource = "ceremonial_dm";
+      autoSeedPreview = preview.participants.map((p) => {
+        const dm = preview.dmResultsBySteam.get(p.steamId);
+        return {
+          seed: p.seed,
+          steamId: p.steamId,
+          nameClean: preview.namesBySteam.get(p.steamId) ?? p.steamId,
+          ordinal: p.seedOrdinalSnapshot,
+          rating: p.seedRatingSnapshot,
+          region: p.seedRegionSnapshot,
+          matchesPlayed: p.matchesPlayedSnapshot,
+          dmScore: dm ? dm.score : null,
+          dmDamage: dm ? dm.damageGiven : null,
+          dmDeaths: dm ? dm.deaths : null,
+        };
+      });
+      inlineNotice = "Ceremonial DM seeding preview computed below (DM no-shows fall back to OpenSkill ordinal).";
+    } else if (action === "apply_dm_seed") {
+      activeTab = "roster";
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        applyCeremonialDmSeedsOp(tx, comp, settings),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, { tab: "roster", error: res.code });
+      }
+      await auditIfStaff("competition.apply_dm_seed", { count: res.data.count });
+      return redirectManage(managePath, { tab: "roster", notice: "dm_seeds_computed" });
     } else if (action === "save_manual_seeds") {
       activeTab = "roster";
       const rawCsv = formString(formData, "orderedSteamIds");
@@ -561,6 +765,39 @@ if (Astro.request.method === "POST") {
       }
       await auditIfStaff("competition.provision_match", { cupMatchId });
       return redirectManage(managePath, { tab: "matches", notice: "provision_requested" });
+    } else if (action === "reset_veto") {
+      activeTab = "matches";
+      const cupMatchId = Number.parseInt(formString(formData, "cupMatchId"), 10);
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        resetMatchVetoOp(tx, comp.id, cupMatchId),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, { tab: "matches", error: res.code, detail: res.detail });
+      }
+      await auditIfStaff("competition.veto.reset", { cupMatchId });
+      return redirectManage(managePath, { tab: "matches", notice: "veto_reset" });
+    } else if (action === "override_veto") {
+      activeTab = "matches";
+      const cupMatchId = Number.parseInt(formString(formData, "cupMatchId"), 10);
+      const pickedMaps = formData
+        .getAll("pickedMaps")
+        .map((v) => String(v).trim().toLowerCase())
+        .filter(Boolean);
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        overrideMatchVetoOp(tx, comp, settings, cupMatchId, pickedMaps),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "matches",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("competition.veto.override", {
+        cupMatchId,
+        pickedMaps: res.data.pickedMaps,
+      });
+      return redirectManage(managePath, { tab: "matches", notice: "veto_overridden" });
     } else if (action === "enqueue_vod") {
       activeTab = "vods";
       const cupMatchId = Number.parseInt(formString(formData, "cupMatchId"), 10);
@@ -978,6 +1215,30 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
 
                 {comp.status === "check_in_closed" && !locked && (
                   <>
+                    {settings.ceremonialDmEnabled && detail.ceremonialDm?.status !== "skipped" && detail.ceremonialDm?.status !== "completed" && (
+                      <>
+                        <form method="post">
+                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                          <input type="hidden" name="action" value="start_ceremonial_dm" />
+                          <button
+                            type="submit"
+                            class="border-war bg-war/15 text-war hover:bg-war/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                          >
+                            Start Ceremonial DM
+                          </button>
+                        </form>
+                        <form method="post" data-confirm="Skip the Ceremonial DM and proceed directly to bracket generation?">
+                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                          <input type="hidden" name="action" value="skip_ceremonial_dm" />
+                          <button
+                            type="submit"
+                            class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
+                          >
+                            Skip Ceremonial DM
+                          </button>
+                        </form>
+                      </>
+                    )}
                     <form method="post">
                       <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                       <input type="hidden" name="action" value="generate_bracket" />
@@ -1006,6 +1267,31 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                         class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
                       >
                         Reopen Registration
+                      </button>
+                    </form>
+                  </>
+                )}
+
+                {comp.status === "ceremonial_dm" && !locked && (
+                  <>
+                    <form method="post">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="generate_bracket" />
+                      <button
+                        type="submit"
+                        class="border-positive bg-positive/15 text-positive hover:bg-positive/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                      >
+                        Generate &amp; Lock Bracket ({checkedInCount} checked in)
+                      </button>
+                    </form>
+                    <form method="post" data-confirm="Skip the Ceremonial DM?">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="skip_ceremonial_dm" />
+                      <button
+                        type="submit"
+                        class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
+                      >
+                        Skip Ceremonial DM
                       </button>
                     </form>
                   </>
@@ -1067,6 +1353,193 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                   </form>
                 )}
             </section>
+
+            {/* Ceremonial DM Stage Panel */}
+            {settings.ceremonialDmEnabled && (comp.status === "ceremonial_dm" || detail.ceremonialDm) && (
+              <section class="border-war/50 bg-surface space-y-4 border p-4" data-ceremonial-dm-panel>
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 class="text-ink text-sm font-semibold uppercase tracking-wider">
+                      Ceremonial First Match (FFA Deathmatch)
+                    </h2>
+                    <div class="text-muted tabular-mono mt-1 flex flex-wrap items-center gap-2 text-xs">
+                      <span>
+                        Status:{" "}
+                        <strong class="text-ink uppercase">
+                          {getCeremonialDmStatusLabel(detail.ceremonialDm?.status ?? "pending")}
+                        </strong>
+                      </span>
+                      <span>·</span>
+                      <span>Map: <strong class="text-ink">{detail.ceremonialDm?.mapName ?? settings.ceremonialDmMap ?? comp.mappoolSlugs[0] ?? "wfdm2"}</strong></span>
+                      <span>·</span>
+                      <span>Time Limit: <strong class="text-ink">{detail.ceremonialDm?.timeLimitMin ?? settings.ceremonialDmTimeLimitMin}m</strong></span>
+                      {detail.ceremonialDm?.serverName && (
+                        <>
+                          <span>·</span>
+                          <span class="text-positive">Server: {detail.ceremonialDm.serverName}</span>
+                        </>
+                      )}
+                      {detail.ceremonialDm?.matchId && (
+                        <>
+                          <span>·</span>
+                          <a href={`/matches/${detail.ceremonialDm.matchId}`} class="text-fork">
+                            Match #{detail.ceremonialDm.matchId}
+                          </a>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {comp.status === "ceremonial_dm" && !locked && (
+                    <div class="flex flex-wrap items-center gap-2">
+                      {detail.ceremonialDm?.status !== "completed" && detail.ceremonialDm?.status !== "skipped" && (
+                        <form method="post">
+                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                          <input type="hidden" name="action" value="provision_ceremonial_dm" />
+                          <button
+                            type="submit"
+                            class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 cursor-pointer border px-3 py-1 text-xs font-semibold"
+                          >
+                            {detail.ceremonialDm?.serverName ? "Retry DM Server" : "Provision DM Server"}
+                          </button>
+                        </form>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {detail.ceremonialDm && detail.ceremonialDm.results.length > 0 && (
+                  <div class="overflow-x-auto">
+                    <table class="wf-table text-left text-xs">
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Player</th>
+                          <th class="text-right">Score</th>
+                          <th class="text-right">Frags</th>
+                          <th class="text-right">Deaths</th>
+                          <th class="text-right">Damage</th>
+                          <th>Source</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {detail.ceremonialDm.results.map((r) => (
+                          <tr>
+                            <td class="tabular-mono font-semibold">#{r.placement}</td>
+                            <td>
+                              {r.nameClean}{" "}
+                              <span class="text-dim tabular-mono text-[11px]">{r.steamId}</span>
+                            </td>
+                            <td class="tabular-mono text-right font-semibold">{r.score}</td>
+                            <td class="tabular-mono text-right">{r.frags}</td>
+                            <td class="tabular-mono text-right">{r.deaths}</td>
+                            <td class="tabular-mono text-right">{r.damageGiven}</td>
+                            <td class="tabular-mono">{getGameSourceLabel(r.source)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {!locked && (comp.status === "ceremonial_dm" || comp.status === "check_in_closed") && (
+                  <div class="grid gap-4 lg:grid-cols-2">
+                    <form method="post" class="border-border bg-canvas space-y-2 border p-3 text-xs">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="link_ceremonial_dm" />
+                      <div class="text-ink font-semibold">Link Existing DM Match (/matches/[id])</div>
+                      <div class="flex flex-wrap gap-2">
+                        <input
+                          name="matchId"
+                          type="number"
+                          min="1"
+                          required
+                          placeholder="DM Match ID"
+                          class="border-border bg-surface text-ink tabular-mono w-32 border px-2 py-1 text-xs"
+                        />
+                        <input
+                          name="adminNote"
+                          maxlength="500"
+                          placeholder="Optional note"
+                          class="border-border bg-surface text-ink min-w-0 flex-1 border px-2 py-1 text-xs"
+                        />
+                        <button
+                          type="submit"
+                          class="border-fork/60 bg-fork/10 text-fork cursor-pointer border px-3 py-1 text-xs font-semibold"
+                        >
+                          Link DM Match
+                        </button>
+                      </div>
+                    </form>
+
+                    <details class="border-border bg-canvas border p-3 text-xs">
+                      <summary class="text-ink cursor-pointer font-semibold">
+                        Manual DM Standings Override
+                      </summary>
+                      <form method="post" class="mt-3 space-y-2">
+                        <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                        <input type="hidden" name="action" value="manual_ceremonial_dm" />
+                        <p class="text-dim">
+                          Enter score, deaths, and damage for participating players (leave score blank for no-shows).
+                        </p>
+                        <div class="max-h-60 overflow-y-auto space-y-1.5">
+                          {seedableRegistrations.map((reg) => {
+                            const existing = detail.ceremonialDm?.results.find(
+                              (r) => r.steamId === reg.steamId,
+                            );
+                            return (
+                              <div class="grid grid-cols-12 items-center gap-1.5">
+                                <span class="col-span-5 truncate text-ink" title={reg.steamId}>
+                                  {reg.nameClean}
+                                </span>
+                                <input
+                                  name={`dm_score_${reg.steamId}`}
+                                  type="number"
+                                  value={existing?.score ?? ""}
+                                  placeholder="Score"
+                                  aria-label={`DM score for ${reg.nameClean}`}
+                                  class="border-border bg-surface text-ink tabular-mono col-span-2 border px-1.5 py-1 text-[11px]"
+                                />
+                                <input
+                                  name={`dm_deaths_${reg.steamId}`}
+                                  type="number"
+                                  min="0"
+                                  value={existing?.deaths ?? ""}
+                                  placeholder="Deaths"
+                                  aria-label={`DM deaths for ${reg.nameClean}`}
+                                  class="border-border bg-surface text-ink tabular-mono col-span-2 border px-1.5 py-1 text-[11px]"
+                                />
+                                <input
+                                  name={`dm_damage_${reg.steamId}`}
+                                  type="number"
+                                  min="0"
+                                  value={existing?.damageGiven ?? ""}
+                                  placeholder="Damage"
+                                  aria-label={`DM damage for ${reg.nameClean}`}
+                                  class="border-border bg-surface text-ink tabular-mono col-span-3 border px-1.5 py-1 text-[11px]"
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <input
+                          name="adminNote"
+                          maxlength="500"
+                          value={detail.ceremonialDm?.adminNote ?? ""}
+                          placeholder="Optional organizer note"
+                          class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
+                        />
+                        <button
+                          type="submit"
+                          class="border-fork bg-fork/15 text-fork cursor-pointer border px-3 py-1 text-xs font-semibold"
+                        >
+                          Save Manual DM Standings
+                        </button>
+                      </form>
+                    </details>
+                  </div>
+                )}
+              </section>
+            )}
 
             {/* Bound Discord Channels */}
             <section class="border-border bg-surface border p-4">
@@ -1257,18 +1730,139 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                   </div>
                 </fieldset>
 
+                {!locked && (
+                  <>
+                    <div class="border-border bg-canvas border p-2.5 text-xs" data-option-gf-mode>
+                      <div class="text-muted mb-1.5 font-semibold uppercase tracking-wider">
+                        Grand Final Format (Double Elim)
+                      </div>
+                      <div class="flex flex-wrap gap-4">
+                        {CUP_GRAND_FINAL_MODES.map((mode) => (
+                          <label class="flex cursor-pointer items-center gap-1.5">
+                            <input
+                              type="radio"
+                              name="grandFinalMode"
+                              value={mode}
+                              checked={settings.grandFinalMode === mode}
+                              data-gf-mode-radio
+                            />
+                            <span>{getGrandFinalModeLabel(mode)}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <fieldset class="border-border border p-3 text-xs">
+                      <legend class="text-muted px-1 font-semibold uppercase">Ceremonial First Match (DM)</legend>
+                      <div class="space-y-3">
+                        <div class="flex flex-wrap gap-5">
+                          <label class="flex cursor-pointer items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              name="ceremonialDmEnabled"
+                              value="true"
+                              checked={settings.ceremonialDmEnabled}
+                              data-ceremonial-dm-toggle
+                            />
+                            <span>Enable Ceremonial DM</span>
+                          </label>
+                          <label class="flex cursor-pointer items-center gap-1.5" data-ceremonial-dm-seeding-wrap>
+                            <input
+                              type="checkbox"
+                              name="ceremonialDmDeterminesSeeding"
+                              value="true"
+                              checked={settings.ceremonialDmDeterminesSeeding}
+                              data-ceremonial-dm-seeding
+                            />
+                            <span>Use DM standings for bracket seeding</span>
+                          </label>
+                        </div>
+                        <div class="grid gap-3 sm:grid-cols-2">
+                          <div>
+                            <label for="edit-dm-map" class="text-muted block">DM Map</label>
+                            <select
+                              id="edit-dm-map"
+                              name="ceremonialDmMap"
+                              data-ceremonial-dm-field
+                              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                            >
+                              <option value="" selected={!settings.ceremonialDmMap}>First map from cup mappool</option>
+                              {detail.allMaps.map((m) => (
+                                <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                  {m.slug} — {m.displayName}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label for="edit-dm-time" class="text-muted block">
+                              DM Time Limit ({CUP_CEREMONIAL_DM_MIN_TIME_LIMIT}–{CUP_CEREMONIAL_DM_MAX_TIME_LIMIT} min)
+                            </label>
+                            <input
+                              id="edit-dm-time"
+                              name="ceremonialDmTimeLimitMin"
+                              type="number"
+                              min={CUP_CEREMONIAL_DM_MIN_TIME_LIMIT}
+                              max={CUP_CEREMONIAL_DM_MAX_TIME_LIMIT}
+                              value={settings.ceremonialDmTimeLimitMin ?? CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT}
+                              data-ceremonial-dm-field
+                              class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2 py-1 text-xs"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </fieldset>
+
+                    <fieldset class="border-border border p-3 text-xs">
+                      <legend class="text-muted px-1 font-semibold uppercase">Map Veto (Coin Toss)</legend>
+                      <div class="grid gap-3 sm:grid-cols-2">
+                        <div>
+                          <label for="edit-veto-mode" class="text-muted block">Veto Mode</label>
+                          <select
+                            id="edit-veto-mode"
+                            name="vetoMode"
+                            data-veto-mode-select
+                            class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                          >
+                            {CUP_VETO_MODES.map((mode) => (
+                              <option value={mode} selected={settings.vetoMode === mode}>
+                                {getVetoModeLabel(mode)}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label for="edit-veto-venue" class="text-muted block">Veto Venue</label>
+                          <select
+                            id="edit-veto-venue"
+                            name="vetoVenue"
+                            data-veto-venue-select
+                            class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                          >
+                            {CUP_VETO_VENUES.map((venue) => (
+                              <option value={venue} selected={settings.vetoVenue === venue}>
+                                {getVetoVenueLabel(venue)}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      <p
+                        data-veto-mappool-status
+                        role="status"
+                        aria-live="polite"
+                        class="wf-comp-field-help mt-2"
+                      ></p>
+                    </fieldset>
+                  </>
+                )}
+
                 <div class="flex flex-wrap gap-5 text-xs">
                   {!locked && (
-                    <>
-                      <label class="flex items-center gap-1.5" data-option-gf-reset>
-                        <input type="checkbox" name="grandFinalReset" value="true" checked={settings.grandFinalReset} />
-                        <span>Grand Final Reset</span>
-                      </label>
-                      <label class="flex items-center gap-1.5" data-option-third-place>
-                        <input type="checkbox" name="hasThirdPlaceMatch" value="true" checked={settings.hasThirdPlaceMatch} />
-                        <span>3rd-Place Match</span>
-                      </label>
-                    </>
+                    <label class="flex items-center gap-1.5" data-option-third-place>
+                      <input type="checkbox" name="hasThirdPlaceMatch" value="true" checked={settings.hasThirdPlaceMatch} />
+                      <span>3rd-Place Match</span>
+                    </label>
                   )}
                   <label class="flex items-center gap-1.5">
                     <input type="checkbox" name="autoProvisionServers" value="true" checked={settings.autoProvisionServers} />
@@ -1365,6 +1959,30 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                     </p>
                   </div>
                   <div class="flex flex-wrap gap-2">
+                    {settings.ceremonialDmDeterminesSeeding && (
+                      <>
+                        <form method="post">
+                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                          <input type="hidden" name="action" value="preview_dm_seed" />
+                          <button
+                            type="submit"
+                            class="border-war/60 bg-war/10 text-war hover:bg-war/20 cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                          >
+                            Preview DM Seeding
+                          </button>
+                        </form>
+                        <form method="post">
+                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                          <input type="hidden" name="action" value="apply_dm_seed" />
+                          <button
+                            type="submit"
+                            class="border-war bg-war/20 text-war hover:bg-war/30 cursor-pointer border px-3 py-1.5 text-xs font-semibold"
+                          >
+                            Auto-Seed from DM Results
+                          </button>
+                        </form>
+                      </>
+                    )}
                     <form method="post">
                       <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                       <input type="hidden" name="action" value="preview_auto_seed" />
@@ -1391,7 +2009,9 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                 {autoSeedPreview && (
                   <div class="border-fork/40 bg-canvas space-y-2 border p-3 text-xs">
                     <div class="text-fork font-semibold uppercase tracking-wider">
-                      Auto-Seed Preview ({autoSeedPreview.length} players)
+                      {autoSeedPreviewSource === "ceremonial_dm"
+                        ? `Ceremonial DM Seeding Preview (${autoSeedPreview.length} players)`
+                        : `Auto-Seed Preview (${autoSeedPreview.length} players)`}
                     </div>
                     <div class="overflow-x-auto">
                       <table class="wf-table text-left text-xs">
@@ -1399,6 +2019,13 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                           <tr>
                             <th>Seed</th>
                             <th>Player</th>
+                            {autoSeedPreviewSource === "ceremonial_dm" && (
+                              <>
+                                <th>DM Score</th>
+                                <th>DM Damage</th>
+                                <th>DM Deaths</th>
+                              </>
+                            )}
                             <th>Ordinal</th>
                             <th>Rating</th>
                             <th>Region</th>
@@ -1413,6 +2040,15 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                                 {p.nameClean}{" "}
                                 <span class="text-dim tabular-mono text-[11px]">{p.steamId}</span>
                               </td>
+                              {autoSeedPreviewSource === "ceremonial_dm" && (
+                                <>
+                                  <td class="tabular-mono">
+                                    {p.dmScore !== null && p.dmScore !== undefined ? p.dmScore : "No-show"}
+                                  </td>
+                                  <td class="tabular-mono">{p.dmDamage ?? "—"}</td>
+                                  <td class="tabular-mono">{p.dmDeaths ?? "—"}</td>
+                                </>
+                              )}
                               <td class="tabular-mono">{p.ordinal !== null ? p.ordinal.toFixed(2) : "Unrated"}</td>
                               <td class="tabular-mono">{p.rating ?? "—"}</td>
                               <td class="tabular-mono">{p.region ?? "—"}</td>
@@ -1682,6 +2318,11 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                             <span class="border-border bg-canvas text-ink tabular-mono border px-1.5 py-0.5 text-[11px]">
                               Bo{m.bestOf}
                             </span>
+                            {m.player1MapAdvantage === 1 && (
+                              <span class="border-positive/50 bg-positive/10 text-positive tabular-mono border px-1.5 py-0.5 text-[10px] font-semibold">
+                                1–0 (UB Adv)
+                              </span>
+                            )}
                             <span class="border-border bg-canvas tabular-mono border px-1.5 py-0.5 text-[11px] uppercase">
                               {getMatchStatusLabel(m.status)}
                             </span>
@@ -1733,6 +2374,129 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                               </form>
                             )}
                           </div>
+
+                          {/* Map Veto Log & Controls */}
+                          {settings.vetoMode !== "none" && (
+                            <div class="border-border bg-canvas space-y-2.5 border p-3" data-match-veto-panel={m.id}>
+                              <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div class="flex flex-wrap items-center gap-2">
+                                  <span class="text-ink font-semibold uppercase tracking-wider">Map Veto</span>
+                                  <span class="border-border bg-surface text-muted tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">
+                                    {getVetoModeLabel(m.veto?.mode ?? settings.vetoMode)}
+                                  </span>
+                                  <span class="border-border bg-surface text-fork tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">
+                                    {m.veto ? getVetoRecordedVenueLabel(m.veto.venue) : "Pending"}
+                                  </span>
+                                  {m.veto && (
+                                    <span class="border-border bg-surface text-ink tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">
+                                      {m.veto.status}
+                                    </span>
+                                  )}
+                                </div>
+                                {m.veto && (
+                                  <form
+                                    method="post"
+                                    data-confirm={`Reset map veto for ${m.matchKey} back to pending?`}
+                                  >
+                                    <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                    <input type="hidden" name="action" value="reset_veto" />
+                                    <input type="hidden" name="cupMatchId" value={m.id} />
+                                    <button
+                                      type="submit"
+                                      class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-2 py-0.5 text-[11px]"
+                                    >
+                                      Reset Veto
+                                    </button>
+                                  </form>
+                                )}
+                              </div>
+
+                              {m.veto ? (
+                                <div class="space-y-2">
+                                  {m.veto.coinTossWinnerName && (
+                                    <div class="text-muted">
+                                      Coin toss won by <strong class="text-ink">{m.veto.coinTossWinnerName}</strong>
+                                    </div>
+                                  )}
+                                  {m.veto.steps.length > 0 && (
+                                    <ol class="flex flex-wrap gap-1.5">
+                                      {m.veto.steps.map((st) => (
+                                        <li
+                                          class:list={[
+                                            "tabular-mono border px-1.5 py-0.5 text-[11px]",
+                                            st.action === "ban"
+                                              ? "border-negative/40 bg-negative/10 text-negative"
+                                              : st.action === "decider"
+                                                ? "border-war/50 bg-war/10 text-war"
+                                                : "border-positive/40 bg-positive/10 text-positive",
+                                          ]}
+                                        >
+                                          {st.action === "decider"
+                                            ? `Decider: ${st.mapSlug}`
+                                            : `${st.actorName ?? st.actor} ${st.action === "ban" ? "banned" : "picked"} ${st.mapSlug}`}
+                                        </li>
+                                      ))}
+                                    </ol>
+                                  )}
+                                  {m.veto.pickedMaps.length > 0 && (
+                                    <div class="text-ink tabular-mono">
+                                      <span class="text-muted">Map order:</span>{" "}
+                                      {m.veto.pickedMaps.map((slug, idx) => `M${idx + 1}: ${slug}`).join(" → ")}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <p class="text-dim">Veto has not started yet.</p>
+                              )}
+
+                              <details class="border-border border-t pt-2">
+                                <summary class="text-muted hover:text-ink cursor-pointer">
+                                  Manual Veto Override (set ordered maps)
+                                </summary>
+                                <form method="post" class="mt-2 flex flex-wrap items-end gap-2">
+                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                  <input type="hidden" name="action" value="override_veto" />
+                                  <input type="hidden" name="cupMatchId" value={m.id} />
+                                  {Array.from(
+                                    {
+                                      length: getMaxMapsForMatch(
+                                        m.bestOf as CupBestOf,
+                                        m.player1MapAdvantage,
+                                      ),
+                                    },
+                                    (_, idx) => (
+                                      <div>
+                                        <label class="text-dim block text-[10px]">
+                                          Map {idx + 1}
+                                        </label>
+                                        <select
+                                          name="pickedMaps"
+                                          required
+                                          aria-label={`Override map ${idx + 1} for ${m.matchKey}`}
+                                          class="border-border bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
+                                        >
+                                          {comp.mappoolSlugs.map((slug) => (
+                                            <option
+                                              value={slug}
+                                              selected={(m.veto?.pickedMaps[idx] ?? comp.mappoolSlugs[idx]) === slug}
+                                            >
+                                              {slug}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+                                    ),
+                                  )}
+                                  <button
+                                    type="submit"
+                                    class="border-fork bg-fork/15 text-fork cursor-pointer border px-2.5 py-1 text-[11px] font-semibold"
+                                  >
+                                    Save Manual Veto
+                                  </button>
+                                </form>
+                              </details>
+                            </div>
+                          )}
 
                           {/* Games list */}
                           {m.games.length > 0 && (
@@ -1789,7 +2553,15 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                                 <input type="hidden" name="action" value="manual_score" />
                                 <input type="hidden" name="cupMatchId" value={m.id} />
                                 <div class="text-ink font-semibold">Enter / Replace Map Scores</div>
-                                {[1, 2, 3, 4, 5].slice(0, m.bestOf).map((i) => {
+                                {[1, 2, 3, 4, 5, 6, 7]
+                                  .slice(
+                                    0,
+                                    getMaxMapsForMatch(
+                                      m.bestOf as CupBestOf,
+                                      m.player1MapAdvantage,
+                                    ),
+                                  )
+                                  .map((i) => {
                                   const existingG = m.games[i - 1];
                                   return (
                                     <div class="grid grid-cols-5 items-center gap-1.5">

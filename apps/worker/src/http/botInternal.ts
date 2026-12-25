@@ -3,11 +3,13 @@ import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import {
   normalizeMapSlug,
   sanitizeRconAnnouncementName,
+  type BotInternalCeremonialDmProvision,
   type BotInternalCompetitionProvision,
   type BotInternalProvision,
   type BotInternalReroll,
 } from "@warfork-ranked/shared";
 import {
+  cupCeremonialDm,
   cupMatches,
   maps,
   pickupMatches,
@@ -44,6 +46,12 @@ const GENERIC_CUP_RCON_MAP_WARNING =
   "Server assigned, but automatic map switch failed. Switch the map manually in-game or retry.";
 const GENERIC_CUP_RCON_SAY_WARNING =
   "Map switched, but the in-game competition announcement could not be sent.";
+const GENERIC_CUP_RCON_ASSIGN_WARNING =
+  "Map switched, but the in-game cup assignment refresh cvar could not be set.";
+const GENERIC_DM_RCON_START_WARNING =
+  "Server assigned, but automatic Ceremonial DM startup failed. Switch to dm_ranked manually or retry.";
+const GENERIC_DM_RCON_SAY_WARNING =
+  "Ceremonial DM started, but the in-game announcement could not be sent.";
 
 export type BotCandidateServer = Pick<
   Server,
@@ -88,6 +96,7 @@ export type ClaimPickupServerOutcome =
 export interface ReserveServerExclude {
   excludePickupId?: number;
   excludeCupMatchId?: number;
+  excludeCeremonialDmCompetitionId?: number;
 }
 
 export interface BotInternalDeps {
@@ -103,6 +112,7 @@ export interface BotInternalDeps {
   ) => Promise<UdpServerQueryResult>;
   executeServerRconFn?: typeof executeServerRcon;
   loadActiveDuelMapSlugsFn?: () => Promise<Set<string>>;
+  loadActiveDmMapSlugsFn?: () => Promise<Set<string>>;
   loadRegionalServersFn?: (region: string) => Promise<BotCandidateServer[]>;
   loadServerByIdFn?: (serverId: number) => Promise<BotCandidateServer | null>;
   loadActiveReservedServerIdsFn?: (
@@ -110,6 +120,9 @@ export interface BotInternalDeps {
   ) => Promise<number[]>;
   loadActiveCupReservedServerIdsFn?: (
     excludeCupMatchId: number,
+  ) => Promise<number[]>;
+  loadActiveDmReservedServerIdsFn?: (
+    excludeCompetitionId: number,
   ) => Promise<number[]>;
   claimPickupServerFn?: (params: {
     pickupId: number;
@@ -119,6 +132,10 @@ export interface BotInternalDeps {
   claimCupMatchServerFn?: (params: {
     competitionId: number;
     cupMatchId: number;
+    serverId: number;
+  }) => Promise<ClaimPickupServerOutcome>;
+  claimCeremonialDmServerFn?: (params: {
+    competitionId: number;
     serverId: number;
   }) => Promise<ClaimPickupServerOutcome>;
   verifyPickupServerOwnershipFn?: (params: {
@@ -346,6 +363,18 @@ function buildCupProvisionAnnouncement(
   );
 }
 
+function buildCeremonialDmAnnouncement(
+  competitionTitle: string,
+  mapSlug: string,
+  timeLimitMin: number,
+): string {
+  const safeTitle = sanitizeRconAnnouncementName(competitionTitle);
+  return `Warfork Ranked Cup Ceremonial DM: ${safeTitle} on ${mapSlug} (${timeLimitMin}m FFA)`.slice(
+    0,
+    MAX_RCON_SAY_LENGTH,
+  );
+}
+
 function isPgUniqueViolation(err: unknown): boolean {
   if (!err || typeof err !== "object") {
     return false;
@@ -361,6 +390,17 @@ async function defaultLoadActiveDuelMapSlugs(
     .select({ slug: maps.slug })
     .from(maps)
     .where(and(eq(maps.isActive, true), sql`'duel' = ANY(${maps.gametypes})`));
+
+  return new Set(rows.map((row) => normalizeMapSlug(row.slug)).filter(Boolean));
+}
+
+async function defaultLoadActiveDmMapSlugs(
+  db: Database,
+): Promise<Set<string>> {
+  const rows = await db
+    .select({ slug: maps.slug })
+    .from(maps)
+    .where(eq(maps.isActive, true));
 
   return new Set(rows.map((row) => normalizeMapSlug(row.slug)).filter(Boolean));
 }
@@ -427,6 +467,10 @@ export async function defaultLoadActiveReservedServerIds(
     typeof exclude === "number" ? exclude : exclude.excludePickupId;
   const excludeCupMatchId =
     typeof exclude === "number" ? undefined : exclude.excludeCupMatchId;
+  const excludeCeremonialDmCompetitionId =
+    typeof exclude === "number"
+      ? undefined
+      : exclude.excludeCeremonialDmCompetitionId;
 
   const pickupWhere =
     excludePickupId !== undefined
@@ -452,7 +496,19 @@ export async function defaultLoadActiveReservedServerIds(
           isNotNull(cupMatches.serverId),
         );
 
-  const [pickupRows, cupRows] = await Promise.all([
+  const dmWhere =
+    excludeCeremonialDmCompetitionId !== undefined
+      ? and(
+          inArray(cupCeremonialDm.status, ["provisioned", "in_progress"]),
+          isNotNull(cupCeremonialDm.serverId),
+          ne(cupCeremonialDm.competitionId, excludeCeremonialDmCompetitionId),
+        )
+      : and(
+          inArray(cupCeremonialDm.status, ["provisioned", "in_progress"]),
+          isNotNull(cupCeremonialDm.serverId),
+        );
+
+  const [pickupRows, cupRows, dmRows] = await Promise.all([
     db
       .select({ serverId: pickupMatches.serverId })
       .from(pickupMatches)
@@ -461,6 +517,10 @@ export async function defaultLoadActiveReservedServerIds(
       .select({ serverId: cupMatches.serverId })
       .from(cupMatches)
       .where(cupWhere),
+    db
+      .select({ serverId: cupCeremonialDm.serverId })
+      .from(cupCeremonialDm)
+      .where(dmWhere),
   ]);
 
   const reserved = new Set<number>();
@@ -470,6 +530,11 @@ export async function defaultLoadActiveReservedServerIds(
     }
   }
   for (const row of cupRows) {
+    if (typeof row.serverId === "number") {
+      reserved.add(row.serverId);
+    }
+  }
+  for (const row of dmRows) {
     if (typeof row.serverId === "number") {
       reserved.add(row.serverId);
     }
@@ -498,6 +563,20 @@ async function defaultClaimPickupServer(
         )
         .limit(1);
       if (cupReservation[0]) {
+        return "server_taken";
+      }
+
+      const dmReservation = await tx
+        .select({ competitionId: cupCeremonialDm.competitionId })
+        .from(cupCeremonialDm)
+        .where(
+          and(
+            inArray(cupCeremonialDm.status, ["provisioned", "in_progress"]),
+            eq(cupCeremonialDm.serverId, params.serverId),
+          ),
+        )
+        .limit(1);
+      if (dmReservation[0]) {
         return "server_taken";
       }
 
@@ -567,6 +646,20 @@ async function defaultClaimCupMatchServer(
         return "server_taken";
       }
 
+      const dmReservation = await tx
+        .select({ competitionId: cupCeremonialDm.competitionId })
+        .from(cupCeremonialDm)
+        .where(
+          and(
+            inArray(cupCeremonialDm.status, ["provisioned", "in_progress"]),
+            eq(cupCeremonialDm.serverId, params.serverId),
+          ),
+        )
+        .limit(1);
+      if (dmReservation[0]) {
+        return "server_taken";
+      }
+
       const now = new Date();
       const updated = await tx
         .update(cupMatches)
@@ -603,6 +696,92 @@ async function defaultClaimCupMatchServer(
         !current[0] ||
         current[0].competitionId !== params.competitionId ||
         (current[0].status !== "ready" && current[0].status !== "in_progress")
+      ) {
+        return "not_active";
+      }
+      return "already_assigned";
+    });
+  } catch (err: unknown) {
+    if (isPgUniqueViolation(err)) {
+      return "server_taken";
+    }
+    throw err;
+  }
+}
+
+async function defaultClaimCeremonialDmServer(
+  db: Database,
+  params: { competitionId: number; serverId: number },
+): Promise<ClaimPickupServerOutcome> {
+  try {
+    return await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`warfork_server_claim:${params.serverId}`}))`,
+      );
+
+      const pickupReservation = await tx
+        .select({ id: pickupMatches.id })
+        .from(pickupMatches)
+        .where(
+          and(
+            eq(pickupMatches.status, "active"),
+            eq(pickupMatches.serverId, params.serverId),
+          ),
+        )
+        .limit(1);
+      if (pickupReservation[0]) {
+        return "server_taken";
+      }
+
+      const cupReservation = await tx
+        .select({ id: cupMatches.id })
+        .from(cupMatches)
+        .where(
+          and(
+            inArray(cupMatches.status, ["ready", "in_progress"]),
+            eq(cupMatches.serverId, params.serverId),
+          ),
+        )
+        .limit(1);
+      if (cupReservation[0]) {
+        return "server_taken";
+      }
+
+      const now = new Date();
+      const updated = await tx
+        .update(cupCeremonialDm)
+        .set({
+          serverId: params.serverId,
+          status: "provisioned",
+          serverProvisionedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(cupCeremonialDm.competitionId, params.competitionId),
+            inArray(cupCeremonialDm.status, ["pending", "provisioned"]),
+            isNull(cupCeremonialDm.serverId),
+          ),
+        )
+        .returning({ competitionId: cupCeremonialDm.competitionId });
+
+      if (updated.length > 0) {
+        return "claimed";
+      }
+
+      const current = await tx
+        .select({
+          status: cupCeremonialDm.status,
+          serverId: cupCeremonialDm.serverId,
+        })
+        .from(cupCeremonialDm)
+        .where(eq(cupCeremonialDm.competitionId, params.competitionId))
+        .limit(1);
+
+      if (
+        !current[0] ||
+        (current[0].status !== "pending" &&
+          current[0].status !== "provisioned")
       ) {
         return "not_active";
       }
@@ -1067,7 +1246,9 @@ export async function rerollPickupServer(
  * hardened RCON: `competition_mappool`, `map`, and `say` announcement.
  */
 export async function provisionCupMatchServer(
-  input: BotInternalCompetitionProvision,
+  input: Omit<BotInternalCompetitionProvision, "initialMapSlug"> & {
+    initialMapSlug?: string | null;
+  },
   deps: BotInternalDeps,
 ): Promise<BotEndpointResult> {
   const logger = deps.logger ?? defaultLogger;
@@ -1094,12 +1275,26 @@ export async function provisionCupMatchServer(
     };
   }
 
-  const randomVal = (deps.randomFn ?? Math.random)();
-  const clampedIdx = Math.min(
-    validPoolMaps.length - 1,
-    Math.max(0, Math.floor(randomVal * validPoolMaps.length)),
-  );
-  const chosenMap = validPoolMaps[clampedIdx] ?? validPoolMaps[0]!;
+  let chosenMap: string;
+  if (input.initialMapSlug) {
+    const normalizedInitial = normalizeMapSlug(input.initialMapSlug);
+    if (!activeDuelMaps.has(normalizedInitial)) {
+      return {
+        status: 400,
+        body: {
+          error: `Initial map "${input.initialMapSlug}" is not an active Duel map.`,
+        },
+      };
+    }
+    chosenMap = normalizedInitial;
+  } else {
+    const randomVal = (deps.randomFn ?? Math.random)();
+    const clampedIdx = Math.min(
+      validPoolMaps.length - 1,
+      Math.max(0, Math.floor(randomVal * validPoolMaps.length)),
+    );
+    chosenMap = validPoolMaps[clampedIdx] ?? validPoolMaps[0]!;
+  }
 
   const loadServers =
     deps.loadRegionalServersFn ??
@@ -1322,6 +1517,26 @@ export async function provisionCupMatchServer(
       };
     }
 
+    const assignRefreshRes = await rconFn(
+      chosenServer,
+      { command: "competition_assign_refresh", cupMatchId: input.cupMatchId },
+      {
+        rconEncKey: deps.rconEncKey,
+        allowPublicRcon: deps.allowPublicRcon ?? false,
+        timeoutMs: BOT_RCON_TIMEOUT_MS,
+      },
+    );
+
+    if (!assignRefreshRes.ok) {
+      logger.warn("bot_internal_cup_rcon_assign_refresh_failed", {
+        competitionId: input.competitionId,
+        cupMatchId: input.cupMatchId,
+        serverId: chosenServer.id,
+        serverSlug: chosenServer.slug,
+        error: assignRefreshRes.error,
+      });
+    }
+
     const sayMessage = buildCupProvisionAnnouncement(
       input.cupMatchId,
       input.poolSlug,
@@ -1352,6 +1567,9 @@ export async function provisionCupMatchServer(
     if (!poolRes.ok) {
       warnings.push(GENERIC_CUP_RCON_MAPPOOL_WARNING);
     }
+    if (!assignRefreshRes.ok) {
+      warnings.push(GENERIC_CUP_RCON_ASSIGN_WARNING);
+    }
     if (!sayRes.ok) {
       warnings.push(GENERIC_CUP_RCON_SAY_WARNING);
     }
@@ -1365,6 +1583,317 @@ export async function provisionCupMatchServer(
         poolSwitched: poolRes.ok,
         mapSlug: chosenMap,
         ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
+      },
+    };
+  } finally {
+    if (deps.db) {
+      releaseServerLease(chosenServer.id, ownerKey);
+    }
+  }
+}
+
+/**
+ * Selects an idle server across `input.regions` via parallel fresh UDP
+ * `getstatus` probes (excluding active pickup, cup match, and ceremonial DM
+ * reservations plus shared in-process leases), atomically claims
+ * `cup_ceremonial_dm.server_id`, and executes sequential allowlisted RCON
+ * packets (`competition_dm_timelimit`, `competition_dm_return`,
+ * `competition_dm_gametype`, `map`, and `say`) — never chaining with `;`.
+ */
+export async function provisionCeremonialDmServer(
+  input: BotInternalCeremonialDmProvision,
+  deps: BotInternalDeps,
+): Promise<BotEndpointResult> {
+  const logger = deps.logger ?? defaultLogger;
+
+  const loadMaps =
+    deps.loadActiveDmMapSlugsFn ??
+    (deps.db
+      ? () => defaultLoadActiveDmMapSlugs(deps.db!)
+      : deps.loadActiveDuelMapSlugsFn ??
+        (() => {
+          throw new Error(
+            "Database connection is required for DM map validation.",
+          );
+        }));
+
+  const activeMaps = await loadMaps();
+  const normalizedMap = normalizeMapSlug(input.mapSlug);
+  if (!activeMaps.has(normalizedMap)) {
+    return {
+      status: 400,
+      body: {
+        error: `Map "${input.mapSlug}" is not an active map.`,
+      },
+    };
+  }
+
+  const loadServers =
+    deps.loadRegionalServersFn ??
+    ((region: string) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for server lookup.");
+      }
+      return defaultLoadRegionalServers(deps.db, region);
+    });
+
+  const loadReservedIds =
+    deps.loadActiveDmReservedServerIdsFn ??
+    (deps.loadActiveReservedServerIdsFn
+      ? () => deps.loadActiveReservedServerIdsFn!(0)
+      : deps.db
+        ? (excludeCompetitionId: number) =>
+            defaultLoadActiveReservedServerIds(deps.db!, {
+              excludeCeremonialDmCompetitionId: excludeCompetitionId,
+            })
+        : async () => []);
+
+  const claimFn =
+    deps.claimCeremonialDmServerFn ??
+    (deps.db
+      ? (p: { competitionId: number; serverId: number }) =>
+          defaultClaimCeremonialDmServer(deps.db!, p)
+      : null);
+
+  const ownerKey = `cup_dm:${input.competitionId}`;
+  const selection = await withRegionsProvisionLock(input.regions, async () => {
+    const dbReserved = await loadReservedIds(input.competitionId);
+    const leasedIds = getActiveLeasedServerIds(ownerKey);
+    const reservedSet = new Set<number>([
+      ...input.reservedServerIds,
+      ...dbReserved,
+      ...leasedIds,
+    ]);
+
+    const seenServerIds = new Set<number>();
+    const candidates: BotCandidateServer[] = [];
+    for (const region of input.regions) {
+      const regionServers = await loadServers(region);
+      for (const srv of regionServers) {
+        if (!reservedSet.has(srv.id) && !seenServerIds.has(srv.id)) {
+          seenServerIds.add(srv.id);
+          candidates.push(srv);
+        }
+      }
+    }
+
+    if (candidates.length === 0) {
+      return {
+        kind: "none" as const,
+        warning: `No unreserved active servers available in regions "${input.regions.join(", ")}".`,
+      };
+    }
+
+    const probeFn = deps.queryServerStatusFn ?? queryServerStatus;
+    const probes = await Promise.all(
+      candidates.map(async (server) => ({
+        server,
+        probe: await probeFn(
+          server.host,
+          server.udpPort,
+          BOT_UDP_PROBE_TIMEOUT_MS,
+        ),
+      })),
+    );
+
+    interface RankedCandidate {
+      server: BotCandidateServer;
+      totalPlayers: number;
+      activePlayers: number;
+      latencyMs: number;
+    }
+
+    const emptyServers: RankedCandidate[] = [];
+    const spectatorOnlyServers: RankedCandidate[] = [];
+
+    for (const { server, probe } of probes) {
+      if (!probe.isOnline) {
+        continue;
+      }
+      const totalPlayers = probe.status.players.length;
+      const activePlayers = probe.status.players.filter(
+        (p) => !isSpectatorPlayer(p),
+      ).length;
+
+      if (totalPlayers === 0) {
+        emptyServers.push({
+          server,
+          totalPlayers,
+          activePlayers,
+          latencyMs: probe.latencyMs,
+        });
+      } else if (activePlayers === 0) {
+        spectatorOnlyServers.push({
+          server,
+          totalPlayers,
+          activePlayers,
+          latencyMs: probe.latencyMs,
+        });
+      }
+    }
+
+    emptyServers.sort(
+      (a, b) => a.latencyMs - b.latencyMs || a.server.id - b.server.id,
+    );
+    spectatorOnlyServers.sort(
+      (a, b) =>
+        a.totalPlayers - b.totalPlayers ||
+        a.latencyMs - b.latencyMs ||
+        a.server.id - b.server.id,
+    );
+
+    const ordered = [...emptyServers, ...spectatorOnlyServers];
+    for (const candidate of ordered) {
+      if (!tryAcquireServerLease(candidate.server.id, ownerKey)) {
+        continue;
+      }
+      if (claimFn) {
+        const claimOutcome = await claimFn({
+          competitionId: input.competitionId,
+          serverId: candidate.server.id,
+        });
+        if (claimOutcome === "server_taken") {
+          releaseServerLease(candidate.server.id, ownerKey);
+          continue;
+        }
+        if (
+          claimOutcome === "not_active" ||
+          claimOutcome === "already_assigned"
+        ) {
+          releaseServerLease(candidate.server.id, ownerKey);
+          return {
+            kind: "aborted" as const,
+            warning:
+              "Ceremonial DM is no longer active or already has a server assigned.",
+          };
+        }
+      }
+      return {
+        kind: "chosen" as const,
+        server: candidate.server,
+      };
+    }
+
+    return {
+      kind: "none" as const,
+      warning: `All unreserved servers in regions "${input.regions.join(", ")}" are busy or offline.`,
+    };
+  });
+
+  if (selection.kind !== "chosen") {
+    return {
+      status: 200,
+      body: {
+        ok: false,
+        server: null,
+        mapSwitched: false,
+        mapSlug: null,
+        warning: selection.warning,
+      },
+    };
+  }
+
+  const chosenServer = selection.server;
+  const serverInfo = toProvisionedServerInfo(chosenServer);
+  const rconFn = deps.executeServerRconFn ?? executeServerRcon;
+
+  try {
+    const rconOpts = {
+      rconEncKey: deps.rconEncKey,
+      allowPublicRcon: deps.allowPublicRcon ?? false,
+      timeoutMs: BOT_RCON_TIMEOUT_MS,
+    };
+
+    const dmSteps = [
+      {
+        step: "timelimit",
+        input: {
+          command: "competition_dm_timelimit" as const,
+          timeLimitMin: input.timeLimitMin,
+        },
+        opts: rconOpts,
+      },
+      {
+        step: "return",
+        input: {
+          command: "competition_dm_return" as const,
+          gametype: "duel_ranked" as const,
+        },
+        opts: rconOpts,
+      },
+      {
+        step: "gametype",
+        input: {
+          command: "competition_dm_gametype" as const,
+          gametype: "dm_ranked" as const,
+        },
+        opts: rconOpts,
+      },
+      {
+        step: "map",
+        input: {
+          command: "map" as const,
+          mapSlug: normalizedMap,
+        },
+        opts: {
+          ...rconOpts,
+          registeredMapSlugs: activeMaps,
+        },
+      },
+    ];
+
+    for (const step of dmSteps) {
+      const stepRes = await rconFn(chosenServer, step.input, step.opts);
+      if (!stepRes.ok) {
+        logger.warn("bot_internal_dm_rcon_step_failed", {
+          competitionId: input.competitionId,
+          serverId: chosenServer.id,
+          serverSlug: chosenServer.slug,
+          step: step.step,
+          mapSlug: normalizedMap,
+          error: stepRes.error,
+        });
+        return {
+          status: 200,
+          body: {
+            ok: false,
+            server: serverInfo,
+            mapSwitched: false,
+            mapSlug: normalizedMap,
+            warning: GENERIC_DM_RCON_START_WARNING,
+          },
+        };
+      }
+    }
+
+    const sayMessage = buildCeremonialDmAnnouncement(
+      input.competitionTitle,
+      normalizedMap,
+      input.timeLimitMin,
+    );
+    const sayRes = await rconFn(
+      chosenServer,
+      { command: "say", message: sayMessage },
+      rconOpts,
+    );
+
+    if (!sayRes.ok) {
+      logger.warn("bot_internal_dm_rcon_say_failed", {
+        competitionId: input.competitionId,
+        serverId: chosenServer.id,
+        serverSlug: chosenServer.slug,
+        error: sayRes.error,
+      });
+    }
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        server: serverInfo,
+        mapSwitched: true,
+        mapSlug: normalizedMap,
+        ...(sayRes.ok ? {} : { warning: GENERIC_DM_RCON_SAY_WARNING }),
       },
     };
   } finally {

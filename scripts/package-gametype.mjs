@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 /**
- * Stages the Warfork Ranked `duel_ranked` server-side gametype files into:
+ * Stages the Warfork Ranked `duel_ranked` and `dm_ranked` server-side gametype
+ * files into:
  *   dist/gametype/duel_ranked/progs/gametypes/
+ *   dist/gametype/dm_ranked/progs/gametypes/
  *
- * Uses unique filenames (`duel_ranked.gt`, `duel_ranked.gtd`, `duel_ranked.as`,
- * and `ranked/ranked_logger.as`) so `sv_pure 1` / `data0_21pure.pk3` never
- * shadows them and clients never download server-only logging code.
+ * Uses unique filenames (`duel_ranked.*`, `dm_ranked.*`, and `ranked/*.as`) so
+ * `sv_pure 1` / `data0_21pure.pk3` never shadows them and clients never
+ * download server-only logging/veto code.
  */
 
 import console from "node:console";
@@ -25,48 +27,67 @@ const repoRoot = path.resolve(__dirname, "..");
 
 const sourceProgsDir = path.join(repoRoot, "gametypes", "warfork_ranked", "progs");
 const outDir = path.join(repoRoot, "dist", "gametype");
-const bundleDir = path.join(outDir, "duel_ranked");
 
-const REQUIRED_ENTRIES = [
-  "progs/gametypes/duel_ranked.gt",
-  "progs/gametypes/duel_ranked.gtd",
-  "progs/gametypes/duel_ranked.as",
-  "progs/gametypes/ranked/ranked_logger.as",
-  "progs/gametypes/ranked/ranked_ratings.as",
-  "progs/gametypes/ranked/ranked_moderation.as",
-  "progs/gametypes/ranked/ranked_clips.as",
-  "progs/gametypes/ranked/ranked_series.as",
-  "progs/gametypes/ranked/ranked_mappools.as",
+const BUNDLES = [
+  {
+    name: "duel_ranked",
+    entries: [
+      "progs/gametypes/duel_ranked.gt",
+      "progs/gametypes/duel_ranked.gtd",
+      "progs/gametypes/duel_ranked.as",
+      "progs/gametypes/ranked/ranked_logger.as",
+      "progs/gametypes/ranked/ranked_ratings.as",
+      "progs/gametypes/ranked/ranked_moderation.as",
+      "progs/gametypes/ranked/ranked_clips.as",
+      "progs/gametypes/ranked/ranked_series.as",
+      "progs/gametypes/ranked/ranked_mappools.as",
+      "progs/gametypes/ranked/ranked_veto.as",
+    ],
+  },
+  {
+    name: "dm_ranked",
+    entries: [
+      "progs/gametypes/dm_ranked.gt",
+      "progs/gametypes/dm_ranked.gtd",
+      "progs/gametypes/dm_ranked.as",
+      "progs/gametypes/ranked/ranked_dm_logger.as",
+    ],
+  },
 ];
 
 function main() {
-  const entries = REQUIRED_ENTRIES.map((relPosix) => {
-    const subPath = relPosix.replace(/^progs\//, "").split("/");
-    const fullPath = path.join(sourceProgsDir, ...subPath);
-    if (!existsSync(fullPath)) {
-      console.error(`Missing required gametype source file: ${fullPath}`);
-      process.exit(1);
-    }
-    return { fullPath, relPosix };
+  const resolvedBundles = BUNDLES.map((bundle) => {
+    const entries = bundle.entries.map((relPosix) => {
+      const subPath = relPosix.replace(/^progs\//, "").split("/");
+      const fullPath = path.join(sourceProgsDir, ...subPath);
+      if (!existsSync(fullPath)) {
+        console.error(`Missing required gametype source file: ${fullPath}`);
+        process.exit(1);
+      }
+      return { fullPath, relPosix };
+    });
+    return { name: bundle.name, bundleDir: path.join(outDir, bundle.name), entries };
   });
 
   // Clean and recreate output directory to purge any stale artifacts
   rmSync(outDir, { recursive: true, force: true });
-  mkdirSync(bundleDir, { recursive: true });
 
-  for (const entry of entries) {
-    const destPath = path.join(bundleDir, ...entry.relPosix.split("/"));
-    mkdirSync(path.dirname(destPath), { recursive: true });
-    copyFileSync(entry.fullPath, destPath);
-  }
+  for (const bundle of resolvedBundles) {
+    mkdirSync(bundle.bundleDir, { recursive: true });
+    for (const entry of bundle.entries) {
+      const destPath = path.join(bundle.bundleDir, ...entry.relPosix.split("/"));
+      mkdirSync(path.dirname(destPath), { recursive: true });
+      copyFileSync(entry.fullPath, destPath);
+    }
 
-  console.log("Staged Warfork Ranked duel_ranked gametype files:");
-  console.log(`  Output: ${path.relative(repoRoot, bundleDir)}/`);
-  console.log("  Entries:");
-  for (const entry of entries) {
-    const destPath = path.join(bundleDir, ...entry.relPosix.split("/"));
-    const size = statSync(destPath).size;
-    console.log(`    - ${entry.relPosix} (${size} bytes)`);
+    console.log(`Staged Warfork Ranked ${bundle.name} gametype files:`);
+    console.log(`  Output: ${path.relative(repoRoot, bundle.bundleDir)}/`);
+    console.log("  Entries:");
+    for (const entry of bundle.entries) {
+      const destPath = path.join(bundle.bundleDir, ...entry.relPosix.split("/"));
+      const size = statSync(destPath).size;
+      console.log(`    - ${entry.relPosix} (${size} bytes)`);
+    }
   }
 }
 

@@ -774,7 +774,7 @@ describe("Shared pickup/cup server reservations & /api/bot-internal/competitions
     resetBotServerLeasesForTests();
   });
 
-  it("defaultLoadActiveReservedServerIds unions active pickup_matches and ready/in_progress cup_matches", async () => {
+  it("defaultLoadActiveReservedServerIds unions active pickup_matches, ready/in_progress cup_matches, and provisioned/in_progress cup_ceremonial_dm", async () => {
     let selectCall = 0;
     const db = {
       select: () => ({
@@ -784,7 +784,10 @@ describe("Shared pickup/cup server reservations & /api/bot-internal/competitions
             if (selectCall === 1) {
               return [{ serverId: 1 }, { serverId: 2 }];
             }
-            return [{ serverId: 2 }, { serverId: 5 }, { serverId: null }];
+            if (selectCall === 2) {
+              return [{ serverId: 2 }, { serverId: 5 }, { serverId: null }];
+            }
+            return [{ serverId: 5 }, { serverId: 9 }];
           },
         }),
       }),
@@ -793,8 +796,9 @@ describe("Shared pickup/cup server reservations & /api/bot-internal/competitions
     const reserved = await defaultLoadActiveReservedServerIds(db, {
       excludePickupId: 10,
       excludeCupMatchId: 20,
+      excludeCeremonialDmCompetitionId: 30,
     });
-    expect(reserved.sort((a, b) => a - b)).toEqual([1, 2, 5]);
+    expect(reserved.sort((a, b) => a - b)).toEqual([1, 2, 5, 9]);
   });
 
   it("prevents pickup #1 and cup match #1 from leasing the same server concurrently", async () => {
@@ -872,6 +876,10 @@ describe("Shared pickup/cup server reservations & /api/bot-internal/competitions
       {
         serverSlug: "eu-duel-2",
         command: { command: "map", mapSlug: "wfdm2" },
+      },
+      {
+        serverSlug: "eu-duel-2",
+        command: { command: "competition_assign_refresh", cupMatchId: 1 },
       },
       {
         serverSlug: "eu-duel-2",

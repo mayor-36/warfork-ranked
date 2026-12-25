@@ -384,6 +384,7 @@
     Boolean(pollSlug) &&
     (initialHasActiveVod ||
       initialStatus === "in_progress" ||
+      initialStatus === "ceremonial_dm" ||
       initialStatus === "check_in" ||
       initialStatus === "check_in_closed");
 
@@ -393,11 +394,16 @@
 
     const computeSig = (data) => {
       const compStatus = data?.competition?.status ?? "";
+      const dmStatus = data?.ceremonialDm?.status ?? "";
+      const dmCount = Array.isArray(data?.ceremonialDm?.results)
+        ? data.ceremonialDm.results.length
+        : 0;
       const matches = Array.isArray(data?.matches) ? data.matches : [];
       const parts = matches.map(
-        (m) => `${m.matchKey}:${m.status}:${m.player1Wins}-${m.player2Wins}:${m.games?.length ?? 0}`,
+        (m) =>
+          `${m.matchKey}:${m.status}:${m.player1Wins}-${m.player2Wins}:${m.games?.length ?? 0}:${m.veto?.status ?? ""}`,
       );
-      return `${compStatus}|${parts.join(",")}`;
+      return `${compStatus}|${dmStatus}:${dmCount}|${parts.join(",")}`;
     };
 
     const poll = async () => {

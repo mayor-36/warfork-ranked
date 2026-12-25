@@ -4,8 +4,11 @@ import {
   competitionAdmins,
   competitionDiscordChannels,
   competitions,
+  cupCeremonialDm,
+  cupCeremonialDmResults,
   cupMatchGames,
   cupMatches,
+  cupMatchVetoes,
   cupRegistrations,
   cupSettings,
   cupVods,
@@ -14,7 +17,15 @@ import {
   players,
   servers,
 } from "@warfork-ranked/db";
-import type { CupBestOfRules } from "@warfork-ranked/shared";
+import type {
+  CupBestOfRules,
+  CupCeremonialDmStatus,
+  CupGrandFinalMode,
+  CupVetoMode,
+  CupVetoStatus,
+  CupVetoStepRecord,
+  CupVetoVenue,
+} from "@warfork-ranked/shared";
 import {
   isActiveCompetitionStatus,
   runAsCompetitionManager,
@@ -59,10 +70,11 @@ export interface ManagedCompetitionListItem {
 
 export async function loadCreateCupFormChoices(access: CompetitionManagerAccess): Promise<{
   maps: ManageMapChoice[];
+  allMaps: ManageMapChoice[];
   pickupPools: ManagePickupPoolChoice[];
 }> {
   return runAsCompetitionManager(access, async (tx) => {
-    const [mapRows, poolRows] = await Promise.all([
+    const [mapRows, allMapRows, poolRows] = await Promise.all([
       tx
         .select({
           slug: maps.slug,
@@ -75,6 +87,14 @@ export async function loadCreateCupFormChoices(access: CompetitionManagerAccess)
             sql`'duel' = ANY(${maps.gametypes})`,
           ),
         )
+        .orderBy(asc(maps.slug)),
+      tx
+        .select({
+          slug: maps.slug,
+          displayName: maps.displayName,
+        })
+        .from(maps)
+        .where(eq(maps.isActive, true))
         .orderBy(asc(maps.slug)),
       tx
         .select({
@@ -95,6 +115,10 @@ export async function loadCreateCupFormChoices(access: CompetitionManagerAccess)
 
     return {
       maps: mapRows.map((m) => ({
+        slug: m.slug,
+        displayName: m.displayName || m.slug,
+      })),
+      allMaps: allMapRows.map((m) => ({
         slug: m.slug,
         displayName: m.displayName || m.slug,
       })),
@@ -220,6 +244,52 @@ export async function listManagedCompetitions(
   });
 }
 
+export interface ManageMatchVeto {
+  mode: Exclude<CupVetoMode, "none">;
+  venue: string | null;
+  status: CupVetoStatus;
+  poolMaps: string[];
+  maxMaps: number;
+  coinTossWinnerSteamId: string | null;
+  coinTossWinnerName: string | null;
+  firstActorSteamId: string | null;
+  firstActorName: string | null;
+  secondActorSteamId: string | null;
+  secondActorName: string | null;
+  currentStepIndex: number;
+  steps: Array<CupVetoStepRecord & { actorName: string | null }>;
+  pickedMaps: string[];
+  bannedMaps: string[];
+  startedAt: Date | null;
+  completedAt: Date | null;
+}
+
+export interface ManageCeremonialDmData {
+  status: CupCeremonialDmStatus;
+  mapName: string;
+  timeLimitMin: number;
+  serverId: number | null;
+  serverName: string | null;
+  matchId: number | null;
+  manualOverride: boolean;
+  adminNote: string | null;
+  serverProvisionedAt: Date | null;
+  startedAt: Date | null;
+  completedAt: Date | null;
+  results: Array<{
+    id: number;
+    steamId: string;
+    nameClean: string;
+    placement: number;
+    score: number;
+    frags: number;
+    deaths: number;
+    suicides: number;
+    damageGiven: number;
+    source: string;
+  }>;
+}
+
 export interface ManageCupDetailData {
   settings: {
     format: string;
@@ -230,11 +300,18 @@ export interface ManageCupDetailData {
     seedingMode: string;
     allowAnyMapAutoPull: boolean;
     hasThirdPlaceMatch: boolean;
-    grandFinalReset: boolean;
+    grandFinalMode: CupGrandFinalMode;
+    ceremonialDmEnabled: boolean;
+    ceremonialDmDeterminesSeeding: boolean;
+    ceremonialDmMap: string | null;
+    ceremonialDmTimeLimitMin: number;
+    vetoMode: CupVetoMode;
+    vetoVenue: CupVetoVenue;
     bestOfRulesJson: CupBestOfRules;
     autoProvisionServers: boolean;
     bracketGeneratedAt: Date | null;
   };
+  ceremonialDm: ManageCeremonialDmData | null;
   registrations: Array<{
     id: number;
     steamId: string;
@@ -268,6 +345,7 @@ export interface ManageCupDetailData {
     matchOrder: number;
     stageLabel: string;
     bestOf: number;
+    player1MapAdvantage: 0 | 1;
     status: string;
     player1SteamId: string | null;
     player1Name: string;
@@ -290,6 +368,7 @@ export interface ManageCupDetailData {
     serverName: string | null;
     serverProvisionedAt: Date | null;
     externalVodUrl: string | null;
+    veto: ManageMatchVeto | null;
     games: Array<{
       id: number;
       gameNumber: number;
@@ -328,6 +407,7 @@ export interface ManageCupDetailData {
     completedAt: Date | null;
   }>;
   maps: ManageMapChoice[];
+  allMaps: ManageMapChoice[];
   pickupPools: ManagePickupPoolChoice[];
   presets: ManagePresetChoice[];
   activeGlobalVodCount: number;
@@ -353,9 +433,13 @@ export async function loadManagedCupDetail(
       channelRows,
       matchRows,
       gameRows,
+      vetoRows,
+      dmRows,
+      dmResultRows,
       vodRows,
       globalVodRows,
       mapRows,
+      allMapRows,
       poolRows,
       presetRows,
     ] = await Promise.all([
@@ -395,6 +479,20 @@ export async function loadManagedCupDetail(
         .orderBy(asc(cupMatchGames.gameNumber), asc(cupMatchGames.id)),
       tx
         .select()
+        .from(cupMatchVetoes)
+        .where(eq(cupMatchVetoes.competitionId, compId)),
+      tx
+        .select()
+        .from(cupCeremonialDm)
+        .where(eq(cupCeremonialDm.competitionId, compId))
+        .limit(1),
+      tx
+        .select()
+        .from(cupCeremonialDmResults)
+        .where(eq(cupCeremonialDmResults.competitionId, compId))
+        .orderBy(asc(cupCeremonialDmResults.placement), asc(cupCeremonialDmResults.id)),
+      tx
+        .select()
         .from(cupVods)
         .where(eq(cupVods.competitionId, compId))
         .orderBy(desc(cupVods.createdAt), desc(cupVods.id)),
@@ -414,6 +512,14 @@ export async function loadManagedCupDetail(
             sql`'duel' = ANY(${maps.gametypes})`,
           ),
         )
+        .orderBy(asc(maps.slug)),
+      tx
+        .select({
+          slug: maps.slug,
+          displayName: maps.displayName,
+        })
+        .from(maps)
+        .where(eq(maps.isActive, true))
         .orderBy(asc(maps.slug)),
       tx
         .select({
@@ -447,21 +553,30 @@ export async function loadManagedCupDetail(
       return null;
     }
 
+    const dmRow = dmRows[0] ?? null;
+
     const steamIds = [
       ...new Set(
         [
           ...regRows.map((r) => r.steamId),
           ...adminRows.map((a) => a.steamId),
           ...matchRows.flatMap((m) => [m.player1SteamId, m.player2SteamId]),
+          ...dmResultRows.map((r) => r.steamId),
+          ...vetoRows.flatMap((v) => [
+            v.coinTossWinnerSteamId,
+            v.firstActorSteamId,
+            v.secondActorSteamId,
+          ]),
         ].filter((id): id is string => typeof id === "string" && id.length > 0),
       ),
     ];
 
     const serverIds = [
       ...new Set(
-        matchRows
-          .map((m) => m.serverId)
-          .filter((id): id is number => typeof id === "number" && id > 0),
+        [
+          ...matchRows.map((m) => m.serverId),
+          dmRow?.serverId ?? null,
+        ].filter((id): id is number => typeof id === "number" && id > 0),
       ),
     ];
 
@@ -496,6 +611,71 @@ export async function loadManagedCupDetail(
       gamesByMatch.set(g.cupMatchId, list);
     }
 
+    const vetoByMatch = new Map<number, ManageMatchVeto>();
+    for (const v of vetoRows) {
+      const rawSteps = Array.isArray(v.stepsJson) ? v.stepsJson : [];
+      vetoByMatch.set(v.cupMatchId, {
+        mode: v.mode as Exclude<CupVetoMode, "none">,
+        venue: v.venue,
+        status: v.status as CupVetoStatus,
+        poolMaps: v.poolMaps,
+        maxMaps: v.maxMaps,
+        coinTossWinnerSteamId: v.coinTossWinnerSteamId,
+        coinTossWinnerName: v.coinTossWinnerSteamId
+          ? (nameBySteam.get(v.coinTossWinnerSteamId) ?? v.coinTossWinnerSteamId)
+          : null,
+        firstActorSteamId: v.firstActorSteamId,
+        firstActorName: v.firstActorSteamId
+          ? (nameBySteam.get(v.firstActorSteamId) ?? v.firstActorSteamId)
+          : null,
+        secondActorSteamId: v.secondActorSteamId,
+        secondActorName: v.secondActorSteamId
+          ? (nameBySteam.get(v.secondActorSteamId) ?? v.secondActorSteamId)
+          : null,
+        currentStepIndex: v.currentStepIndex,
+        steps: rawSteps.map((st) => ({
+          ...st,
+          actorName: st.actorSteamId
+            ? (nameBySteam.get(st.actorSteamId) ?? st.actorSteamId)
+            : null,
+        })),
+        pickedMaps: v.pickedMaps,
+        bannedMaps: v.bannedMaps,
+        startedAt: v.startedAt,
+        completedAt: v.completedAt,
+      });
+    }
+
+    const ceremonialDm: ManageCeremonialDmData | null = dmRow
+      ? {
+          status: dmRow.status as CupCeremonialDmStatus,
+          mapName: dmRow.mapName,
+          timeLimitMin: dmRow.timeLimitMin,
+          serverId: dmRow.serverId,
+          serverName: dmRow.serverId
+            ? (serverNameById.get(dmRow.serverId) ?? null)
+            : null,
+          matchId: dmRow.matchId,
+          manualOverride: dmRow.manualOverride,
+          adminNote: dmRow.adminNote,
+          serverProvisionedAt: dmRow.serverProvisionedAt,
+          startedAt: dmRow.startedAt,
+          completedAt: dmRow.completedAt,
+          results: dmResultRows.map((r) => ({
+            id: r.id,
+            steamId: r.steamId,
+            nameClean: nameBySteam.get(r.steamId) ?? r.steamId,
+            placement: r.placement,
+            score: r.score,
+            frags: r.frags,
+            deaths: r.deaths,
+            suicides: r.suicides,
+            damageGiven: r.damageGiven,
+            source: r.source,
+          })),
+        }
+      : null;
+
     const sortedMatches = [...matchRows].sort((a, b) => {
       const secDiff =
         (SECTION_ORDER[a.bracketSection] ?? 9) -
@@ -520,11 +700,18 @@ export async function loadManagedCupDetail(
         seedingMode: settings.seedingMode,
         allowAnyMapAutoPull: settings.allowAnyMapAutoPull,
         hasThirdPlaceMatch: settings.hasThirdPlaceMatch,
-        grandFinalReset: settings.grandFinalReset,
+        grandFinalMode: settings.grandFinalMode as CupGrandFinalMode,
+        ceremonialDmEnabled: settings.ceremonialDmEnabled,
+        ceremonialDmDeterminesSeeding: settings.ceremonialDmDeterminesSeeding,
+        ceremonialDmMap: settings.ceremonialDmMap,
+        ceremonialDmTimeLimitMin: settings.ceremonialDmTimeLimitMin,
+        vetoMode: settings.vetoMode as CupVetoMode,
+        vetoVenue: settings.vetoVenue as CupVetoVenue,
         bestOfRulesJson: settings.bestOfRulesJson,
         autoProvisionServers: settings.autoProvisionServers,
         bracketGeneratedAt: settings.bracketGeneratedAt,
       },
+      ceremonialDm,
       registrations: regRows.map((r) => ({
         id: r.id,
         steamId: r.steamId,
@@ -553,6 +740,7 @@ export async function loadManagedCupDetail(
         matchOrder: m.matchOrder,
         stageLabel: m.stageLabel,
         bestOf: m.bestOf,
+        player1MapAdvantage: (m.player1MapAdvantage === 1 ? 1 : 0) as 0 | 1,
         status: m.status,
         player1SteamId: m.player1SteamId,
         player1Name: m.player1SteamId
@@ -579,6 +767,7 @@ export async function loadManagedCupDetail(
         serverName: m.serverId ? (serverNameById.get(m.serverId) ?? null) : null,
         serverProvisionedAt: m.serverProvisionedAt,
         externalVodUrl: m.externalVodUrl,
+        veto: vetoByMatch.get(m.id) ?? null,
         games: (gamesByMatch.get(m.id) ?? []).map((g) => ({
           id: g.id,
           gameNumber: g.gameNumber,
@@ -629,6 +818,10 @@ export async function loadManagedCupDetail(
         };
       }),
       maps: mapRows.map((m) => ({
+        slug: m.slug,
+        displayName: m.displayName || m.slug,
+      })),
+      allMaps: allMapRows.map((m) => ({
         slug: m.slug,
         displayName: m.displayName || m.slug,
       })),

@@ -15,6 +15,7 @@ ranked/ranked_moderation.as;
 ranked/ranked_clips.as;
 ranked/ranked_series.as;
 ranked/ranked_mappools.as;
+ranked/ranked_veto.as;
 duel_ranked.as;
 
 legacy/quake1.as;

@@ -30,6 +30,7 @@ import {
 import { recalculateRegionRatingsTx } from "./replayRegion.js";
 import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
 import { matchIngestedMatchToCups } from "../competitions/cupMatchMatcher.js";
+import { matchIngestedDmToCups } from "../competitions/cupDmMatcher.js";
 import { serializeError, type Logger } from "../logger.js";
 import {
   queryLeaderboardRanksForScope,
@@ -52,6 +53,7 @@ export interface IngestMatchOptions {
   includeRankDeltas?: boolean;
   skipCupAutoPull?: boolean;
   matchCupFn?: typeof matchIngestedMatchToCups;
+  matchCupDmFn?: typeof matchIngestedDmToCups;
   logger?: Logger;
 }
 
@@ -648,6 +650,18 @@ export async function ingestMatch(
         await matchCupFn(db, ingestResult.matchId, { logger: options.logger });
       } catch (err: unknown) {
         options.logger?.error("cup_match_auto_pull_error", {
+          matchId: ingestResult.matchId,
+          error: serializeError(err),
+        });
+      }
+    } else if (match.gametype === "dm" && options.skipCupAutoPull !== true) {
+      const matchCupDmFn = options.matchCupDmFn ?? matchIngestedDmToCups;
+      try {
+        await matchCupDmFn(db, ingestResult.matchId, {
+          logger: options.logger,
+        });
+      } catch (err: unknown) {
+        options.logger?.error("cup_dm_auto_pull_error", {
           matchId: ingestResult.matchId,
           error: serializeError(err),
         });

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   COMPETITION_EVENT_NOTIFY_CHANNEL,
+  type CupGrandFinalMode,
   type MatchLog,
 } from "@warfork-ranked/shared";
 import {
@@ -59,6 +60,7 @@ function makeCandidate(overrides: Partial<CupCandidateRow> = {}): CupCandidateRo
     matchKey: "W1-1",
     status: "ready",
     bestOf: 3,
+    player1MapAdvantage: 0,
     player1SteamId: P1,
     player2SteamId: P2,
     readyAt: new Date("2026-12-25T18:00:00Z"),
@@ -68,7 +70,9 @@ function makeCandidate(overrides: Partial<CupCandidateRow> = {}): CupCandidateRo
     competitionStartedAt: new Date("2026-12-25T17:55:00Z"),
     mappoolSlugs: ["wfdm2", "wfdm5"],
     allowAnyMapAutoPull: false,
-    grandFinalReset: true,
+    grandFinalMode: "bracket_reset",
+    vetoStatus: null,
+    vetoPickedMaps: null,
     ...overrides,
   };
 }
@@ -82,6 +86,7 @@ interface MockCupRow {
   matchOrder: number;
   stageLabel: string;
   bestOf: number;
+  player1MapAdvantage?: number;
   status: string;
   player1SteamId: string | null;
   player1Seed: number | null;
@@ -122,8 +127,12 @@ interface MockMatcherDbState {
   };
   settings: {
     allowAnyMapAutoPull: boolean;
-    grandFinalReset: boolean;
+    grandFinalMode: CupGrandFinalMode;
   };
+  veto?: {
+    status: string;
+    pickedMaps: string[];
+  } | null;
   cupMatchRows: MockCupRow[];
   existingGames: Array<{
     id: number;
@@ -174,7 +183,7 @@ function createMockMatcherDb(state: MockMatcherDbState) {
           }),
         };
       }
-      // Candidate query (innerJoin x2)
+      // Candidate query (innerJoin x2 + leftJoin cupMatchVetoes)
       const candidates: CupCandidateRow[] = state.cupMatchRows
         .filter((r) => r.status === "ready" || r.status === "in_progress")
         .map((r) => ({
@@ -183,6 +192,7 @@ function createMockMatcherDb(state: MockMatcherDbState) {
           matchKey: r.matchKey,
           status: r.status,
           bestOf: r.bestOf,
+          player1MapAdvantage: r.player1MapAdvantage ?? 0,
           player1SteamId: r.player1SteamId,
           player2SteamId: r.player2SteamId,
           readyAt: r.readyAt,
@@ -192,14 +202,18 @@ function createMockMatcherDb(state: MockMatcherDbState) {
           competitionStartedAt: state.competition.startedAt,
           mappoolSlugs: state.competition.mappoolSlugs,
           allowAnyMapAutoPull: state.settings.allowAnyMapAutoPull,
-          grandFinalReset: state.settings.grandFinalReset,
+          grandFinalMode: state.settings.grandFinalMode,
+          vetoStatus: state.veto?.status ?? null,
+          vetoPickedMaps: state.veto?.pickedMaps ?? null,
         }));
       return {
         from: () => ({
           innerJoin: () => ({
             innerJoin: () => ({
-              where: () => ({
-                orderBy: async () => candidates,
+              leftJoin: () => ({
+                where: () => ({
+                  orderBy: async () => candidates,
+                }),
               }),
             }),
           }),
@@ -245,7 +259,10 @@ function createMockMatcherDb(state: MockMatcherDbState) {
                 orderBy: () => ({
                   for: async () => {
                     forUpdateCalls.push(2);
-                    return state.cupMatchRows.map((r) => ({ ...r }));
+                    return state.cupMatchRows.map((r) => ({
+                      ...r,
+                      player1MapAdvantage: r.player1MapAdvantage ?? 0,
+                    }));
                   },
                 }),
               }),
@@ -253,6 +270,16 @@ function createMockMatcherDb(state: MockMatcherDbState) {
           };
         }
         if (idx === 4) {
+          // Load cup_match_vetoes for current cupMatchId
+          return {
+            from: () => ({
+              where: () => ({
+                limit: async () => (state.veto ? [state.veto] : []),
+              }),
+            }),
+          };
+        }
+        if (idx === 5) {
           // Recheck existing cup_match_games for match_id
           const already = state.existingGames.find(
             (g) => state.matchRow && g.matchId === state.matchRow.id,
@@ -543,7 +570,7 @@ describe("matchIngestedMatchToCups transactional progression", () => {
         endsAt: null,
         mappoolSlugs: ["wfdm2", "wfdm5"],
       },
-      settings: { allowAnyMapAutoPull: false, grandFinalReset: true },
+      settings: { allowAnyMapAutoPull: false, grandFinalMode: "bracket_reset" },
       cupMatchRows: [
         {
           id: 42,
@@ -662,7 +689,7 @@ describe("matchIngestedMatchToCups transactional progression", () => {
         endsAt: null,
         mappoolSlugs: ["wfdm2", "wfdm5"],
       },
-      settings: { allowAnyMapAutoPull: false, grandFinalReset: true },
+      settings: { allowAnyMapAutoPull: false, grandFinalMode: "bracket_reset" },
       cupMatchRows: [
         {
           id: 42,
@@ -877,7 +904,7 @@ describe("matchIngestedMatchToCups transactional progression", () => {
         endsAt: null,
         mappoolSlugs: ["wfdm2"],
       },
-      settings: { allowAnyMapAutoPull: false, grandFinalReset: true },
+      settings: { allowAnyMapAutoPull: false, grandFinalMode: "bracket_reset" },
       cupMatchRows: baseRows(true),
       existingGames: [],
     });
@@ -916,7 +943,7 @@ describe("matchIngestedMatchToCups transactional progression", () => {
         endsAt: null,
         mappoolSlugs: ["wfdm2"],
       },
-      settings: { allowAnyMapAutoPull: false, grandFinalReset: true },
+      settings: { allowAnyMapAutoPull: false, grandFinalMode: "bracket_reset" },
       cupMatchRows: baseRows(false),
       existingGames: [],
     });
@@ -967,7 +994,7 @@ describe("matchIngestedMatchToCups transactional progression", () => {
         endsAt: null,
         mappoolSlugs: ["wfdm2"],
       },
-      settings: { allowAnyMapAutoPull: false, grandFinalReset: true },
+      settings: { allowAnyMapAutoPull: false, grandFinalMode: "bracket_reset" },
       cupMatchRows: [
         {
           id: 42,
@@ -1024,7 +1051,7 @@ describe("matchIngestedMatchToCups transactional progression", () => {
         endsAt: null,
         mappoolSlugs: ["wfdm2"],
       },
-      settings: { allowAnyMapAutoPull: false, grandFinalReset: true },
+      settings: { allowAnyMapAutoPull: false, grandFinalMode: "bracket_reset" },
       cupMatchRows: [],
       existingGames: [
         {

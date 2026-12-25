@@ -481,7 +481,13 @@ describe("waitlist ordering & public competition queries/APIs", () => {
           seedingMode: "auto_ordinal",
           allowAnyMapAutoPull: false,
           hasThirdPlaceMatch: false,
-          grandFinalReset: true,
+          grandFinalMode: "bracket_reset",
+          ceremonialDmEnabled: false,
+          ceremonialDmDeterminesSeeding: false,
+          ceremonialDmMap: null,
+          ceremonialDmTimeLimitMin: 10,
+          vetoMode: "none",
+          vetoVenue: "either",
           bestOfRulesJson: createDefaultCupBestOfRules(3),
           autoProvisionServers: true,
           bracketGeneratedAt: null,
@@ -547,7 +553,13 @@ describe("waitlist ordering & public competition queries/APIs", () => {
           seedingMode: "auto_ordinal",
           allowAnyMapAutoPull: false,
           hasThirdPlaceMatch: false,
-          grandFinalReset: false,
+          grandFinalMode: "upper_advantage",
+          ceremonialDmEnabled: true,
+          ceremonialDmDeterminesSeeding: true,
+          ceremonialDmMap: "wfdm2",
+          ceremonialDmTimeLimitMin: 10,
+          vetoMode: "ban_first",
+          vetoVenue: "either",
           bestOfRulesJson: createDefaultCupBestOfRules(3),
           autoProvisionServers: true,
           bracketGeneratedAt: new Date("2026-12-29T18:01:00Z"),
@@ -590,6 +602,7 @@ describe("waitlist ordering & public competition queries/APIs", () => {
           matchOrder: 1,
           stageLabel: "Final",
           bestOf: 3,
+          player1MapAdvantage: 1,
           status: "in_progress",
           player1SteamId: p1,
           player1Seed: 1,
@@ -639,6 +652,56 @@ describe("waitlist ordering & public competition queries/APIs", () => {
           forfeit: false,
           source: "auto_pulled",
           playedAt: new Date("2026-12-29T18:25:00Z"),
+        },
+      ],
+      // 5b. cupMatchVetoes
+      [
+        {
+          cupMatchId: 100,
+          mode: "ban_first",
+          venue: "discord",
+          status: "completed",
+          poolMaps: ["wfdm2", "wfdm6", "wfda1"],
+          maxMaps: 2,
+          coinTossWinnerSteamId: p1,
+          firstActorSteamId: p1,
+          secondActorSteamId: p2,
+          currentStepIndex: 2,
+          stepsJson: [
+            { stepIndex: 0, action: "ban", actor: "A", actorSteamId: p1, mapSlug: "wfdm6" },
+            { stepIndex: 1, action: "pick", actor: "B", actorSteamId: p2, mapSlug: "wfdm2" },
+            { stepIndex: 2, action: "decider", actor: "auto", actorSteamId: null, mapSlug: "wfda1" },
+          ],
+          pickedMaps: ["wfdm2", "wfda1"],
+          bannedMaps: ["wfdm6"],
+          startedAt: new Date("2026-12-29T18:01:00Z"),
+          completedAt: new Date("2026-12-29T18:03:00Z"),
+        },
+      ],
+      // 5c. cupCeremonialDm
+      [
+        {
+          status: "completed",
+          mapName: "wfdm2",
+          timeLimitMin: 10,
+          serverId: null,
+          matchId: null,
+          startedAt: new Date("2026-12-29T17:45:00Z"),
+          completedAt: new Date("2026-12-29T17:55:00Z"),
+        },
+      ],
+      // 5d. cupCeremonialDmResults
+      [
+        {
+          id: 1,
+          steamId: p1,
+          placement: 1,
+          score: 35,
+          frags: 35,
+          deaths: 12,
+          suicides: 0,
+          damageGiven: 4200,
+          source: "auto_pulled",
         },
       ],
       // 6. cupVods
@@ -735,6 +798,22 @@ describe("waitlist ordering & public competition queries/APIs", () => {
     const m = detail!.matches[0]!;
     expect(m.externalVodUrl).toBeNull(); // javascript: rejected
     expect(m.player2?.nameClean).toBe("Player #2");
+    expect(m.player1MapAdvantage).toBe(1);
+    expect(m.veto).toMatchObject({
+      mode: "ban_first",
+      venue: "discord",
+      status: "completed",
+      pickedMaps: ["wfdm2", "wfda1"],
+      bannedMaps: ["wfdm6"],
+    });
+    expect(detail!.competition.cup?.grandFinalMode).toBe("upper_advantage");
+    expect(detail!.ceremonialDm).toMatchObject({
+      status: "completed",
+      mapName: "wfdm2",
+      timeLimitMin: 10,
+    });
+    expect(detail!.ceremonialDm?.results).toHaveLength(1);
+    expect(detail!.ceremonialDm?.results[0]?.score).toBe(35);
     expect("adminNote" in m).toBe(false);
 
     // Game 1: obscured participant suppresses demo download

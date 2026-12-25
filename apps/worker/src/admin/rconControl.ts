@@ -92,6 +92,38 @@ export function buildAllowlistedRconCommand(
       wireCommand = `set wf_ranked_mappool_req ${parsed.poolSlug}`;
       break;
     }
+    case "competition_assign_refresh": {
+      wireCommand = `set wf_ranked_assign_req ${parsed.cupMatchId}`;
+      break;
+    }
+    case "competition_dm_timelimit": {
+      wireCommand = `set wf_ranked_dm_timelimit ${parsed.timeLimitMin}`;
+      break;
+    }
+    case "competition_dm_return": {
+      wireCommand = `set wf_ranked_dm_return ${parsed.gametype}`;
+      break;
+    }
+    case "competition_dm_gametype": {
+      wireCommand = `gametype ${parsed.gametype}`;
+      break;
+    }
+    case "competition_dm_start": {
+      if (!MAP_SLUG_REGEX.test(parsed.mapSlug)) {
+        throw new Error(`Invalid map slug "${parsed.mapSlug}".`);
+      }
+      if (
+        options.registeredMapSlugs &&
+        options.registeredMapSlugs.size > 0 &&
+        !options.registeredMapSlugs.has(parsed.mapSlug)
+      ) {
+        throw new Error(
+          `Map "${parsed.mapSlug}" is not in the active registered map pool.`,
+        );
+      }
+      wireCommand = "competition_dm_start";
+      break;
+    }
     case "fs_restart":
       wireCommand = "fs_restart";
       break;
@@ -190,6 +222,39 @@ export type ServerControlResult =
     };
 
 /**
+ * Builds the 4 sequential allowlisted RCON commands for starting a Ceremonial
+ * DM match without chaining with `;` inside a single packet.
+ */
+export function buildCompetitionDmStartSequence(
+  input: Extract<RconCommandInput, { command: "competition_dm_start" }>,
+  options: { registeredMapSlugs?: ReadonlySet<string> } = {},
+): BuiltRconCommand[] {
+  // Validate composite input (including registeredMapSlugs) first
+  buildAllowlistedRconCommand(input, options);
+  return [
+    buildAllowlistedRconCommand({
+      command: "competition_dm_timelimit",
+      timeLimitMin: input.timeLimitMin,
+    }),
+    buildAllowlistedRconCommand({
+      command: "competition_dm_return",
+      gametype: "duel_ranked",
+    }),
+    buildAllowlistedRconCommand({
+      command: "competition_dm_gametype",
+      gametype: "dm_ranked",
+    }),
+    buildAllowlistedRconCommand(
+      {
+        command: "map",
+        mapSlug: input.mapSlug,
+      },
+      options,
+    ),
+  ];
+}
+
+/**
  * Shared server-control helper (designed for Phase 2 Admin & Phase 4 Discord pickup bot).
  * Decrypts per-server RCON credentials, enforces WireGuard/private-network transport unless
  * `allowPublicRcon` is explicitly true, and executes an allowlisted RCON command.
@@ -254,6 +319,45 @@ export async function executeServerRcon(
 
   const sendFn = options.sendRconFn ?? sendRconCommand;
   const timeoutMs = options.timeoutMs ?? DEFAULT_UDP_TIMEOUT_MS;
+
+  if (input.command === "competition_dm_start") {
+    const sequence = buildCompetitionDmStartSequence(input, {
+      registeredMapSlugs: options.registeredMapSlugs,
+    });
+    const responses: string[] = [];
+    let totalLatencyMs = 0;
+
+    for (const step of sequence) {
+      const stepRes: RconCommandResult = await sendFn(
+        targetHost,
+        server.udpPort,
+        plaintextPassword,
+        step.wireCommand,
+        timeoutMs,
+      );
+      if (!stepRes.ok) {
+        return {
+          ok: false,
+          targetHost,
+          udpPort: server.udpPort,
+          wireCommand: step.wireCommand,
+          error: scrubPassword(stepRes.error, plaintextPassword),
+        };
+      }
+      responses.push(scrubPassword(stepRes.response, plaintextPassword));
+      totalLatencyMs += stepRes.latencyMs;
+    }
+
+    return {
+      ok: true,
+      targetHost,
+      udpPort: server.udpPort,
+      wireCommand: sequence.map((s) => s.wireCommand).join(" -> "),
+      response: responses.join("\n"),
+      latencyMs: totalLatencyMs,
+    };
+  }
+
   const result: RconCommandResult = await sendFn(
     targetHost,
     server.udpPort,

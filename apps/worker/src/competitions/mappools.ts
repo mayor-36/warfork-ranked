@@ -18,6 +18,7 @@ export const ACTIVE_COMPETITION_MAPPOOL_STATUSES = [
   "registration",
   "check_in",
   "check_in_closed",
+  "ceremonial_dm",
   "in_progress",
 ] as const;
 

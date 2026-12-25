@@ -5,6 +5,7 @@ import {
   planMatchAdvancement,
   type BracketMatchState,
   type CupBestOf,
+  type CupGrandFinalMode,
   type CupMatchBracketSection,
   type CupMatchStatus,
 } from "@warfork-ranked/shared";
@@ -12,6 +13,7 @@ import {
   competitions,
   cupMatches,
   cupMatchGames,
+  cupMatchVetoes,
   cupSettings,
   matches,
   matchParticipants,
@@ -78,6 +80,7 @@ export interface CupCandidateRow {
   matchKey: string;
   status: string;
   bestOf: number;
+  player1MapAdvantage: number;
   player1SteamId: string | null;
   player2SteamId: string | null;
   readyAt: Date | null;
@@ -87,7 +90,9 @@ export interface CupCandidateRow {
   competitionStartedAt: Date | null;
   mappoolSlugs: readonly string[];
   allowAnyMapAutoPull: boolean;
-  grandFinalReset: boolean;
+  grandFinalMode: CupGrandFinalMode;
+  vetoStatus?: string | null;
+  vetoPickedMaps?: readonly string[] | null;
 }
 
 export type CupMatchAttachmentResult =
@@ -247,8 +252,15 @@ export function isCupCandidateEligibleForMatch(
   }
 
   if (!candidate.allowAnyMapAutoPull) {
+    const useVetoPickedMaps =
+      candidate.vetoStatus === "completed" &&
+      Array.isArray(candidate.vetoPickedMaps) &&
+      candidate.vetoPickedMaps.length > 0;
+    const sourceMaps = useVetoPickedMaps
+      ? candidate.vetoPickedMaps!
+      : candidate.mappoolSlugs;
     const allowedMaps = new Set(
-      candidate.mappoolSlugs.map((slug) => normalizeMapSlug(slug)),
+      sourceMaps.map((slug) => normalizeMapSlug(slug)),
     );
     if (!allowedMaps.has(duel.mapName)) {
       return false;
@@ -259,14 +271,16 @@ export function isCupCandidateEligibleForMatch(
 }
 
 /**
- * Recomputes series win counts from persisted game winner SteamIDs.
+ * Recomputes series win counts from persisted game winner SteamIDs,
+ * including any Upper Bracket 1-map advantage (`player1MapAdvantage = 1`).
  */
 export function recomputeCupSeriesWins(
   games: readonly { winnerSteamId: string }[],
   player1SteamId: string,
   player2SteamId: string,
+  player1MapAdvantage: 0 | 1 = 0,
 ): { player1Wins: number; player2Wins: number; winsNeeded: (bestOf: number) => number } {
-  let player1Wins = 0;
+  let player1Wins = player1MapAdvantage === 1 ? 1 : 0;
   let player2Wins = 0;
   for (const game of games) {
     if (game.winnerSteamId === player1SteamId) {
@@ -291,6 +305,7 @@ function buildBracketStateList(
     matchOrder: number;
     stageLabel: string;
     bestOf: number;
+    player1MapAdvantage: number;
     status: string;
     player1SteamId: string | null;
     player1Seed: number | null;
@@ -324,6 +339,7 @@ function buildBracketStateList(
     matchOrder: row.matchOrder,
     stageLabel: row.stageLabel,
     bestOf: row.bestOf as CupBestOf,
+    player1MapAdvantage: row.player1MapAdvantage === 1 ? 1 : 0,
     status: row.status as CupMatchStatus,
     player1SteamId: row.player1SteamId,
     player1Seed: row.player1Seed,
@@ -424,6 +440,7 @@ export async function matchIngestedMatchToCups(
       matchKey: cupMatches.matchKey,
       status: cupMatches.status,
       bestOf: cupMatches.bestOf,
+      player1MapAdvantage: cupMatches.player1MapAdvantage,
       player1SteamId: cupMatches.player1SteamId,
       player2SteamId: cupMatches.player2SteamId,
       readyAt: cupMatches.readyAt,
@@ -433,11 +450,14 @@ export async function matchIngestedMatchToCups(
       competitionStartedAt: competitions.startedAt,
       mappoolSlugs: competitions.mappoolSlugs,
       allowAnyMapAutoPull: cupSettings.allowAnyMapAutoPull,
-      grandFinalReset: cupSettings.grandFinalReset,
+      grandFinalMode: cupSettings.grandFinalMode,
+      vetoStatus: cupMatchVetoes.status,
+      vetoPickedMaps: cupMatchVetoes.pickedMaps,
     })
     .from(cupMatches)
     .innerJoin(competitions, eq(competitions.id, cupMatches.competitionId))
     .innerJoin(cupSettings, eq(cupSettings.competitionId, competitions.id))
+    .leftJoin(cupMatchVetoes, eq(cupMatchVetoes.cupMatchId, cupMatches.id))
     .where(
       and(
         eq(competitions.status, "in_progress"),
@@ -461,7 +481,13 @@ export async function matchIngestedMatchToCups(
     );
 
   const eligibleCandidates = candidates.filter((candidate) =>
-    isCupCandidateEligibleForMatch(candidate, duel),
+    isCupCandidateEligibleForMatch(
+      {
+        ...candidate,
+        grandFinalMode: candidate.grandFinalMode as CupGrandFinalMode,
+      },
+      duel,
+    ),
   );
   if (eligibleCandidates.length === 0) {
     return { attached: false, reason: "no_matching_cup_match" };
@@ -492,7 +518,7 @@ export async function matchIngestedMatchToCups(
       const settingsRows = await tx
         .select({
           allowAnyMapAutoPull: cupSettings.allowAnyMapAutoPull,
-          grandFinalReset: cupSettings.grandFinalReset,
+          grandFinalMode: cupSettings.grandFinalMode,
         })
         .from(cupSettings)
         .where(eq(cupSettings.competitionId, comp.id))
@@ -515,6 +541,7 @@ export async function matchIngestedMatchToCups(
           matchOrder: cupMatches.matchOrder,
           stageLabel: cupMatches.stageLabel,
           bestOf: cupMatches.bestOf,
+          player1MapAdvantage: cupMatches.player1MapAdvantage,
           status: cupMatches.status,
           player1SteamId: cupMatches.player1SteamId,
           player1Seed: cupMatches.player1Seed,
@@ -541,12 +568,23 @@ export async function matchIngestedMatchToCups(
         return { kind: "skip" as const };
       }
 
+      const vetoRows = await tx
+        .select({
+          status: cupMatchVetoes.status,
+          pickedMaps: cupMatchVetoes.pickedMaps,
+        })
+        .from(cupMatchVetoes)
+        .where(eq(cupMatchVetoes.cupMatchId, current.id))
+        .limit(1);
+      const currentVeto = vetoRows[0] ?? null;
+
       const recheck: CupCandidateRow = {
         cupMatchId: current.id,
         competitionId: comp.id,
         matchKey: current.matchKey,
         status: current.status,
         bestOf: current.bestOf,
+        player1MapAdvantage: current.player1MapAdvantage,
         player1SteamId: current.player1SteamId,
         player2SteamId: current.player2SteamId,
         readyAt: current.readyAt,
@@ -556,7 +594,9 @@ export async function matchIngestedMatchToCups(
         competitionStartedAt: comp.startedAt,
         mappoolSlugs: comp.mappoolSlugs,
         allowAnyMapAutoPull: settings.allowAnyMapAutoPull,
-        grandFinalReset: settings.grandFinalReset,
+        grandFinalMode: settings.grandFinalMode as CupGrandFinalMode,
+        vetoStatus: currentVeto?.status ?? null,
+        vetoPickedMaps: currentVeto?.pickedMaps ?? null,
       };
       if (!isCupCandidateEligibleForMatch(recheck, duel)) {
         return { kind: "skip" as const };
@@ -625,6 +665,7 @@ export async function matchIngestedMatchToCups(
         allGamesAfterInsert,
         current.player1SteamId!,
         current.player2SteamId!,
+        current.player1MapAdvantage === 1 ? 1 : 0,
       );
       const requiredWins = winsNeeded(current.bestOf);
       const seriesWinnerSteamId =
@@ -663,7 +704,7 @@ export async function matchIngestedMatchToCups(
           states,
           current.matchKey,
           seriesWinnerSteamId,
-          { grandFinalReset: settings.grandFinalReset },
+          { grandFinalMode: settings.grandFinalMode as CupGrandFinalMode },
         );
         activatedResetMatchKey = plan.activatedResetMatchKey;
         skippedResetMatchKey = plan.skippedResetMatchKey;

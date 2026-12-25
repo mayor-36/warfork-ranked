@@ -5,13 +5,16 @@ import {
   type ServerResponse,
 } from "node:http";
 import {
+  botInternalCeremonialDmProvisionSchema,
   botInternalCompetitionProvisionSchema,
   botInternalProvisionSchema,
   botInternalRerollSchema,
   getRegionLabel,
   internalModerationEventsBatchSchema,
+  internalVetoEventSchema,
   matchLogSchema,
   type InternalModerationEvent,
+  type InternalVetoEvent,
 } from "@warfork-ranked/shared";
 import type { Database } from "@warfork-ranked/db";
 import type { UnlockedMatchAchievement } from "../ingest/achievements.js";
@@ -23,6 +26,12 @@ import {
   getMappoolsSnapshot,
   type InternalMappoolsSnapshot,
 } from "../competitions/mappools.js";
+import {
+  getCupAssignmentForServer,
+  processInternalVetoEvent,
+  type CupAssignmentSnapshot,
+  type VetoEventProcessResult,
+} from "../competitions/cupVetoSync.js";
 import {
   getModerationSnapshot,
   recordModerationEvents,
@@ -51,6 +60,7 @@ import {
 } from "./auth.js";
 import {
   isAllowedBotSourceIp,
+  provisionCeremonialDmServer,
   provisionCupMatchServer,
   provisionPickupServer,
   rerollPickupServer,
@@ -100,6 +110,11 @@ export interface InternalApiDependencies {
   getModerationSnapshotFn?: () => Promise<ModerationSnapshot>;
   getClipPermissionsSnapshotFn?: () => Promise<ClipPermissionsSnapshot>;
   getMappoolsSnapshotFn?: () => Promise<InternalMappoolsSnapshot>;
+  getCupAssignmentFn?: (serverId: number) => Promise<CupAssignmentSnapshot>;
+  processVetoEventFn?: (
+    serverId: number,
+    event: InternalVetoEvent,
+  ) => Promise<VetoEventProcessResult>;
   recordModerationEventsFn?: (
     serverId: number,
     events: readonly InternalModerationEvent[],
@@ -330,6 +345,24 @@ export function createInternalApiServer(
       return getMappoolsSnapshot(deps.db);
     });
 
+  const getCupAssignment =
+    deps.getCupAssignmentFn ??
+    ((serverId: number) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for cup assignment.");
+      }
+      return getCupAssignmentForServer(deps.db, serverId);
+    });
+
+  const handleVetoEvent =
+    deps.processVetoEventFn ??
+    ((serverId: number, event: InternalVetoEvent) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for veto events.");
+      }
+      return processInternalVetoEvent(deps.db, serverId, event, { logger });
+    });
+
   const saveModEvents =
     deps.recordModerationEventsFn ??
     ((serverId: number, events: readonly InternalModerationEvent[]) => {
@@ -540,6 +573,83 @@ export function createInternalApiServer(
             getMappoolsSnap(),
           );
           sendCachedSnapshot(req, res, cached);
+          return;
+        }
+
+        if (pathname === "/api/internal/cup-assignment") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
+            return;
+          }
+
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
+            return;
+          }
+
+          const snapshot = await getCupAssignment(authServer.id);
+          const etag = `"${snapshot.version}"`;
+          if (matchesIfNoneMatch(req.headers["if-none-match"], snapshot.version)) {
+            res.writeHead(304, {
+              ETag: etag,
+              "Cache-Control": "no-store",
+            });
+            res.end();
+            return;
+          }
+
+          sendJson(res, 200, snapshot, { ETag: etag });
+          return;
+        }
+
+        if (pathname === "/api/internal/competitions/veto-events") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+            return;
+          }
+
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
+            return;
+          }
+
+          let rawPayload: unknown;
+          try {
+            rawPayload = await readJsonBody(req);
+          } catch (err: unknown) {
+            if (err instanceof PayloadTooLargeError) {
+              sendPayloadTooLarge(req, res, err.message);
+              return;
+            }
+            if (err instanceof InvalidJsonError) {
+              sendJson(res, 400, { error: err.message });
+              return;
+            }
+            throw err;
+          }
+
+          const validation = internalVetoEventSchema.safeParse(rawPayload);
+          if (!validation.success) {
+            sendJson(res, 400, {
+              error: "Invalid veto event payload.",
+              issues: validation.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+            return;
+          }
+
+          const outcome = await handleVetoEvent(authServer.id, validation.data);
+          sendJson(res, outcome.status, outcome.body);
           return;
         }
 
@@ -762,7 +872,8 @@ export function createInternalApiServer(
       if (
         pathname === "/api/bot-internal/servers/provision" ||
         pathname === "/api/bot-internal/servers/reroll" ||
-        pathname === "/api/bot-internal/competitions/provision"
+        pathname === "/api/bot-internal/competitions/provision" ||
+        pathname === "/api/bot-internal/competitions/provision-dm"
       ) {
         if (method !== "POST") {
           sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
@@ -890,6 +1001,39 @@ export function createInternalApiServer(
               outcome.status === 200
                 ? outcome.body.poolSwitched ?? false
                 : false,
+          });
+          sendJson(res, outcome.status, outcome.body);
+          return;
+        }
+
+        if (pathname === "/api/bot-internal/competitions/provision-dm") {
+          const validation =
+            botInternalCeremonialDmProvisionSchema.safeParse(rawPayload);
+          if (!validation.success) {
+            sendJson(res, 400, {
+              error: "Invalid ceremonial DM provision payload.",
+              issues: validation.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+            return;
+          }
+
+          const outcome = await provisionCeremonialDmServer(
+            validation.data,
+            botDeps,
+          );
+          logger.info("bot_internal_competition_provision_dm", {
+            competitionId: validation.data.competitionId,
+            mapSlug: validation.data.mapSlug,
+            timeLimitMin: validation.data.timeLimitMin,
+            regions: validation.data.regions,
+            status: outcome.status,
+            serverSlug:
+              outcome.status === 200 ? outcome.body.server?.slug ?? null : null,
+            mapSwitched:
+              outcome.status === 200 ? outcome.body.mapSwitched : false,
           });
           sendJson(res, outcome.status, outcome.body);
           return;

@@ -712,6 +712,7 @@ dialog.wf-dialog::backdrop {
 .wf-comp-status-registration { color: var(--color-fork); border-color: rgba(155, 192, 238, 0.45); background-color: rgba(155, 192, 238, 0.1); }
 .wf-comp-status-check_in { color: var(--color-war); border-color: rgba(238, 164, 164, 0.55); background-color: rgba(238, 164, 164, 0.12); }
 .wf-comp-status-check_in_closed { color: #e8c547; border-color: rgba(232, 197, 71, 0.45); background-color: rgba(232, 197, 71, 0.1); }
+.wf-comp-status-ceremonial_dm { color: #f59e0b; border-color: rgba(245, 158, 11, 0.5); background-color: rgba(245, 158, 11, 0.12); }
 .wf-comp-status-in_progress { color: var(--color-positive); border-color: rgba(99, 194, 155, 0.5); background-color: rgba(99, 194, 155, 0.12); }
 .wf-comp-status-completed { color: var(--color-muted); border-color: var(--color-border-strong); background-color: var(--color-surface-alt); }
 .wf-comp-status-cancelled { color: var(--color-negative); border-color: rgba(224, 130, 130, 0.45); background-color: rgba(224, 130, 130, 0.1); }

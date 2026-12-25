@@ -170,7 +170,10 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
     }
     else if ( cmdString == "say" || cmdString == "say_team" )
     {
-        return WF_Ranked_Moderation_OnChatCommand( @client, cmdString, argsString );
+        bool handled = WF_Ranked_Moderation_OnChatCommand( @client, cmdString, argsString );
+        if ( @client != null && client.state() >= CS_CONNECTED )
+            WF_Ranked_Veto_OnChatCommand( @client, cmdString, argsString );
+        return handled;
     }
     else if ( cmdString == "clip" )
     {
@@ -187,6 +190,11 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
         WF_Ranked_Mappools_OnCommand( @client );
         return true;
     }
+    else if ( cmdString == "ban" || cmdString == "pick" || cmdString == "veto" )
+    {
+        WF_Ranked_Veto_OnCommand( @client, cmdString, argsString );
+        return true;
+    }
     else if ( cmdString == "callvotevalidate" )
     {
         String votename = argsString.getToken( 0 ).tolower();
@@ -194,6 +202,8 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
             return WF_Ranked_Series_OnVoteValidate( @client, argsString );
         if ( votename == "mappool" )
             return WF_Ranked_Mappools_OnVoteValidate( @client, argsString );
+        if ( votename == "veto" )
+            return WF_Ranked_Veto_OnVoteValidate( @client, argsString );
         return false;
     }
     else if ( cmdString == "callvotepassed" )
@@ -203,6 +213,8 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
             return WF_Ranked_Series_OnVotePassed( @client, argsString );
         if ( votename == "mappool" )
             return WF_Ranked_Mappools_OnVotePassed( @client, argsString );
+        if ( votename == "veto" )
+            return WF_Ranked_Veto_OnVotePassed( @client, argsString );
         return false;
     }
     // --- WARFORK RANKED HOOK END ---
@@ -305,6 +317,8 @@ void GT_PlayerRespawn( Entity @ent, int old_team, int new_team )
     // --- WARFORK RANKED HOOK START ---
     if ( !WF_Ranked_Series_CheckTeamJoin( @ent, old_team, new_team ) )
         return;
+    if ( !WF_Ranked_Veto_CheckTeamJoin( @ent, old_team, new_team ) )
+        return;
     // --- WARFORK RANKED HOOK END ---
 
     // rename the team to the player name
@@ -393,6 +407,7 @@ void GT_ThinkRules()
     WF_Ranked_Clips_OnThink();
     WF_Ranked_Series_OnThink();
     WF_Ranked_Mappools_OnThink();
+    WF_Ranked_Veto_OnThink();
     // --- WARFORK RANKED HOOK END ---
 
     if ( match.getState() >= MATCH_STATE_POSTMATCH )
@@ -436,6 +451,12 @@ void GT_ThinkRules()
 // state by returning true.
 bool GT_MatchStateFinished( int incomingMatchState )
 {
+    // --- WARFORK RANKED HOOK START ---
+    if ( match.getState() <= MATCH_STATE_WARMUP && incomingMatchState > MATCH_STATE_WARMUP
+            && WF_Ranked_Veto_IsMatchStartBlocked() )
+        return false;
+    // --- WARFORK RANKED HOOK END ---
+
     if ( match.getState() <= MATCH_STATE_WARMUP && incomingMatchState > MATCH_STATE_WARMUP
             && incomingMatchState < MATCH_STATE_POSTMATCH )
         match.startAutorecord();
@@ -527,6 +548,7 @@ void GT_SpawnGametype()
     WF_Ranked_OnSpawnGametype();
     WF_Ranked_Series_OnSpawnGametype();
     WF_Ranked_Mappools_OnSpawnGametype();
+    WF_Ranked_Veto_OnSpawnGametype();
     // --- WARFORK RANKED HOOK END ---
 }
 
@@ -633,5 +655,6 @@ void GT_InitGametype()
     WF_Ranked_Clips_Init();
     WF_Ranked_Series_Init();
     WF_Ranked_Mappools_Init();
+    WF_Ranked_Veto_Init();
     // --- WARFORK RANKED HOOK END ---
 }

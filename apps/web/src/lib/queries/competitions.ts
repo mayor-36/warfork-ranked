@@ -12,12 +12,18 @@ import {
   type CompetitionType,
   type CountryCode,
   type CupBestOfRules,
+  type CupCeremonialDmStatus,
   type CupFormat,
+  type CupGrandFinalMode,
   type CupMatchBracketSection,
   type CupMatchGameSource,
   type CupMatchStatus,
   type CupRegistrationStatus,
   type CupSeedingMode,
+  type CupVetoMode,
+  type CupVetoStatus,
+  type CupVetoStepRecord,
+  type CupVetoVenue,
   type CupVodChapter,
   type CupVodCodec,
   type CupVodPovMode,
@@ -26,8 +32,11 @@ import {
 } from "@warfork-ranked/shared";
 import {
   competitions,
+  cupCeremonialDm,
+  cupCeremonialDmResults,
   cupMatchGames,
   cupMatches,
+  cupMatchVetoes,
   cupRegistrations,
   cupSettings,
   cupVods,
@@ -68,7 +77,13 @@ export interface PublicCupSummary {
   seedingMode: CupSeedingMode;
   allowAnyMapAutoPull: boolean;
   hasThirdPlaceMatch: boolean;
-  grandFinalReset: boolean;
+  grandFinalMode: CupGrandFinalMode;
+  ceremonialDmEnabled: boolean;
+  ceremonialDmDeterminesSeeding: boolean;
+  ceremonialDmMap: string | null;
+  ceremonialDmTimeLimitMin: number;
+  vetoMode: CupVetoMode;
+  vetoVenue: CupVetoVenue;
   bestOfRules: CupBestOfRules;
   autoProvisionServers: boolean;
   bracketGeneratedAt: string | null;
@@ -166,6 +181,58 @@ export interface PublicCupServerConnectInfo {
   steamUrl: string | null;
 }
 
+export interface PublicCupMatchVetoStep {
+  stepIndex: number;
+  action: "ban" | "pick" | "decider";
+  actor: "A" | "B" | "auto";
+  actorPlayer: PublicPlayerIdentity | null;
+  mapSlug: string;
+  at: string | null;
+}
+
+export interface PublicCupMatchVetoSummary {
+  mode: Exclude<CupVetoMode, "none">;
+  venue: string | null;
+  status: CupVetoStatus;
+  poolMaps: string[];
+  maxMaps: number;
+  coinTossWinner: PublicPlayerIdentity | null;
+  firstActor: PublicPlayerIdentity | null;
+  secondActor: PublicPlayerIdentity | null;
+  currentStepIndex: number;
+  steps: PublicCupMatchVetoStep[];
+  pickedMaps: string[];
+  bannedMaps: string[];
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface PublicCeremonialDmResultItem {
+  id: number;
+  player: PublicPlayerIdentity;
+  placement: number;
+  score: number;
+  frags: number;
+  deaths: number;
+  suicides: number;
+  damageGiven: number;
+  source: CupMatchGameSource;
+}
+
+export interface PublicCeremonialDmDetail {
+  status: CupCeremonialDmStatus;
+  mapName: string;
+  timeLimitMin: number;
+  matchId: number | null;
+  demoFilename: string | null;
+  demoUrl: string | null;
+  demoSizeBytes: number | null;
+  server: PublicCupServerConnectInfo | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  results: PublicCeremonialDmResultItem[];
+}
+
 export interface PublicCupMatchItem {
   id: number;
   matchKey: string;
@@ -174,6 +241,7 @@ export interface PublicCupMatchItem {
   matchOrder: number;
   stageLabel: string;
   bestOf: number;
+  player1MapAdvantage: 0 | 1;
   status: CupMatchStatus;
   player1: PublicPlayerIdentity | null;
   player1Seed: number | null;
@@ -194,6 +262,7 @@ export interface PublicCupMatchItem {
   startedAt: string | null;
   completedAt: string | null;
   server: PublicCupServerConnectInfo | null;
+  veto: PublicCupMatchVetoSummary | null;
   games: PublicCupMatchGameItem[];
   vods: PublicCupVodItem[];
 }
@@ -221,6 +290,7 @@ export interface PublicCompetitionServerItem {
 
 export interface PublicCompetitionDetail {
   competition: PublicCompetitionSummary;
+  ceremonialDm: PublicCeremonialDmDetail | null;
   registrations: PublicCupRegistrationItem[];
   matches: PublicCupMatchItem[];
   matchHistory: PublicCupMatchGameItem[];
@@ -306,7 +376,7 @@ function buildStatusCondition(rawStatus: string | undefined): SQL | "empty" | nu
     return inArray(competitions.status, ["registration", "check_in", "check_in_closed"]);
   }
   if (normalized === "live") {
-    return eq(competitions.status, "in_progress");
+    return inArray(competitions.status, ["ceremonial_dm", "in_progress"]);
   }
   if (PUBLIC_STATUS_SET.has(normalized)) {
     return eq(competitions.status, normalized);
@@ -444,11 +514,12 @@ export async function listPublicCompetitions(
       .orderBy(
         sql`CASE ${competitions.status}
           WHEN 'in_progress' THEN 0
-          WHEN 'check_in' THEN 1
-          WHEN 'check_in_closed' THEN 2
-          WHEN 'registration' THEN 3
-          WHEN 'completed' THEN 4
-          ELSE 5
+          WHEN 'ceremonial_dm' THEN 1
+          WHEN 'check_in' THEN 2
+          WHEN 'check_in_closed' THEN 3
+          WHEN 'registration' THEN 4
+          WHEN 'completed' THEN 5
+          ELSE 6
         END`,
         desc(competitions.startsAt),
         desc(competitions.id),
@@ -537,7 +608,13 @@ export async function listPublicCompetitions(
               seedingMode: s.seedingMode as CupSeedingMode,
               allowAnyMapAutoPull: s.allowAnyMapAutoPull,
               hasThirdPlaceMatch: s.hasThirdPlaceMatch,
-              grandFinalReset: s.grandFinalReset,
+              grandFinalMode: s.grandFinalMode as CupGrandFinalMode,
+              ceremonialDmEnabled: s.ceremonialDmEnabled,
+              ceremonialDmDeterminesSeeding: s.ceremonialDmDeterminesSeeding,
+              ceremonialDmMap: s.ceremonialDmMap,
+              ceremonialDmTimeLimitMin: s.ceremonialDmTimeLimitMin,
+              vetoMode: s.vetoMode as CupVetoMode,
+              vetoVenue: s.vetoVenue as CupVetoVenue,
               bestOfRules: s.bestOfRulesJson,
               autoProvisionServers: s.autoProvisionServers,
               bracketGeneratedAt: toIso(s.bracketGeneratedAt),
@@ -627,6 +704,9 @@ export async function getPublicCompetitionDetail(
     regRows,
     matchRows,
     gameRows,
+    vetoRows,
+    dmRows,
+    dmResultRows,
     vodRows,
     mapRows,
     liveServers,
@@ -661,6 +741,7 @@ export async function getPublicCompetitionDetail(
         matchOrder: cupMatches.matchOrder,
         stageLabel: cupMatches.stageLabel,
         bestOf: cupMatches.bestOf,
+        player1MapAdvantage: cupMatches.player1MapAdvantage,
         status: cupMatches.status,
         player1SteamId: cupMatches.player1SteamId,
         player1Seed: cupMatches.player1Seed,
@@ -703,6 +784,54 @@ export async function getPublicCompetitionDetail(
       .orderBy(desc(cupMatchGames.playedAt), asc(cupMatchGames.gameNumber)),
     db
       .select({
+        cupMatchId: cupMatchVetoes.cupMatchId,
+        mode: cupMatchVetoes.mode,
+        venue: cupMatchVetoes.venue,
+        status: cupMatchVetoes.status,
+        poolMaps: cupMatchVetoes.poolMaps,
+        maxMaps: cupMatchVetoes.maxMaps,
+        coinTossWinnerSteamId: cupMatchVetoes.coinTossWinnerSteamId,
+        firstActorSteamId: cupMatchVetoes.firstActorSteamId,
+        secondActorSteamId: cupMatchVetoes.secondActorSteamId,
+        currentStepIndex: cupMatchVetoes.currentStepIndex,
+        stepsJson: cupMatchVetoes.stepsJson,
+        pickedMaps: cupMatchVetoes.pickedMaps,
+        bannedMaps: cupMatchVetoes.bannedMaps,
+        startedAt: cupMatchVetoes.startedAt,
+        completedAt: cupMatchVetoes.completedAt,
+      })
+      .from(cupMatchVetoes)
+      .where(eq(cupMatchVetoes.competitionId, comp.id)),
+    db
+      .select({
+        status: cupCeremonialDm.status,
+        mapName: cupCeremonialDm.mapName,
+        timeLimitMin: cupCeremonialDm.timeLimitMin,
+        serverId: cupCeremonialDm.serverId,
+        matchId: cupCeremonialDm.matchId,
+        startedAt: cupCeremonialDm.startedAt,
+        completedAt: cupCeremonialDm.completedAt,
+      })
+      .from(cupCeremonialDm)
+      .where(eq(cupCeremonialDm.competitionId, comp.id))
+      .limit(1),
+    db
+      .select({
+        id: cupCeremonialDmResults.id,
+        steamId: cupCeremonialDmResults.steamId,
+        placement: cupCeremonialDmResults.placement,
+        score: cupCeremonialDmResults.score,
+        frags: cupCeremonialDmResults.frags,
+        deaths: cupCeremonialDmResults.deaths,
+        suicides: cupCeremonialDmResults.suicides,
+        damageGiven: cupCeremonialDmResults.damageGiven,
+        source: cupCeremonialDmResults.source,
+      })
+      .from(cupCeremonialDmResults)
+      .where(eq(cupCeremonialDmResults.competitionId, comp.id))
+      .orderBy(asc(cupCeremonialDmResults.placement), asc(cupCeremonialDmResults.id)),
+    db
+      .select({
         id: cupVods.id,
         cupMatchId: cupVods.cupMatchId,
         povMode: cupVods.povMode,
@@ -737,24 +866,35 @@ export async function getPublicCompetitionDetail(
     getActiveServersWithSnapshots(db),
   ]);
 
+  const dmRow = dmRows[0] ?? null;
+
   const linkedMatchIds = [
     ...new Set(
-      gameRows
-        .map((g) => g.matchId)
-        .filter((id): id is number => typeof id === "number" && id > 0),
+      [
+        ...gameRows.map((g) => g.matchId),
+        dmRow?.matchId ?? null,
+      ].filter((id): id is number => typeof id === "number" && id > 0),
     ),
   ];
 
   const assignedServerIds = [
     ...new Set(
-      matchRows
-        .filter(
-          (m) =>
-            (m.status === "ready" || m.status === "in_progress") &&
-            typeof m.serverId === "number" &&
-            m.serverId > 0,
-        )
-        .map((m) => m.serverId!),
+      [
+        ...matchRows
+          .filter(
+            (m) =>
+              (m.status === "ready" || m.status === "in_progress") &&
+              typeof m.serverId === "number" &&
+              m.serverId > 0,
+          )
+          .map((m) => m.serverId!),
+        ...(dmRow &&
+        (dmRow.status === "provisioned" || dmRow.status === "in_progress") &&
+        typeof dmRow.serverId === "number" &&
+        dmRow.serverId > 0
+          ? [dmRow.serverId]
+          : []),
+      ],
     ),
   ];
 
@@ -807,6 +947,12 @@ export async function getPublicCompetitionDetail(
     ...regRows.map((r) => r.steamId),
     ...matchRows.flatMap((m) => [m.player1SteamId, m.player2SteamId, m.winnerSteamId]),
     ...gameRows.map((g) => g.winnerSteamId),
+    ...dmResultRows.map((r) => r.steamId),
+    ...vetoRows.flatMap((v) => [
+      v.coinTossWinnerSteamId,
+      v.firstActorSteamId,
+      v.secondActorSteamId,
+    ]),
     ...linkedParticipantRows.map((p) => p.steamId),
   ].filter((id): id is string => typeof id === "string" && id.length > 0);
 
@@ -994,6 +1140,89 @@ export async function getPublicCompetitionDetail(
     return a.matchOrder - b.matchOrder;
   });
 
+  const vetoByCupMatchId = new Map<number, PublicCupMatchVetoSummary>();
+  for (const v of vetoRows) {
+    const rawSteps: CupVetoStepRecord[] = Array.isArray(v.stepsJson) ? v.stepsJson : [];
+    vetoByCupMatchId.set(v.cupMatchId, {
+      mode: v.mode as Exclude<CupVetoMode, "none">,
+      venue: v.venue,
+      status: v.status as CupVetoStatus,
+      poolMaps: v.poolMaps,
+      maxMaps: v.maxMaps,
+      coinTossWinner: resolveIdentity(v.coinTossWinnerSteamId, playerNames, modCtx),
+      firstActor: resolveIdentity(v.firstActorSteamId, playerNames, modCtx),
+      secondActor: resolveIdentity(v.secondActorSteamId, playerNames, modCtx),
+      currentStepIndex: v.currentStepIndex,
+      steps: rawSteps.map((st) => ({
+        stepIndex: st.stepIndex,
+        action: st.action,
+        actor: st.actor,
+        actorPlayer: resolveIdentity(st.actorSteamId, playerNames, modCtx),
+        mapSlug: st.mapSlug,
+        at: st.at ?? null,
+      })),
+      pickedMaps: v.pickedMaps,
+      bannedMaps: v.bannedMaps,
+      startedAt: toIso(v.startedAt),
+      completedAt: toIso(v.completedAt),
+    });
+  }
+
+  let publicCeremonialDm: PublicCeremonialDmDetail | null = null;
+  if (dmRow) {
+    const dmLinked = dmRow.matchId !== null ? linkedMatchById.get(dmRow.matchId) : null;
+    const isDmLinkedVisible = Boolean(dmLinked && !dmLinked.isHidden);
+    let dmDemoFilename: string | null = null;
+    let dmDemoUrl: string | null = null;
+    let dmDemoSizeBytes: number | null = null;
+    if (dmLinked && isDmLinkedVisible) {
+      const privacyParticipants = participantsByLinkedMatch.get(dmLinked.id) ?? [];
+      const demo = resolvePublicDemoMetadata({
+        matchId: dmLinked.id,
+        matchUuid: dmLinked.matchUuid,
+        startedAt: dmLinked.startedAt,
+        gametype: dmLinked.gametype,
+        mapName: dmLinked.mapName,
+        rawDemoFilename: dmLinked.demoFilename,
+        rawDemoR2Key: dmLinked.demoR2Key,
+        participants: privacyParticipants,
+        isTextSlur: (text) => modCtx.isTextSlur(text),
+        env,
+      });
+      dmDemoFilename = demo.demoFilename;
+      dmDemoUrl = demo.demoUrl;
+      dmDemoSizeBytes = demo.isDownloadSuppressed ? null : dmLinked.demoSizeBytes;
+    }
+
+    publicCeremonialDm = {
+      status: dmRow.status as CupCeremonialDmStatus,
+      mapName: dmRow.mapName,
+      timeLimitMin: dmRow.timeLimitMin,
+      matchId: isDmLinkedVisible ? dmRow.matchId : null,
+      demoFilename: dmDemoFilename,
+      demoUrl: dmDemoUrl,
+      demoSizeBytes: dmDemoSizeBytes,
+      server:
+        (dmRow.status === "provisioned" || dmRow.status === "in_progress") &&
+        dmRow.serverId !== null
+          ? (serverById.get(dmRow.serverId) ?? null)
+          : null,
+      startedAt: toIso(dmRow.startedAt),
+      completedAt: toIso(dmRow.completedAt),
+      results: dmResultRows.map((r) => ({
+        id: r.id,
+        player: resolveIdentity(r.steamId, playerNames, modCtx)!,
+        placement: r.placement,
+        score: r.score,
+        frags: r.frags,
+        deaths: r.deaths,
+        suicides: r.suicides,
+        damageGiven: r.damageGiven,
+        source: r.source as CupMatchGameSource,
+      })),
+    };
+  }
+
   const publicMatches: PublicCupMatchItem[] = sortedMatches.map((m) => ({
     id: m.id,
     matchKey: m.matchKey,
@@ -1002,6 +1231,7 @@ export async function getPublicCompetitionDetail(
     matchOrder: m.matchOrder,
     stageLabel: m.stageLabel,
     bestOf: m.bestOf,
+    player1MapAdvantage: (m.player1MapAdvantage === 1 ? 1 : 0) as 0 | 1,
     status: m.status as CupMatchStatus,
     player1: resolveIdentity(m.player1SteamId, playerNames, modCtx),
     player1Seed: m.player1Seed,
@@ -1025,6 +1255,7 @@ export async function getPublicCompetitionDetail(
       (m.status === "ready" || m.status === "in_progress") && m.serverId !== null
         ? (serverById.get(m.serverId) ?? null)
         : null,
+    veto: vetoByCupMatchId.get(m.id) ?? null,
     games: gamesByCupMatchId.get(m.id) ?? [],
     vods: vodsByCupMatchId.get(m.id) ?? [],
   }));
@@ -1097,7 +1328,13 @@ export async function getPublicCompetitionDetail(
               seedingMode: s.seedingMode as CupSeedingMode,
               allowAnyMapAutoPull: s.allowAnyMapAutoPull,
               hasThirdPlaceMatch: s.hasThirdPlaceMatch,
-              grandFinalReset: s.grandFinalReset,
+              grandFinalMode: s.grandFinalMode as CupGrandFinalMode,
+              ceremonialDmEnabled: s.ceremonialDmEnabled,
+              ceremonialDmDeterminesSeeding: s.ceremonialDmDeterminesSeeding,
+              ceremonialDmMap: s.ceremonialDmMap,
+              ceremonialDmTimeLimitMin: s.ceremonialDmTimeLimitMin,
+              vetoMode: s.vetoMode as CupVetoMode,
+              vetoVenue: s.vetoVenue as CupVetoVenue,
               bestOfRules: s.bestOfRulesJson,
               autoProvisionServers: s.autoProvisionServers,
               bracketGeneratedAt: toIso(s.bracketGeneratedAt),
@@ -1108,6 +1345,7 @@ export async function getPublicCompetitionDetail(
             }
           : null,
     },
+    ceremonialDm: publicCeremonialDm,
     registrations: publicRegistrations,
     matches: publicMatches,
     matchHistory,

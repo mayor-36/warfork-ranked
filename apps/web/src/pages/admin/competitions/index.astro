@@ -3,6 +3,7 @@ import { and, count, desc, eq, inArray, or, sql } from "drizzle-orm";
 import {
   competitionHostPermissions,
   competitions,
+  cupCeremonialDm,
   cupMatches,
   cupRegistrations,
   cupSettings,
@@ -174,6 +175,7 @@ if (Astro.request.method === "POST") {
                 "registration",
                 "check_in",
                 "check_in_closed",
+                "ceremonial_dm",
                 "in_progress",
               ]),
             ),
@@ -188,6 +190,15 @@ if (Astro.request.method === "POST") {
             and(
               eq(cupMatches.competitionId, compId),
               inArray(cupMatches.status, ["ready", "in_progress"]),
+            ),
+          );
+        await tx
+          .update(cupCeremonialDm)
+          .set({ serverId: null, updatedAt: now })
+          .where(
+            and(
+              eq(cupCeremonialDm.competitionId, compId),
+              inArray(cupCeremonialDm.status, ["provisioned", "in_progress"]),
             ),
           );
         return row;
@@ -365,11 +376,12 @@ const [
         .orderBy(
           sql`CASE ${competitions.status}
             WHEN 'in_progress' THEN 0
-            WHEN 'check_in' THEN 1
-            WHEN 'check_in_closed' THEN 2
-            WHEN 'registration' THEN 3
-            WHEN 'draft' THEN 4
-            ELSE 5
+            WHEN 'ceremonial_dm' THEN 1
+            WHEN 'check_in' THEN 2
+            WHEN 'check_in_closed' THEN 3
+            WHEN 'registration' THEN 4
+            WHEN 'draft' THEN 5
+            ELSE 6
           END`,
           desc(competitions.startsAt),
           desc(competitions.id),

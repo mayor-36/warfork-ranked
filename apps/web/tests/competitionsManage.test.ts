@@ -110,15 +110,24 @@ const {
 
 const {
   applyAutoSeedsOp,
+  applyCeremonialDmResultOp,
+  applyCeremonialDmSeedsOp,
   applyCupMatchResultOp,
   applyManualSeedsOp,
   cancelCupVodRenderOp,
+  computeCeremonialDmSeedPreviewOp,
   createCupCompetitionOp,
   enqueueCupVodRenderOp,
   manageCoAdminOp,
   manageRosterOp,
+  overrideMatchVetoOp,
+  parseBestOfRulesFromForm,
+  requestCeremonialDmProvisionOp,
   requestMatchServerProvisionOp,
+  resetMatchVetoOp,
+  startCeremonialDmOp,
   transitionCupLifecycleOp,
+  updateCupSettingsOp,
   updateMatchBestOfOp,
   updateMatchExternalVodUrlOp,
 } = await import("../src/lib/competitions/cupManageOps.js");
@@ -562,7 +571,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
     seedingMode: "auto_ordinal" as const,
     allowAnyMapAutoPull: false,
     hasThirdPlaceMatch: false,
-    grandFinalReset: true,
+    grandFinalMode: "bracket_reset" as const,
     bestOfRules: createDefaultCupBestOfRules(3),
     autoProvisionServers: true,
   };
@@ -639,7 +648,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       maxPlayers: 4,
       seedingMode: "manual",
       hasThirdPlaceMatch: false,
-      grandFinalReset: false,
+      grandFinalMode: "bracket_reset" as const,
       bestOfRulesJson: createDefaultCupBestOfRules(3),
       checkInOpensAt: new Date("2026-12-30T17:30:00Z"),
       checkInClosesAt: new Date("2026-12-30T18:00:00Z"),
@@ -727,6 +736,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       matchOrder: 1,
       stageLabel: "Semi-Final",
       bestOf: 3,
+      player1MapAdvantage: 0,
       status: "completed",
       player1SteamId: P1,
       player1Seed: 1,
@@ -785,7 +795,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
     const warnRes = await applyCupMatchResultOp(
       warnDb.db,
       { id: 1, status: "completed" },
-      { grandFinalReset: false },
+      { grandFinalMode: "bracket_reset" },
       STAFF_ID,
       {
         mode: "walkover",
@@ -804,7 +814,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
     const confirmRes = await applyCupMatchResultOp(
       confirmDb.db,
       { id: 1, status: "completed" },
-      { grandFinalReset: false },
+      { grandFinalMode: "bracket_reset" },
       STAFF_ID,
       {
         mode: "walkover",
@@ -830,6 +840,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       matchOrder: 1,
       stageLabel: "Final",
       bestOf: 3,
+      player1MapAdvantage: 0,
       status: "ready",
       player1SteamId: P1,
       player1Seed: 1,
@@ -872,7 +883,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
     const badLink = await applyCupMatchResultOp(
       badLinkDb.db,
       { id: 1, status: "in_progress" },
-      { grandFinalReset: false },
+      { grandFinalMode: "bracket_reset" },
       HOST_ID,
       { mode: "link_match", cupMatchId: 10, matchId: 500 },
     );
@@ -941,6 +952,294 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       ok: true,
     });
   });
+
+  it("enforces Phase 6B form guards: upper_advantage Bo3+, mappool vs veto size, and DM seeding toggle", async () => {
+    // 1. upper_advantage with Bo1 Grand Final is rejected
+    const badAdv = await createCupCompetitionOp(makeScriptedDb([]).db, {
+      actorSteamId: STAFF_ID,
+      isStaff: true,
+      hostPermission: null,
+      rawInput: {
+        ...baseValidCreate,
+        grandFinalMode: "upper_advantage",
+        bestOfRules: { ...createDefaultCupBestOfRules(1), grandFinal: 1 },
+      },
+    });
+    expect(badAdv).toMatchObject({ ok: false, code: "invalid_input" });
+
+    // 2. vetoMode != none with insufficient mappool size is rejected (Bo7 needs 7 maps)
+    const badVetoPool = await createCupCompetitionOp(makeScriptedDb([]).db, {
+      actorSteamId: STAFF_ID,
+      isStaff: true,
+      hostPermission: null,
+      rawInput: {
+        ...baseValidCreate,
+        mappoolSlugs: ["wfdm2", "wfdm6", "wfda1"],
+        vetoMode: "ban_first",
+        bestOfRules: { ...createDefaultCupBestOfRules(3), grandFinal: 7 },
+      },
+    });
+    expect(badVetoPool).toMatchObject({ ok: false, code: "invalid_input" });
+
+    // 3. ceremonialDmDeterminesSeeding without ceremonialDmEnabled is rejected
+    const badDmSeed = await createCupCompetitionOp(makeScriptedDb([]).db, {
+      actorSteamId: STAFF_ID,
+      isStaff: true,
+      hostPermission: null,
+      rawInput: {
+        ...baseValidCreate,
+        ceremonialDmEnabled: false,
+        ceremonialDmDeterminesSeeding: true,
+      },
+    });
+    expect(badDmSeed).toMatchObject({ ok: false, code: "invalid_input" });
+
+    // 4. updateCupSettingsOp also validates merged settings (e.g. changing defaultBestOf to 1 while upper_advantage is set)
+    const badMergedUpdate = await updateCupSettingsOp(
+      makeScriptedDb([]).db,
+      {
+        id: 1,
+        status: "draft",
+        superRegion: "eu",
+        regions: ["eu-west"],
+        mappoolSlugs: ["wfdm2", "wfdm6"],
+        startsAt: new Date("2026-12-30T18:00:00Z"),
+      },
+      {
+        format: "double_elim",
+        checkInOpensAt: new Date("2026-12-30T17:30:00Z"),
+        checkInClosesAt: new Date("2026-12-30T18:00:00Z"),
+        minPlayers: 4,
+        maxPlayers: 16,
+        grandFinalMode: "upper_advantage",
+        ceremonialDmEnabled: false,
+        ceremonialDmDeterminesSeeding: false,
+        ceremonialDmMap: null,
+        ceremonialDmTimeLimitMin: 10,
+        vetoMode: "none",
+        vetoVenue: "either",
+        bestOfRulesJson: createDefaultCupBestOfRules(3),
+        bracketGeneratedAt: null,
+      },
+      { bestOfRules: createDefaultCupBestOfRules(1) },
+    );
+    expect(badMergedUpdate).toMatchObject({ ok: false, code: "invalid_input" });
+  });
+
+  it("supports Bo7, player1MapAdvantage scoring in applyCupMatchResultOp, and guards updateMatchBestOfOp", async () => {
+    const fd = makeFormData({ defaultBestOf: "3", bo_grandFinal: "7" });
+    const rules = parseBestOfRulesFromForm(fd);
+    expect(rules.grandFinal).toBe(7);
+
+    // updateMatchBestOfOp accepts 7, rejects 1 on player1MapAdvantage=1 match
+    expect(
+      await updateMatchBestOfOp(makeScriptedDb([]).db, 1, {
+        scope: "match",
+        cupMatchId: 10,
+        bestOf: 7,
+      }),
+    ).toEqual({ ok: true });
+
+    const advRejectDb = makeScriptedDb([[{ id: 10, player1MapAdvantage: 1 }]]);
+    expect(
+      await updateMatchBestOfOp(advRejectDb.db, 1, {
+        scope: "match",
+        cupMatchId: 10,
+        bestOf: 1,
+      }),
+    ).toMatchObject({ ok: false, code: "invalid_input" });
+
+    // GF-1 Bo5 with player1MapAdvantage=1: P1 wins 2 played games -> 3-0 series completion
+    const gf1 = {
+      id: 50,
+      competitionId: 1,
+      matchKey: "GF-1",
+      bracketSection: "grand_final",
+      roundNumber: 1,
+      matchOrder: 1,
+      stageLabel: "Grand Final",
+      bestOf: 5,
+      player1MapAdvantage: 1,
+      status: "ready",
+      player1SteamId: P1,
+      player1Seed: 1,
+      player1Wins: 1,
+      player2SteamId: P2,
+      player2Seed: 2,
+      player2Wins: 0,
+      winnerSteamId: null,
+      loserSteamId: null,
+      isWalkover: false,
+      manualOverride: false,
+      adminNote: null,
+      nextWinnerMatchId: null,
+      nextWinnerSlot: null,
+      nextLoserMatchId: null,
+      nextLoserSlot: null,
+      serverId: null,
+      serverProvisionedAt: null,
+      externalVodUrl: null,
+      readyAt: null,
+      startedAt: null,
+      completedAt: null,
+      readyNotifiedAt: null,
+      resultNotifiedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const gfDb = makeScriptedDb([[gf1], []]);
+    const gfRes = await applyCupMatchResultOp(
+      gfDb.db,
+      { id: 1, status: "in_progress" },
+      { grandFinalMode: "upper_advantage" },
+      HOST_ID,
+      {
+        mode: "manual_score",
+        cupMatchId: 50,
+        games: [
+          { mapName: "wfdm2", player1Score: 15, player2Score: 10, winnerSlot: 1, forfeit: false },
+          { mapName: "wfdm6", player1Score: 12, player2Score: 8, winnerSlot: 1, forfeit: false },
+        ],
+      },
+    );
+    expect(gfRes).toEqual({
+      ok: true,
+      data: { affectedCount: 0, competitionCompleted: true },
+    });
+    expect(gfDb.updates[0]?.values).toMatchObject({
+      player1Wins: 3,
+      player2Wins: 0,
+      winnerSteamId: P1,
+    });
+  });
+
+  it("supports Ceremonial DM lifecycle (start, provision, manual standings, skip) and DM seeding preview with OpenSkill fallback", async () => {
+    const comp = { id: 1, status: "check_in_closed", mappoolSlugs: ["wfdm2", "wfdm6"], regions: ["eu-west"] };
+    const dmSettings = {
+      ceremonialDmEnabled: true,
+      ceremonialDmMap: "wfdm2",
+      ceremonialDmTimeLimitMin: 10,
+      maxPlayers: 16,
+      bracketGeneratedAt: null,
+    };
+
+    const startDb = makeScriptedDb([]);
+    const startRes = await startCeremonialDmOp(startDb.db, comp, dmSettings);
+    expect(startRes).toEqual({ ok: true, data: { mapName: "wfdm2" } });
+    expect(startDb.inserts).toHaveLength(1);
+    expect(startDb.executedSql.length).toBeGreaterThanOrEqual(2); // lock + pg_notify
+
+    const provDb = makeScriptedDb([[{ competitionId: 1, status: "pending" }]]);
+    const provRes = await requestCeremonialDmProvisionOp(provDb.db, { id: 1, status: "ceremonial_dm" });
+    expect(provRes).toEqual({ ok: true });
+    expect(provDb.executedSql).toHaveLength(1);
+
+    const manualDb = makeScriptedDb([]);
+    const manualRes = await applyCeremonialDmResultOp(
+      manualDb.db,
+      { ...comp, status: "ceremonial_dm" },
+      dmSettings,
+      {
+        mode: "manual_score",
+        entries: [
+          { steamId: P1, score: 25, deaths: 10, damageGiven: 3000 },
+          { steamId: P2, score: 30, deaths: 12, damageGiven: 3500 },
+        ],
+      },
+    );
+    expect(manualRes).toEqual({ ok: true, data: { resultCount: 2 } });
+
+    // DM seeding preview: P2 > P1 by DM score; P3 (DM no-show) placed strictly below both
+    const previewDb = makeScriptedDb([
+      [
+        { id: 1, steamId: P1, status: "checked_in", wasWaitlisted: false, registeredAt: new Date() },
+        { id: 2, steamId: P2, status: "checked_in", wasWaitlisted: false, registeredAt: new Date() },
+        { id: 3, steamId: P3, status: "checked_in", wasWaitlisted: false, registeredAt: new Date() },
+      ],
+      [
+        { steamId: P2, placement: 1, score: 30, frags: 30, deaths: 12, suicides: 0, damageGiven: 3500 },
+        { steamId: P1, placement: 2, score: 25, frags: 25, deaths: 10, suicides: 0, damageGiven: 3000 },
+      ],
+      [
+        { steamId: P3, region: "eu-west", mu: 45, sigma: 3, ordinal: 36, displayRating: 2100, matchesPlayed: 30, gametype: "duel", seasonId: "all-time", mapName: "all" },
+      ],
+      [
+        { steamId: P1, latestName: "Alpha" },
+        { steamId: P2, latestName: "Beta" },
+        { steamId: P3, latestName: "Gamma" },
+      ],
+    ]);
+    const preview = await computeCeremonialDmSeedPreviewOp(previewDb.db, comp, dmSettings, () => 0.5);
+    expect(preview.participants.map((p) => p.steamId)).toEqual([P2, P1, P3]);
+    expect(preview.dmResultsBySteam.has(P2)).toBe(true);
+    expect(preview.dmResultsBySteam.has(P3)).toBe(false);
+
+    const applyDmSeedDb = makeScriptedDb([
+      [
+        { id: 1, steamId: P1, status: "checked_in", wasWaitlisted: false, registeredAt: new Date() },
+        { id: 2, steamId: P2, status: "checked_in", wasWaitlisted: false, registeredAt: new Date() },
+      ],
+      [{ steamId: P2, placement: 1, score: 30, frags: 30, deaths: 12, suicides: 0, damageGiven: 3500 }],
+      [],
+      [],
+    ]);
+    const applyRes = await applyCeremonialDmSeedsOp(applyDmSeedDb.db, comp, dmSettings, () => 0.5);
+    expect(applyRes).toEqual({ ok: true, data: { count: 2 } });
+
+    const skipDb = makeScriptedDb([]);
+    const skipRes = await applyCeremonialDmResultOp(skipDb.db, { ...comp, status: "ceremonial_dm" }, dmSettings, {
+      mode: "skip",
+    });
+    expect(skipRes).toEqual({ ok: true, data: { resultCount: 0 } });
+  });
+
+  it("supports veto reset and manual veto override with mappool & maxMaps validation", async () => {
+    const resetDb = makeScriptedDb([[{ id: 10 }]]);
+    expect(await resetMatchVetoOp(resetDb.db, 1, 10)).toEqual({ ok: true });
+    expect(resetDb.deletes).toHaveLength(1);
+
+    // Override rejected when vetoMode === "none"
+    expect(
+      await overrideMatchVetoOp(
+        makeScriptedDb([]).db,
+        { id: 1, mappoolSlugs: ["wfdm2", "wfdm6", "wfda1"] },
+        { vetoMode: "none" },
+        10,
+        ["wfdm2", "wfdm6", "wfda1"],
+      ),
+    ).toEqual({ ok: false, code: "veto_not_enabled" });
+
+    // Override rejected when map count != maxMaps (Bo5 with 1-map advantage needs 4 maps, not 3)
+    const wrongCountDb = makeScriptedDb([[{ id: 10, bestOf: 5, player1MapAdvantage: 1 }]]);
+    expect(
+      await overrideMatchVetoOp(
+        wrongCountDb.db,
+        { id: 1, mappoolSlugs: ["wfdm2", "wfdm6", "wfda1", "wfdm5", "wfdm1"] },
+        { vetoMode: "ban_first" },
+        10,
+        ["wfdm2", "wfdm6", "wfda1"],
+      ),
+    ).toMatchObject({ ok: false, code: "invalid_input" });
+
+    // Valid override for Bo3 (3 maps from 5-map pool) -> saves pickedMaps + bannedMaps + emits notify
+    const okOverrideDb = makeScriptedDb([[{ id: 10, bestOf: 3, player1MapAdvantage: 0 }]]);
+    const okOverride = await overrideMatchVetoOp(
+      okOverrideDb.db,
+      { id: 1, mappoolSlugs: ["wfdm2", "wfdm6", "wfda1", "wfdm5", "wfdm1"] },
+      { vetoMode: "pick_first" },
+      10,
+      ["wfdm6", "wfdm2", "wfda1"],
+    );
+    expect(okOverride).toEqual({
+      ok: true,
+      data: {
+        pickedMaps: ["wfdm6", "wfdm2", "wfda1"],
+        bannedMaps: ["wfdm5", "wfdm1"],
+      },
+    });
+    expect(okOverrideDb.inserts).toHaveLength(1);
+    expect(okOverrideDb.executedSql).toHaveLength(1); // pg_notify veto_completed
+  });
 });
 
 describe("Chunk 6: middleware Same-Origin, CSRF & no-store headers", () => {
@@ -977,9 +1276,11 @@ describe("Chunk 6: strict CSP compliance for organizer & admin templates and JS"
     "src/pages/competitions/manage/index.astro",
     "src/pages/competitions/[slug]/manage/index.astro",
     "src/pages/admin/competitions/index.astro",
+    "src/components/competitions/CupDetail.astro",
   ];
   const jsFiles = [
     "public/js/competition-manage.js",
+    "public/js/competition-detail.js",
   ];
 
   it("contains zero inline <script> tags, zero is:inline, zero <style>, zero style=, and zero inline event handlers", () => {

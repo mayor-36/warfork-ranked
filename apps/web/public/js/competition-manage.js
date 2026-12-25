@@ -1,4 +1,4 @@
-/* global document, window, fetch, navigator, Element, HTMLElement, HTMLInputElement, HTMLButtonElement, HTMLProgressElement, HTMLSelectElement, HTMLFormElement, DOMException */
+/* global document, window, fetch, navigator, Element, HTMLElement, HTMLInputElement, HTMLButtonElement, HTMLOptionElement, HTMLProgressElement, HTMLSelectElement, HTMLFormElement, DOMException */
 // Strict-CSP progressive enhancement for /competitions/manage,
 // /competitions/[slug]/manage, and /admin/competitions.
 // DOM-safe external script (textContent/replaceChildren only, class and data-attribute styling only).
@@ -107,16 +107,137 @@
       });
     };
 
-    const syncFormatOptions = () => {
+    const getSelectedFormat = () => {
       const selected = form.querySelector("[data-cup-format-radio]:checked");
-      if (!(selected instanceof HTMLInputElement)) return;
-      const isDouble = selected.value === "double_elim";
-      const gfOpt = form.querySelector("[data-option-gf-reset]");
+      return selected instanceof HTMLInputElement ? selected.value : "double_elim";
+    };
+
+    const getSelectedGfMode = () => {
+      const selected = form.querySelector("[data-gf-mode-radio]:checked");
+      return selected instanceof HTMLInputElement ? selected.value : "bracket_reset";
+    };
+
+    const getBestOfValue = (name, fallback) => {
+      const sel = form.querySelector(`select[name="${name}"]`);
+      if (!(sel instanceof HTMLSelectElement)) return fallback;
+      const v = Number.parseInt(sel.value, 10);
+      return Number.isFinite(v) ? v : fallback;
+    };
+
+    const computeMaxRequiredMaps = () => {
+      const format = getSelectedFormat();
+      const gfMode = getSelectedGfMode();
+      const defaultBo = getBestOfValue("defaultBestOf", 3);
+      const candidates = [defaultBo];
+      const stageNames =
+        format === "single_elim"
+          ? [
+              "bo_quarterFinals",
+              "bo_semiFinals",
+              "bo_thirdPlace",
+              "bo_winnersSemiFinals",
+              "bo_winnersFinal",
+              "bo_grandFinal",
+            ]
+          : [
+              "bo_quarterFinals",
+              "bo_semiFinals",
+              "bo_winnersSemiFinals",
+              "bo_winnersFinal",
+              "bo_losersEarly",
+              "bo_losersSemiFinal",
+              "bo_losersFinal",
+            ];
+      for (const name of stageNames) {
+        const bo = getBestOfValue(name, null);
+        if (bo !== null) candidates.push(bo);
+      }
+      if (format === "double_elim") {
+        const gfBo = getBestOfValue("bo_grandFinal", defaultBo);
+        const gfAdv = gfMode === "upper_advantage" ? 1 : 0;
+        candidates.push(Math.max(1, gfBo - gfAdv));
+        if (gfMode === "bracket_reset") {
+          const gfResetBo = getBestOfValue("bo_grandFinalReset", gfBo);
+          candidates.push(gfResetBo);
+        }
+      }
+      return Math.max(...candidates);
+    };
+
+    const syncVetoValidation = () => {
+      const vetoModeSel = form.querySelector("[data-veto-mode-select]");
+      const vetoVenueSel = form.querySelector("[data-veto-venue-select]");
+      const vetoStatus = form.querySelector("[data-veto-mappool-status]");
+      if (!(vetoModeSel instanceof HTMLSelectElement)) return;
+      const mode = vetoModeSel.value;
+      const enabled = mode !== "none";
+      if (vetoVenueSel instanceof HTMLSelectElement) {
+        vetoVenueSel.disabled = !enabled;
+        vetoVenueSel.classList.toggle("opacity-50", !enabled);
+      }
+      if (!enabled) {
+        vetoModeSel.setCustomValidity("");
+        if (vetoStatus instanceof HTMLElement) {
+          vetoStatus.textContent = "Map veto disabled. Players may pick maps from the cup mappool normally.";
+          vetoStatus.classList.remove("text-negative", "text-positive");
+        }
+        return;
+      }
+      const checkedCount = Array.from(form.querySelectorAll("[data-map-checkbox]")).filter(
+        (cb) => cb instanceof HTMLInputElement && cb.checked,
+      ).length;
+      const required = computeMaxRequiredMaps();
+      if (checkedCount < required) {
+        const msg = `Map veto requires at least ${required} selected maps (${checkedCount} currently selected).`;
+        vetoModeSel.setCustomValidity(msg);
+        if (vetoStatus instanceof HTMLElement) {
+          vetoStatus.textContent = msg;
+          vetoStatus.classList.add("text-negative");
+          vetoStatus.classList.remove("text-positive");
+        }
+      } else {
+        vetoModeSel.setCustomValidity("");
+        if (vetoStatus instanceof HTMLElement) {
+          vetoStatus.textContent = `Mappool OK: ${checkedCount} maps selected (minimum ${required} required for configured series lengths).`;
+          vetoStatus.classList.add("text-positive");
+          vetoStatus.classList.remove("text-negative");
+        }
+      }
+    };
+
+    const syncCeremonialDmOptions = () => {
+      const toggle = form.querySelector("[data-ceremonial-dm-toggle]");
+      if (!(toggle instanceof HTMLInputElement)) return;
+      const enabled = toggle.checked;
+      const seedingCb = form.querySelector("[data-ceremonial-dm-seeding]");
+      const seedingWrap = form.querySelector("[data-ceremonial-dm-seeding-wrap]");
+      if (seedingCb instanceof HTMLInputElement) {
+        seedingCb.disabled = !enabled;
+        if (!enabled) seedingCb.checked = false;
+      }
+      if (seedingWrap instanceof HTMLElement) {
+        seedingWrap.classList.toggle("opacity-50", !enabled);
+      }
+      form.querySelectorAll("[data-ceremonial-dm-field]").forEach((el) => {
+        if (el instanceof HTMLInputElement || el instanceof HTMLSelectElement) {
+          el.disabled = !enabled;
+          el.classList.toggle("opacity-50", !enabled);
+        }
+      });
+    };
+
+    const syncFormatOptions = () => {
+      const isDouble = getSelectedFormat() === "double_elim";
+      const gfMode = getSelectedGfMode();
+      const isUpperAdv = isDouble && gfMode === "upper_advantage";
+
+      const gfOpt = form.querySelector("[data-option-gf-mode]");
       const thirdOpt = form.querySelector("[data-option-third-place]");
       if (gfOpt instanceof HTMLElement) {
         gfOpt.classList.toggle("opacity-50", !isDouble);
-        const cb = gfOpt.querySelector("input");
-        if (cb instanceof HTMLInputElement) cb.disabled = !isDouble;
+        gfOpt.querySelectorAll("input").forEach((inp) => {
+          if (inp instanceof HTMLInputElement) inp.disabled = !isDouble;
+        });
       }
       if (thirdOpt instanceof HTMLElement) {
         thirdOpt.classList.toggle("opacity-50", isDouble);
@@ -126,6 +247,31 @@
           if (isDouble) cb.checked = false;
         }
       }
+
+      // Guard Grand Final Best-Of >= 3 when upper_advantage is selected
+      const gfSelect = form.querySelector('select[name="bo_grandFinal"]');
+      const defaultSelect = form.querySelector('select[name="defaultBestOf"]');
+      const gfResetSelect = form.querySelector('select[name="bo_grandFinalReset"]');
+      if (gfSelect instanceof HTMLSelectElement) {
+        const bo1Opt = gfSelect.querySelector('option[value="1"]');
+        if (bo1Opt instanceof HTMLOptionElement) {
+          bo1Opt.disabled = isUpperAdv;
+        }
+        const defaultBo = defaultSelect instanceof HTMLSelectElement
+          ? Number.parseInt(defaultSelect.value, 10)
+          : 3;
+        if (isUpperAdv) {
+          if (gfSelect.value === "1" || (gfSelect.value === "default" && defaultBo < 3)) {
+            gfSelect.value = "3";
+          }
+        }
+      }
+      if (gfResetSelect instanceof HTMLSelectElement) {
+        gfResetSelect.disabled = isUpperAdv;
+        gfResetSelect.classList.toggle("opacity-50", isUpperAdv);
+      }
+
+      syncVetoValidation();
     };
 
     form.querySelectorAll("[data-super-region-radio]").forEach((radio) => {
@@ -141,11 +287,30 @@
       });
     });
 
-    form.querySelectorAll("[data-cup-format-radio]").forEach((radio) => {
+    form.querySelectorAll("[data-cup-format-radio], [data-gf-mode-radio]").forEach((radio) => {
       radio.addEventListener("change", syncFormatOptions);
     });
 
+    form.querySelectorAll('select[name="defaultBestOf"], select[name^="bo_"]').forEach((sel) => {
+      sel.addEventListener("change", syncFormatOptions);
+    });
+
+    const dmToggle = form.querySelector("[data-ceremonial-dm-toggle]");
+    if (dmToggle instanceof HTMLInputElement) {
+      dmToggle.addEventListener("change", syncCeremonialDmOptions);
+    }
+
+    const vetoModeSel = form.querySelector("[data-veto-mode-select]");
+    if (vetoModeSel instanceof HTMLSelectElement) {
+      vetoModeSel.addEventListener("change", syncVetoValidation);
+    }
+
+    form.querySelectorAll("[data-map-checkbox]").forEach((cb) => {
+      cb.addEventListener("change", syncVetoValidation);
+    });
+
     syncRegions();
+    syncCeremonialDmOptions();
     syncFormatOptions();
 
     const poolSelect = form.querySelector("[data-clone-pool-select]");
@@ -176,6 +341,7 @@
         if (poolStatus) {
           poolStatus.textContent = `Applied ${applied} map${applied === 1 ? "" : "s"}.`;
         }
+        syncVetoValidation();
       });
     }
   });

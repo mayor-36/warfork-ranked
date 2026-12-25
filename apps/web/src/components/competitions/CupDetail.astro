@@ -6,11 +6,15 @@ import { formatBytes, formatUtcTimestamp } from "../../lib/format.js";
 import {
   formatBestOfSummary,
   formatExpiryCountdown,
+  getCeremonialDmStatusLabel,
   getCompetitionStatusLabel,
   getCupFormatLabel,
   getGameSourceLabel,
   getMatchStatusLabel,
   getRegistrationStatusLabel,
+  getVetoModeLabel,
+  getVetoRecordedVenueLabel,
+  getVetoVenueLabel,
   getVodStatusLabel,
   resolveCompetitionError,
   resolveCompetitionNotice,
@@ -40,9 +44,17 @@ const {
   errorCode,
 } = Astro.props;
 
-const { competition: comp, registrations, matches, matchHistory, mappool, servers } =
-  detail;
+const {
+  competition: comp,
+  ceremonialDm,
+  registrations,
+  matches,
+  matchHistory,
+  mappool,
+  servers,
+} = detail;
 const cup = comp.cup;
+const showCeremonialDmTab = Boolean(cup?.ceremonialDmEnabled || ceremonialDm);
 
 const noticeMessage = resolveCompetitionNotice(noticeCode);
 const errorMessage = resolveCompetitionError(errorCode);
@@ -159,8 +171,8 @@ if (thirdPlaceMatches.length > 0) {
   });
 }
 
-const bracketSig = `${comp.status}|${matches
-  .map((m) => `${m.matchKey}:${m.status}:${m.player1Wins}-${m.player2Wins}:${m.games.length}`)
+const bracketSig = `${comp.status}|${ceremonialDm?.status ?? ""}:${ceremonialDm?.results.length ?? 0}|${matches
+  .map((m) => `${m.matchKey}:${m.status}:${m.player1Wins}-${m.player2Wins}:${m.games.length}:${m.veto?.status ?? ""}`)
   .join(",")}`;
 
 const sortedRegistrations = [...registrations].sort((a, b) => {
@@ -333,9 +345,58 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
           <div>
             <div class="text-dim uppercase tracking-wider">Series Format</div>
             <div class="text-ink tabular-mono mt-0.5">
-              {formatBestOfSummary(cup.format, cup.bestOfRules)}
+              {formatBestOfSummary(cup.format, cup.bestOfRules, cup.grandFinalMode)}
+            </div>
+            {cup.vetoMode !== "none" && (
+              <div class="text-muted tabular-mono mt-0.5 text-[11px]">
+                Veto: {getVetoModeLabel(cup.vetoMode)} ({getVetoVenueLabel(cup.vetoVenue)})
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {comp.status === "ceremonial_dm" && ceremonialDm && (
+        <div class="border-war/50 bg-war/10 flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-xs">
+          <div class="space-y-0.5">
+            <div class="text-war font-semibold uppercase tracking-wider">
+              Ceremonial First Match (FFA Deathmatch) — {getCeremonialDmStatusLabel(ceremonialDm.status)}
+            </div>
+            <div class="text-ink tabular-mono">
+              Map: <strong>{ceremonialDm.mapName}</strong> · {ceremonialDm.timeLimitMin} min
+              {cup?.ceremonialDmDeterminesSeeding && " · Determines bracket seeding"}
             </div>
           </div>
+          {ceremonialDm.server && (
+            <div class="flex flex-wrap items-center gap-2">
+              <code
+                id="ceremonial-dm-connect"
+                data-copy-value={`/connect ${ceremonialDm.server.connectAddress}`}
+                class="tabular-mono text-ink"
+              >
+                /connect {ceremonialDm.server.connectAddress}
+              </code>
+              <span class="wf-copy">
+                <button
+                  type="button"
+                  class="wf-copy-button border-border bg-canvas text-ink hover:border-fork cursor-pointer border px-2 py-1"
+                  aria-label={`Copy /connect ${ceremonialDm.server.connectAddress}`}
+                  {...({ command: "--copy", commandfor: "ceremonial-dm-connect" } as Record<string, string>)}
+                >
+                  Copy
+                </button>
+                <span class="wf-copy-tip" role="status"></span>
+              </span>
+              {ceremonialDm.server.steamUrl && (
+                <a
+                  href={ceremonialDm.server.steamUrl}
+                  class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 border px-2.5 py-1 font-semibold no-underline"
+                >
+                  Join DM
+                </a>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -555,6 +616,19 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
       >
         Match History ({matchHistory.length})
       </button>
+      {showCeremonialDmTab && (
+        <button
+          type="button"
+          id="tab-ceremonial-dm"
+          class="wf-tab"
+          role="tab"
+          aria-selected="false"
+          tabindex="-1"
+          data-tab-key="ceremonial-dm"
+        >
+          Ceremonial DM{ceremonialDm && ceremonialDm.results.length > 0 ? ` (${ceremonialDm.results.length})` : ""}
+        </button>
+      )}
     </div>
 
     {/* Bracket Panel */}
@@ -667,6 +741,9 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                                     {m.matchKey} · Bo{m.bestOf}
                                   </span>
                                   <span class="flex items-center gap-1.5">
+                                    {m.player1MapAdvantage === 1 && (
+                                      <span class="text-positive font-semibold">1–0 (UB Adv)</span>
+                                    )}
                                     {m.isWalkover && <span class="text-war font-semibold">WO</span>}
                                     {hasActiveVod && <span class="text-fork font-semibold">VOD…</span>}
                                     {!hasActiveVod && (hasReadyVod || m.externalVodUrl) && (
@@ -1022,6 +1099,119 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
         </div>
       </div>
     </div>
+
+    {/* Ceremonial DM Panel */}
+    {showCeremonialDmTab && (
+      <div
+        role="tabpanel"
+        aria-labelledby="tab-ceremonial-dm"
+        data-tab-panel="ceremonial-dm"
+        {...hiddenUntilFoundAttrs}
+      >
+        <div class="border-border bg-surface space-y-4 border p-4">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-ink text-sm font-semibold uppercase tracking-wider">
+                Ceremonial First Match (FFA Deathmatch)
+              </h2>
+              <div class="text-muted tabular-mono mt-1 flex flex-wrap items-center gap-2 text-xs">
+                <span>
+                  Status:{" "}
+                  <strong class="text-ink uppercase">
+                    {ceremonialDm ? getCeremonialDmStatusLabel(ceremonialDm.status) : "Scheduled"}
+                  </strong>
+                </span>
+                <span>·</span>
+                <span>Map: <strong class="text-ink">{ceremonialDm?.mapName ?? cup?.ceremonialDmMap ?? mappool[0]?.slug ?? "TBD"}</strong></span>
+                <span>·</span>
+                <span>Time Limit: <strong class="text-ink">{ceremonialDm?.timeLimitMin ?? cup?.ceremonialDmTimeLimitMin ?? 10}m</strong></span>
+                {cup?.ceremonialDmDeterminesSeeding && (
+                  <>
+                    <span>·</span>
+                    <span class="text-war">Determines Bracket Seeding</span>
+                  </>
+                )}
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              {ceremonialDm?.matchId && (
+                <a
+                  href={`/matches/${ceremonialDm.matchId}`}
+                  class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 border px-3 py-1 font-semibold no-underline"
+                >
+                  Match #{ceremonialDm.matchId} &rarr;
+                </a>
+              )}
+              {ceremonialDm?.demoUrl && (
+                <a
+                  href={ceremonialDm.demoUrl}
+                  download={ceremonialDm.demoFilename ?? undefined}
+                  class="border-border bg-canvas text-ink hover:border-fork border px-3 py-1 font-medium no-underline"
+                >
+                  Download Demo .wfdz22
+                </a>
+              )}
+            </div>
+          </div>
+
+          {!ceremonialDm || ceremonialDm.results.length === 0 ? (
+            <div class="border-border bg-canvas text-muted border px-4 py-6 text-center text-sm">
+              {ceremonialDm?.status === "skipped"
+                ? "Ceremonial DM was skipped for this cup."
+                : "Ceremonial DM results will appear here once the FFA Deathmatch completes."}
+            </div>
+          ) : (
+            <div class="overflow-x-auto">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-right">#</th>
+                    <th class="text-left">Player</th>
+                    <th class="text-right">Score</th>
+                    <th class="text-right">Frags</th>
+                    <th class="text-right">Deaths</th>
+                    <th class="text-right">Damage</th>
+                    <th class="text-left">Source</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ceremonialDm.results.map((row) => {
+                    const pLink = getPlayerLink(row.player);
+                    return (
+                      <tr>
+                        <td class="tabular-mono text-right font-semibold">#{row.placement}</td>
+                        <td>
+                          <div class="inline-flex items-center gap-2">
+                            <CountryFlag code={row.player.countryCode} />
+                            {pLink ? (
+                              <a
+                                href={pLink}
+                                class="text-ink hover:text-fork font-medium no-underline hover:underline"
+                              >
+                                <WarforkName raw={row.player.nameRaw} />
+                              </a>
+                            ) : (
+                              <span class="font-medium">
+                                <WarforkName raw={row.player.nameRaw} />
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td class="tabular-mono text-right font-semibold text-ink">{row.score}</td>
+                        <td class="tabular-mono text-right">{row.frags}</td>
+                        <td class="tabular-mono text-right text-muted">{row.deaths}</td>
+                        <td class="tabular-mono text-right">{row.damageGiven}</td>
+                        <td class="tabular-mono text-muted text-xs">{getGameSourceLabel(row.source)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    )}
   </div>
 
   {/* Mappool & Live Open Servers Strip */}
@@ -1167,6 +1357,11 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
             <span class="border-border bg-canvas text-ink tabular-mono border px-1.5 py-0.5 font-semibold">
               Bo{m.bestOf}
             </span>
+            {m.player1MapAdvantage === 1 && (
+              <span class="border-positive/50 bg-positive/10 text-positive tabular-mono border px-1.5 py-0.5 font-semibold">
+                1–0 (UB Adv)
+              </span>
+            )}
             <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 uppercase">
               {getMatchStatusLabel(m.status)}
             </span>
@@ -1269,6 +1464,63 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                   >
                     Join
                   </a>
+                )}
+              </div>
+            </div>
+          )}
+
+          {m.veto && (
+            <div class="space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-muted text-xs font-semibold uppercase tracking-wider">
+                  Map Veto
+                </h2>
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 uppercase">
+                    {getVetoModeLabel(m.veto.mode)}
+                  </span>
+                  <span class="border-border bg-canvas text-fork tabular-mono border px-1.5 py-0.5 uppercase">
+                    {getVetoRecordedVenueLabel(m.veto.venue)}
+                  </span>
+                  <span class="border-border bg-canvas text-ink tabular-mono border px-1.5 py-0.5 uppercase">
+                    {m.veto.status}
+                  </span>
+                </div>
+              </div>
+              <div class="border-border bg-canvas space-y-2 border p-3 text-xs">
+                {m.veto.coinTossWinner && (
+                  <div class="text-muted">
+                    Coin toss winner:{" "}
+                    <span class="text-ink font-semibold">
+                      <WarforkName raw={m.veto.coinTossWinner.nameRaw} />
+                    </span>
+                  </div>
+                )}
+                {m.veto.steps.length > 0 && (
+                  <ol class="flex flex-wrap gap-1.5">
+                    {m.veto.steps.map((st) => (
+                      <li
+                        class:list={[
+                          "tabular-mono border px-1.5 py-0.5 text-[11px]",
+                          st.action === "ban"
+                            ? "border-negative/40 bg-negative/10 text-negative"
+                            : st.action === "decider"
+                              ? "border-war/50 bg-war/10 text-war"
+                              : "border-positive/40 bg-positive/10 text-positive",
+                        ]}
+                      >
+                        {st.action === "decider"
+                          ? `Decider: ${st.mapSlug}`
+                          : `${st.actorPlayer?.nameClean ?? st.actor} ${st.action === "ban" ? "banned" : "picked"} ${st.mapSlug}`}
+                      </li>
+                    ))}
+                  </ol>
+                )}
+                {m.veto.pickedMaps.length > 0 && (
+                  <div class="text-ink tabular-mono">
+                    <span class="text-muted">Map order:</span>{" "}
+                    {m.veto.pickedMaps.map((slug, idx) => `Map ${idx + 1}: ${slug}`).join(" → ")}
+                  </div>
                 )}
               </div>
             </div>

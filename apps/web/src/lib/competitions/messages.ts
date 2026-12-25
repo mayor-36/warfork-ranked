@@ -3,10 +3,14 @@ import {
   type CompetitionStatus,
   type CompetitionType,
   type CupBestOfRules,
+  type CupCeremonialDmStatus,
   type CupFormat,
+  type CupGrandFinalMode,
   type CupMatchGameSource,
   type CupMatchStatus,
   type CupRegistrationStatus,
+  type CupVetoMode,
+  type CupVetoVenue,
   type CupVodStatus,
 } from "@warfork-ranked/shared";
 
@@ -71,6 +75,7 @@ const COMPETITION_STATUS_LABELS: Readonly<Record<CompetitionStatus, string>> = {
   registration: "Registration Open",
   check_in: "Check-In Open",
   check_in_closed: "Check-In Closed",
+  ceremonial_dm: "Ceremonial DM",
   in_progress: "Live",
   completed: "Completed",
   cancelled: "Cancelled",
@@ -89,6 +94,60 @@ const CUP_FORMAT_LABELS: Readonly<Record<CupFormat, string>> = {
 
 export function getCupFormatLabel(format: CupFormat | string): string {
   return CUP_FORMAT_LABELS[format as CupFormat] ?? format;
+}
+
+const GRAND_FINAL_MODE_LABELS: Readonly<Record<CupGrandFinalMode, string>> = {
+  bracket_reset: "Bracket Reset (GF-1 + GF-2)",
+  upper_advantage: "1-Map Advantage (UB starts 1–0)",
+};
+
+export function getGrandFinalModeLabel(mode: CupGrandFinalMode | string): string {
+  return GRAND_FINAL_MODE_LABELS[mode as CupGrandFinalMode] ?? mode;
+}
+
+const VETO_MODE_LABELS: Readonly<Record<CupVetoMode, string>> = {
+  none: "None",
+  ban_first: "Ban-First (Ban→Pick)",
+  pick_first: "Pick-First (Pick→Ban)",
+};
+
+export function getVetoModeLabel(mode: CupVetoMode | string): string {
+  return VETO_MODE_LABELS[mode as CupVetoMode] ?? mode;
+}
+
+const VETO_VENUE_LABELS: Readonly<Record<CupVetoVenue, string>> = {
+  either: "Either (Discord or In-Game)",
+  discord_only: "Discord Only",
+  ingame_only: "In-Game Only",
+};
+
+export function getVetoVenueLabel(venue: CupVetoVenue | string): string {
+  return VETO_VENUE_LABELS[venue as CupVetoVenue] ?? venue;
+}
+
+const VETO_RECORDED_VENUE_LABELS: Readonly<Record<string, string>> = {
+  discord: "Discord",
+  ingame: "In-Game",
+  manual: "Manual Override",
+};
+
+export function getVetoRecordedVenueLabel(venue: string | null | undefined): string {
+  if (!venue) return "Pending";
+  return VETO_RECORDED_VENUE_LABELS[venue] ?? venue;
+}
+
+const CEREMONIAL_DM_STATUS_LABELS: Readonly<Record<CupCeremonialDmStatus, string>> = {
+  pending: "Pending",
+  provisioned: "Server Ready",
+  in_progress: "Live",
+  completed: "Completed",
+  skipped: "Skipped",
+};
+
+export function getCeremonialDmStatusLabel(
+  status: CupCeremonialDmStatus | string,
+): string {
+  return CEREMONIAL_DM_STATUS_LABELS[status as CupCeremonialDmStatus] ?? status;
 }
 
 const REGISTRATION_STATUS_LABELS: Readonly<Record<CupRegistrationStatus, string>> = {
@@ -154,6 +213,7 @@ export function getSafeExternalVodHref(
 export function formatBestOfSummary(
   format: CupFormat,
   rules: CupBestOfRules,
+  grandFinalMode: CupGrandFinalMode = "bracket_reset",
 ): string {
   const parts: string[] = [`Default Bo${rules.defaultBestOf}`];
   if (rules.quarterFinals) parts.push(`QF Bo${rules.quarterFinals}`);
@@ -168,7 +228,11 @@ export function formatBestOfSummary(
     if (rules.losersSemiFinal) parts.push(`LSF Bo${rules.losersSemiFinal}`);
     if (rules.losersFinal) parts.push(`LF Bo${rules.losersFinal}`);
     if (rules.grandFinal) parts.push(`GF Bo${rules.grandFinal}`);
-    if (rules.grandFinalReset) parts.push(`Reset Bo${rules.grandFinalReset}`);
+    if (grandFinalMode === "upper_advantage") {
+      parts.push("1–0 UB Adv");
+    } else if (rules.grandFinalReset) {
+      parts.push(`Reset Bo${rules.grandFinalReset}`);
+    }
   }
   return parts.join(" · ");
 }

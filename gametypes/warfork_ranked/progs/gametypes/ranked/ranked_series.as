@@ -1,21 +1,24 @@
 /*
-Warfork Ranked — Best-of-N Duel Series Callvote & Player Lock (AngelScript)
+Warfork Ranked — Best-of-N Duel Series Callvote, Player Lock & Auto-Map Queue (AngelScript)
 License: MIT
 
 Registers:
-  - `callvote series <bo1|bo3|bo5>`
-  - console command `series` (prints current series state & running score)
+  - `callvote series <bo1|bo3|bo5|bo7>`
+  - console command `series` (prints current series state, running score & map queue)
 
 Persists active series state across map changes in `ranked/series_state.dat`:
-  SERIES <bestOf> <winsA> <winsB> <updatedUnix> <steamIdA> "<nameA>" <steamIdB> "<nameB>"
+  SERIES <bestOf> <winsA> <winsB> <advantageA> <cupMatchId> <updatedUnix> <steamIdA> "<nameA>" <steamIdB> "<nameB>"
+  MAPS <currentIdx> <map1> <map2> ...
 
-While a Bo3/Bo5 series is active:
+While a series is active:
   - `gametype.hasChallengersQueue` is forced `false`.
   - Non-participants attempting to join TEAM_ALPHA / TEAM_BETA are returned to
     TEAM_SPECTATOR with a private notice.
   - Decisive matches (including forfeits) matching the locked SteamID pair
-    increment the running score and announce progress, resetting on completion,
-    `callvote series bo1`, 120s reconnect grace expiry, or 60s empty server.
+    increment the running score and announce progress, auto-loading the next
+    map in `mapQueue` after a 5s postmatch countdown when a queue is active,
+    and resetting on completion, `callvote series bo1`, 120s reconnect grace
+    expiry, or 60s empty server.
 */
 
 const String WF_RANKED_SERIES_STATE_FILE = "ranked/series_state.dat";
@@ -26,20 +29,27 @@ const int64 WF_RANKED_SERIES_RECONNECT_GRACE_MS = 120000;
 const int64 WF_RANKED_SERIES_EMPTY_RESET_MS = 60000;
 const int64 WF_RANKED_SERIES_CHECK_MS = 1000;
 const int64 WF_RANKED_SERIES_WARN_COOLDOWN_MS = 1500;
+const int64 WF_RANKED_SERIES_NEXT_MAP_DELAY_MS = 5000;
 
 bool g_wfSeriesActive = false;
 int g_wfSeriesBestOf = 1;
 int g_wfSeriesWinsA = 0;
 int g_wfSeriesWinsB = 0;
+int g_wfSeriesAdvantageA = 0;
+int g_wfSeriesCupMatchId = 0;
 int64 g_wfSeriesUpdatedUnix = 0;
 String g_wfSeriesSteamIdA = "";
 String g_wfSeriesNameA = "";
 String g_wfSeriesSteamIdB = "";
 String g_wfSeriesNameB = "";
+String[] g_wfSeriesMapQueue;
+int g_wfSeriesMapIndex = 0;
 
 int64 g_wfSeriesLastCheckTime = 0;
 int64 g_wfSeriesEmptySinceTime = -1;
 bool g_wfSeriesMatchRecorded = false;
+int64 g_wfSeriesNextMapLoadTime = -1;
+String g_wfSeriesNextMapTarget = "";
 int64[] g_wfSeriesLastKickWarnTime;
 
 // ---------------------------------------------------------------------------
@@ -49,6 +59,16 @@ int64[] g_wfSeriesLastKickWarnTime;
 int WF_Series_WinsNeeded( int bestOf )
 {
     return ( bestOf / 2 ) + 1;
+}
+
+bool WF_Series_IsValidBestOf( int bestOf )
+{
+    return bestOf == 1 || bestOf == 3 || bestOf == 5 || bestOf == 7;
+}
+
+bool WF_Series_IsActiveForCupMatch( int cupMatchId )
+{
+    return g_wfSeriesActive && cupMatchId > 0 && g_wfSeriesCupMatchId == cupMatchId;
 }
 
 String WF_Series_SanitizeQuotedName( const String &in rawName )
@@ -72,19 +92,54 @@ String WF_Series_SanitizeQuotedName( const String &in rawName )
     return outStr;
 }
 
+void WF_Series_ApplyRemainingMaplist()
+{
+    if ( g_wfSeriesMapQueue.length() == 0 )
+        return;
+
+    int startIdx = g_wfSeriesMapIndex;
+    if ( startIdx < 0 )
+        startIdx = 0;
+
+    String joined = "";
+    for ( uint i = uint( startIdx ); i < g_wfSeriesMapQueue.length(); i++ )
+    {
+        String m = g_wfSeriesMapQueue[i];
+        if ( m.empty() )
+            continue;
+        if ( !joined.empty() )
+            joined += " ";
+        joined += m;
+    }
+
+    if ( !joined.empty() )
+    {
+        Cvar maplistCvar( "g_maplist", "", 0 );
+        maplistCvar.set( joined );
+        Cvar enforceCvar( "g_enforce_map_pool", "0", 0 );
+        enforceCvar.set( "1" );
+    }
+}
+
 void WF_Series_ResetMemory()
 {
     g_wfSeriesActive = false;
     g_wfSeriesBestOf = 1;
     g_wfSeriesWinsA = 0;
     g_wfSeriesWinsB = 0;
+    g_wfSeriesAdvantageA = 0;
+    g_wfSeriesCupMatchId = 0;
     g_wfSeriesUpdatedUnix = 0;
     g_wfSeriesSteamIdA = "";
     g_wfSeriesNameA = "";
     g_wfSeriesSteamIdB = "";
     g_wfSeriesNameB = "";
+    g_wfSeriesMapQueue.resize( 0 );
+    g_wfSeriesMapIndex = 0;
     g_wfSeriesEmptySinceTime = -1;
     g_wfSeriesMatchRecorded = false;
+    g_wfSeriesNextMapLoadTime = -1;
+    g_wfSeriesNextMapTarget = "";
 }
 
 void WF_Series_SaveState()
@@ -93,9 +148,20 @@ void WF_Series_SaveState()
         + g_wfSeriesBestOf + " "
         + g_wfSeriesWinsA + " "
         + g_wfSeriesWinsB + " "
+        + g_wfSeriesAdvantageA + " "
+        + g_wfSeriesCupMatchId + " "
         + g_wfSeriesUpdatedUnix + " "
         + g_wfSeriesSteamIdA + " \"" + WF_Series_SanitizeQuotedName( g_wfSeriesNameA ) + "\" "
         + g_wfSeriesSteamIdB + " \"" + WF_Series_SanitizeQuotedName( g_wfSeriesNameB ) + "\"\n";
+
+    if ( g_wfSeriesMapQueue.length() > 0 )
+    {
+        content += "MAPS " + g_wfSeriesMapIndex;
+        for ( uint i = 0; i < g_wfSeriesMapQueue.length(); i++ )
+            content += " " + g_wfSeriesMapQueue[i];
+        content += "\n";
+    }
+
     G_WriteFile( WF_RANKED_SERIES_STATE_FILE, content );
 }
 
@@ -131,6 +197,7 @@ void WF_Series_LoadState()
         gametype.hasChallengersQueue = true;
         return;
     }
+    cursor = nextCursor;
 
     String tag = line.getToken( 0 );
     if ( tag != "SERIES" )
@@ -142,15 +209,69 @@ void WF_Series_LoadState()
     int bestOf = line.getToken( 1 ).toInt();
     int winsA = line.getToken( 2 ).toInt();
     int winsB = line.getToken( 3 ).toInt();
-    int64 updatedUnix = WF_Ranked_ParseInt64( line.getToken( 4 ) );
-    String steamIdA = line.getToken( 5 );
-    String nameA = line.getToken( 6 );
-    String steamIdB = line.getToken( 7 );
-    String nameB = line.getToken( 8 );
+    int advantageA = 0;
+    int cupMatchId = 0;
+    int64 updatedUnix = 0;
+    String steamIdA = "";
+    String nameA = "";
+    String steamIdB = "";
+    String nameB = "";
+
+    // Support both Phase 6B 11-token format and legacy 9-token format cleanly.
+    String tok7 = line.getToken( 7 );
+    if ( WF_Ranked_IsValidSteamId64( tok7 ) )
+    {
+        advantageA = line.getToken( 4 ).toInt();
+        cupMatchId = line.getToken( 5 ).toInt();
+        updatedUnix = WF_Ranked_ParseInt64( line.getToken( 6 ) );
+        steamIdA = tok7;
+        nameA = line.getToken( 8 );
+        steamIdB = line.getToken( 9 );
+        nameB = line.getToken( 10 );
+    }
+    else
+    {
+        updatedUnix = WF_Ranked_ParseInt64( line.getToken( 4 ) );
+        steamIdA = line.getToken( 5 );
+        nameA = line.getToken( 6 );
+        steamIdB = line.getToken( 7 );
+        nameB = line.getToken( 8 );
+    }
+
+    String[] loadedMaps;
+    int loadedMapIndex = 0;
+    String mapsLine;
+    if ( WF_Ranked_NextLine( text, cursor, nextCursor, mapsLine ) )
+    {
+        if ( mapsLine.getToken( 0 ) == "MAPS" )
+        {
+            loadedMapIndex = mapsLine.getToken( 1 ).toInt();
+            if ( loadedMapIndex < 0 )
+                loadedMapIndex = 0;
+            uint tokIdx = 2;
+            while ( true )
+            {
+                String tokMap = mapsLine.getToken( tokIdx ).tolower();
+                if ( tokMap.empty() )
+                    break;
+                tokIdx++;
+                if ( WF_Mappools_IsValidMapSlug( tokMap ) )
+                {
+                    uint pos = loadedMaps.length();
+                    loadedMaps.resize( pos + 1 );
+                    loadedMaps[pos] = tokMap;
+                }
+            }
+        }
+    }
 
     int64 ageSec = localTime - updatedUnix;
     int winsNeeded = WF_Series_WinsNeeded( bestOf );
-    bool valid = ( bestOf == 3 || bestOf == 5 )
+    bool bestOfAllowed = ( bestOf == 3 || bestOf == 5 || bestOf == 7 )
+        || ( bestOf == 1 && ( cupMatchId > 0 || loadedMaps.length() > 0 ) );
+    bool valid = bestOfAllowed
+        && ( advantageA == 0 || advantageA == 1 )
+        && cupMatchId >= 0
         && winsA >= 0 && winsB >= 0
         && winsA < winsNeeded && winsB < winsNeeded
         && updatedUnix > 0
@@ -171,15 +292,78 @@ void WF_Series_LoadState()
     g_wfSeriesBestOf = bestOf;
     g_wfSeriesWinsA = winsA;
     g_wfSeriesWinsB = winsB;
+    g_wfSeriesAdvantageA = advantageA;
+    g_wfSeriesCupMatchId = cupMatchId;
     g_wfSeriesUpdatedUnix = updatedUnix;
     g_wfSeriesSteamIdA = steamIdA;
     g_wfSeriesNameA = WF_Series_SanitizeQuotedName( nameA );
     g_wfSeriesSteamIdB = steamIdB;
     g_wfSeriesNameB = WF_Series_SanitizeQuotedName( nameB );
+    g_wfSeriesMapQueue = loadedMaps;
+    g_wfSeriesMapIndex = loadedMapIndex;
     gametype.hasChallengersQueue = false;
 
+    if ( g_wfSeriesMapQueue.length() > 0 )
+        WF_Series_ApplyRemainingMaplist();
+
     G_Print( "[warfork-ranked] Restored active Bo" + g_wfSeriesBestOf + " series: "
-        + g_wfSeriesNameA + " " + g_wfSeriesWinsA + " - " + g_wfSeriesWinsB + " " + g_wfSeriesNameB + "\n" );
+        + g_wfSeriesNameA + " " + g_wfSeriesWinsA + " - " + g_wfSeriesWinsB + " " + g_wfSeriesNameB
+        + " (cupMatchId=" + g_wfSeriesCupMatchId + ", maps=" + g_wfSeriesMapQueue.length()
+        + ", idx=" + g_wfSeriesMapIndex + ")\n" );
+}
+
+// Public API called by `ranked_veto.as` when a veto completes or when a
+// pre-vetoed Discord cup assignment is locked in.
+void WF_Series_StartWithQueue(
+    int bestOf,
+    int advantageA,
+    int cupMatchId,
+    const String &in steamIdA,
+    const String &in nameA,
+    const String &in steamIdB,
+    const String &in nameB,
+    const String[] &in mapQueue )
+{
+    if ( !WF_Series_IsValidBestOf( bestOf ) )
+        return;
+    if ( !WF_Ranked_IsValidSteamId64( steamIdA ) || !WF_Ranked_IsValidSteamId64( steamIdB ) || steamIdA == steamIdB )
+        return;
+
+    int cleanAdv = ( advantageA == 1 && bestOf >= 3 ) ? 1 : 0;
+
+    WF_Series_ResetMemory();
+    g_wfSeriesActive = true;
+    g_wfSeriesBestOf = bestOf;
+    g_wfSeriesAdvantageA = cleanAdv;
+    g_wfSeriesWinsA = cleanAdv;
+    g_wfSeriesWinsB = 0;
+    g_wfSeriesCupMatchId = ( cupMatchId > 0 ) ? cupMatchId : 0;
+    g_wfSeriesUpdatedUnix = localTime;
+    g_wfSeriesSteamIdA = steamIdA;
+    g_wfSeriesNameA = WF_Series_SanitizeQuotedName( nameA );
+    g_wfSeriesSteamIdB = steamIdB;
+    g_wfSeriesNameB = WF_Series_SanitizeQuotedName( nameB );
+    g_wfSeriesMapIndex = 0;
+
+    for ( uint i = 0; i < mapQueue.length(); i++ )
+    {
+        String slug = mapQueue[i].tolower();
+        if ( WF_Mappools_IsValidMapSlug( slug ) )
+        {
+            uint pos = g_wfSeriesMapQueue.length();
+            g_wfSeriesMapQueue.resize( pos + 1 );
+            g_wfSeriesMapQueue[pos] = slug;
+        }
+    }
+
+    gametype.hasChallengersQueue = false;
+    WF_Series_SaveState();
+    WF_Series_ApplyRemainingMaplist();
+
+    G_Print( "[warfork-ranked] Started queued Bo" + g_wfSeriesBestOf + " series (advA="
+        + g_wfSeriesAdvantageA + ", cupMatchId=" + g_wfSeriesCupMatchId
+        + ", maps=" + g_wfSeriesMapQueue.length() + "): "
+        + g_wfSeriesNameA + " vs " + g_wfSeriesNameB + "\n" );
 }
 
 bool WF_Series_IsParticipantSteamId( const String &in steamId )
@@ -205,7 +389,7 @@ void WF_Ranked_Series_Init()
     g_wfSeriesLastCheckTime = 0;
     WF_Series_ResetKickCooldowns();
 
-    G_RegisterCallvote( "series", "bo1, bo3, or bo5", "string", "Switch between Bo1, Bo3, and Bo5 with the current duel participants" );
+    G_RegisterCallvote( "series", "bo1, bo3, bo5, or bo7", "string", "Switch between Bo1, Bo3, Bo5, and Bo7 with the current duel participants" );
     G_RegisterCommand( "series" );
 
     WF_Series_LoadState();
@@ -216,6 +400,8 @@ void WF_Ranked_Series_OnSpawnGametype()
     g_wfSeriesLastCheckTime = 0;
     g_wfSeriesEmptySinceTime = -1;
     g_wfSeriesMatchRecorded = false;
+    g_wfSeriesNextMapLoadTime = -1;
+    g_wfSeriesNextMapTarget = "";
     WF_Series_ResetKickCooldowns();
 
     WF_Series_LoadState();
@@ -224,6 +410,8 @@ void WF_Ranked_Series_OnSpawnGametype()
 void WF_Ranked_Series_OnMatchStart()
 {
     g_wfSeriesMatchRecorded = false;
+    g_wfSeriesNextMapLoadTime = -1;
+    g_wfSeriesNextMapTarget = "";
 }
 
 // Returns false when a non-participant tried to join TEAM_ALPHA / TEAM_BETA
@@ -338,6 +526,21 @@ void WF_Ranked_Series_OnMatchEnd()
             + " (" + winScore + " - " + loseScore + ")! Returning to Bo1.\n" );
         WF_Series_ClearState();
     }
+    else if ( g_wfSeriesMapQueue.length() > 0 && g_wfSeriesMapIndex + 1 < int( g_wfSeriesMapQueue.length() ) )
+    {
+        g_wfSeriesMapIndex++;
+        String nextMap = g_wfSeriesMapQueue[uint( g_wfSeriesMapIndex )];
+        WF_Series_SaveState();
+        WF_Series_ApplyRemainingMaplist();
+
+        g_wfSeriesNextMapTarget = nextMap;
+        g_wfSeriesNextMapLoadTime = WF_Ranked_GetMonoClockMs() + WF_RANKED_SERIES_NEXT_MAP_DELAY_MS;
+
+        WF_Ranked_PrintChunked( null,
+            "^2[SERIES Bo" + g_wfSeriesBestOf + "]^7 "
+            + g_wfSeriesNameA + "^7 " + g_wfSeriesWinsA + " - " + g_wfSeriesWinsB + " " + g_wfSeriesNameB
+            + "^7 — Next map: ^3" + nextMap + "^7 (loading in 5s)\n" );
+    }
     else
     {
         WF_Series_SaveState();
@@ -354,6 +557,24 @@ void WF_Ranked_Series_OnThink()
         return;
 
     int64 nowMono = WF_Ranked_GetMonoClockMs();
+
+    // Auto-load next map in mapQueue once the 5s postmatch countdown completes.
+    if ( g_wfSeriesNextMapLoadTime >= 0 && !g_wfSeriesNextMapTarget.empty() )
+    {
+        if ( nowMono >= g_wfSeriesNextMapLoadTime )
+        {
+            String targetMap = g_wfSeriesNextMapTarget;
+            g_wfSeriesNextMapLoadTime = -1;
+            g_wfSeriesNextMapTarget = "";
+            if ( WF_Mappools_IsValidMapSlug( targetMap ) )
+            {
+                G_Print( "[warfork-ranked] Auto-loading next series map: " + targetMap + "\n" );
+                G_CmdExecute( "map " + targetMap + "\n" );
+            }
+            return;
+        }
+    }
+
     if ( nowMono - g_wfSeriesLastCheckTime < WF_RANKED_SERIES_CHECK_MS )
         return;
     g_wfSeriesLastCheckTime = nowMono;
@@ -418,30 +639,39 @@ void WF_Ranked_Series_OnThink()
 // Callvote & Console Command Handlers
 // ---------------------------------------------------------------------------
 
+int WF_Series_ParseModeBestOf( const String &in mode )
+{
+    if ( mode == "bo1" ) return 1;
+    if ( mode == "bo3" ) return 3;
+    if ( mode == "bo5" ) return 5;
+    if ( mode == "bo7" ) return 7;
+    return -1;
+}
+
 bool WF_Ranked_Series_OnVoteValidate( Client @client, const String &in argsString )
 {
     String mode = argsString.getToken( 1 ).tolower();
     Entity @callerEnt = ( @client != null ) ? @client.getEnt() : null;
+    int targetBestOf = WF_Series_ParseModeBestOf( mode );
 
-    if ( mode != "bo1" && mode != "bo3" && mode != "bo5" )
+    if ( targetBestOf < 0 )
     {
         if ( @callerEnt != null )
-            G_PrintMsg( callerEnt, "^3[SERIES]^7 Usage: callvote series <bo1|bo3|bo5>\n" );
+            G_PrintMsg( callerEnt, "^3[SERIES]^7 Usage: callvote series <bo1|bo3|bo5|bo7>\n" );
         return false;
     }
 
-    if ( mode == "bo1" )
+    if ( targetBestOf == 1 )
     {
         if ( !g_wfSeriesActive )
         {
             if ( @callerEnt != null )
-                G_PrintMsg( callerEnt, "^3[SERIES]^7 No active Bo3/Bo5 series to cancel.\n" );
+                G_PrintMsg( callerEnt, "^3[SERIES]^7 No active series to cancel.\n" );
             return false;
         }
         return true;
     }
 
-    int targetBestOf = ( mode == "bo5" ) ? 5 : 3;
     if ( g_wfSeriesActive && g_wfSeriesBestOf == targetBestOf )
     {
         if ( @callerEnt != null )
@@ -477,18 +707,17 @@ bool WF_Ranked_Series_OnVoteValidate( Client @client, const String &in argsStrin
 bool WF_Ranked_Series_OnVotePassed( Client @client, const String &in argsString )
 {
     String mode = argsString.getToken( 1 ).tolower();
+    int targetBestOf = WF_Series_ParseModeBestOf( mode );
 
-    if ( mode == "bo1" )
+    if ( targetBestOf == 1 )
     {
         WF_Series_ClearState();
         WF_Ranked_PrintChunked( null, "^3[SERIES]^7 Series cancelled; returning to standard Bo1.\n" );
         return true;
     }
 
-    if ( mode != "bo3" && mode != "bo5" )
+    if ( targetBestOf != 3 && targetBestOf != 5 && targetBestOf != 7 )
         return false;
-
-    int targetBestOf = ( mode == "bo5" ) ? 5 : 3;
 
     Team @alpha = @G_GetTeam( TEAM_ALPHA );
     Team @beta = @G_GetTeam( TEAM_BETA );
@@ -510,17 +739,18 @@ bool WF_Ranked_Series_OnVotePassed( Client @client, const String &in argsString 
         return true;
     }
 
+    WF_Series_ResetMemory();
     g_wfSeriesActive = true;
     g_wfSeriesBestOf = targetBestOf;
     g_wfSeriesWinsA = 0;
     g_wfSeriesWinsB = 0;
+    g_wfSeriesAdvantageA = 0;
+    g_wfSeriesCupMatchId = 0;
     g_wfSeriesUpdatedUnix = localTime;
     g_wfSeriesSteamIdA = sidA;
     g_wfSeriesNameA = WF_Series_SanitizeQuotedName( entA.client.name );
     g_wfSeriesSteamIdB = sidB;
     g_wfSeriesNameB = WF_Series_SanitizeQuotedName( entB.client.name );
-    g_wfSeriesEmptySinceTime = -1;
-    g_wfSeriesMatchRecorded = false;
     gametype.hasChallengersQueue = false;
 
     WF_Series_SaveState();
@@ -545,14 +775,33 @@ void WF_Ranked_Series_OnCommand( Client @client )
     if ( !g_wfSeriesActive )
     {
         WF_Ranked_PrintChunked( ent,
-            "^5[SERIES]^7 Standard Bo1 (no active series). Use ^3callvote series bo3^7 or ^3bo5^7 to lock a series.\n" );
+            "^5[SERIES]^7 Standard Bo1 (no active series). Use ^3callvote series bo3^7, ^3bo5^7, or ^3bo7^7 to lock a series.\n" );
         return;
     }
 
     int winsNeeded = WF_Series_WinsNeeded( g_wfSeriesBestOf );
+    String advTag = ( g_wfSeriesAdvantageA == 1 ) ? " ^6[1-0 UB Adv]^7" : "";
     String msg = "^2[SERIES Bo" + g_wfSeriesBestOf + "]^7 "
         + g_wfSeriesNameA + "^7 " + g_wfSeriesWinsA + " - " + g_wfSeriesWinsB + " " + g_wfSeriesNameB
-        + "^7 (First to " + winsNeeded + ")\n"
-        + "^9  Use ^3callvote series bo1^9 to cancel and restore challenger queue.^7\n";
+        + "^7 (First to " + winsNeeded + ")" + advTag + "\n";
+
+    if ( g_wfSeriesMapQueue.length() > 0 )
+    {
+        msg += "  ^5Map Order:^7 ";
+        for ( uint i = 0; i < g_wfSeriesMapQueue.length(); i++ )
+        {
+            if ( i > 0 )
+                msg += " -> ";
+            if ( int( i ) == g_wfSeriesMapIndex )
+                msg += "^2[" + g_wfSeriesMapQueue[i] + "]^7";
+            else if ( int( i ) < g_wfSeriesMapIndex )
+                msg += "^9" + g_wfSeriesMapQueue[i] + "^7";
+            else
+                msg += g_wfSeriesMapQueue[i];
+        }
+        msg += "\n";
+    }
+
+    msg += "^9  Use ^3callvote series bo1^9 to cancel and restore challenger queue.^7\n";
     WF_Ranked_PrintChunked( ent, msg );
 }

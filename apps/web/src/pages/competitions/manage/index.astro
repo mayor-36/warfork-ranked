@@ -2,6 +2,12 @@
 import {
   COMPETITION_SUPER_REGIONS,
   CUP_BEST_OF_VALUES,
+  CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MAX_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MIN_TIME_LIMIT,
+  CUP_GRAND_FINAL_MODES,
+  CUP_VETO_MODES,
+  CUP_VETO_VENUES,
   SUPER_REGION_LABELS,
   SUPER_REGION_MEMBERS,
   getRegionLabel,
@@ -29,6 +35,9 @@ import {
 import {
   getCompetitionStatusLabel,
   getCupFormatLabel,
+  getGrandFinalModeLabel,
+  getVetoModeLabel,
+  getVetoVenueLabel,
 } from "../../../lib/competitions/messages.js";
 import { formatUtcTimestamp } from "../../../lib/format.js";
 
@@ -92,6 +101,12 @@ if (Astro.request.method === "POST") {
     });
   }
 
+  const ceremonialDmEnabled = formBoolean(formData, "ceremonialDmEnabled");
+  const ceremonialDmTimeLimitRaw = Number.parseInt(
+    formString(formData, "ceremonialDmTimeLimitMin"),
+    10,
+  );
+
   const rawInput = {
     slug: formString(formData, "slug"),
     title: formString(formData, "title"),
@@ -107,7 +122,17 @@ if (Astro.request.method === "POST") {
     seedingMode: formString(formData, "seedingMode") || "auto_ordinal",
     allowAnyMapAutoPull: formBoolean(formData, "allowAnyMapAutoPull"),
     hasThirdPlaceMatch: formBoolean(formData, "hasThirdPlaceMatch"),
-    grandFinalReset: formBoolean(formData, "grandFinalReset"),
+    grandFinalMode: formString(formData, "grandFinalMode") || "bracket_reset",
+    ceremonialDmEnabled,
+    ceremonialDmDeterminesSeeding: ceremonialDmEnabled
+      ? formBoolean(formData, "ceremonialDmDeterminesSeeding")
+      : false,
+    ceremonialDmMap: formString(formData, "ceremonialDmMap") || null,
+    ceremonialDmTimeLimitMin: Number.isFinite(ceremonialDmTimeLimitRaw)
+      ? ceremonialDmTimeLimitRaw
+      : CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT,
+    vetoMode: formString(formData, "vetoMode") || "none",
+    vetoVenue: formString(formData, "vetoVenue") || "either",
     bestOfRules: parseBestOfRulesFromForm(formData),
     autoProvisionServers: formBoolean(formData, "autoProvisionServers"),
   };
@@ -159,7 +184,7 @@ const [managedList, formChoices] = auth.ok
       listManagedCompetitions(auth.access),
       loadCreateCupFormChoices(auth.access),
     ])
-  : [{ items: [], activeOwnedCount: 0 }, { maps: [], pickupPools: [] }];
+  : [{ items: [], activeOwnedCount: 0 }, { maps: [], allMaps: [], pickupPools: [] }];
 
 const defaultStartDate = new Date(Date.now() + 2 * 60 * 60 * 1000);
 defaultStartDate.setUTCMinutes(0, 0, 0);
@@ -637,26 +662,140 @@ const stageRuleFields = [
 
               <fieldset class="border-border border p-3">
                 <legend class="text-muted px-1 text-xs font-semibold uppercase tracking-wider">
-                  Options
+                  Grand Final &amp; Options
                 </legend>
-                <div class="grid gap-2 text-sm sm:grid-cols-2">
-                  <label class="flex cursor-pointer items-center gap-2" data-option-gf-reset>
-                    <input type="checkbox" name="grandFinalReset" value="true" checked />
-                    <span>Grand Finals bracket reset (Double Elim)</span>
-                  </label>
-                  <label class="flex cursor-pointer items-center gap-2" data-option-third-place>
-                    <input type="checkbox" name="hasThirdPlaceMatch" value="true" />
-                    <span>3rd-place decider match (Single Elim)</span>
-                  </label>
-                  <label class="flex cursor-pointer items-center gap-2">
-                    <input type="checkbox" name="autoProvisionServers" value="true" checked />
-                    <span>Auto-provision servers via Discord bot</span>
-                  </label>
-                  <label class="flex cursor-pointer items-center gap-2">
-                    <input type="checkbox" name="allowAnyMapAutoPull" value="true" />
-                    <span>Allow auto-pull from any map (ignore mappool filter)</span>
-                  </label>
+                <div class="space-y-3 text-sm">
+                  <div class="border-border bg-canvas border p-2.5" data-option-gf-mode>
+                    <div class="text-muted mb-1.5 text-xs font-semibold uppercase tracking-wider">
+                      Grand Final Format (Double Elim)
+                    </div>
+                    <div class="flex flex-wrap gap-4">
+                      {CUP_GRAND_FINAL_MODES.map((mode) => (
+                        <label class="flex cursor-pointer items-center gap-2 text-xs">
+                          <input
+                            type="radio"
+                            name="grandFinalMode"
+                            value={mode}
+                            checked={mode === "bracket_reset"}
+                            data-gf-mode-radio
+                          />
+                          <span>{getGrandFinalModeLabel(mode)}</span>
+                        </label>
+                      ))}
+                    </div>
+                    <p class="wf-comp-field-help mt-1">
+                      1-Map Advantage gives the Upper Bracket champion a 1–0 lead in GF-1 with no GF-2 reset (requires Bo3, Bo5, or Bo7).
+                    </p>
+                  </div>
+
+                  <div class="grid gap-2 sm:grid-cols-2">
+                    <label class="flex cursor-pointer items-center gap-2" data-option-third-place>
+                      <input type="checkbox" name="hasThirdPlaceMatch" value="true" />
+                      <span>3rd-place decider match (Single Elim)</span>
+                    </label>
+                    <label class="flex cursor-pointer items-center gap-2">
+                      <input type="checkbox" name="autoProvisionServers" value="true" checked />
+                      <span>Auto-provision servers via Discord bot</span>
+                    </label>
+                    <label class="flex cursor-pointer items-center gap-2">
+                      <input type="checkbox" name="allowAnyMapAutoPull" value="true" />
+                      <span>Allow auto-pull from any map (ignore mappool filter)</span>
+                    </label>
+                  </div>
                 </div>
+              </fieldset>
+
+              <fieldset class="border-border border p-3">
+                <legend class="text-muted px-1 text-xs font-semibold uppercase tracking-wider">
+                  Ceremonial First Match (FFA Deathmatch)
+                </legend>
+                <div class="space-y-3 text-sm">
+                  <div class="flex flex-wrap gap-5">
+                    <label class="flex cursor-pointer items-center gap-2">
+                      <input type="checkbox" name="ceremonialDmEnabled" value="true" data-ceremonial-dm-toggle />
+                      <span>Enable Ceremonial DM before bracket launch</span>
+                    </label>
+                    <label class="flex cursor-pointer items-center gap-2" data-ceremonial-dm-seeding-wrap>
+                      <input type="checkbox" name="ceremonialDmDeterminesSeeding" value="true" data-ceremonial-dm-seeding />
+                      <span>Use DM standings to determine bracket seeding</span>
+                    </label>
+                  </div>
+                  <div class="grid gap-4 sm:grid-cols-2" data-ceremonial-dm-fields>
+                    <div>
+                      <label for="cup-dm-map" class="text-muted block text-xs">DM Map</label>
+                      <select
+                        id="cup-dm-map"
+                        name="ceremonialDmMap"
+                        data-ceremonial-dm-field
+                        class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs"
+                      >
+                        <option value="">First map from cup mappool</option>
+                        {formChoices.allMaps.map((m) => (
+                          <option value={m.slug}>{m.slug} — {m.displayName}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label for="cup-dm-timelimit" class="text-muted block text-xs">
+                        DM Time Limit ({CUP_CEREMONIAL_DM_MIN_TIME_LIMIT}–{CUP_CEREMONIAL_DM_MAX_TIME_LIMIT} min)
+                      </label>
+                      <input
+                        id="cup-dm-timelimit"
+                        name="ceremonialDmTimeLimitMin"
+                        type="number"
+                        min={CUP_CEREMONIAL_DM_MIN_TIME_LIMIT}
+                        max={CUP_CEREMONIAL_DM_MAX_TIME_LIMIT}
+                        value={CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT}
+                        data-ceremonial-dm-field
+                        class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </fieldset>
+
+              <fieldset class="border-border border p-3">
+                <legend class="text-muted px-1 text-xs font-semibold uppercase tracking-wider">
+                  Map Veto (Coin Toss)
+                </legend>
+                <div class="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <label for="cup-veto-mode" class="text-muted block text-xs">Veto Mode</label>
+                    <select
+                      id="cup-veto-mode"
+                      name="vetoMode"
+                      data-veto-mode-select
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs"
+                    >
+                      {CUP_VETO_MODES.map((mode) => (
+                        <option value={mode} selected={mode === "none"}>
+                          {getVetoModeLabel(mode)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label for="cup-veto-venue" class="text-muted block text-xs">Veto Venue</label>
+                    <select
+                      id="cup-veto-venue"
+                      name="vetoVenue"
+                      data-veto-venue-select
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs"
+                    >
+                      {CUP_VETO_VENUES.map((venue) => (
+                        <option value={venue} selected={venue === "either"}>
+                          {getVetoVenueLabel(venue)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <p
+                  data-veto-mappool-status
+                  role="status"
+                  aria-live="polite"
+                  class="wf-comp-field-help mt-2"
+                ></p>
               </fieldset>
 
               <div class="flex items-center justify-end gap-3">

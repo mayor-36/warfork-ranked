@@ -15,6 +15,7 @@ from sidecar.warfork_ranked_sidecar import (
     SidecarRunner,
     atomic_write_text,
     format_clip_perms_dat,
+    format_cup_assignment_dat,
     format_mappools_dat,
     format_match_result_dat,
     format_moderation_dat,
@@ -304,6 +305,39 @@ class SidecarFormattingTests(unittest.TestCase):
         self.assertEqual(lines[3], 'POOL classic "Classic"')
         self.assertEqual(len(lines), 4)
 
+    def test_format_cup_assignment_dat_active_and_none(self) -> None:
+        ver, text = format_cup_assignment_dat({"version": "assign_none_1", "assignment": None})
+        self.assertEqual(ver, "assign_none_1")
+        self.assertEqual(text.strip().splitlines(), ["VERSION assign_none_1", "NONE"])
+
+        ver2, text2 = format_cup_assignment_dat(
+            {
+                "version": "assign_42//v1",
+                "assignment": {
+                    "cupMatchId": 42,
+                    "competitionId": 7,
+                    "bestOf": 5,
+                    "player1MapAdvantage": 1,
+                    "vetoMode": "ban_first",
+                    "vetoVenue": "either",
+                    "vetoStatus": "completed",
+                    "player1SteamId": "76561198000000001",
+                    "player2SteamId": "76561198000000002",
+                    "poolMaps": ["wfdm1", "wfdm2", "wfdm5", "wfdm6", "wfdm12"],
+                    "pickedMaps": ["wfdm12", "wfdm5", "wfdm1", "wfdm2"],
+                },
+            }
+        )
+        self.assertEqual(ver2, "assign_42v1")
+        lines = text2.strip().splitlines()
+        self.assertEqual(lines[0], "VERSION assign_42v1")
+        self.assertEqual(
+            lines[1],
+            "ASSIGN 42 7 5 1 ban_first either completed 76561198000000001 76561198000000002",
+        )
+        self.assertEqual(lines[2], "POOL wfdm1 wfdm2 wfdm5 wfdm6 wfdm12")
+        self.assertEqual(lines[3], "PICKED wfdm12 wfdm5 wfdm1 wfdm2")
+
 
 class MockHubState:
     def __init__(self) -> None:
@@ -311,8 +345,28 @@ class MockHubState:
         self.moderation_requests: list[str | None] = []
         self.clip_perms_requests: list[str | None] = []
         self.mappools_requests: list[str | None] = []
+        self.cup_assignment_requests: list[str | None] = []
+        self.veto_events: list[dict] = []
         self.moderation_events: list[dict] = []
         self.ingest_requests: list[dict] = []
+        self.cup_assignment_snapshot: dict = {
+            "version": "assign_v1",
+            "assignment": {
+                "cupMatchId": 42,
+                "competitionId": 7,
+                "bestOf": 5,
+                "player1MapAdvantage": 1,
+                "vetoMode": "ban_first",
+                "vetoVenue": "either",
+                "vetoStatus": "pending",
+                "player1SteamId": "76561198000000001",
+                "player2SteamId": "76561198000000002",
+                "poolMaps": ["wfdm1", "wfdm2", "wfdm5", "wfdm6", "wfdm12"],
+                "pickedMaps": [],
+            },
+        }
+        self.next_cup_assignment_status = 200
+        self.next_veto_events_status = 200
         self.mappools_snapshot = {
             "version": "mpver1",
             "generatedAt": "2026-12-25T17:00:00Z",
@@ -398,6 +452,7 @@ def make_handler(state: MockHubState):
                 "/api/internal/moderation",
                 "/api/internal/clips/permissions",
                 "/api/internal/mappools",
+                "/api/internal/cup-assignment",
             ):
                 self.send_response(404)
                 self.end_headers()
@@ -463,6 +518,23 @@ def make_handler(state: MockHubState):
                     self.end_headers()
                     return
                 body = json.dumps(state.mappools_snapshot).encode("utf-8")
+            elif self.path == "/api/internal/cup-assignment":
+                state.cup_assignment_requests.append(inm)
+                if state.next_cup_assignment_status != 200:
+                    err_body = json.dumps({"error": "cup assignment unavailable"}).encode("utf-8")
+                    self.send_response(state.next_cup_assignment_status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
+                etag = f'"{state.cup_assignment_snapshot["version"]}"'
+                if inm == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                body = json.dumps(state.cup_assignment_snapshot).encode("utf-8")
             else:
                 state.ratings_requests.append(inm)
                 if state.next_ratings_status != 200:
@@ -488,7 +560,11 @@ def make_handler(state: MockHubState):
             self.wfile.write(body)
 
         def do_POST(self) -> None:
-            if self.path not in ("/api/internal/matches/ingest", "/api/internal/moderation/events"):
+            if self.path not in (
+                "/api/internal/matches/ingest",
+                "/api/internal/moderation/events",
+                "/api/internal/competitions/veto-events",
+            ):
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -504,6 +580,18 @@ def make_handler(state: MockHubState):
             if self._maybe_redirect():
                 return
             payload = json.loads(raw_req.decode("utf-8"))
+            if self.path == "/api/internal/competitions/veto-events":
+                state.veto_events.append(payload)
+                if state.next_veto_events_status >= 400:
+                    body = json.dumps({"error": f"veto status {state.next_veto_events_status}"}).encode("utf-8")
+                else:
+                    body = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(state.next_veto_events_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/api/internal/moderation/events":
                 state.moderation_events.append(payload)
                 events = payload.get("events", [])
@@ -1241,6 +1329,147 @@ class SidecarIntegrationTests(unittest.TestCase):
                 runner.tick(now_mono=61.0, now_unix=1061)
                 self.assertEqual((rt.ranked_dir / "mappools.ver").read_text().strip(), "mpver3")
                 self.assertEqual(rt.mappools_sync_retry.attempts, 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_sync_cup_assignment_poll_veto_events_and_dm_matchlog_ingest(self) -> None:
+        hub_state = MockHubState()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub_state))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                basewf = Path(tmpdir) / "basewf"
+                (basewf / "matchlogs").mkdir(parents=True)
+                cfg = SidecarConfig(
+                    hub_url=f"http://127.0.0.1:{port}",
+                    poll_match_interval_ms=250,
+                    sync_ratings_interval_sec=30.0,
+                    sync_cup_assignment_interval_sec=5.0,
+                    poll_veto_events_interval_sec=1.5,
+                    request_timeout_sec=5.0,
+                    instances=[
+                        InstanceConfig(
+                            slug="eu-duel-1",
+                            basewf_path=basewf,
+                            api_token="wfr_test_token",
+                        )
+                    ],
+                )
+                runner = SidecarRunner(cfg)
+                rt = runner.runtimes[0]
+
+                # 1. sync_cup_assignment writes cup_assignment.dat strictly BEFORE cup_assignment.ver.
+                write_order: list[str] = []
+                orig_atomic_write = sidecar_mod.atomic_write_text
+
+                def spy_atomic_write(target: Path, content: str) -> None:
+                    if target.name in ("cup_assignment.dat", "cup_assignment.ver"):
+                        write_order.append(target.name)
+                    orig_atomic_write(target, content)
+
+                with mock.patch.object(sidecar_mod, "atomic_write_text", side_effect=spy_atomic_write):
+                    self.assertTrue(runner.sync_cup_assignment(rt, force=True, now_mono=0.0))
+
+                self.assertEqual(write_order, ["cup_assignment.dat", "cup_assignment.ver"])
+                self.assertEqual((rt.ranked_dir / "cup_assignment.ver").read_text().strip(), "assign_v1")
+                dat_text = (rt.ranked_dir / "cup_assignment.dat").read_text()
+                self.assertIn("VERSION assign_v1", dat_text)
+                self.assertIn(
+                    "ASSIGN 42 7 5 1 ban_first either pending 76561198000000001 76561198000000002",
+                    dat_text,
+                )
+
+                # 2. Subsequent sync sends If-None-Match -> 304 without rewriting files.
+                write_order.clear()
+                with mock.patch.object(sidecar_mod, "atomic_write_text", side_effect=spy_atomic_write):
+                    self.assertTrue(runner.sync_cup_assignment(rt, force=False, now_mono=5.0))
+                self.assertEqual(hub_state.cup_assignment_requests[-1], '"assign_v1"')
+                self.assertEqual(write_order, [])
+
+                # 3. poll_veto_events: 5xx retains file & retries after backoff, 2xx deletes file.
+                evt_started = rt.veto_events_dir / "1798000001_42_started.json"
+                atomic_write_text(
+                    evt_started,
+                    json.dumps(
+                        {
+                            "eventType": "veto_started",
+                            "cupMatchId": 42,
+                            "coinTossWinnerSteamId": "76561198000000001",
+                            "firstActorSteamId": "76561198000000001",
+                            "secondActorSteamId": "76561198000000002",
+                            "occurredAt": "2026-12-25T23:00:01Z",
+                        }
+                    ),
+                )
+                hub_state.next_veto_events_status = 503
+                self.assertEqual(runner.poll_veto_events(rt, now_mono=10.0), 0)
+                self.assertTrue(evt_started.exists())
+                self.assertIn(evt_started.name, rt.veto_event_retries)
+
+                # Still in backoff at 10.5s
+                self.assertEqual(runner.poll_veto_events(rt, now_mono=10.5), 0)
+                self.assertEqual(len(hub_state.veto_events), 1)
+
+                # Retry at 11.5s succeeds with 200 and deletes file
+                hub_state.next_veto_events_status = 200
+                self.assertEqual(runner.poll_veto_events(rt, now_mono=11.5), 1)
+                self.assertFalse(evt_started.exists())
+                self.assertNotIn(evt_started.name, rt.veto_event_retries)
+
+                # 4. poll_veto_events: 409 Conflict archives file out of veto_events/ without retrying.
+                evt_conflict = rt.veto_events_dir / "1798000002_42_started.json"
+                atomic_write_text(
+                    evt_conflict,
+                    json.dumps(
+                        {
+                            "eventType": "veto_started",
+                            "cupMatchId": 42,
+                            "coinTossWinnerSteamId": "76561198000000002",
+                            "firstActorSteamId": "76561198000000002",
+                            "secondActorSteamId": "76561198000000001",
+                        }
+                    ),
+                )
+                hub_state.next_veto_events_status = 409
+                self.assertEqual(runner.poll_veto_events(rt, now_mono=13.0), 0)
+                self.assertFalse(evt_conflict.exists())
+                self.assertTrue((rt.veto_events_dir / "archived" / evt_conflict.name).exists())
+                self.assertNotIn(evt_conflict.name, rt.veto_event_retries)
+
+                # 5. *_dm_*.json matchlog is ingested cleanly identically to *_duel_*.json.
+                dm_match_file = rt.matchlogs_dir / "1798000100_dm_wfdm2_a1b2c3d4e5f6.json"
+                atomic_write_text(
+                    dm_match_file,
+                    json.dumps(
+                        {
+                            "schemaVersion": 1,
+                            "matchUuid": "1798000100_dm_wfdm2_a1b2c3d4e5f6",
+                            "serverSlug": "eu-duel-1",
+                            "gametype": "dm",
+                            "gametypeVariant": "dm_ranked",
+                            "map": "wfdm2",
+                            "teams": [{"teamIndex": 0, "score": 25, "players": []}],
+                        }
+                    ),
+                )
+                hub_state.next_ingest_status = 200
+                hub_state.next_ingest_response = {
+                    "status": "ingested",
+                    "matchUuid": "1798000100_dm_wfdm2_a1b2c3d4e5f6",
+                    "regionLabel": "EU",
+                    "map": "wfdm2",
+                    "isRanked": False,
+                    "unrankedReason": "unsupported_gametype",
+                    "players": [],
+                }
+                self.assertTrue(runner.poll_instance_matchlogs(rt, now_mono=15.0, now_unix=1798000105))
+                self.assertIn(dm_match_file.name, rt.sent_set)
+                self.assertEqual(hub_state.ingest_requests[-1]["gametype"], "dm")
+                self.assertEqual(hub_state.ingest_requests[-1]["gametypeVariant"], "dm_ranked")
         finally:
             server.shutdown()
             server.server_close()

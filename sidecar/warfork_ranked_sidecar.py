@@ -469,6 +469,53 @@ def format_mappools_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
     return version, "\n".join(lines) + "\n"
 
 
+def format_cup_assignment_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
+    """Formats `/api/internal/cup-assignment` JSON into `(version, cup_assignment_dat_text)`."""
+    version = sanitize_token(snapshot.get("version"), "0")
+    lines: list[str] = [f"VERSION {version}"]
+
+    assignment = snapshot.get("assignment")
+    if not isinstance(assignment, dict):
+        lines.append("NONE")
+        return version, "\n".join(lines) + "\n"
+
+    cup_match_id = int(assignment.get("cupMatchId", 0))
+    competition_id = int(assignment.get("competitionId", 0))
+    best_of = int(assignment.get("bestOf", 3))
+    p1_advantage = 1 if int(assignment.get("player1MapAdvantage", 0)) == 1 else 0
+    veto_mode = sanitize_token(assignment.get("vetoMode"), "none").lower()
+    veto_venue = sanitize_token(assignment.get("vetoVenue"), "either").lower()
+    veto_status = sanitize_token(assignment.get("vetoStatus"), "pending").lower()
+    p1_steam_id = sanitize_token(assignment.get("player1SteamId"), "-")
+    p2_steam_id = sanitize_token(assignment.get("player2SteamId"), "-")
+
+    lines.append(
+        f"ASSIGN {cup_match_id} {competition_id} {best_of} {p1_advantage} "
+        f"{veto_mode} {veto_venue} {veto_status} {p1_steam_id} {p2_steam_id}"
+    )
+
+    def _clean_map_list(raw_list: Any) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                if not isinstance(item, str):
+                    continue
+                slug = sanitize_token(item, "").lower()
+                if slug and slug not in seen:
+                    seen.add(slug)
+                    cleaned.append(slug)
+        return cleaned
+
+    pool_maps = _clean_map_list(assignment.get("poolMaps"))
+    picked_maps = _clean_map_list(assignment.get("pickedMaps"))
+
+    lines.append(("POOL " + " ".join(pool_maps)) if pool_maps else "POOL")
+    lines.append(("PICKED " + " ".join(picked_maps)) if picked_maps else "PICKED")
+
+    return version, "\n".join(lines) + "\n"
+
+
 @dataclass
 class RetryState:
     attempts: int = 0
@@ -505,6 +552,11 @@ class InstanceRuntime:
     mappools_etag: str | None = None
     last_mappools_sync_ts: float = field(default_factory=lambda: float("-inf"))
     mappools_sync_retry: RetryState = field(default_factory=RetryState)
+    cup_assignment_etag: str | None = None
+    last_cup_assignment_sync_ts: float = field(default_factory=lambda: float("-inf"))
+    cup_assignment_sync_retry: RetryState = field(default_factory=RetryState)
+    last_veto_events_poll_ts: float = field(default_factory=lambda: float("-inf"))
+    veto_event_retries: dict[str, RetryState] = field(default_factory=dict)
     mod_event_retry: RetryState = field(default_factory=RetryState)
     sent_files: list[str] = field(default_factory=list)
     sent_set: set[str] = field(default_factory=set)
@@ -521,6 +573,10 @@ class InstanceRuntime:
     @property
     def mod_events_dir(self) -> Path:
         return self.ranked_dir / "mod_events"
+
+    @property
+    def veto_events_dir(self) -> Path:
+        return self.ranked_dir / "veto_events"
 
     @property
     def state_file(self) -> Path:
@@ -570,6 +626,8 @@ class SidecarConfig:
     sync_moderation_interval_sec: float = 15.0
     sync_clip_perms_interval_sec: float = 15.0
     sync_mappools_interval_sec: float = 15.0
+    sync_cup_assignment_interval_sec: float = 5.0
+    poll_veto_events_interval_sec: float = 1.5
 
 
 def load_config(path: Path) -> SidecarConfig:
@@ -580,6 +638,8 @@ def load_config(path: Path) -> SidecarConfig:
     sync_mod_sec = max(5.0, float(raw.get("syncModerationIntervalSec", 15.0)))
     sync_clip_sec = max(5.0, float(raw.get("syncClipPermsIntervalSec", 15.0)))
     sync_mappools_sec = max(5.0, float(raw.get("syncMappoolsIntervalSec", 15.0)))
+    sync_cup_assign_sec = max(1.0, float(raw.get("syncCupAssignmentIntervalSec", 5.0)))
+    poll_veto_sec = max(0.25, float(raw.get("pollVetoEventsIntervalSec", 1.5)))
     timeout_sec = max(1.0, float(raw.get("requestTimeoutSec", 5.0)))
 
     instances: list[InstanceConfig] = []
@@ -602,6 +662,8 @@ def load_config(path: Path) -> SidecarConfig:
         sync_moderation_interval_sec=sync_mod_sec,
         sync_clip_perms_interval_sec=sync_clip_sec,
         sync_mappools_interval_sec=sync_mappools_sec,
+        sync_cup_assignment_interval_sec=sync_cup_assign_sec,
+        poll_veto_events_interval_sec=poll_veto_sec,
         request_timeout_sec=timeout_sec,
         instances=instances,
     )
@@ -616,6 +678,7 @@ class SidecarRunner:
         for rt in self.runtimes:
             rt.ranked_dir.mkdir(parents=True, exist_ok=True)
             rt.mod_events_dir.mkdir(parents=True, exist_ok=True)
+            rt.veto_events_dir.mkdir(parents=True, exist_ok=True)
             rt.load_state()
 
     def _http_request(
@@ -920,6 +983,209 @@ class SidecarRunner:
                 self.sync_mappools(rt, force=force, now_mono=mono_val)
             except Exception as exc:
                 log.exception("[%s] Unexpected error syncing mappools: %s", rt.config.slug, exc)
+
+    def sync_cup_assignment(
+        self,
+        rt: InstanceRuntime,
+        force: bool = False,
+        now_mono: float | None = None,
+    ) -> bool:
+        """Polls `GET /api/internal/cup-assignment` with ETag caching and writes `.dat` before `.ver`."""
+        now_val = time.monotonic() if now_mono is None else now_mono
+        headers: dict[str, str] = {}
+        dat_path = rt.ranked_dir / "cup_assignment.dat"
+        ver_path = rt.ranked_dir / "cup_assignment.ver"
+        files_present = _has_valid_snapshot_files(dat_path, ver_path)
+        if not force and files_present:
+            if not rt.cup_assignment_etag:
+                rt.cup_assignment_etag = _read_existing_etag(dat_path, ver_path)
+            if rt.cup_assignment_etag:
+                headers["If-None-Match"] = f'"{rt.cup_assignment_etag}"'
+
+        try:
+            status, _, raw_body = self._http_request(
+                "GET",
+                "/api/internal/cup-assignment",
+                rt.config.api_token,
+                extra_headers=headers,
+            )
+        except Exception as exc:
+            delay = _advance_backoff(rt.cup_assignment_sync_retry, now_val)
+            log.warning("[%s] Cup assignment sync failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
+            return False
+
+        if status == 304:
+            rt.last_cup_assignment_sync_ts = now_val
+            rt.cup_assignment_sync_retry = RetryState()
+            return True
+
+        if status != 200:
+            delay = _advance_backoff(rt.cup_assignment_sync_retry, now_val)
+            log.warning("[%s] Cup assignment sync returned HTTP %d; retry in %.1fs", rt.config.slug, status, delay)
+            return False
+
+        try:
+            snapshot = json.loads(raw_body.decode("utf-8"))
+            version, assign_dat = format_cup_assignment_dat(snapshot)
+        except Exception as exc:
+            delay = _advance_backoff(rt.cup_assignment_sync_retry, now_val)
+            log.error("[%s] Failed to parse cup assignment snapshot (%s); retry in %.1fs", rt.config.slug, exc, delay)
+            return False
+
+        # Write cup_assignment.dat BEFORE cup_assignment.ver so AngelScript never reads stale data.
+        try:
+            atomic_write_text(dat_path, assign_dat)
+            atomic_write_text(ver_path, f"{version}\n")
+        except OSError as exc:
+            delay = _advance_backoff(rt.cup_assignment_sync_retry, now_val)
+            log.error("[%s] Failed to write cup assignment files (%s); retry in %.1fs", rt.config.slug, exc, delay)
+            return False
+
+        rt.cup_assignment_etag = version
+        rt.last_cup_assignment_sync_ts = now_val
+        rt.cup_assignment_sync_retry = RetryState()
+        log.info("[%s] Synced cup assignment snapshot version=%s", rt.config.slug, rt.cup_assignment_etag)
+        return True
+
+    def sync_all_cup_assignments(self, force: bool = False, now_mono: float | None = None) -> None:
+        mono_val = time.monotonic() if now_mono is None else now_mono
+        for rt in self.runtimes:
+            try:
+                self.sync_cup_assignment(rt, force=force, now_mono=mono_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error syncing cup assignment: %s", rt.config.slug, exc)
+
+    def poll_veto_events(
+        self,
+        rt: InstanceRuntime,
+        now_mono: float | None = None,
+    ) -> int:
+        """Scans `<basewf>/ranked/veto_events/*.json` and POSTs each to `/api/internal/competitions/veto-events`."""
+        now_val = time.monotonic() if now_mono is None else now_mono
+        rt.last_veto_events_poll_ts = now_val
+
+        if not rt.veto_events_dir.is_dir():
+            return 0
+
+        files = sorted(
+            p for p in rt.veto_events_dir.iterdir()
+            if p.is_file() and p.name.lower().endswith(".json") and not p.name.startswith(".")
+        )
+
+        present_names = {p.name for p in files}
+        for stale_name in list(rt.veto_event_retries.keys()):
+            if stale_name not in present_names:
+                rt.veto_event_retries.pop(stale_name, None)
+
+        if not files:
+            return 0
+
+        forwarded = 0
+        for fpath in files:
+            filename = fpath.name
+            retry = rt.veto_event_retries.get(filename)
+            if retry is not None and now_val < retry.next_retry_ts:
+                continue
+
+            try:
+                if fpath.stat().st_size > MAX_MATCHLOG_BYTES:
+                    self._quarantine_file(fpath, rt.veto_events_dir / "rejected")
+                    rt.veto_event_retries.pop(filename, None)
+                    continue
+                with open(fpath, "rb") as fh:
+                    raw_bytes = fh.read(MAX_MATCHLOG_BYTES + 1)
+                if len(raw_bytes) > MAX_MATCHLOG_BYTES:
+                    self._quarantine_file(fpath, rt.veto_events_dir / "rejected")
+                    rt.veto_event_retries.pop(filename, None)
+                    continue
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    self._quarantine_file(fpath, rt.veto_events_dir / "rejected")
+                    rt.veto_event_retries.pop(filename, None)
+                    continue
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                state = retry or RetryState()
+                state.partial_attempts += 1
+                if state.partial_attempts <= MAX_PARTIAL_JSON_RETRIES:
+                    state.next_retry_ts = now_val + PARTIAL_JSON_RETRY_SEC
+                    rt.veto_event_retries[filename] = state
+                else:
+                    delay = _advance_backoff(state, now_val)
+                    rt.veto_event_retries[filename] = state
+                    log.warning(
+                        "[%s] Unreadable veto event %s (%s); retry in %.1fs",
+                        rt.config.slug,
+                        filename,
+                        exc,
+                        delay,
+                    )
+                continue
+
+            body_bytes = json.dumps(
+                parsed,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+            try:
+                status, resp_headers, resp_bytes = self._http_request(
+                    "POST",
+                    "/api/internal/competitions/veto-events",
+                    rt.config.api_token,
+                    body=body_bytes,
+                )
+            except Exception as exc:
+                state = retry or RetryState()
+                delay = _advance_backoff(state, now_val)
+                rt.veto_event_retries[filename] = state
+                log.warning(
+                    "[%s] Veto event POST failed for %s (%s); retry in %.1fs",
+                    rt.config.slug,
+                    filename,
+                    exc,
+                    delay,
+                )
+                continue
+
+            if 200 <= status < 300:
+                try:
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                rt.veto_event_retries.pop(filename, None)
+                forwarded += 1
+                log.info("[%s] Forwarded veto event %s (HTTP %d)", rt.config.slug, filename, status)
+            elif status in (409, 422):
+                log.warning(
+                    "[%s] Veto event %s permanently rejected with HTTP %d; archiving",
+                    rt.config.slug,
+                    filename,
+                    status,
+                )
+                self._quarantine_file(fpath, rt.veto_events_dir / "archived")
+                rt.veto_event_retries.pop(filename, None)
+            elif status in (400, 413) and _extract_hub_json_error(resp_headers, resp_bytes) is not None:
+                log.error(
+                    "[%s] Veto event %s rejected with HTTP %d; quarantining",
+                    rt.config.slug,
+                    filename,
+                    status,
+                )
+                self._quarantine_file(fpath, rt.veto_events_dir / "rejected")
+                rt.veto_event_retries.pop(filename, None)
+            else:
+                state = retry or RetryState()
+                delay = _advance_backoff(state, now_val)
+                rt.veto_event_retries[filename] = state
+                log.warning(
+                    "[%s] Hub returned HTTP %d for veto event %s; retry in %.1fs",
+                    rt.config.slug,
+                    status,
+                    filename,
+                    delay,
+                )
+
+        return forwarded
 
     def flush_moderation_events(
         self,
@@ -1297,6 +1563,8 @@ class SidecarRunner:
 
         for rt in self.runtimes:
             self.flush_moderation_events(rt, now_mono=mono_val)
+            if (mono_val - rt.last_veto_events_poll_ts) >= self.config.poll_veto_events_interval_sec:
+                self.poll_veto_events(rt, now_mono=mono_val)
             self.poll_instance_matchlogs(rt, now_mono=mono_val, now_unix=unix_val)
 
         for rt in self.runtimes:
@@ -1328,6 +1596,13 @@ class SidecarRunner:
                 rt.mappools_sync_retry,
             ):
                 self.sync_mappools(rt, force=False, now_mono=mono_val)
+            if self._is_sync_due(
+                mono_val,
+                rt.last_cup_assignment_sync_ts,
+                self.config.sync_cup_assignment_interval_sec,
+                rt.cup_assignment_sync_retry,
+            ):
+                self.sync_cup_assignment(rt, force=False, now_mono=mono_val)
 
     def run_forever(self) -> None:
         stop_requested = False
@@ -1344,6 +1619,7 @@ class SidecarRunner:
         self.sync_all_moderation(force=False)
         self.sync_all_clip_perms(force=False)
         self.sync_all_mappools(force=False)
+        self.sync_all_cup_assignments(force=False)
         interval_sec = self.config.poll_match_interval_ms / 1000.0
 
         while not stop_requested:
@@ -1381,6 +1657,7 @@ def main(argv: list[str] | None = None) -> int:
         runner.sync_all_moderation(force=False)
         runner.sync_all_clip_perms(force=False)
         runner.sync_all_mappools(force=False)
+        runner.sync_all_cup_assignments(force=False)
         runner.tick()
         return 0
 
