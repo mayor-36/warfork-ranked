@@ -99,37 +99,34 @@ void WF_Ranked_ReloadClipPermsIfChanged( bool force )
     String[] nextAllowed;
     String nextVersion = diskVer;
 
-    int idx = 0;
-    while ( true )
+    uint cursor = 0;
+    uint nextCursor = 0;
+    String line;
+    while ( WF_Ranked_NextLine( datText, cursor, nextCursor, line ) )
     {
-        String tag = datText.getToken( idx );
+        cursor = nextCursor;
+        String tag = line.getToken( 0 );
         if ( tag.empty() )
-            break;
+            continue;
 
         if ( tag == "VERSION" )
         {
-            String tokVer = datText.getToken( idx + 1 );
-            idx += 2;
+            String tokVer = line.getToken( 1 );
             if ( !tokVer.empty() )
                 nextVersion = tokVer;
         }
         else if ( tag == "ALLOW" )
         {
-            String tokSid = datText.getToken( idx + 1 );
-            idx += 2;
+            String tokSid = line.getToken( 1 );
             if ( tokSid.empty() )
-                break;
+                continue;
 
             if ( WF_Ranked_IsValidSteamId64( tokSid ) )
             {
-                uint pos = nextAllowed.length();
-                nextAllowed.resize( pos + 1 );
-                nextAllowed[pos] = tokSid;
+                uint apos = nextAllowed.length();
+                nextAllowed.resize( apos + 1 );
+                nextAllowed[apos] = tokSid;
             }
-        }
-        else
-        {
-            idx += 1;
         }
     }
 

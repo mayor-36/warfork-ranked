@@ -530,7 +530,7 @@ void GT_InitGametype()
 
         G_WriteFile( "configs/server/gametypes/" + gametype.name + ".cfg", config );
         G_Print( "Created default config file for '" + gametype.name + "'\n" );
-        G_CmdExecute( "exec configs/server/gametypes/" + gametype.name + ".cfg silent" );
+        G_CmdExecute( "exec configs/server/gametypes/" + gametype.name + ".cfg silent\n" );
     }
 
     gametype.spawnableItemsMask = ( IT_WEAPON | IT_AMMO | IT_ARMOR | IT_HEALTH );

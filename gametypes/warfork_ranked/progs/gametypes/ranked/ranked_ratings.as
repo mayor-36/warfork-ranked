@@ -19,6 +19,7 @@ const uint WF_RANKED_RESULT_FAST_CHECK_MS = 250;
 const uint WF_RANKED_RESULT_SLOW_CHECK_MS = 2000;
 const uint WF_RANKED_RESULT_FAST_WINDOW_MS = 15000;
 const uint WF_RANKED_ANNOUNCE_CHECK_MS = 500;
+const uint WF_RANKED_PRINT_CHUNK_MAX_BYTES = 800;
 const int64 WF_RANKED_MAX_RESULT_AGE_SEC = 120;
 const int64 WF_RANKED_MAX_FUTURE_SEC = 300;
 
@@ -110,18 +111,20 @@ void WF_Ranked_ReloadRatingsIfChanged( bool force )
     String nextVersion = diskVer;
     String nextRegionLabel = "Region";
 
-    int idx = 0;
-    while ( true )
+    uint cursor = 0;
+    uint nextCursor = 0;
+    String line;
+    while ( WF_Ranked_NextLine( datText, cursor, nextCursor, line ) )
     {
-        String tag = datText.getToken( idx );
+        cursor = nextCursor;
+        String tag = line.getToken( 0 );
         if ( tag.empty() )
-            break;
+            continue;
 
         if ( tag == "VERSION" )
         {
-            String tokVer = datText.getToken( idx + 1 );
-            String tokRegion = datText.getToken( idx + 2 );
-            idx += 3;
+            String tokVer = line.getToken( 1 );
+            String tokRegion = line.getToken( 2 );
             if ( !tokVer.empty() )
                 nextVersion = tokVer;
             if ( !tokRegion.empty() )
@@ -129,17 +132,16 @@ void WF_Ranked_ReloadRatingsIfChanged( bool force )
         }
         else if ( tag == "P" )
         {
-            String tokSid = datText.getToken( idx + 1 );
-            String tokScope = datText.getToken( idx + 2 );
-            String tokRating = datText.getToken( idx + 3 );
-            String tokRank = datText.getToken( idx + 4 );
-            String tokProv = datText.getToken( idx + 5 );
-            String tokPlayed = datText.getToken( idx + 6 );
-            String tokThresh = datText.getToken( idx + 7 );
-            idx += 8;
+            String tokSid = line.getToken( 1 );
+            String tokScope = line.getToken( 2 );
+            String tokRating = line.getToken( 3 );
+            String tokRank = line.getToken( 4 );
+            String tokProv = line.getToken( 5 );
+            String tokPlayed = line.getToken( 6 );
+            String tokThresh = line.getToken( 7 );
 
             if ( tokSid.empty() || tokScope.empty() || tokThresh.empty() )
-                break;
+                continue;
 
             WfRankedRatingEntry entry;
             entry.steamId = tokSid;
@@ -149,21 +151,20 @@ void WF_Ranked_ReloadRatingsIfChanged( bool force )
             entry.isProvisional = ( tokProv.toInt() != 0 );
             entry.matchesPlayed = tokPlayed.toInt();
             entry.provisionalThreshold = tokThresh.toInt();
-            uint pos = nextEntries.length();
-            nextEntries.resize( pos + 1 );
-            nextEntries[pos] = entry;
+            uint epos = nextEntries.length();
+            nextEntries.resize( epos + 1 );
+            nextEntries[epos] = entry;
         }
         else if ( tag == "A" )
         {
-            String tokSid = datText.getToken( idx + 1 );
-            String tokUnlocked = datText.getToken( idx + 2 );
-            String tokTotal = datText.getToken( idx + 3 );
-            String tokTitle = datText.getToken( idx + 4 );
-            String tokRecent = datText.getToken( idx + 5 );
-            idx += 6;
+            String tokSid = line.getToken( 1 );
+            String tokUnlocked = line.getToken( 2 );
+            String tokTotal = line.getToken( 3 );
+            String tokTitle = line.getToken( 4 );
+            String tokRecent = line.getToken( 5 );
 
             if ( tokSid.empty() || tokTotal.empty() )
-                break;
+                continue;
 
             WfRankedAchievementSummary sum;
             sum.steamId = tokSid;
@@ -174,10 +175,6 @@ void WF_Ranked_ReloadRatingsIfChanged( bool force )
             uint apos = nextSummaries.length();
             nextSummaries.resize( apos + 1 );
             nextSummaries[apos] = sum;
-        }
-        else
-        {
-            idx += 1;
         }
     }
 
@@ -280,6 +277,59 @@ String WF_Ranked_FormatClientLine( Client @client, const String &in mapName )
 // Console Commands (`ratings` / `rank`) & Live Callouts
 // ---------------------------------------------------------------------------
 
+// Splits multi-line console output on `\n` boundaries so every `G_PrintMsg`
+// stays safely below Qfusion's 1024-byte `MAX_STRING_CHARS` (`pr "..."`) buffer.
+void WF_Ranked_PrintChunked( Entity @ent, const String &in text )
+{
+    uint totalLen = text.len();
+    if ( totalLen == 0 )
+        return;
+
+    if ( totalLen <= WF_RANKED_PRINT_CHUNK_MAX_BYTES )
+    {
+        G_PrintMsg( ent, text );
+        return;
+    }
+
+    String chunk = "";
+    uint pos = 0;
+    while ( pos < totalLen )
+    {
+        uint nl = pos;
+        while ( nl < totalLen && text[nl] != 10 ) // '\n'
+            nl++;
+
+        uint segEnd = ( nl < totalLen ) ? ( nl + 1 ) : totalLen;
+        uint segLen = segEnd - pos;
+        String seg = text.substr( pos, segLen );
+        pos = segEnd;
+
+        if ( !chunk.empty() && chunk.len() + segLen > WF_RANKED_PRINT_CHUNK_MAX_BYTES )
+        {
+            G_PrintMsg( ent, chunk );
+            chunk = "";
+        }
+
+        while ( seg.len() > WF_RANKED_PRINT_CHUNK_MAX_BYTES )
+        {
+            String head = WF_Ranked_TruncateUtf8( seg, WF_RANKED_PRINT_CHUNK_MAX_BYTES );
+            uint headLen = head.len();
+            if ( headLen == 0 )
+            {
+                head = seg.substr( 0, WF_RANKED_PRINT_CHUNK_MAX_BYTES );
+                headLen = head.len();
+            }
+            G_PrintMsg( ent, head );
+            seg = seg.substr( headLen, seg.len() - headLen );
+        }
+
+        chunk += seg;
+    }
+
+    if ( !chunk.empty() )
+        G_PrintMsg( ent, chunk );
+}
+
 void WF_Ranked_OnRatingsCommand( Client @client )
 {
     if ( @client == null )
@@ -319,7 +369,7 @@ void WF_Ranked_OnRatingsCommand( Client @client )
         msg += "  ^9No players connected.^7\n";
 
     msg += "^9------------------------------------------------------------^7\n";
-    G_PrintMsg( client.getEnt(), msg );
+    WF_Ranked_PrintChunked( client.getEnt(), msg );
 }
 
 void WF_Ranked_OnAchievementsCommand( Client @client )
@@ -356,7 +406,7 @@ void WF_Ranked_OnAchievementsCommand( Client @client )
         msg += "  ^9No human players connected.^7\n";
 
     msg += "^9------------------------------------------------------------^7\n";
-    G_PrintMsg( client.getEnt(), msg );
+    WF_Ranked_PrintChunked( client.getEnt(), msg );
 }
 
 void WF_Ranked_ClearClientAnnouncement( Client @client )
@@ -387,7 +437,7 @@ void WF_Ranked_AnnounceClientIfNew( Client @client )
         return;
 
     String steamId = WF_Ranked_ExtractSteamId( @client );
-    String key = steamId.empty() ? ( "unverified:" + client.name ) : steamId;
+    String key = steamId.empty() ? "unverified" : steamId;
     if ( g_wfAnnouncedClientKey[cnum] == key )
         return;
 
@@ -395,7 +445,7 @@ void WF_Ranked_AnnounceClientIfNew( Client @client )
     WF_Ranked_ReloadRatingsIfChanged( false );
     String mapName = WF_Ranked_GetMapName();
 
-    G_PrintMsg( null, "^5[Warfork Ranked]^7 " + WF_Ranked_FormatClientLine( @client, mapName ) + "\n" );
+    WF_Ranked_PrintChunked( null, "^5[Warfork Ranked]^7 " + WF_Ranked_FormatClientLine( @client, mapName ) + "\n" );
 }
 
 void WF_Ranked_CheckClientAnnouncements()
@@ -430,7 +480,7 @@ void WF_Ranked_AnnounceMatchStart()
     String msg = "^5[Warfork Ranked]^7 Duel Matchup (^3" + g_wfRegionLabel + "^7 - ^3" + mapName + "^7)\n";
     msg += "  " + WF_Ranked_FormatClientLine( @entA.client, mapName ) + "\n";
     msg += "  " + WF_Ranked_FormatClientLine( @entB.client, mapName ) + "\n";
-    G_PrintMsg( null, msg );
+    WF_Ranked_PrintChunked( null, msg );
 }
 
 // ---------------------------------------------------------------------------
@@ -523,16 +573,23 @@ void WF_Ranked_PollMatchResult()
     if ( @text == null )
         return;
 
-    String tag = text.getToken( 0 );
+    uint cursor = 0;
+    uint nextCursor = 0;
+    String headerLine;
+    if ( !WF_Ranked_NextLine( text, cursor, nextCursor, headerLine ) )
+        return;
+    cursor = nextCursor;
+
+    String tag = headerLine.getToken( 0 );
     if ( tag != "RESULT" )
         return;
 
-    String matchUuid = text.getToken( 1 );
-    String tokTs = text.getToken( 2 );
-    String regionLabel = text.getToken( 3 );
-    String mapSlug = text.getToken( 4 );
-    String tokRanked = text.getToken( 5 );
-    String reason = text.getToken( 6 );
+    String matchUuid = headerLine.getToken( 1 );
+    String tokTs = headerLine.getToken( 2 );
+    String regionLabel = headerLine.getToken( 3 );
+    String mapSlug = headerLine.getToken( 4 );
+    String tokRanked = headerLine.getToken( 5 );
+    String reason = headerLine.getToken( 6 );
 
     if ( matchUuid.empty() || tokTs.empty() )
         return;
@@ -540,7 +597,7 @@ void WF_Ranked_PollMatchResult()
     if ( matchUuid == g_wfLastPrintedMatchUuid )
         return;
 
-    int64 resultTs = int64( tokTs.toInt() );
+    int64 resultTs = WF_Ranked_ParseInt64( tokTs );
     if ( resultTs <= 0 )
         return;
     if ( localTime - resultTs > WF_RANKED_MAX_RESULT_AGE_SEC )
@@ -549,8 +606,8 @@ void WF_Ranked_PollMatchResult()
         return;
 
     g_wfLastPrintedMatchUuid = matchUuid;
-    String safeUuid = WF_Ranked_SanitizeFileToken( matchUuid );
-    G_CmdExecute( "set wf_ranked_last_result_uuid \"" + safeUuid + "\"" );
+    Cvar lastUuidCvar( "wf_ranked_last_result_uuid", "", 0 );
+    lastUuidCvar.set( matchUuid );
 
     WF_Ranked_ReloadRatingsIfChanged( true );
 
@@ -558,31 +615,31 @@ void WF_Ranked_PollMatchResult()
     if ( !isRanked )
     {
         String humanReason = WF_Ranked_HumanUnrankedReason( reason );
-        G_PrintMsg( null, "^5[Warfork Ranked]^7 Unranked match (^3" + humanReason + "^7) - ratings unchanged\n" );
+        WF_Ranked_PrintChunked( null, "^5[Warfork Ranked]^7 Unranked match (^3" + humanReason + "^7) - ratings unchanged\n" );
         return;
     }
 
     String msg = "\n^5[Warfork Ranked]^7 Match Result (^3" + regionLabel + "^7 - ^3" + mapSlug + "^7)\n";
     String achMsg = "";
 
-    int idx = 7;
-    while ( true )
+    String line;
+    while ( WF_Ranked_NextLine( text, cursor, nextCursor, line ) )
     {
-        String pTag = text.getToken( idx );
+        cursor = nextCursor;
+        String pTag = line.getToken( 0 );
         if ( pTag.empty() )
-            break;
+            continue;
 
         if ( pTag == "ACHIEVEMENT" )
         {
-            String achSid = text.getToken( idx + 1 );
-            String achRawName = text.getToken( idx + 2 );
-            String achTier = text.getToken( idx + 3 );
-            String achName = text.getToken( idx + 4 );
-            String achDetail = text.getToken( idx + 5 );
-            idx += 6;
+            String achSid = line.getToken( 1 );
+            String achRawName = line.getToken( 2 );
+            String achTier = line.getToken( 3 );
+            String achName = line.getToken( 4 );
+            String achDetail = line.getToken( 5 );
 
             if ( achSid.empty() || achName.empty() )
-                break;
+                continue;
 
             String detailPart = ( achDetail.empty() || achDetail == "-" ) ? "" : ( " - ^9" + achDetail + "^7" );
             achMsg += "  * " + achRawName + "^7 unlocked " + WF_Ranked_FormatTierTag( achTier ) + " ^3" + achName + "^7" + detailPart + "\n";
@@ -590,37 +647,33 @@ void WF_Ranked_PollMatchResult()
         }
 
         if ( pTag != "PLAYER" )
-        {
-            idx += 1;
             continue;
-        }
 
-        String rawName = text.getToken( idx + 2 );
-        int regBefore = text.getToken( idx + 4 ).toInt();
-        int regAfter = text.getToken( idx + 5 ).toInt();
-        int regDelta = text.getToken( idx + 6 ).toInt();
-        int regRankBefore = text.getToken( idx + 7 ).toInt();
-        int regRankAfter = text.getToken( idx + 8 ).toInt();
-        bool regWasProv = ( text.getToken( idx + 9 ).toInt() != 0 );
-        bool regIsProv = ( text.getToken( idx + 10 ).toInt() != 0 );
-        int regPlayedAfter = text.getToken( idx + 11 ).toInt();
-        int regThresh = text.getToken( idx + 12 ).toInt();
-
-        bool hasMap = ( text.getToken( idx + 13 ).toInt() != 0 );
-        int mapBefore = text.getToken( idx + 14 ).toInt();
-        int mapAfter = text.getToken( idx + 15 ).toInt();
-        int mapDelta = text.getToken( idx + 16 ).toInt();
-        int mapRankBefore = text.getToken( idx + 17 ).toInt();
-        int mapRankAfter = text.getToken( idx + 18 ).toInt();
-        bool mapWasProv = ( text.getToken( idx + 19 ).toInt() != 0 );
-        bool mapIsProv = ( text.getToken( idx + 20 ).toInt() != 0 );
-        int mapPlayedAfter = text.getToken( idx + 21 ).toInt();
-        String tokMapThresh = text.getToken( idx + 22 );
-        int mapThresh = tokMapThresh.toInt();
-        idx += 23;
-
+        String tokMapThresh = line.getToken( 22 );
         if ( tokMapThresh.empty() )
-            break;
+            continue;
+
+        String rawName = line.getToken( 2 );
+        int regBefore = line.getToken( 4 ).toInt();
+        int regAfter = line.getToken( 5 ).toInt();
+        int regDelta = line.getToken( 6 ).toInt();
+        int regRankBefore = line.getToken( 7 ).toInt();
+        int regRankAfter = line.getToken( 8 ).toInt();
+        bool regWasProv = ( line.getToken( 9 ).toInt() != 0 );
+        bool regIsProv = ( line.getToken( 10 ).toInt() != 0 );
+        int regPlayedAfter = line.getToken( 11 ).toInt();
+        int regThresh = line.getToken( 12 ).toInt();
+
+        bool hasMap = ( line.getToken( 13 ).toInt() != 0 );
+        int mapBefore = line.getToken( 14 ).toInt();
+        int mapAfter = line.getToken( 15 ).toInt();
+        int mapDelta = line.getToken( 16 ).toInt();
+        int mapRankBefore = line.getToken( 17 ).toInt();
+        int mapRankAfter = line.getToken( 18 ).toInt();
+        bool mapWasProv = ( line.getToken( 19 ).toInt() != 0 );
+        bool mapIsProv = ( line.getToken( 20 ).toInt() != 0 );
+        int mapPlayedAfter = line.getToken( 21 ).toInt();
+        int mapThresh = tokMapThresh.toInt();
 
         msg += "  " + rawName + "^7:\n";
         msg += WF_Ranked_FormatScopeDeltaLine(
@@ -656,7 +709,7 @@ void WF_Ranked_PollMatchResult()
     if ( !achMsg.empty() )
         msg += "^5[Warfork Ranked]^7 Achievements Unlocked!\n" + achMsg;
 
-    G_PrintMsg( null, msg );
+    WF_Ranked_PrintChunked( null, msg );
 }
 
 // ---------------------------------------------------------------------------
@@ -671,13 +724,15 @@ void WF_Ranked_Ratings_OnMatchEnd()
 
 void WF_Ranked_Ratings_OnThink()
 {
-    if ( levelTime - g_wfLastRatingsCheckTime >= int64( WF_RANKED_RATINGS_CHECK_MS ) )
+    int state = match.getState();
+
+    if ( ( state != MATCH_STATE_PLAYTIME || g_wfRatingsVersion.empty() )
+        && levelTime - g_wfLastRatingsCheckTime >= int64( WF_RANKED_RATINGS_CHECK_MS ) )
     {
         g_wfLastRatingsCheckTime = levelTime;
         WF_Ranked_ReloadRatingsIfChanged( false );
     }
 
-    int state = match.getState();
     bool inPostmatchWindow = ( state >= MATCH_STATE_POSTMATCH )
         || ( levelTime - g_wfMatchEndedLevelTime <= int64( WF_RANKED_RESULT_FAST_WINDOW_MS ) );
 

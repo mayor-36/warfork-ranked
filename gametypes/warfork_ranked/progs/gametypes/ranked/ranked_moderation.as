@@ -90,16 +90,7 @@ void WF_Ranked_Moderation_Init()
 
 int64 WF_Mod_ParseInt64( const String &in s )
 {
-    int64 result = 0;
-    uint length = s.len();
-    for ( uint i = 0; i < length; i++ )
-    {
-        uint8 ch = s[i];
-        if ( ch < 48 || ch > 57 )
-            break;
-        result = result * 10 + int64( ch - 48 );
-    }
-    return result;
+    return WF_Ranked_ParseInt64( s );
 }
 
 void WF_Ranked_ReloadModerationIfChanged( bool force )
@@ -129,41 +120,45 @@ void WF_Ranked_ReloadModerationIfChanged( bool force )
     uint nextMaxAllowWords = 1;
     String nextVersion = diskVer;
 
-    int idx = 0;
-    while ( true )
+    uint cursor = 0;
+    uint nextCursor = 0;
+    String line;
+    while ( WF_Ranked_NextLine( datText, cursor, nextCursor, line ) )
     {
-        String tag = datText.getToken( idx );
+        cursor = nextCursor;
+        String tag = line.getToken( 0 );
         if ( tag.empty() )
-            break;
+            continue;
 
         if ( tag == "VERSION" )
         {
-            String tokVer = datText.getToken( idx + 1 );
-            idx += 2;
+            String tokVer = line.getToken( 1 );
             if ( !tokVer.empty() )
                 nextVersion = tokVer;
         }
         else if ( tag == "BAN" )
         {
-            String tokSid = datText.getToken( idx + 1 );
-            String tokExp = datText.getToken( idx + 2 );
-            idx += 3;
+            String tokSid = line.getToken( 1 );
+            String tokExp = line.getToken( 2 );
             if ( tokSid.empty() || tokExp.empty() )
-                break;
+                continue;
+
+            int64 parsedExp = WF_Mod_ParseInt64( tokExp );
+            if ( parsedExp < 0 )
+                continue;
 
             WfModBanEntry ban;
             ban.steamId = tokSid;
-            ban.expiresAt = WF_Mod_ParseInt64( tokExp );
-            uint pos = nextBans.length();
-            nextBans.resize( pos + 1 );
-            nextBans[pos] = ban;
+            ban.expiresAt = parsedExp;
+            uint bpos = nextBans.length();
+            nextBans.resize( bpos + 1 );
+            nextBans[bpos] = ban;
         }
         else if ( tag == "ALLOW" )
         {
-            String tokTerm = datText.getToken( idx + 1 );
-            idx += 2;
+            String tokTerm = line.getToken( 1 );
             if ( tokTerm.empty() )
-                break;
+                continue;
 
             String lowerTerm = tokTerm.tolower();
             String collapsedTerm = "";
@@ -178,32 +173,27 @@ void WF_Ranked_ReloadModerationIfChanged( bool force )
             if ( wordCount > nextMaxAllowWords )
                 nextMaxAllowWords = wordCount;
 
-            uint pos = nextAllow.length();
-            nextAllow.resize( pos + 1 );
-            nextAllow[pos] = lowerTerm;
-            nextAllowCollapsed.resize( pos + 1 );
-            nextAllowCollapsed[pos] = collapsedTerm;
+            uint apos = nextAllow.length();
+            nextAllow.resize( apos + 1 );
+            nextAllow[apos] = lowerTerm;
+            nextAllowCollapsed.resize( apos + 1 );
+            nextAllowCollapsed[apos] = collapsedTerm;
         }
         else if ( tag == "SLUR" )
         {
-            String tokId = datText.getToken( idx + 1 );
-            String tokMode = datText.getToken( idx + 2 );
-            String tokTerm = datText.getToken( idx + 3 );
-            idx += 4;
+            String tokId = line.getToken( 1 );
+            String tokMode = line.getToken( 2 );
+            String tokTerm = line.getToken( 3 );
             if ( tokId.empty() || tokMode.empty() || tokTerm.empty() )
-                break;
+                continue;
 
             WfModSlurRule rule;
             rule.id = tokId.toInt();
             rule.isWordMode = ( tokMode.tolower() == "word" );
             rule.normalizedTerm = tokTerm.tolower();
-            uint pos = nextRules.length();
-            nextRules.resize( pos + 1 );
-            nextRules[pos] = rule;
-        }
-        else
-        {
-            idx += 1;
+            uint rpos = nextRules.length();
+            nextRules.resize( rpos + 1 );
+            nextRules[rpos] = rule;
         }
     }
 

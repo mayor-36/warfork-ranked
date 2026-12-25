@@ -314,6 +314,79 @@ String WF_Ranked_TruncateUtf8( const String &in input, uint maxBytes )
     return input.substr( 0, cut );
 }
 
+// Advances across one `\n`-delimited non-empty line in strictly O(lineLen) time
+// using direct byte indexing (avoiding Qfusion's `String::locate(substr, skip)`,
+// whose second argument is an occurrence skip count from byte 0).
+bool WF_Ranked_NextLine( const String &in text, uint startPos, uint &out nextPos, String &out line )
+{
+    uint totalLen = text.len();
+    uint cursor = startPos;
+    while ( cursor < totalLen )
+    {
+        uint nl = cursor;
+        while ( nl < totalLen && text[nl] != 10 ) // '\n'
+            nl++;
+
+        uint lineLen = nl - cursor;
+        if ( lineLen > 0 && text[cursor + lineLen - 1] == 13 ) // '\r'
+            lineLen--;
+
+        uint afterNl = ( nl < totalLen ) ? ( nl + 1 ) : totalLen;
+        if ( lineLen == 0 )
+        {
+            cursor = afterNl;
+            continue;
+        }
+
+        line = text.substr( cursor, lineLen );
+        nextPos = afterNl;
+        return true;
+    }
+
+    line = "";
+    nextPos = totalLen;
+    return false;
+}
+
+// Parses a decimal integer into a signed 64-bit `int64` (avoiding 32-bit Y2038
+// overflow in `String::toInt()`). Returns -1 on empty, non-decimal, or overflowed input.
+int64 WF_Ranked_ParseInt64( const String &in s )
+{
+    uint length = s.len();
+    if ( length == 0 )
+        return -1;
+
+    bool negative = false;
+    uint idx = 0;
+    if ( s[0] == 45 ) // '-'
+    {
+        negative = true;
+        idx = 1;
+    }
+    else if ( s[0] == 43 ) // '+'
+    {
+        idx = 1;
+    }
+
+    if ( idx >= length )
+        return -1;
+
+    int64 maxDiv10 = int64( 1000000000 ) * int64( 922337203 ) + int64( 685477580 ); // INT64_MAX / 10
+    int64 result = 0;
+    for ( uint i = idx; i < length; i++ )
+    {
+        uint8 ch = s[i];
+        if ( ch < 48 || ch > 57 )
+            return -1;
+        int64 digit = int64( ch - 48 );
+        if ( result > maxDiv10 || ( result == maxDiv10 && digit > 7 ) )
+            return -1;
+        result = result * 10 + digit;
+    }
+
+    return negative ? -result : result;
+}
+
 String WF_Ranked_RandomHex12()
 {
     String jsonOut = "";
@@ -920,20 +993,22 @@ bool WF_Ranked_LookupDuelMegaOriginFromConfig( const String &in mapName, Vec3 &o
     if ( @loaded == null )
         return false;
 
-    int idx = 0;
-    while ( true )
+    uint cursor = 0;
+    uint nextCursor = 0;
+    String line;
+    while ( WF_Ranked_NextLine( loaded, cursor, nextCursor, line ) )
     {
-        String tokMap = loaded.getToken( idx );
+        cursor = nextCursor;
+        String tokMap = line.getToken( 0 );
         if ( tokMap.empty() )
-            break;
+            continue;
 
-        String tokX = loaded.getToken( idx + 1 );
-        String tokY = loaded.getToken( idx + 2 );
-        String tokZ = loaded.getToken( idx + 3 );
-        idx += 4;
+        String tokX = line.getToken( 1 );
+        String tokY = line.getToken( 2 );
+        String tokZ = line.getToken( 3 );
 
         if ( tokX.empty() || tokY.empty() || tokZ.empty() )
-            break;
+            continue;
 
         if ( tokMap.tolower() == mapName )
         {
@@ -1222,17 +1297,17 @@ void WF_Ranked_OnScoreEvent( Client @client, const String &in score_event, const
 
 void WF_Ranked_OnPlayerTeamChange( Entity @ent, int old_team, int new_team )
 {
-    if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
-        return;
-
-    if ( g_wfRankedForfeit )
-        return;
-
     if ( @ent == null || old_team == new_team )
         return;
 
     if ( ( new_team == TEAM_ALPHA || new_team == TEAM_BETA ) && @ent.client != null )
         WF_Ranked_AnnounceClientIfNew( @ent.client );
+
+    if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
+        return;
+
+    if ( g_wfRankedForfeit )
+        return;
 
     if ( ( old_team == TEAM_ALPHA || old_team == TEAM_BETA ) && new_team == TEAM_SPECTATOR )
     {
