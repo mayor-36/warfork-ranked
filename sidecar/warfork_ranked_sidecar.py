@@ -18,27 +18,197 @@ import signal
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-MAX_SENT_FILES = 200
+MAX_SENT_FILES = 5000
+MAX_MATCHLOG_SCAN_FILES = 4000
+MAX_RETAINED_ABSENT_SENT_FILES = 200
+MAX_MATCHLOG_BYTES = 256 * 1024
 MAX_MOD_EVENTS_PER_BATCH = 50
 MAX_BACKOFF_SEC = 30.0
 INITIAL_BACKOFF_SEC = 1.0
 PARTIAL_JSON_RETRY_SEC = 0.25
 MAX_PARTIAL_JSON_RETRIES = 4
 USER_AGENT = "warfork-ranked-sidecar/1.0"
+_LOCAL_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_REDIRECT_STATUS_CODES = frozenset({300, 301, 302, 303, 305, 307, 308})
 
 log = logging.getLogger("warfork_ranked_sidecar")
 
 
+class RedirectBlockedError(urllib.error.URLError):
+    """Raised when an internal API request receives an unexpected 3xx redirect."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Rejects all 3xx HTTP redirects so Bearer tokens are never forwarded or downgraded."""
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise RedirectBlockedError(f"Refusing to follow HTTP {code} redirect")
+
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
+
+
+def validate_hub_url(raw_url: str) -> str:
+    """Validates and normalizes `hubUrl`, requiring `https://` except on local loopback."""
+    cleaned = str(raw_url).strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower()
+
+    if scheme not in ("https", "http") or not hostname:
+        raise ValueError(f"Invalid hubUrl {raw_url!r}: expected https://<host>.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("hubUrl must not contain embedded credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("hubUrl must not contain query parameters or fragments.")
+    if scheme == "http" and hostname not in _LOCAL_HTTP_HOSTS:
+        raise ValueError(
+            f"Insecure hubUrl {raw_url!r}: https:// is required for non-loopback hosts."
+        )
+    return cleaned
+
+
+def _extract_hub_json_error(resp_headers: dict[str, str], resp_bytes: bytes) -> str | None:
+    """Returns the Hub's `error` string if the response is `application/json` with a non-empty `error`."""
+    raw_ct = resp_headers.get("content-type", "")
+    media_type = raw_ct.split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        return None
+    try:
+        parsed = json.loads(resp_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    err_val = parsed.get("error")
+    if isinstance(err_val, str) and err_val.strip():
+        return err_val.strip()
+    return None
+
+
+def _has_valid_snapshot_files(dat_path: Path, ver_path: Path) -> bool:
+    try:
+        return (
+            dat_path.is_file()
+            and ver_path.is_file()
+            and dat_path.stat().st_size > 0
+            and ver_path.stat().st_size > 0
+        )
+    except OSError:
+        return False
+
+
+def _read_existing_etag(dat_path: Path, ver_path: Path) -> str | None:
+    """Recovers the persisted snapshot version when `.dat` and `.ver` both exist and match."""
+    if not _has_valid_snapshot_files(dat_path, ver_path):
+        return None
+    try:
+        ver = ver_path.read_text(encoding="utf-8").strip()
+        if not ver:
+            return None
+        with open(dat_path, "r", encoding="utf-8") as fh:
+            first_line = fh.readline().strip()
+        parts = first_line.split()
+        if len(parts) >= 2 and parts[0] == "VERSION" and parts[1] == ver:
+            return ver
+    except OSError:
+        return None
+    return None
+
+
+def _select_scanned_matchlogs(matchlogs_dir: Path) -> list[os.DirEntry[str]]:
+    """Returns up to `min(MAX_MATCHLOG_SCAN_FILES, MAX_SENT_FILES - 1)` newest `.json` entries sorted by name."""
+    dir_entries = [
+        de
+        for de in os.scandir(matchlogs_dir)
+        if de.is_file() and de.name.lower().endswith(".json") and not de.name.startswith(".")
+    ]
+    scan_limit = min(MAX_MATCHLOG_SCAN_FILES, max(1, MAX_SENT_FILES - 1))
+    if len(dir_entries) > scan_limit:
+        def _scan_sort_key(de: os.DirEntry[str]) -> tuple[int, str]:
+            try:
+                return (de.stat().st_mtime_ns, de.name)
+            except OSError:
+                return (0, de.name)
+
+        dir_entries = sorted(dir_entries, key=_scan_sort_key)[-scan_limit:]
+
+    dir_entries.sort(key=lambda de: de.name)
+    return dir_entries
+
+
+def _list_present_matchlog_names(matchlogs_dir: Path) -> set[str] | None:
+    if not matchlogs_dir.is_dir():
+        return None
+    try:
+        return {de.name for de in _select_scanned_matchlogs(matchlogs_dir)}
+    except OSError:
+        return None
+
+
+def _prune_sent_list(
+    sent_files: list[str],
+    present_names: set[str] | None,
+    max_sent: int | None = None,
+    max_absent: int | None = None,
+) -> list[str]:
+    """Prunes absent filenames before applying `MAX_SENT_FILES` so on-disk matchlogs stay tracked."""
+    cap = MAX_SENT_FILES if max_sent is None else max_sent
+    absent_cap = MAX_RETAINED_ABSENT_SENT_FILES if max_absent is None else max_absent
+
+    deduped_rev: list[str] = []
+    seen: set[str] = set()
+    for name in reversed(sent_files):
+        if name not in seen:
+            seen.add(name)
+            deduped_rev.append(name)
+    deduped = list(reversed(deduped_rev))
+
+    if cap <= 0:
+        return []
+    if present_names is None:
+        return deduped[-cap:]
+
+    present_count = sum(1 for name in deduped if name in present_names)
+    absent_budget = max(0, min(absent_cap, cap - present_count))
+
+    if absent_budget == 0:
+        kept = [name for name in deduped if name in present_names]
+    else:
+        absent_names = [name for name in deduped if name not in present_names]
+        keep_absent = set(absent_names[-absent_budget:])
+        kept = [name for name in deduped if name in present_names or name in keep_absent]
+
+    return kept[-cap:]
+
+
 def sanitize_token(value: Any, fallback: str = "-") -> str:
-    """Strips whitespace, quotes, and control chars for unquoted AngelScript tokens."""
+    """Strips whitespace, quotes, comment chars (/ and *), and control chars for unquoted AngelScript tokens."""
     text = "" if value is None else str(value)
     cleaned = "".join(
-        ch for ch in text if ord(ch) >= 33 and ord(ch) != 127 and ch not in ('"', "'")
+        ch
+        for ch in text
+        if ord(ch) >= 33 and ord(ch) != 127 and ch not in ('"', "'", "/", "*")
     ).strip()
     return cleaned if cleaned else fallback
 
@@ -265,6 +435,13 @@ class RetryState:
     partial_attempts: int = 0
 
 
+def _advance_backoff(state: RetryState, now_mono: float) -> float:
+    state.attempts += 1
+    delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (state.attempts - 1)))
+    state.next_retry_ts = now_mono + delay
+    return delay
+
+
 @dataclass
 class InstanceConfig:
     slug: str
@@ -276,11 +453,14 @@ class InstanceConfig:
 class InstanceRuntime:
     config: InstanceConfig
     etag: str | None = None
-    last_sync_ts: float = 0.0
+    last_sync_ts: float = field(default_factory=lambda: float("-inf"))
+    ratings_sync_retry: RetryState = field(default_factory=RetryState)
     mod_etag: str | None = None
-    last_mod_sync_ts: float = 0.0
+    last_mod_sync_ts: float = field(default_factory=lambda: float("-inf"))
+    mod_sync_retry: RetryState = field(default_factory=RetryState)
     clip_perms_etag: str | None = None
-    last_clip_perms_sync_ts: float = 0.0
+    last_clip_perms_sync_ts: float = field(default_factory=lambda: float("-inf"))
+    clip_perms_sync_retry: RetryState = field(default_factory=RetryState)
     mod_event_retry: RetryState = field(default_factory=RetryState)
     sent_files: list[str] = field(default_factory=list)
     sent_set: set[str] = field(default_factory=set)
@@ -309,23 +489,26 @@ class InstanceRuntime:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
             raw_sent = data.get("sent_files")
             if isinstance(raw_sent, list):
-                trimmed = [str(item) for item in raw_sent if isinstance(item, str)][-MAX_SENT_FILES:]
+                present_names = _list_present_matchlog_names(self.matchlogs_dir)
+                cleaned = [str(item) for item in raw_sent if isinstance(item, str)]
+                trimmed = _prune_sent_list(cleaned, present_names)
                 self.sent_files = trimmed
                 self.sent_set = set(trimmed)
         except Exception as exc:
             log.warning("[%s] Failed to read sidecar_state.json: %s", self.config.slug, exc)
 
-    def mark_sent(self, filename: str) -> None:
+    def mark_sent(self, filename: str, present_names: set[str] | None = None) -> None:
         if filename in self.sent_set:
             self.retries.pop(filename, None)
             return
+        resolved_present = (
+            present_names
+            if present_names is not None
+            else _list_present_matchlog_names(self.matchlogs_dir)
+        )
         self.sent_files.append(filename)
-        if len(self.sent_files) > MAX_SENT_FILES:
-            evicted = self.sent_files[:-MAX_SENT_FILES]
-            self.sent_files = self.sent_files[-MAX_SENT_FILES:]
-            for old in evicted:
-                self.sent_set.discard(old)
-        self.sent_set.add(filename)
+        self.sent_files = _prune_sent_list(self.sent_files, resolved_present)
+        self.sent_set = set(self.sent_files)
         self.retries.pop(filename, None)
         atomic_write_text(
             self.state_file,
@@ -346,7 +529,7 @@ class SidecarConfig:
 
 def load_config(path: Path) -> SidecarConfig:
     raw = json.loads(path.read_text(encoding="utf-8"))
-    hub_url = str(raw["hubUrl"]).rstrip("/")
+    hub_url = validate_hub_url(str(raw["hubUrl"]))
     poll_ms = max(50, int(raw.get("pollMatchIntervalMs", 250)))
     sync_sec = max(5.0, float(raw.get("syncRatingsIntervalSec", 30.0)))
     sync_mod_sec = max(5.0, float(raw.get("syncModerationIntervalSec", 15.0)))
@@ -379,7 +562,9 @@ def load_config(path: Path) -> SidecarConfig:
 
 class SidecarRunner:
     def __init__(self, config: SidecarConfig) -> None:
+        self.hub_url = validate_hub_url(config.hub_url)
         self.config = config
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
         self.runtimes = [InstanceRuntime(config=inst) for inst in config.instances]
         for rt in self.runtimes:
             rt.ranked_dir.mkdir(parents=True, exist_ok=True)
@@ -404,134 +589,172 @@ class SidecarRunner:
             headers.update(extra_headers)
 
         req = urllib.request.Request(
-            url=f"{self.config.hub_url}{path}",
+            url=f"{self.hub_url}{path}",
             data=body,
             headers=headers,
             method=method,
         )
         max_resp_bytes = 16 * 1024 * 1024
         try:
-            with urllib.request.urlopen(req, timeout=self.config.request_timeout_sec) as resp:
+            with self._opener.open(req, timeout=self.config.request_timeout_sec) as resp:
+                if resp.status in _REDIRECT_STATUS_CODES:
+                    raise RedirectBlockedError(f"Refusing HTTP {resp.status} redirect response")
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 data = resp.read(max_resp_bytes + 1)
                 if len(data) > max_resp_bytes:
                     raise ValueError(f"Hub HTTP response exceeded {max_resp_bytes} bytes")
                 return resp.status, resp_headers, data
         except urllib.error.HTTPError as err:
-            resp_headers = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
-            data = err.read(max_resp_bytes)
-            return err.code, resp_headers, data
+            try:
+                if err.code in _REDIRECT_STATUS_CODES:
+                    raise RedirectBlockedError(f"Refusing HTTP {err.code} redirect response") from err
+                resp_headers = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+                data = err.read(max_resp_bytes)
+                return err.code, resp_headers, data
+            finally:
+                err.close()
 
     def sync_ratings(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
         now_val = time.monotonic() if now_mono is None else now_mono
         headers: dict[str, str] = {}
-        files_present = (rt.ranked_dir / "ratings.dat").exists() and (rt.ranked_dir / "ratings.ver").exists()
-        if not force and rt.etag and files_present:
-            headers["If-None-Match"] = f'"{rt.etag}"'
+        dat_path = rt.ranked_dir / "ratings.dat"
+        ver_path = rt.ranked_dir / "ratings.ver"
+        files_present = _has_valid_snapshot_files(dat_path, ver_path)
+        if not force and files_present:
+            if not rt.etag:
+                rt.etag = _read_existing_etag(dat_path, ver_path)
+            if rt.etag:
+                headers["If-None-Match"] = f'"{rt.etag}"'
 
         try:
-            status, resp_headers, raw_body = self._http_request(
+            status, _, raw_body = self._http_request(
                 "GET",
                 "/api/internal/ratings",
                 rt.config.api_token,
                 extra_headers=headers,
             )
         except Exception as exc:
-            rt.last_sync_ts = now_val
-            log.warning("[%s] Ratings sync failed: %s", rt.config.slug, exc)
+            delay = _advance_backoff(rt.ratings_sync_retry, now_val)
+            log.warning("[%s] Ratings sync failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return False
 
-        rt.last_sync_ts = now_val
-
         if status == 304:
+            rt.last_sync_ts = now_val
+            rt.ratings_sync_retry = RetryState()
             return True
 
         if status != 200:
-            log.warning("[%s] Ratings sync returned HTTP %d", rt.config.slug, status)
+            delay = _advance_backoff(rt.ratings_sync_retry, now_val)
+            log.warning("[%s] Ratings sync returned HTTP %d; retry in %.1fs", rt.config.slug, status, delay)
             return False
 
         try:
             snapshot = json.loads(raw_body.decode("utf-8"))
             version, ratings_dat = format_ratings_dat(snapshot)
         except Exception as exc:
-            log.error("[%s] Failed to parse ratings snapshot: %s", rt.config.slug, exc)
+            delay = _advance_backoff(rt.ratings_sync_retry, now_val)
+            log.error("[%s] Failed to parse ratings snapshot (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return False
 
         # Write ratings.dat BEFORE ratings.ver so AngelScript never reads stale data.
         try:
-            atomic_write_text(rt.ranked_dir / "ratings.dat", ratings_dat)
-            atomic_write_text(rt.ranked_dir / "ratings.ver", f"{version}\n")
+            atomic_write_text(dat_path, ratings_dat)
+            atomic_write_text(ver_path, f"{version}\n")
         except OSError as exc:
-            log.error("[%s] Failed to write ratings files: %s", rt.config.slug, exc)
+            delay = _advance_backoff(rt.ratings_sync_retry, now_val)
+            log.error("[%s] Failed to write ratings files (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return False
 
         rt.etag = version
+        rt.last_sync_ts = now_val
+        rt.ratings_sync_retry = RetryState()
         log.info("[%s] Synced ratings snapshot version=%s", rt.config.slug, rt.etag)
         return True
 
-    def sync_all_ratings(self, force: bool = False) -> None:
-        now_mono = time.monotonic()
+    def sync_all_ratings(self, force: bool = False, now_mono: float | None = None) -> None:
+        mono_val = time.monotonic() if now_mono is None else now_mono
         for rt in self.runtimes:
-            self.sync_ratings(rt, force=force, now_mono=now_mono)
+            try:
+                self.sync_ratings(rt, force=force, now_mono=mono_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error syncing ratings: %s", rt.config.slug, exc)
 
     def sync_moderation(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
         now_val = time.monotonic() if now_mono is None else now_mono
         headers: dict[str, str] = {}
-        files_present = (rt.ranked_dir / "moderation.dat").exists() and (rt.ranked_dir / "moderation.ver").exists()
-        if not force and rt.mod_etag and files_present:
-            headers["If-None-Match"] = f'"{rt.mod_etag}"'
+        dat_path = rt.ranked_dir / "moderation.dat"
+        ver_path = rt.ranked_dir / "moderation.ver"
+        files_present = _has_valid_snapshot_files(dat_path, ver_path)
+        if not force and files_present:
+            if not rt.mod_etag:
+                rt.mod_etag = _read_existing_etag(dat_path, ver_path)
+            if rt.mod_etag:
+                headers["If-None-Match"] = f'"{rt.mod_etag}"'
 
         try:
-            status, resp_headers, raw_body = self._http_request(
+            status, _, raw_body = self._http_request(
                 "GET",
                 "/api/internal/moderation",
                 rt.config.api_token,
                 extra_headers=headers,
             )
         except Exception as exc:
-            rt.last_mod_sync_ts = now_val
-            log.warning("[%s] Moderation sync failed: %s", rt.config.slug, exc)
+            delay = _advance_backoff(rt.mod_sync_retry, now_val)
+            log.warning("[%s] Moderation sync failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return False
 
-        rt.last_mod_sync_ts = now_val
-
         if status == 304:
+            rt.last_mod_sync_ts = now_val
+            rt.mod_sync_retry = RetryState()
             return True
 
         if status != 200:
-            log.warning("[%s] Moderation sync returned HTTP %d", rt.config.slug, status)
+            delay = _advance_backoff(rt.mod_sync_retry, now_val)
+            log.warning("[%s] Moderation sync returned HTTP %d; retry in %.1fs", rt.config.slug, status, delay)
             return False
 
         try:
             snapshot = json.loads(raw_body.decode("utf-8"))
             version, mod_dat = format_moderation_dat(snapshot)
         except Exception as exc:
-            log.error("[%s] Failed to parse moderation snapshot: %s", rt.config.slug, exc)
+            delay = _advance_backoff(rt.mod_sync_retry, now_val)
+            log.error("[%s] Failed to parse moderation snapshot (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return False
 
         # Write moderation.dat BEFORE moderation.ver so AngelScript never reads stale data.
         try:
-            atomic_write_text(rt.ranked_dir / "moderation.dat", mod_dat)
-            atomic_write_text(rt.ranked_dir / "moderation.ver", f"{version}\n")
+            atomic_write_text(dat_path, mod_dat)
+            atomic_write_text(ver_path, f"{version}\n")
         except OSError as exc:
-            log.error("[%s] Failed to write moderation files: %s", rt.config.slug, exc)
+            delay = _advance_backoff(rt.mod_sync_retry, now_val)
+            log.error("[%s] Failed to write moderation files (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return False
 
         rt.mod_etag = version
+        rt.last_mod_sync_ts = now_val
+        rt.mod_sync_retry = RetryState()
         log.info("[%s] Synced moderation snapshot version=%s", rt.config.slug, rt.mod_etag)
         return True
 
-    def sync_all_moderation(self, force: bool = False) -> None:
-        now_mono = time.monotonic()
+    def sync_all_moderation(self, force: bool = False, now_mono: float | None = None) -> None:
+        mono_val = time.monotonic() if now_mono is None else now_mono
         for rt in self.runtimes:
-            self.sync_moderation(rt, force=force, now_mono=now_mono)
+            try:
+                self.sync_moderation(rt, force=force, now_mono=mono_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error syncing moderation: %s", rt.config.slug, exc)
 
     def sync_clip_perms(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
         now_val = time.monotonic() if now_mono is None else now_mono
         headers: dict[str, str] = {}
-        files_present = (rt.ranked_dir / "clip_perms.dat").exists() and (rt.ranked_dir / "clip_perms.ver").exists()
-        if not force and rt.clip_perms_etag and files_present:
-            headers["If-None-Match"] = f'"{rt.clip_perms_etag}"'
+        dat_path = rt.ranked_dir / "clip_perms.dat"
+        ver_path = rt.ranked_dir / "clip_perms.ver"
+        files_present = _has_valid_snapshot_files(dat_path, ver_path)
+        if not force and files_present:
+            if not rt.clip_perms_etag:
+                rt.clip_perms_etag = _read_existing_etag(dat_path, ver_path)
+            if rt.clip_perms_etag:
+                headers["If-None-Match"] = f'"{rt.clip_perms_etag}"'
 
         try:
             status, _, raw_body = self._http_request(
@@ -541,42 +764,50 @@ class SidecarRunner:
                 extra_headers=headers,
             )
         except Exception as exc:
-            rt.last_clip_perms_sync_ts = now_val
-            log.warning("[%s] Clip permissions sync failed: %s", rt.config.slug, exc)
+            delay = _advance_backoff(rt.clip_perms_sync_retry, now_val)
+            log.warning("[%s] Clip permissions sync failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return False
 
-        rt.last_clip_perms_sync_ts = now_val
-
         if status == 304:
+            rt.last_clip_perms_sync_ts = now_val
+            rt.clip_perms_sync_retry = RetryState()
             return True
 
         if status != 200:
-            log.warning("[%s] Clip permissions sync returned HTTP %d", rt.config.slug, status)
+            delay = _advance_backoff(rt.clip_perms_sync_retry, now_val)
+            log.warning("[%s] Clip permissions sync returned HTTP %d; retry in %.1fs", rt.config.slug, status, delay)
             return False
 
         try:
             snapshot = json.loads(raw_body.decode("utf-8"))
             version, clip_perms_dat = format_clip_perms_dat(snapshot)
         except Exception as exc:
-            log.error("[%s] Failed to parse clip permissions snapshot: %s", rt.config.slug, exc)
+            delay = _advance_backoff(rt.clip_perms_sync_retry, now_val)
+            log.error("[%s] Failed to parse clip permissions snapshot (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return False
 
         # Write clip_perms.dat BEFORE clip_perms.ver so AngelScript never reads stale data.
         try:
-            atomic_write_text(rt.ranked_dir / "clip_perms.dat", clip_perms_dat)
-            atomic_write_text(rt.ranked_dir / "clip_perms.ver", f"{version}\n")
+            atomic_write_text(dat_path, clip_perms_dat)
+            atomic_write_text(ver_path, f"{version}\n")
         except OSError as exc:
-            log.error("[%s] Failed to write clip permissions files: %s", rt.config.slug, exc)
+            delay = _advance_backoff(rt.clip_perms_sync_retry, now_val)
+            log.error("[%s] Failed to write clip permissions files (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return False
 
         rt.clip_perms_etag = version
+        rt.last_clip_perms_sync_ts = now_val
+        rt.clip_perms_sync_retry = RetryState()
         log.info("[%s] Synced clip permissions snapshot version=%s", rt.config.slug, rt.clip_perms_etag)
         return True
 
-    def sync_all_clip_perms(self, force: bool = False) -> None:
-        now_mono = time.monotonic()
+    def sync_all_clip_perms(self, force: bool = False, now_mono: float | None = None) -> None:
+        mono_val = time.monotonic() if now_mono is None else now_mono
         for rt in self.runtimes:
-            self.sync_clip_perms(rt, force=force, now_mono=now_mono)
+            try:
+                self.sync_clip_perms(rt, force=force, now_mono=mono_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error syncing clip permissions: %s", rt.config.slug, exc)
 
     def flush_moderation_events(
         self,
@@ -605,7 +836,15 @@ class SidecarRunner:
 
         for fpath in files:
             try:
-                parsed = json.loads(fpath.read_text(encoding="utf-8"))
+                if fpath.stat().st_size > MAX_MATCHLOG_BYTES:
+                    corrupt_files.append(fpath)
+                    continue
+                with open(fpath, "rb") as fh:
+                    raw_evt_bytes = fh.read(MAX_MATCHLOG_BYTES + 1)
+                if len(raw_evt_bytes) > MAX_MATCHLOG_BYTES:
+                    corrupt_files.append(fpath)
+                    continue
+                parsed = json.loads(raw_evt_bytes.decode("utf-8"))
                 if isinstance(parsed, dict):
                     batch_events.append(parsed)
                     valid_files.append(fpath)
@@ -620,18 +859,20 @@ class SidecarRunner:
         if not batch_events:
             return 0
 
-        body_bytes = json.dumps({"events": batch_events}).encode("utf-8")
+        body_bytes = json.dumps(
+            {"events": batch_events},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
         try:
-            status, _, resp_bytes = self._http_request(
+            status, resp_headers, resp_bytes = self._http_request(
                 "POST",
                 "/api/internal/moderation/events",
                 rt.config.api_token,
                 body=body_bytes,
             )
         except Exception as exc:
-            rt.mod_event_retry.attempts += 1
-            delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (rt.mod_event_retry.attempts - 1)))
-            rt.mod_event_retry.next_retry_ts = now_val + delay
+            delay = _advance_backoff(rt.mod_event_retry, now_val)
             log.warning("[%s] Moderation event flush failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
             return 0
 
@@ -645,12 +886,14 @@ class SidecarRunner:
             log.info("[%s] Flushed %d moderation event(s)", rt.config.slug, len(valid_files))
             return len(valid_files)
 
-        if status == 400:
+        hub_err = _extract_hub_json_error(resp_headers, resp_bytes) if status in (400, 413) else None
+        if status in (400, 413) and hub_err is not None:
             log.error(
-                "[%s] Hub rejected %d moderation event(s) with HTTP 400: %s",
+                "[%s] Hub rejected %d moderation event(s) with HTTP %d: %s",
                 rt.config.slug,
                 len(valid_files),
-                resp_bytes.decode("utf-8", errors="replace")[:300],
+                status,
+                hub_err[:300],
             )
             rejected_dir = rt.mod_events_dir / "rejected"
             if len(valid_files) == 1:
@@ -661,18 +904,20 @@ class SidecarRunner:
             # Isolate bad event(s) by sending each event individually so valid siblings are preserved
             flushed_individually = 0
             for fpath, evt in zip(valid_files, batch_events):
-                single_body = json.dumps({"events": [evt]}).encode("utf-8")
+                single_body = json.dumps(
+                    {"events": [evt]},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
                 try:
-                    s_status, _, _ = self._http_request(
+                    s_status, s_headers, s_bytes = self._http_request(
                         "POST",
                         "/api/internal/moderation/events",
                         rt.config.api_token,
                         body=single_body,
                     )
                 except Exception as exc:
-                    rt.mod_event_retry.attempts += 1
-                    delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (rt.mod_event_retry.attempts - 1)))
-                    rt.mod_event_retry.next_retry_ts = now_val + delay
+                    delay = _advance_backoff(rt.mod_event_retry, now_val)
                     log.warning("[%s] Single-event isolation failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
                     return flushed_individually
 
@@ -682,12 +927,10 @@ class SidecarRunner:
                     except OSError:
                         pass
                     flushed_individually += 1
-                elif s_status == 400:
+                elif s_status in (400, 413) and _extract_hub_json_error(s_headers, s_bytes) is not None:
                     self._quarantine_file(fpath, rejected_dir)
                 else:
-                    rt.mod_event_retry.attempts += 1
-                    delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (rt.mod_event_retry.attempts - 1)))
-                    rt.mod_event_retry.next_retry_ts = now_val + delay
+                    delay = _advance_backoff(rt.mod_event_retry, now_val)
                     log.warning(
                         "[%s] Hub returned HTTP %d during event isolation; retry in %.1fs",
                         rt.config.slug,
@@ -699,9 +942,7 @@ class SidecarRunner:
             rt.mod_event_retry = RetryState()
             return flushed_individually
 
-        rt.mod_event_retry.attempts += 1
-        delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (rt.mod_event_retry.attempts - 1)))
-        rt.mod_event_retry.next_retry_ts = now_val + delay
+        delay = _advance_backoff(rt.mod_event_retry, now_val)
         log.warning(
             "[%s] Hub returned HTTP %d for moderation events; retry in %.1fs",
             rt.config.slug,
@@ -724,11 +965,23 @@ class SidecarRunner:
 
     def _schedule_backoff(self, rt: InstanceRuntime, filename: str, now_mono: float) -> float:
         state = rt.retries.get(filename) or RetryState()
-        state.attempts += 1
-        delay = min(MAX_BACKOFF_SEC, INITIAL_BACKOFF_SEC * (2 ** (state.attempts - 1)))
-        state.next_retry_ts = now_mono + delay
+        delay = _advance_backoff(state, now_mono)
         rt.retries[filename] = state
         return delay
+
+    def _quarantine_matchlog(
+        self,
+        rt: InstanceRuntime,
+        entry: Path,
+        present_names: set[str],
+        now_mono: float,
+    ) -> None:
+        filename = entry.name
+        if self._quarantine_file(entry, rt.matchlogs_dir / "rejected"):
+            present_names.discard(filename)
+            rt.retries.pop(filename, None)
+        else:
+            self._schedule_backoff(rt, filename, now_mono)
 
     def poll_instance_matchlogs(
         self,
@@ -743,14 +996,22 @@ class SidecarRunner:
         if not rt.matchlogs_dir.is_dir():
             return False
 
-        ingested_any = False
-        entries = sorted(
-            p for p in rt.matchlogs_dir.iterdir()
-            if p.is_file() and p.name.lower().endswith(".json") and not p.name.startswith(".")
-        )
+        try:
+            dir_entries = _select_scanned_matchlogs(rt.matchlogs_dir)
+        except OSError as exc:
+            log.warning("[%s] Failed to scan matchlogs dir: %s", rt.config.slug, exc)
+            return False
 
-        for entry in entries:
-            filename = entry.name
+        present_names = {de.name for de in dir_entries}
+
+        for stale_name in list(rt.retries.keys()):
+            if stale_name not in present_names:
+                rt.retries.pop(stale_name, None)
+
+        ingested_any = False
+
+        for de in dir_entries:
+            filename = de.name
             if filename in rt.sent_set:
                 continue
 
@@ -758,8 +1019,32 @@ class SidecarRunner:
             if retry is not None and now_val < retry.next_retry_ts:
                 continue
 
+            entry = Path(de.path)
             try:
-                raw_bytes = entry.read_bytes()
+                st = entry.stat()
+                if st.st_size > MAX_MATCHLOG_BYTES:
+                    log.error(
+                        "[%s] Quarantining oversized matchlog %s (%d bytes > %d bytes)",
+                        rt.config.slug,
+                        filename,
+                        st.st_size,
+                        MAX_MATCHLOG_BYTES,
+                    )
+                    self._quarantine_matchlog(rt, entry, present_names, now_val)
+                    continue
+
+                with open(entry, "rb") as fh:
+                    raw_bytes = fh.read(MAX_MATCHLOG_BYTES + 1)
+                if len(raw_bytes) > MAX_MATCHLOG_BYTES:
+                    log.error(
+                        "[%s] Quarantining oversized matchlog %s (> %d bytes)",
+                        rt.config.slug,
+                        filename,
+                        MAX_MATCHLOG_BYTES,
+                    )
+                    self._quarantine_matchlog(rt, entry, present_names, now_val)
+                    continue
+
                 parsed_payload = json.loads(raw_bytes.decode("utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 state = retry or RetryState()
@@ -778,9 +1063,24 @@ class SidecarRunner:
                     )
                 continue
 
-            body_bytes = json.dumps(parsed_payload).encode("utf-8")
+            body_bytes = json.dumps(
+                parsed_payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if len(body_bytes) > MAX_MATCHLOG_BYTES:
+                log.error(
+                    "[%s] Quarantining oversized serialized matchlog %s (%d bytes > %d bytes)",
+                    rt.config.slug,
+                    filename,
+                    len(body_bytes),
+                    MAX_MATCHLOG_BYTES,
+                )
+                self._quarantine_matchlog(rt, entry, present_names, now_val)
+                continue
+
             try:
-                status, _, resp_bytes = self._http_request(
+                status, resp_headers, resp_bytes = self._http_request(
                     "POST",
                     "/api/internal/matches/ingest",
                     rt.config.api_token,
@@ -813,9 +1113,15 @@ class SidecarRunner:
 
                 resp_status = resp_json.get("status")
                 if resp_status == "ingested":
+                    is_ranked = bool(resp_json.get("isRanked", False))
+                    if is_ranked:
+                        # Sync regional ratings BEFORE writing match_result.dat so
+                        # AngelScript reloads the updated post-match ratings.dat on
+                        # the same intermission tick.
+                        self.sync_all_ratings(force=False, now_mono=now_val)
                     result_text = format_match_result_dat(resp_json, unix_val)
                     atomic_write_text(rt.ranked_dir / "match_result.dat", result_text)
-                    rt.mark_sent(filename)
+                    rt.mark_sent(filename, present_names=present_names)
                     ingested_any = True
                     log.info(
                         "[%s] Ingested match %s (ranked=%s)",
@@ -824,7 +1130,7 @@ class SidecarRunner:
                         resp_json.get("isRanked"),
                     )
                 elif resp_status == "duplicate":
-                    rt.mark_sent(filename)
+                    rt.mark_sent(filename, present_names=present_names)
                     log.info("[%s] Duplicate matchlog %s marked sent", rt.config.slug, filename)
                 else:
                     delay = self._schedule_backoff(rt, filename, now_val)
@@ -835,15 +1141,26 @@ class SidecarRunner:
                         filename,
                         delay,
                     )
-            elif status == 400:
-                log.error(
-                    "[%s] Rejected invalid matchlog %s with HTTP 400: %s",
-                    rt.config.slug,
-                    filename,
-                    resp_bytes.decode("utf-8", errors="replace")[:300],
-                )
-                if not self._quarantine_file(entry, rt.matchlogs_dir / "rejected"):
-                    self._schedule_backoff(rt, filename, now_val)
+            elif status in (400, 413):
+                hub_err = _extract_hub_json_error(resp_headers, resp_bytes)
+                if hub_err is not None:
+                    log.error(
+                        "[%s] Rejected matchlog %s with HTTP %d: %s",
+                        rt.config.slug,
+                        filename,
+                        status,
+                        hub_err[:300],
+                    )
+                    self._quarantine_matchlog(rt, entry, present_names, now_val)
+                else:
+                    delay = self._schedule_backoff(rt, filename, now_val)
+                    log.warning(
+                        "[%s] Non-JSON HTTP %d for %s; retry in %.1fs",
+                        rt.config.slug,
+                        status,
+                        filename,
+                        delay,
+                    )
             else:
                 delay = self._schedule_backoff(rt, filename, now_val)
                 log.warning(
@@ -856,27 +1173,42 @@ class SidecarRunner:
 
         return ingested_any
 
-    def tick(self) -> None:
-        now_mono = time.monotonic()
-        now_unix = int(time.time())
-        ingested_any = False
+    @staticmethod
+    def _is_sync_due(now_mono: float, last_sync_ts: float, interval_sec: float, retry: RetryState) -> bool:
+        if retry.attempts > 0:
+            return now_mono >= retry.next_retry_ts
+        return (now_mono - last_sync_ts) >= interval_sec
+
+    def tick(self, now_mono: float | None = None, now_unix: int | None = None) -> None:
+        mono_val = time.monotonic() if now_mono is None else now_mono
+        unix_val = int(time.time()) if now_unix is None else now_unix
 
         for rt in self.runtimes:
-            self.flush_moderation_events(rt, now_mono=now_mono)
-            if self.poll_instance_matchlogs(rt, now_mono=now_mono, now_unix=now_unix):
-                ingested_any = True
-
-        if ingested_any:
-            self.sync_all_ratings(force=True)
-            return
+            self.flush_moderation_events(rt, now_mono=mono_val)
+            self.poll_instance_matchlogs(rt, now_mono=mono_val, now_unix=unix_val)
 
         for rt in self.runtimes:
-            if now_mono - rt.last_sync_ts >= self.config.sync_ratings_interval_sec:
-                self.sync_ratings(rt, force=False, now_mono=now_mono)
-            if now_mono - rt.last_mod_sync_ts >= self.config.sync_moderation_interval_sec:
-                self.sync_moderation(rt, force=False, now_mono=now_mono)
-            if now_mono - rt.last_clip_perms_sync_ts >= self.config.sync_clip_perms_interval_sec:
-                self.sync_clip_perms(rt, force=False, now_mono=now_mono)
+            if self._is_sync_due(
+                mono_val,
+                rt.last_sync_ts,
+                self.config.sync_ratings_interval_sec,
+                rt.ratings_sync_retry,
+            ):
+                self.sync_ratings(rt, force=False, now_mono=mono_val)
+            if self._is_sync_due(
+                mono_val,
+                rt.last_mod_sync_ts,
+                self.config.sync_moderation_interval_sec,
+                rt.mod_sync_retry,
+            ):
+                self.sync_moderation(rt, force=False, now_mono=mono_val)
+            if self._is_sync_due(
+                mono_val,
+                rt.last_clip_perms_sync_ts,
+                self.config.sync_clip_perms_interval_sec,
+                rt.clip_perms_sync_retry,
+            ):
+                self.sync_clip_perms(rt, force=False, now_mono=mono_val)
 
     def run_forever(self) -> None:
         stop_requested = False
@@ -889,9 +1221,9 @@ class SidecarRunner:
         signal.signal(signal.SIGINT, handle_signal)
         signal.signal(signal.SIGTERM, handle_signal)
 
-        self.sync_all_ratings(force=True)
-        self.sync_all_moderation(force=True)
-        self.sync_all_clip_perms(force=True)
+        self.sync_all_ratings(force=False)
+        self.sync_all_moderation(force=False)
+        self.sync_all_clip_perms(force=False)
         interval_sec = self.config.poll_match_interval_ms / 1000.0
 
         while not stop_requested:
@@ -925,9 +1257,9 @@ def main(argv: list[str] | None = None) -> int:
     runner = SidecarRunner(config)
 
     if args.once:
-        runner.sync_all_ratings(force=True)
-        runner.sync_all_moderation(force=True)
-        runner.sync_all_clip_perms(force=True)
+        runner.sync_all_ratings(force=False)
+        runner.sync_all_moderation(force=False)
+        runner.sync_all_clip_perms(force=False)
         runner.tick()
         return 0
 

@@ -4,9 +4,13 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import sidecar.warfork_ranked_sidecar as sidecar_mod
 from sidecar.warfork_ranked_sidecar import (
+    MAX_MATCHLOG_BYTES,
     InstanceConfig,
+    RedirectBlockedError,
     SidecarConfig,
     SidecarRunner,
     atomic_write_text,
@@ -14,8 +18,10 @@ from sidecar.warfork_ranked_sidecar import (
     format_match_result_dat,
     format_moderation_dat,
     format_ratings_dat,
+    load_config,
     sanitize_quoted_name,
     sanitize_token,
+    validate_hub_url,
 )
 
 
@@ -26,6 +32,58 @@ class SidecarFormattingTests(unittest.TestCase):
         self.assertEqual(sanitize_quoted_name('^1"Evil"\nName\t'), "^1'Evil'Name")
         self.assertEqual(sanitize_quoted_name("   "), "Player")
         self.assertEqual(len(sanitize_quoted_name("A" * 100)), 64)
+
+    def test_p1b12_3_sanitize_token_strips_com_parse_comments(self) -> None:
+        # Qfusion COM_ParseExt2_r treats unquoted `//` and `/*` as comment starts.
+        self.assertEqual(sanitize_token("//line_comment"), "line_comment")
+        self.assertEqual(sanitize_token("/*block_comment*/"), "block_comment")
+        self.assertEqual(sanitize_token("///", "-"), "-")
+        self.assertEqual(sanitize_token("/**/", "-"), "-")
+        self.assertEqual(sanitize_token("wfdm12//injected"), "wfdm12injected")
+        self.assertEqual(sanitize_token("EU/*mid*/West"), "EUmidWest")
+
+        _, ratings_text = format_ratings_dat(
+            {
+                "version": "v1//drop",
+                "regionLabel": "/*EU*/",
+                "players": {
+                    "76561198000000001//x": {
+                        "overall": {
+                            "displayRating": 1500,
+                            "rank": 1,
+                            "isProvisional": False,
+                            "matchesPlayed": 5,
+                            "provisionalThreshold": 5,
+                        },
+                        "maps": {
+                            "//wfdm12": {
+                                "displayRating": 1510,
+                                "rank": 1,
+                                "isProvisional": False,
+                                "matchesPlayed": 3,
+                                "provisionalThreshold": 3,
+                            }
+                        },
+                    }
+                },
+            }
+        )
+        self.assertNotIn("//", ratings_text)
+        self.assertNotIn("/*", ratings_text)
+
+        result_text = format_match_result_dat(
+            {
+                "matchUuid": "m1//evil",
+                "regionLabel": "/*NA*/",
+                "map": "//wfdm12",
+                "isRanked": False,
+                "unrankedReason": "//too_short",
+                "players": [],
+            },
+            1787851200,
+        )
+        self.assertNotIn("//", result_text)
+        self.assertNotIn("/*", result_text)
 
     def test_format_ratings_dat_sorted_and_complete(self) -> None:
         snapshot = {
@@ -242,12 +300,29 @@ class MockHubState:
         }
         self.next_ingest_status = 200
         self.next_ingest_response: dict = {}
+        self.next_ingest_raw_body: bytes | None = None
+        self.next_ingest_content_type = "application/json; charset=utf-8"
+        self.next_ratings_status = 200
+        self.next_mod_status = 200
+        self.next_clip_perms_status = 200
+        self.redirect_status: int | None = None
+        self.redirect_location: str | None = None
 
 
 def make_handler(state: MockHubState):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
             return
+
+        def _maybe_redirect(self) -> bool:
+            if state.redirect_status is None:
+                return False
+            self.send_response(state.redirect_status)
+            if state.redirect_location is not None:
+                self.send_header("Location", state.redirect_location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
 
         def do_GET(self) -> None:
             if self.path not in (
@@ -258,13 +333,26 @@ def make_handler(state: MockHubState):
                 self.send_response(404)
                 self.end_headers()
                 return
-            if self.headers.get("Authorization") != "Bearer wfr_test_token":
+            if self.headers.get("Authorization") not in (
+                "Bearer wfr_test_token",
+                "Bearer wfr_test_token_2",
+            ):
                 self.send_response(401)
                 self.end_headers()
+                return
+            if self._maybe_redirect():
                 return
             inm = self.headers.get("If-None-Match")
             if self.path == "/api/internal/moderation":
                 state.moderation_requests.append(inm)
+                if state.next_mod_status != 200:
+                    err_body = json.dumps({"error": "mod unavailable"}).encode("utf-8")
+                    self.send_response(state.next_mod_status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
                 etag = f'"{state.mod_snapshot["version"]}"'
                 if inm == etag:
                     self.send_response(304)
@@ -274,6 +362,14 @@ def make_handler(state: MockHubState):
                 body = json.dumps(state.mod_snapshot).encode("utf-8")
             elif self.path == "/api/internal/clips/permissions":
                 state.clip_perms_requests.append(inm)
+                if state.next_clip_perms_status != 200:
+                    err_body = json.dumps({"error": "clip perms unavailable"}).encode("utf-8")
+                    self.send_response(state.next_clip_perms_status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
                 etag = f'"{state.clip_perms_snapshot["version"]}"'
                 if inm == etag:
                     self.send_response(304)
@@ -283,6 +379,14 @@ def make_handler(state: MockHubState):
                 body = json.dumps(state.clip_perms_snapshot).encode("utf-8")
             else:
                 state.ratings_requests.append(inm)
+                if state.next_ratings_status != 200:
+                    err_body = json.dumps({"error": "ratings unavailable"}).encode("utf-8")
+                    self.send_response(state.next_ratings_status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
                 etag = f'"{state.snapshot["version"]}"'
                 if inm == etag:
                     self.send_response(304)
@@ -302,12 +406,18 @@ def make_handler(state: MockHubState):
                 self.send_response(404)
                 self.end_headers()
                 return
-            if self.headers.get("Authorization") != "Bearer wfr_test_token":
+            if self.headers.get("Authorization") not in (
+                "Bearer wfr_test_token",
+                "Bearer wfr_test_token_2",
+            ):
                 self.send_response(401)
                 self.end_headers()
                 return
             length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw_req = self.rfile.read(length)
+            if self._maybe_redirect():
+                return
+            payload = json.loads(raw_req.decode("utf-8"))
             if self.path == "/api/internal/moderation/events":
                 state.moderation_events.append(payload)
                 events = payload.get("events", [])
@@ -319,11 +429,19 @@ def make_handler(state: MockHubState):
                 else:
                     body = json.dumps({"status": "recorded", "count": len(events)}).encode("utf-8")
                     self.send_response(state.next_mod_events_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            state.ingest_requests.append(payload)
+            if state.next_ingest_raw_body is not None:
+                body = state.next_ingest_raw_body
             else:
-                state.ingest_requests.append(payload)
                 body = json.dumps(state.next_ingest_response).encode("utf-8")
-                self.send_response(state.next_ingest_status)
-            self.send_header("Content-Type", "application/json")
+            self.send_response(state.next_ingest_status)
+            self.send_header("Content-Type", state.next_ingest_content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -500,6 +618,441 @@ class SidecarIntegrationTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_p1b01_no_reingest_storm_with_over_200_unarchived_matchlogs(self) -> None:
+        hub_state = MockHubState()
+        hub_state.next_ingest_status = 200
+        hub_state.next_ingest_response = {"status": "duplicate", "matchUuid": "dup", "matchId": 1}
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub_state))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                basewf = Path(tmpdir) / "basewf"
+                matchlogs_dir = basewf / "matchlogs"
+                matchlogs_dir.mkdir(parents=True)
+
+                # Populate 250 unarchived matchlogs (exceeding the legacy 200 cap).
+                for idx in range(250):
+                    fname = f"178785{idx:04d}_duel_wfdm12_{idx:06x}.json"
+                    (matchlogs_dir / fname).write_text(
+                        json.dumps({"matchUuid": f"m_{idx}"}),
+                        encoding="utf-8",
+                    )
+
+                cfg = SidecarConfig(
+                    hub_url=f"http://127.0.0.1:{port}",
+                    poll_match_interval_ms=250,
+                    sync_ratings_interval_sec=30.0,
+                    request_timeout_sec=5.0,
+                    instances=[
+                        InstanceConfig(
+                            slug="community-duel-1",
+                            basewf_path=basewf,
+                            api_token="wfr_test_token",
+                        )
+                    ],
+                )
+                runner = SidecarRunner(cfg)
+                rt = runner.runtimes[0]
+
+                # First poll processes each of the 250 unarchived files once.
+                runner.poll_instance_matchlogs(rt, now_mono=10.0, now_unix=1000)
+                self.assertEqual(len(hub_state.ingest_requests), 250)
+                self.assertEqual(len(rt.sent_set), 250)
+
+                # Subsequent 250ms ticks must make ZERO re-POSTs and ZERO state fsync writes.
+                orig_atomic_write = sidecar_mod.atomic_write_text
+                state_writes = 0
+
+                def spy_atomic_write(target: Path, content: str) -> None:
+                    nonlocal state_writes
+                    if target == rt.state_file:
+                        state_writes += 1
+                    orig_atomic_write(target, content)
+
+                with mock.patch.object(sidecar_mod, "atomic_write_text", side_effect=spy_atomic_write):
+                    for tick_idx in range(5):
+                        runner.poll_instance_matchlogs(
+                            rt,
+                            now_mono=10.25 * (tick_idx + 1),
+                            now_unix=1001 + tick_idx,
+                        )
+
+                self.assertEqual(len(hub_state.ingest_requests), 250)
+                self.assertEqual(state_writes, 0)
+
+                # Reloading sidecar_state.json on restart preserves all 250 on-disk matchlogs.
+                runner_restarted = SidecarRunner(cfg)
+                rt_restarted = runner_restarted.runtimes[0]
+                self.assertEqual(len(rt_restarted.sent_set), 250)
+                runner_restarted.poll_instance_matchlogs(rt_restarted, now_mono=20.0, now_unix=1010)
+                self.assertEqual(len(hub_state.ingest_requests), 250)
+
+                # Simulate SFTP archiving the oldest 240 files, then 1 new file arriving:
+                # absent files are pruned down to MAX_RETAINED_ABSENT_SENT_FILES (200) while
+                # all 11 on-disk files remain tracked.
+                all_sorted = sorted(p.name for p in matchlogs_dir.iterdir() if p.is_file())
+                for archived_name in all_sorted[:240]:
+                    (matchlogs_dir / archived_name).unlink()
+                on_disk_remaining = set(all_sorted[240:])
+
+                new_fname = "1787859999_duel_wfdm12_999999.json"
+                (matchlogs_dir / new_fname).write_text(
+                    json.dumps({"matchUuid": "m_new"}),
+                    encoding="utf-8",
+                )
+                on_disk_remaining.add(new_fname)
+
+                runner_restarted.poll_instance_matchlogs(rt_restarted, now_mono=25.0, now_unix=1020)
+                self.assertEqual(len(hub_state.ingest_requests), 251)
+                self.assertTrue(on_disk_remaining.issubset(rt_restarted.sent_set))
+                self.assertEqual(len(rt_restarted.sent_files), 200 + len(on_disk_remaining))
+
+                # Even if directory holds more files than MAX_SENT_FILES, bounded scan window
+                # (< MAX_SENT_FILES) prevents any FIFO eviction cascade across ticks.
+                with (
+                    mock.patch.object(sidecar_mod, "MAX_SENT_FILES", 15),
+                    mock.patch.object(sidecar_mod, "MAX_MATCHLOG_SCAN_FILES", 12),
+                ):
+                    for extra_idx in range(30):
+                        ef = f"178786{extra_idx:04d}_duel_wfdm12_{extra_idx:06x}.json"
+                        (matchlogs_dir / ef).write_text(
+                            json.dumps({"matchUuid": f"m_extra_{extra_idx}"}),
+                            encoding="utf-8",
+                        )
+                    runner_capped = SidecarRunner(cfg)
+                    rt_capped = runner_capped.runtimes[0]
+                    runner_capped.poll_instance_matchlogs(rt_capped, now_mono=30.0, now_unix=1030)
+                    count_after_first = len(hub_state.ingest_requests)
+                    self.assertLessEqual(len(rt_capped.sent_files), 15)
+
+                    runner_capped.poll_instance_matchlogs(rt_capped, now_mono=30.25, now_unix=1031)
+                    runner_capped.poll_instance_matchlogs(rt_capped, now_mono=30.50, now_unix=1032)
+                    self.assertEqual(len(hub_state.ingest_requests), count_after_first)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_p1b08_postmatch_ratings_order_inm_and_short_sync_backoff(self) -> None:
+        hub_state = MockHubState()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub_state))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                basewf_1 = Path(tmpdir) / "duel-1" / "basewf"
+                basewf_2 = Path(tmpdir) / "duel-2" / "basewf"
+                (basewf_1 / "matchlogs").mkdir(parents=True)
+                (basewf_2 / "matchlogs").mkdir(parents=True)
+
+                cfg = SidecarConfig(
+                    hub_url=f"http://127.0.0.1:{port}",
+                    poll_match_interval_ms=250,
+                    sync_ratings_interval_sec=30.0,
+                    sync_moderation_interval_sec=15.0,
+                    sync_clip_perms_interval_sec=15.0,
+                    request_timeout_sec=5.0,
+                    instances=[
+                        InstanceConfig(
+                            slug="na-east-duel-1",
+                            basewf_path=basewf_1,
+                            api_token="wfr_test_token",
+                        ),
+                        InstanceConfig(
+                            slug="na-east-duel-2",
+                            basewf_path=basewf_2,
+                            api_token="wfr_test_token_2",
+                        ),
+                    ],
+                )
+                runner = SidecarRunner(cfg)
+                rt1, rt2 = runner.runtimes
+
+                # Initial sync at t=0.0 populates ver1 for ratings, modver1, clipver1.
+                runner.sync_all_ratings(force=False, now_mono=0.0)
+                runner.sync_all_moderation(force=False, now_mono=0.0)
+                runner.sync_all_clip_perms(force=False, now_mono=0.0)
+                self.assertEqual((rt1.ranked_dir / "ratings.ver").read_text().strip(), "ver1")
+                self.assertEqual((rt2.ranked_dir / "ratings.ver").read_text().strip(), "ver1")
+
+                # At t=20.0 (moderation & clip_perms due at >=15s, ratings not yet due at <30s),
+                # a ranked match finishes on duel-1 and bumps Hub ratings snapshot to ver2.
+                ranked_file = rt1.matchlogs_dir / "1787850600_duel_wfdm12_ranked1.json"
+                atomic_write_text(ranked_file, json.dumps({"matchUuid": "m_ranked_1"}))
+                hub_state.snapshot["version"] = "ver2"
+                hub_state.mod_snapshot["version"] = "modver2"
+                hub_state.clip_perms_snapshot["version"] = "clipver2"
+                hub_state.next_ingest_status = 200
+                hub_state.next_ingest_response = {
+                    "status": "ingested",
+                    "matchUuid": "m_ranked_1",
+                    "regionLabel": "EU",
+                    "map": "wfdm12",
+                    "isRanked": True,
+                    "unrankedReason": None,
+                    "players": [],
+                }
+
+                orig_atomic_write = sidecar_mod.atomic_write_text
+                observed_vers_at_match_result_write: tuple[str, str] | None = None
+
+                def spy_atomic_write(target: Path, content: str) -> None:
+                    nonlocal observed_vers_at_match_result_write
+                    if target.name == "match_result.dat":
+                        v1 = (rt1.ranked_dir / "ratings.ver").read_text().strip()
+                        v2 = (rt2.ranked_dir / "ratings.ver").read_text().strip()
+                        observed_vers_at_match_result_write = (v1, v2)
+                    orig_atomic_write(target, content)
+
+                ratings_req_before = len(hub_state.ratings_requests)
+                with mock.patch.object(sidecar_mod, "atomic_write_text", side_effect=spy_atomic_write):
+                    runner.tick(now_mono=20.0, now_unix=2000)
+
+                # 1. ratings.dat/ratings.ver were updated to ver2 BEFORE match_result.dat was written.
+                self.assertEqual(observed_vers_at_match_result_write, ("ver2", "ver2"))
+                # 2. Post-match ratings sync sent If-None-Match: "ver1" and was NOT duplicated in tick().
+                new_ratings_inm = hub_state.ratings_requests[ratings_req_before:]
+                self.assertEqual(new_ratings_inm, ['"ver1"', '"ver1"'])
+                # 3. tick() did NOT return early: due moderation and clip_perms syncs ran at t=20.0.
+                self.assertEqual((rt1.ranked_dir / "moderation.ver").read_text().strip(), "modver2")
+                self.assertEqual((rt1.ranked_dir / "clip_perms.ver").read_text().strip(), "clipver2")
+
+                # 4. Unranked match at t=22.0 does NOT trigger an immediate ratings sync.
+                unranked_file = rt1.matchlogs_dir / "1787850610_duel_wfdm12_unranked1.json"
+                atomic_write_text(unranked_file, json.dumps({"matchUuid": "m_unranked_1"}))
+                hub_state.next_ingest_response = {
+                    "status": "ingested",
+                    "matchUuid": "m_unranked_1",
+                    "regionLabel": "EU",
+                    "map": "wfdm12",
+                    "isRanked": False,
+                    "unrankedReason": "too_short",
+                    "players": [],
+                }
+                ratings_req_before_unranked = len(hub_state.ratings_requests)
+                runner.tick(now_mono=22.0, now_unix=2002)
+                self.assertEqual(len(hub_state.ratings_requests), ratings_req_before_unranked)
+                self.assertIn(
+                    "RESULT m_unranked_1 2002 EU wfdm12 0 too_short",
+                    (rt1.ranked_dir / "match_result.dat").read_text(),
+                )
+
+                # 5. Failed post-match sync_ratings writes match_result.dat and retries in 1.0s (not 30.0s).
+                ranked_file_2 = rt1.matchlogs_dir / "1787850620_duel_wfdm12_ranked2.json"
+                atomic_write_text(ranked_file_2, json.dumps({"matchUuid": "m_ranked_2"}))
+                hub_state.snapshot["version"] = "ver3"
+                hub_state.next_ratings_status = 503
+                hub_state.next_ingest_response = {
+                    "status": "ingested",
+                    "matchUuid": "m_ranked_2",
+                    "regionLabel": "EU",
+                    "map": "wfdm12",
+                    "isRanked": True,
+                    "unrankedReason": None,
+                    "players": [],
+                }
+                runner.tick(now_mono=25.0, now_unix=2005)
+                self.assertIn(
+                    "RESULT m_ranked_2 2005 EU wfdm12 1 -",
+                    (rt1.ranked_dir / "match_result.dat").read_text(),
+                )
+                self.assertEqual((rt1.ranked_dir / "ratings.ver").read_text().strip(), "ver2")
+                self.assertEqual(rt1.ratings_sync_retry.attempts, 1)
+                self.assertAlmostEqual(rt1.ratings_sync_retry.next_retry_ts, 26.0)
+
+                # At t=25.5s, still in 1.0s backoff.
+                req_after_fail = len(hub_state.ratings_requests)
+                runner.tick(now_mono=25.5, now_unix=2005)
+                self.assertEqual(len(hub_state.ratings_requests), req_after_fail)
+
+                # At t=26.0s (1.0s later, well within intermission and <30s interval), retry succeeds!
+                hub_state.next_ratings_status = 200
+                runner.tick(now_mono=26.0, now_unix=2006)
+                self.assertEqual((rt1.ranked_dir / "ratings.ver").read_text().strip(), "ver3")
+                self.assertEqual((rt2.ranked_dir / "ratings.ver").read_text().strip(), "ver3")
+                self.assertEqual(rt1.ratings_sync_retry.attempts, 0)
+
+                # 6. Failed periodic moderation & clip_perms syncs also apply 1.0s short backoff.
+                hub_state.next_mod_status = 502
+                hub_state.next_clip_perms_status = 502
+                hub_state.mod_snapshot["version"] = "modver3"
+                hub_state.clip_perms_snapshot["version"] = "clipver3"
+                runner.tick(now_mono=36.0, now_unix=2016)
+                self.assertEqual(rt1.mod_sync_retry.attempts, 1)
+                self.assertAlmostEqual(rt1.mod_sync_retry.next_retry_ts, 37.0)
+                self.assertEqual(rt1.clip_perms_sync_retry.attempts, 1)
+                self.assertAlmostEqual(rt1.clip_perms_sync_retry.next_retry_ts, 37.0)
+
+                hub_state.next_mod_status = 200
+                hub_state.next_clip_perms_status = 200
+                runner.tick(now_mono=37.0, now_unix=2017)
+                self.assertEqual((rt1.ranked_dir / "moderation.ver").read_text().strip(), "modver3")
+                self.assertEqual((rt1.ranked_dir / "clip_perms.ver").read_text().strip(), "clipver3")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_p1b10_hub_url_https_validation(self) -> None:
+        self.assertEqual(validate_hub_url("https://warforkranked.com/"), "https://warforkranked.com")
+        self.assertEqual(validate_hub_url("http://127.0.0.1:4322/"), "http://127.0.0.1:4322")
+        self.assertEqual(validate_hub_url("http://localhost:4322"), "http://localhost:4322")
+        self.assertEqual(validate_hub_url("http://[::1]:4322"), "http://[::1]:4322")
+
+        for insecure_or_bad in (
+            "http://warforkranked.com",
+            "http://139.99.40.18:4322",
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example",
+            "http://localhost@evil.example",
+            "https://user:pass@warforkranked.com",
+            "https://warforkranked.com?foo=bar",
+            "ftp://warforkranked.com",
+            "warforkranked.com",
+        ):
+            with self.subTest(url=insecure_or_bad):
+                with self.assertRaises(ValueError):
+                    validate_hub_url(insecure_or_bad)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "sidecar.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "hubUrl": "http://warforkranked.com",
+                        "instances": [
+                            {
+                                "slug": "eu-duel-1",
+                                "basewfPath": str(Path(tmpdir) / "basewf"),
+                                "apiToken": "wfr_test_token",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_config(cfg_path)
+
+    def test_p1b10_oversized_file_json_413_proxy_400_and_redirect_blocking(self) -> None:
+        hub_state = MockHubState()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub_state))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+
+        spy_requests: list[tuple[str, str, str | None]] = []
+
+        class SpyRedirectTarget(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                spy_requests.append(("GET", self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                spy_requests.append(("POST", self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+
+        spy_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SpyRedirectTarget)
+        spy_thread = threading.Thread(target=spy_server.serve_forever, daemon=True)
+        spy_thread.start()
+        spy_port = spy_server.server_address[1]
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                basewf = Path(tmpdir) / "basewf"
+                matchlogs_dir = basewf / "matchlogs"
+                matchlogs_dir.mkdir(parents=True)
+
+                cfg = SidecarConfig(
+                    hub_url=f"http://127.0.0.1:{port}",
+                    poll_match_interval_ms=250,
+                    sync_ratings_interval_sec=30.0,
+                    request_timeout_sec=5.0,
+                    instances=[
+                        InstanceConfig(
+                            slug="eu-duel-1",
+                            basewf_path=basewf,
+                            api_token="wfr_test_token",
+                        )
+                    ],
+                )
+                runner = SidecarRunner(cfg)
+                rt = runner.runtimes[0]
+
+                # 1. Oversized matchlog (> 256 KB) is quarantined locally before reading/uploading.
+                oversized_file = matchlogs_dir / "1787850100_duel_wfdm12_oversized.json"
+                oversized_file.write_bytes(b'{"padding":"' + (b"x" * (MAX_MATCHLOG_BYTES + 100)) + b'"}')
+                runner.poll_instance_matchlogs(rt, now_mono=10.0, now_unix=1000)
+                self.assertEqual(len(hub_state.ingest_requests), 0)
+                self.assertFalse(oversized_file.exists())
+                self.assertTrue((matchlogs_dir / "rejected" / oversized_file.name).exists())
+
+                # 2. Non-JSON proxy HTTP 400 / 413 and JSON without "error" string apply backoff (never quarantine).
+                valid_file = matchlogs_dir / "1787850200_duel_wfdm12_proxy400.json"
+                atomic_write_text(valid_file, json.dumps({"matchUuid": "m_proxy_test"}))
+
+                hub_state.next_ingest_status = 400
+                hub_state.next_ingest_content_type = "text/html; charset=utf-8"
+                hub_state.next_ingest_raw_body = b"<html><body>400 Bad Request (edge proxy)</body></html>"
+                runner.poll_instance_matchlogs(rt, now_mono=20.0, now_unix=1020)
+                self.assertTrue(valid_file.exists())
+                self.assertFalse((matchlogs_dir / "rejected" / valid_file.name).exists())
+                self.assertIn(valid_file.name, rt.retries)
+
+                hub_state.next_ingest_status = 413
+                hub_state.next_ingest_content_type = "text/html"
+                hub_state.next_ingest_raw_body = b"<html>413 Request Entity Too Large</html>"
+                runner.poll_instance_matchlogs(rt, now_mono=21.5, now_unix=1022)
+                self.assertTrue(valid_file.exists())
+                self.assertFalse((matchlogs_dir / "rejected" / valid_file.name).exists())
+
+                hub_state.next_ingest_status = 400
+                hub_state.next_ingest_content_type = "application/json"
+                hub_state.next_ingest_raw_body = b'{"message":"not a hub error object"}'
+                runner.poll_instance_matchlogs(rt, now_mono=24.0, now_unix=1024)
+                self.assertTrue(valid_file.exists())
+                self.assertFalse((matchlogs_dir / "rejected" / valid_file.name).exists())
+
+                # 3. Genuine Hub JSON 413 with {"error": "..."} quarantines the file and clears retry state.
+                hub_state.next_ingest_status = 413
+                hub_state.next_ingest_content_type = "application/json; charset=utf-8"
+                hub_state.next_ingest_raw_body = json.dumps(
+                    {"error": "Request body exceeds 262144 bytes"}
+                ).encode("utf-8")
+                runner.poll_instance_matchlogs(rt, now_mono=30.0, now_unix=1030)
+                self.assertFalse(valid_file.exists())
+                self.assertTrue((matchlogs_dir / "rejected" / valid_file.name).exists())
+                self.assertNotIn(valid_file.name, rt.retries)
+
+                # 4. 3xx redirects are rejected without following Location or leaking Authorization header.
+                hub_state.redirect_status = 302
+                hub_state.redirect_location = f"http://127.0.0.1:{spy_port}/capture"
+                with self.assertRaises(RedirectBlockedError):
+                    runner._http_request("GET", "/api/internal/ratings", "wfr_test_token")
+
+                hub_state.redirect_status = 307
+                redir_match = matchlogs_dir / "1787850300_duel_wfdm12_redir.json"
+                atomic_write_text(redir_match, json.dumps({"matchUuid": "m_redir"}))
+                self.assertFalse(runner.sync_ratings(rt, now_mono=40.0))
+                self.assertFalse(runner.poll_instance_matchlogs(rt, now_mono=40.0, now_unix=1040))
+                self.assertTrue(redir_match.exists())
+                self.assertNotIn(redir_match.name, rt.sent_set)
+                self.assertIn(redir_match.name, rt.retries)
+                self.assertEqual(spy_requests, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            spy_server.shutdown()
+            spy_server.server_close()
 
 
 if __name__ == "__main__":
