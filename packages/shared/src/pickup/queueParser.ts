@@ -17,6 +17,8 @@ const KNOWN_UNSUPPORTED_GAMETYPE_SET: ReadonlySet<string> = new Set(
 
 export interface ParseQueueSpecDefaults {
   playerDefaultRegion?: string | null;
+  playerMostPlayedRegion?: string | null;
+  playerMostPlayedRegions?: readonly string[] | null;
   serverDefaultRegion?: string | null;
   allowedRegions?: readonly string[] | null;
   enabledRegions?: readonly RegionSlug[];
@@ -52,8 +54,10 @@ function resolveDefaultRegion(
   enabledSet: ReadonlySet<RegionSlug>,
   allowedSet: ReadonlySet<RegionSlug> | null,
 ): RegionSlug | null {
-  const candidates = [
+  const candidates: Array<string | null | undefined> = [
     defaults.playerDefaultRegion,
+    defaults.playerMostPlayedRegion,
+    ...(defaults.playerMostPlayedRegions ?? []),
     defaults.serverDefaultRegion,
     DEFAULT_REGION,
   ];
@@ -80,6 +84,46 @@ function resolveDefaultRegion(
 
   const firstEnabled = enabledSet.values().next().value;
   return firstEnabled ?? null;
+}
+
+/**
+ * Returns `true` when `parseQueueSpec(rawInput, ...)` would fall back to
+ * default region resolution (i.e. no explicit region was specified and the
+ * input is not already invalid/unsupported). Useful for skipping player
+ * profile and match-history DB queries on explicit-region queue commands.
+ */
+export function queueInputNeedsDefaultRegion(rawInput: string): boolean {
+  const tokens = rawInput
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+
+  if (tokens.length > 3) {
+    return false;
+  }
+
+  let remaining = tokens;
+  if (remaining[0] === "duel") {
+    remaining = remaining.slice(1);
+  } else if (remaining.length === 3) {
+    return false;
+  }
+
+  if (remaining.length === 0) {
+    return true;
+  }
+
+  if (remaining.length === 1) {
+    const token = remaining[0]!;
+    return (
+      normalizeRegionSlug(token) === null &&
+      !KNOWN_UNSUPPORTED_GAMETYPE_SET.has(token) &&
+      isValidMappoolSlug(token)
+    );
+  }
+
+  return false;
 }
 
 /**

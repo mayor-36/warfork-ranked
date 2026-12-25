@@ -7,6 +7,7 @@ import {
   formatRatingDelta,
   parseQueueSpec,
   pickupMappoolUpsertSchema,
+  queueInputNeedsDefaultRegion,
   RESERVED_MAPPOOL_SLUGS,
   sanitizeEchoInput,
   sanitizeRconAnnouncementName,
@@ -206,6 +207,86 @@ describe("parseQueueSpec", () => {
       ok: true,
       spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
     });
+  });
+
+  it("prefers playerDefaultRegion > playerMostPlayedRegions > serverDefaultRegion > DEFAULT_REGION", () => {
+    // Profile default overrides most-played region
+    expect(
+      parseQueueSpec("duel", {
+        playerDefaultRegion: "na-east",
+        playerMostPlayedRegions: ["eu-west"],
+        serverDefaultRegion: "eu-west",
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "na-east", mappoolSlug: null },
+    });
+
+    // Most-played region used when profile default is absent (e.g. "+duel")
+    expect(
+      parseQueueSpec("duel", {
+        playerDefaultRegion: null,
+        playerMostPlayedRegions: ["eu-west", "na-east"],
+        serverDefaultRegion: "na-east",
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+
+    // Singular playerMostPlayedRegion also supported
+    expect(
+      parseQueueSpec("duel wintercup", {
+        playerDefaultRegion: null,
+        playerMostPlayedRegion: "eu-west",
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: "wintercup" },
+    });
+
+    // Skips disabled and disallowed most-played regions
+    expect(
+      parseQueueSpec("wintercup", {
+        playerDefaultRegion: null,
+        playerMostPlayedRegions: ["eu-east", "eu-west", "na-east"],
+        allowedRegions: ["na-east"],
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "na-east", mappoolSlug: "wintercup" },
+    });
+
+    // Falls back to serverDefaultRegion then DEFAULT_REGION when no matches played
+    expect(
+      parseQueueSpec("", {
+        playerDefaultRegion: null,
+        playerMostPlayedRegions: [],
+        serverDefaultRegion: "eu-west",
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+  });
+
+  it("detects when queue input needs default region resolution", () => {
+    expect(queueInputNeedsDefaultRegion("")).toBe(true);
+    expect(queueInputNeedsDefaultRegion("   ")).toBe(true);
+    expect(queueInputNeedsDefaultRegion("duel")).toBe(true);
+    expect(queueInputNeedsDefaultRegion("DUEL")).toBe(true);
+    expect(queueInputNeedsDefaultRegion("wintercup")).toBe(true);
+    expect(queueInputNeedsDefaultRegion("duel wintercup")).toBe(true);
+
+    expect(queueInputNeedsDefaultRegion("eu")).toBe(false);
+    expect(queueInputNeedsDefaultRegion("na-east")).toBe(false);
+    expect(queueInputNeedsDefaultRegion("duel eu")).toBe(false);
+    expect(queueInputNeedsDefaultRegion("na wintercup")).toBe(false);
+    expect(queueInputNeedsDefaultRegion("duel eu wintercup")).toBe(false);
+    expect(queueInputNeedsDefaultRegion("tdm")).toBe(false);
+    expect(queueInputNeedsDefaultRegion("tdm eu wintercup")).toBe(false);
+    expect(queueInputNeedsDefaultRegion("duel eu wintercup extra")).toBe(false);
+    expect(queueInputNeedsDefaultRegion("default")).toBe(false);
   });
 
   it("enforces enabledRegions and channel allowedRegions", () => {

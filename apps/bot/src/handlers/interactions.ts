@@ -302,7 +302,14 @@ export async function handleInteraction(
         allowedMentions: NO_MENTIONS,
       } as const;
       try {
-        if (interaction.deferred || interaction.replied) {
+        if (
+          interaction.deferred &&
+          !interaction.replied &&
+          !interaction.ephemeral
+        ) {
+          await interaction.deleteReply().catch(() => {});
+          await interaction.followUp(payload);
+        } else if (interaction.deferred || interaction.replied) {
           await interaction.editReply({
             content: payload.content,
             allowedMentions: NO_MENTIONS,

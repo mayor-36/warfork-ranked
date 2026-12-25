@@ -3,7 +3,6 @@ import {
   EmbedBuilder,
   MessageFlags,
   type ChatInputCommandInteraction,
-  type MessageCreateOptions,
 } from "discord.js";
 import {
   discordLinks,
@@ -11,7 +10,6 @@ import {
   maps,
   pickupMappools,
   pickupQueueEntries,
-  playerProfiles,
   type Database,
 } from "@warfork-ranked/db";
 import {
@@ -26,6 +24,7 @@ import {
   normalizeMapSlug,
   normalizeRegionSlug,
   parseQueueSpec,
+  queueInputNeedsDefaultRegion,
   sanitizeEchoInput,
   STEAM_ID_64_REGEX,
 } from "@warfork-ranked/shared";
@@ -43,43 +42,21 @@ import {
   isSteamIdBanned,
   isSteamIdProfileHidden,
   resolvePlayerContexts,
+  resolvePlayerRegionPreferences,
 } from "../services/playerContext.js";
 import { resolvePlayerTarget } from "../services/playerLookup.js";
 import type { BotRuntimeContext } from "./context.js";
+import {
+  sendDeferredInteractionReply,
+  type CommandReplyPayload,
+} from "./replyHelpers.js";
+
+export type { CommandReplyPayload };
 
 const COLOR_BRAND = 0x3b82f6;
 const COLOR_PROMOTE = 0xf59e0b;
 const SPECTATOR_SCORE = -9999;
 const DISCORD_MENTION_REGEX = /^<@!?(\d{17,20})>$/;
-
-export interface CommandReplyPayload {
-  content?: string;
-  embeds?: EmbedBuilder[];
-  ephemeral?: boolean;
-  allowedMentions?: MessageCreateOptions["allowedMentions"];
-}
-
-async function sendDeferredCommandPayload(
-  interaction: ChatInputCommandInteraction,
-  payload: CommandReplyPayload,
-): Promise<void> {
-  if (payload.ephemeral) {
-    await interaction.deleteReply().catch(() => {});
-    await interaction.followUp({
-      content: payload.content,
-      embeds: payload.embeds,
-      flags: MessageFlags.Ephemeral,
-      allowedMentions: payload.allowedMentions ?? NO_MENTIONS,
-    });
-    return;
-  }
-
-  await interaction.editReply({
-    content: payload.content,
-    embeds: payload.embeds,
-    allowedMentions: payload.allowedMentions ?? NO_MENTIONS,
-  });
-}
 
 async function resolveDefaultRegionForUser(
   ctx: BotRuntimeContext,
@@ -93,14 +70,18 @@ async function resolveDefaultRegionForUser(
     .limit(1);
 
   if (linkRows[0]) {
-    const profRows = await ctx.db
-      .select({ defaultRegion: playerProfiles.defaultRegion })
-      .from(playerProfiles)
-      .where(eq(playerProfiles.steamId, linkRows[0].steamId))
-      .limit(1);
-    const prefRegion = normalizeRegionSlug(profRows[0]?.defaultRegion);
-    if (prefRegion && isEnabledRegion(prefRegion)) {
-      return prefRegion;
+    const prefs = await resolvePlayerRegionPreferences(
+      ctx.db,
+      linkRows[0].steamId,
+    );
+    if (prefs.playerDefaultRegion && isEnabledRegion(prefs.playerDefaultRegion)) {
+      return prefs.playerDefaultRegion;
+    }
+    const mostPlayed = prefs.playerMostPlayedRegions.find((r) =>
+      isEnabledRegion(r),
+    );
+    if (mostPlayed) {
+      return mostPlayed;
     }
   }
 
@@ -229,7 +210,7 @@ export async function handleTopCommand(
     rawMap: interaction.options.getString("map"),
     page: interaction.options.getInteger("page") ?? 1,
   });
-  await sendDeferredCommandPayload(interaction, payload);
+  await sendDeferredInteractionReply(interaction, payload);
 }
 
 // ============================================================================
@@ -407,7 +388,7 @@ export async function handleStatsCommand(
     rawPlayer: interaction.options.getString("player"),
     rawRegion: interaction.options.getString("region"),
   });
-  await sendDeferredCommandPayload(interaction, payload);
+  await sendDeferredInteractionReply(interaction, payload);
 }
 
 // ============================================================================
@@ -551,7 +532,7 @@ export async function handleLastGamesCommand(
     rawRegion: interaction.options.getString("region"),
     count: interaction.options.getInteger("count") ?? 5,
   });
-  await sendDeferredCommandPayload(interaction, payload);
+  await sendDeferredInteractionReply(interaction, payload);
 }
 
 // ============================================================================
@@ -694,7 +675,7 @@ export async function handleH2hCommand(
     rawPlayer2: interaction.options.getString("player2"),
     rawRegion: interaction.options.getString("region"),
   });
-  await sendDeferredCommandPayload(interaction, payload);
+  await sendDeferredInteractionReply(interaction, payload);
 }
 
 // ============================================================================
@@ -789,7 +770,7 @@ export async function handleServersCommand(
   const payload = await executeServersAction(ctx, {
     rawRegion: interaction.options.getString("region"),
   });
-  await sendDeferredCommandPayload(interaction, payload);
+  await sendDeferredInteractionReply(interaction, payload);
 }
 
 // ============================================================================
@@ -915,7 +896,7 @@ export async function handleMapsCommand(
   const payload = await executeMapsAction(ctx, {
     rawPool: interaction.options.getString("pool"),
   });
-  await sendDeferredCommandPayload(interaction, payload);
+  await sendDeferredInteractionReply(interaction, payload);
 }
 
 // ============================================================================
@@ -1028,14 +1009,11 @@ export async function executePromoteAction(
     };
   }
 
-  const [chCtx, profileRows] = await Promise.all([
-    resolveChannelContext(ctx.db, params.guildId, params.channelId),
-    ctx.db
-      .select({ defaultRegion: playerProfiles.defaultRegion })
-      .from(playerProfiles)
-      .where(eq(playerProfiles.steamId, link.steamId))
-      .limit(1),
-  ]);
+  const chCtx = await resolveChannelContext(
+    ctx.db,
+    params.guildId,
+    params.channelId,
+  );
 
   if (
     !chCtx.channelConfig ||
@@ -1048,8 +1026,15 @@ export async function executePromoteAction(
     };
   }
 
+  const regionPrefs = queueInputNeedsDefaultRegion(params.rawQueueInput)
+    ? await resolvePlayerRegionPreferences(ctx.db, link.steamId, {
+        allowedRegions: chCtx.allowedRegions,
+      })
+    : { playerDefaultRegion: null, playerMostPlayedRegions: [] };
+
   const parsed = parseQueueSpec(params.rawQueueInput, {
-    playerDefaultRegion: profileRows[0]?.defaultRegion ?? null,
+    playerDefaultRegion: regionPrefs.playerDefaultRegion,
+    playerMostPlayedRegions: regionPrefs.playerMostPlayedRegions,
     serverDefaultRegion: chCtx.serverConfig?.defaultRegion ?? null,
     allowedRegions: chCtx.allowedRegions,
   });
@@ -1194,5 +1179,5 @@ export async function handlePromoteCommand(
     rawQueueInput,
   });
 
-  await sendDeferredCommandPayload(interaction, payload);
+  await sendDeferredInteractionReply(interaction, payload);
 }

@@ -10,16 +10,17 @@ import {
   pickupMatchPlayers,
   pickupQueueEntries,
   pickupUserPrefs,
-  playerProfiles,
   playerRatings,
   redeemDiscordLinkToken,
   unlinkDiscordAccountByDiscordId,
 } from "@warfork-ranked/db";
 import {
+  DEFAULT_REGION,
   ENABLED_REGIONS,
   escapeDiscordMarkdown,
   formatRatingBadge,
   getRegionLabel,
+  isEnabledRegion,
 } from "@warfork-ranked/shared";
 import { formatQueueLabel, NO_MENTIONS } from "../services/embeds.js";
 import {
@@ -29,6 +30,7 @@ import {
 import {
   BANNED_PLAYER_NOTICE,
   resolvePlayerContexts,
+  resolvePlayerRegionPreferences,
 } from "../services/playerContext.js";
 import type { BotRuntimeContext } from "./context.js";
 
@@ -134,8 +136,20 @@ export async function handleLinkCommand(
 
   clearLinkFailures(interaction.user.id);
 
+  const regionPrefs = await resolvePlayerRegionPreferences(
+    ctx.db,
+    result.steamId,
+  );
+  const displayRegion =
+    (regionPrefs.playerDefaultRegion &&
+    isEnabledRegion(regionPrefs.playerDefaultRegion)
+      ? regionPrefs.playerDefaultRegion
+      : null) ??
+    regionPrefs.playerMostPlayedRegions.find((r) => isEnabledRegion(r)) ??
+    DEFAULT_REGION;
+
   const contexts = await resolvePlayerContexts(ctx.db, [result.steamId], {
-    region: ENABLED_REGIONS[0],
+    region: displayRegion,
     discordUsernames: new Map([[result.steamId, interaction.user.username]]),
   });
   const playerCtx = contexts.get(result.steamId);
@@ -145,7 +159,7 @@ export async function handleLinkCommand(
   await interaction.editReply({
     content: [
       `✅ Linked your Discord account to **${name}** (\`${result.steamId}\`).`,
-      `Current ${getRegionLabel(ENABLED_REGIONS[0])} Duel rating: **${ratingBadge}**`,
+      `Current ${getRegionLabel(displayRegion)} Duel rating: **${ratingBadge}**`,
       "You can now join pickup queues with `/add` or the Live Sticky Queue Panel!",
     ].join("\n"),
     allowedMentions: NO_MENTIONS,
@@ -238,7 +252,7 @@ export async function handleWhoamiCommand(
     return;
   }
 
-  const [contexts, ratingRows, profileRows, prefRows, queueRows] =
+  const [contexts, ratingRows, regionPrefs, prefRows, queueRows] =
     await Promise.all([
       resolvePlayerContexts(ctx.db, [link.steamId], {
         discordUsernames: new Map([[link.steamId, link.discordUsername]]),
@@ -259,11 +273,7 @@ export async function handleWhoamiCommand(
             eq(playerRatings.mapName, "all"),
           ),
         ),
-      ctx.db
-        .select({ defaultRegion: playerProfiles.defaultRegion })
-        .from(playerProfiles)
-        .where(eq(playerProfiles.steamId, link.steamId))
-        .limit(1),
+      resolvePlayerRegionPreferences(ctx.db, link.steamId),
       ctx.db
         .select()
         .from(pickupUserPrefs)
@@ -289,7 +299,13 @@ export async function handleWhoamiCommand(
   });
 
   const pref = prefRows[0];
-  const defaultRegion = profileRows[0]?.defaultRegion;
+  const defaultRegion = regionPrefs.playerDefaultRegion;
+  const mostPlayedRegion = regionPrefs.playerMostPlayedRegions[0] ?? null;
+  const defaultRegionLabel = defaultRegion
+    ? getRegionLabel(defaultRegion)
+    : mostPlayedRegion
+      ? `${getRegionLabel(mostPlayedRegion)} (most played)`
+      : "Server/Global default";
 
   const embed = new EmbedBuilder()
     .setColor(0x3b82f6)
@@ -308,7 +324,7 @@ export async function handleWhoamiCommand(
       {
         name: "Pickup Preferences",
         value: [
-          `Default Region: **${defaultRegion ? getRegionLabel(defaultRegion) : "Server/Global default"}**`,
+          `Default Region: **${defaultRegionLabel}**`,
           `Auto-Ready: **${pref?.autoReady ? "Enabled" : "Disabled"}**`,
           `Queue Expiry: **${pref?.expireMinutes ?? DEFAULT_EXPIRE_MINUTES} min**`,
         ].join("\n"),

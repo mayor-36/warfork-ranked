@@ -907,6 +907,8 @@ export async function removeFromQueue(
 ): Promise<{
   removedCount: number;
   removedRegions: string[];
+  removedQueues: Array<{ region: string; mappoolSlug: string | null }>;
+  steamId: string | null;
   affectedScopes: string[];
 }> {
   const conditions = [eq(pickupQueueEntries.discordUserId, params.discordUserId)];
@@ -930,10 +932,21 @@ export async function removeFromQueue(
     .delete(pickupQueueEntries)
     .where(and(...conditions))
     .returning({
+      steamId: pickupQueueEntries.steamId,
       poolScope: pickupQueueEntries.poolScope,
       region: pickupQueueEntries.region,
       mappoolSlug: pickupQueueEntries.mappoolSlug,
     });
+
+  const removedQueues: Array<{ region: string; mappoolSlug: string | null }> = [];
+  const seenQueues = new Set<string>();
+  for (const r of deleted) {
+    const key = `${r.region}|${r.mappoolSlug ?? ""}`;
+    if (!seenQueues.has(key)) {
+      seenQueues.add(key);
+      removedQueues.push({ region: r.region, mappoolSlug: r.mappoolSlug });
+    }
+  }
 
   return {
     removedCount: deleted.length,
@@ -944,6 +957,8 @@ export async function removeFromQueue(
         ),
       ),
     ),
+    removedQueues,
+    steamId: deleted[0]?.steamId ?? null,
     affectedScopes: Array.from(new Set(deleted.map((r) => r.poolScope))),
   };
 }

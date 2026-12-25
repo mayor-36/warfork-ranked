@@ -1,7 +1,9 @@
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   adminUsers,
   discordLinks,
+  matches,
+  matchParticipants,
   playerBans,
   playerModeration,
   playerProfiles,
@@ -13,14 +15,17 @@ import {
   type GameMap,
 } from "@warfork-ranked/db";
 import {
+  ENABLED_REGIONS,
   escapeDiscordMarkdown,
   formatRatingBadge,
   hasPermission,
+  normalizeRegionSlug,
   resolveEffectiveRole,
   resolvePublicPlayerName,
   sanitizeRconAnnouncementName,
   type AdminPermission,
   type AdminRole,
+  type RegionSlug,
   type SlurRuleLike,
 } from "@warfork-ranked/shared";
 import type { BotEnv } from "../env.js";
@@ -420,4 +425,116 @@ export function resolveMapThumbnailUrl(
     return `${env.r2PublicBaseUrl}/${cleanKey}`;
   }
   return `${env.publicSiteUrl}/maps/${mapRow.slug}.webp`;
+}
+
+/**
+ * Returns enabled regions where `steamId` has played non-hidden, non-bot Duel
+ * matches, ordered by match count DESC, most recent match DESC, region ASC.
+ */
+export async function resolvePlayerMostPlayedRegions(
+  db: Pick<Database, "select">,
+  steamId: string,
+  enabledRegions: readonly RegionSlug[] = ENABLED_REGIONS,
+): Promise<RegionSlug[]> {
+  if (enabledRegions.length === 0) {
+    return [];
+  }
+
+  const rows = await db
+    .select({
+      region: matches.region,
+    })
+    .from(matchParticipants)
+    .innerJoin(matches, eq(matchParticipants.matchId, matches.id))
+    .where(
+      and(
+        eq(matchParticipants.steamId, steamId),
+        eq(matchParticipants.isBot, false),
+        eq(matches.gametype, "duel"),
+        eq(matches.isHidden, false),
+        inArray(matches.region, [...enabledRegions]),
+        sql`(${matches.unrankedReason} IS DISTINCT FROM 'bot_present' AND NOT EXISTS (SELECT 1 FROM match_participants bot_mp WHERE bot_mp.match_id = ${matches.id} AND bot_mp.is_bot = true))`,
+      ),
+    )
+    .groupBy(matches.region)
+    .orderBy(
+      desc(sql`count(distinct ${matches.id})`),
+      desc(sql`max(${matches.endedAt})`),
+      asc(matches.region),
+    );
+
+  const out: RegionSlug[] = [];
+  const seen = new Set<RegionSlug>();
+  for (const row of rows) {
+    const normalized = normalizeRegionSlug(row.region);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+export interface PlayerRegionPreferences {
+  playerDefaultRegion: RegionSlug | null;
+  playerMostPlayedRegions: RegionSlug[];
+}
+
+/**
+ * Resolves a player's profile `default_region` and (only when that default is
+ * unset or unusable in the current channel) their most-played Duel regions.
+ */
+export async function resolvePlayerRegionPreferences(
+  db: Pick<Database, "select">,
+  steamId: string,
+  options: {
+    allowedRegions?: readonly string[] | null;
+    enabledRegions?: readonly RegionSlug[];
+  } = {},
+): Promise<PlayerRegionPreferences> {
+  const enabledList = options.enabledRegions ?? ENABLED_REGIONS;
+  const enabledSet = new Set<RegionSlug>(enabledList);
+
+  let allowedSet: Set<RegionSlug> | null = null;
+  if (options.allowedRegions && options.allowedRegions.length > 0) {
+    allowedSet = new Set<RegionSlug>();
+    for (const rawAllowed of options.allowedRegions) {
+      const normalized = normalizeRegionSlug(rawAllowed);
+      if (normalized) {
+        allowedSet.add(normalized);
+      }
+    }
+  }
+
+  const profileRows = await db
+    .select({ defaultRegion: playerProfiles.defaultRegion })
+    .from(playerProfiles)
+    .where(eq(playerProfiles.steamId, steamId))
+    .limit(1);
+
+  const playerDefaultRegion = normalizeRegionSlug(
+    profileRows[0]?.defaultRegion ?? null,
+  );
+
+  if (
+    playerDefaultRegion &&
+    enabledSet.has(playerDefaultRegion) &&
+    (!allowedSet || allowedSet.has(playerDefaultRegion))
+  ) {
+    return {
+      playerDefaultRegion,
+      playerMostPlayedRegions: [],
+    };
+  }
+
+  const playerMostPlayedRegions = await resolvePlayerMostPlayedRegions(
+    db,
+    steamId,
+    enabledList,
+  );
+
+  return {
+    playerDefaultRegion,
+    playerMostPlayedRegions,
+  };
 }
