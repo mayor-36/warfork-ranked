@@ -82,6 +82,7 @@ export class PickupSweeper {
     private readonly intervalMs: number = 15_000,
     private readonly logger: Logger = defaultLogger,
     private readonly onRepoppedPickup?: RepoppedPickupAnnouncer,
+    private readonly onCompetitionSweep?: () => Promise<void>,
   ) {}
 
   start(): void {
@@ -106,116 +107,128 @@ export class PickupSweeper {
     }
     this.inFlight = true;
     try {
-      const result = await sweepExpiredPickups(this.db);
+      try {
+        const result = await sweepExpiredPickups(this.db);
 
-      for (const item of result.timedOutCheckIns) {
-        try {
-          const label = formatQueueLabel(
-            item.pickup.region,
-            item.pickup.mappoolSlug,
-          );
-          const droppedMentions = item.droppedPlayers
-            .map((p) => `<@${p.discordUserId}>`)
-            .join(", ");
-          const restoredMentions = item.restoredPlayers
-            .map((p) => `<@${p.discordUserId}>`)
-            .join(", ");
+        for (const item of result.timedOutCheckIns) {
+          try {
+            const label = formatQueueLabel(
+              item.pickup.region,
+              item.pickup.mappoolSlug,
+            );
+            const droppedMentions = item.droppedPlayers
+              .map((p) => `<@${p.discordUserId}>`)
+              .join(", ");
+            const restoredMentions = item.restoredPlayers
+              .map((p) => `<@${p.discordUserId}>`)
+              .join(", ");
 
-          const detail = [
-            droppedMentions
-              ? `${droppedMentions} did not ready up in time and was removed from queue (no cooldown).`
-              : "Check-in timed out.",
-            restoredMentions
-              ? `${restoredMentions} was returned to the **${label}** queue.`
-              : "",
-          ]
-            .filter(Boolean)
-            .join(" ");
+            const detail = [
+              droppedMentions
+                ? `${droppedMentions} did not ready up in time and was removed from queue (no cooldown).`
+                : "Check-in timed out.",
+              restoredMentions
+                ? `${restoredMentions} was returned to the **${label}** queue.`
+                : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
 
-          await updateOriginMessages(
-            this.client,
-            item.pickup.originChannelsJson,
-            buildMatchEndedEdit({
-              pickup: item.pickup,
-              headline: "Check-In Timed Out",
-              detail,
-            }),
-            `⏱️ **Pickup #${item.pickup.id}** check-in timed out. ${detail}`,
-            [
-              ...item.droppedPlayers.map((p) => p.discordUserId),
-              ...item.restoredPlayers.map((p) => p.discordUserId),
-            ],
-          );
-        } catch (err: unknown) {
-          this.logger.warn("pickup_sweeper_checkin_notice_failed", {
-            pickupId: item.pickup.id,
-            error: serializeError(err),
-          });
+            await updateOriginMessages(
+              this.client,
+              item.pickup.originChannelsJson,
+              buildMatchEndedEdit({
+                pickup: item.pickup,
+                headline: "Check-In Timed Out",
+                detail,
+              }),
+              `⏱️ **Pickup #${item.pickup.id}** check-in timed out. ${detail}`,
+              [
+                ...item.droppedPlayers.map((p) => p.discordUserId),
+                ...item.restoredPlayers.map((p) => p.discordUserId),
+              ],
+            );
+          } catch (err: unknown) {
+            this.logger.warn("pickup_sweeper_checkin_notice_failed", {
+              pickupId: item.pickup.id,
+              error: serializeError(err),
+            });
+          }
+
+          for (const repopped of item.repoppedPickups) {
+            if (!this.onRepoppedPickup) {
+              continue;
+            }
+            try {
+              await this.onRepoppedPickup(repopped);
+            } catch (err: unknown) {
+              this.logger.warn("pickup_sweeper_repop_announce_failed", {
+                pickupId: repopped.pickup.id,
+                error: serializeError(err),
+              });
+            }
+          }
         }
 
-        for (const repopped of item.repoppedPickups) {
-          if (!this.onRepoppedPickup) {
-            continue;
-          }
+        for (const item of result.expiredActivePickups) {
           try {
-            await this.onRepoppedPickup(repopped);
+            await updateOriginMessages(
+              this.client,
+              item.pickup.originChannelsJson,
+              buildMatchEndedEdit({
+                pickup: item.pickup,
+                headline: "Expired",
+                detail:
+                  "This pickup was not completed within 45 minutes and has expired. Any server reservation has been released.",
+              }),
+              `⏱️ **Pickup #${item.pickup.id}** expired after 45 minutes without a completed match.`,
+            );
           } catch (err: unknown) {
-            this.logger.warn("pickup_sweeper_repop_announce_failed", {
-              pickupId: repopped.pickup.id,
+            this.logger.warn("pickup_sweeper_expiry_notice_failed", {
+              pickupId: item.pickup.id,
               error: serializeError(err),
             });
           }
         }
-      }
 
-      for (const item of result.expiredActivePickups) {
-        try {
-          await updateOriginMessages(
-            this.client,
-            item.pickup.originChannelsJson,
-            buildMatchEndedEdit({
-              pickup: item.pickup,
-              headline: "Expired",
-              detail:
-                "This pickup was not completed within 45 minutes and has expired. Any server reservation has been released.",
-            }),
-            `⏱️ **Pickup #${item.pickup.id}** expired after 45 minutes without a completed match.`,
-          );
-        } catch (err: unknown) {
-          this.logger.warn("pickup_sweeper_expiry_notice_failed", {
-            pickupId: item.pickup.id,
-            error: serializeError(err),
+        if (result.affectedScopes.length > 0) {
+          try {
+            await this.stickyPanels.scheduleRefreshForScopes(
+              result.affectedScopes,
+            );
+          } catch (err: unknown) {
+            this.logger.warn("pickup_sweeper_panel_refresh_failed", {
+              error: serializeError(err),
+            });
+          }
+        }
+
+        if (
+          result.expiredQueueCount > 0 ||
+          result.timedOutCheckIns.length > 0 ||
+          result.expiredActivePickups.length > 0
+        ) {
+          this.logger.info("pickup_sweeper_tick", {
+            expiredQueueCount: result.expiredQueueCount,
+            timedOutCheckIns: result.timedOutCheckIns.length,
+            expiredActivePickups: result.expiredActivePickups.length,
           });
         }
-      }
-
-      if (result.affectedScopes.length > 0) {
-        try {
-          await this.stickyPanels.scheduleRefreshForScopes(
-            result.affectedScopes,
-          );
-        } catch (err: unknown) {
-          this.logger.warn("pickup_sweeper_panel_refresh_failed", {
-            error: serializeError(err),
-          });
-        }
-      }
-
-      if (
-        result.expiredQueueCount > 0 ||
-        result.timedOutCheckIns.length > 0 ||
-        result.expiredActivePickups.length > 0
-      ) {
-        this.logger.info("pickup_sweeper_tick", {
-          expiredQueueCount: result.expiredQueueCount,
-          timedOutCheckIns: result.timedOutCheckIns.length,
-          expiredActivePickups: result.expiredActivePickups.length,
+      } catch (err: unknown) {
+        this.logger.error("pickup_sweeper_error", {
+          error: serializeError(err),
         });
       }
-    } catch (err: unknown) {
-      this.logger.error("pickup_sweeper_error", {
-        error: serializeError(err),
-      });
+
+      if (this.onCompetitionSweep) {
+        try {
+          await this.onCompetitionSweep();
+        } catch (err: unknown) {
+          this.logger.error("competition_sweeper_error", {
+            error: serializeError(err),
+          });
+        }
+      }
     } finally {
       this.inFlight = false;
     }

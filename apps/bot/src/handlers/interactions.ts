@@ -4,8 +4,18 @@ import {
   type AutocompleteInteraction,
   type Interaction,
 } from "discord.js";
-import { maps, pickupMappools, pickupMatches } from "@warfork-ranked/db";
-import { ENABLED_REGIONS, getRegionLabel } from "@warfork-ranked/shared";
+import {
+  competitions,
+  cupMatches,
+  maps,
+  pickupMappools,
+  pickupMatches,
+} from "@warfork-ranked/db";
+import {
+  competitionSlugSchema,
+  ENABLED_REGIONS,
+  getRegionLabel,
+} from "@warfork-ranked/shared";
 import { serializeError } from "../logger.js";
 import { NO_MENTIONS } from "../services/embeds.js";
 import { resolveChannelContext } from "../services/pickupEngine.js";
@@ -20,6 +30,11 @@ import {
   handleTopCommand,
 } from "./communityCommands.js";
 import type { BotRuntimeContext } from "./context.js";
+import {
+  authorizeCupProvision,
+  handleCupButtonInteraction,
+  handleCupCommand,
+} from "./cupCommands.js";
 import {
   handleLinkCommand,
   handleUnlinkCommand,
@@ -202,6 +217,122 @@ async function handleAutocomplete(
     return;
   }
 
+  if (focused.name === "cup") {
+    const sub = interaction.options.getSubcommand(false);
+    const allowedStatuses =
+      sub === "checkin"
+        ? ["check_in"]
+        : sub === "provision"
+          ? ["in_progress"]
+          : sub === "join" || sub === "leave"
+            ? ["registration", "check_in", "check_in_closed"]
+            : [
+                "registration",
+                "check_in",
+                "check_in_closed",
+                "in_progress",
+                "completed",
+                "cancelled",
+              ];
+
+    const rows = await ctx.db
+      .select({
+        slug: competitions.slug,
+        title: competitions.title,
+        status: competitions.status,
+      })
+      .from(competitions)
+      .where(
+        and(
+          eq(competitions.type, "cup"),
+          inArray(competitions.status, allowedStatuses),
+        ),
+      )
+      .orderBy(asc(competitions.startsAt))
+      .limit(50);
+
+    const choices = rows
+      .filter(
+        (r) =>
+          query.length === 0 ||
+          r.slug.toLowerCase().includes(query) ||
+          r.title.toLowerCase().includes(query),
+      )
+      .slice(0, 25)
+      .map((r) => ({
+        name: `${r.slug} — ${r.title} (${r.status})`.slice(0, 100),
+        value: r.slug,
+      }));
+
+    await interaction.respond(choices);
+    return;
+  }
+
+  if (focused.name === "match_key" && interaction.commandName === "cup") {
+    const rawSlug = interaction.options.getString("cup") ?? "";
+    const parsedSlug = competitionSlugSchema.safeParse(rawSlug);
+    if (!parsedSlug.success) {
+      await interaction.respond([]);
+      return;
+    }
+
+    const compRows = await ctx.db
+      .select({
+        id: competitions.id,
+        type: competitions.type,
+        createdBySteamId: competitions.createdBySteamId,
+      })
+      .from(competitions)
+      .where(eq(competitions.slug, parsedSlug.data))
+      .limit(1);
+    const comp = compRows[0];
+    if (!comp || comp.type !== "cup") {
+      await interaction.respond([]);
+      return;
+    }
+
+    const auth = await authorizeCupProvision(ctx.db, {
+      discordUserId: interaction.user.id,
+      competition: comp,
+      ownerSteamIds: ctx.env.adminOwnerSteamIds,
+    });
+    if (!auth.ok) {
+      await interaction.respond([]);
+      return;
+    }
+
+    const rows = await ctx.db
+      .select({
+        matchKey: cupMatches.matchKey,
+        stageLabel: cupMatches.stageLabel,
+        status: cupMatches.status,
+      })
+      .from(cupMatches)
+      .where(
+        and(
+          eq(cupMatches.competitionId, comp.id),
+          inArray(cupMatches.status, ["ready", "in_progress"]),
+        ),
+      )
+      .orderBy(asc(cupMatches.roundNumber), asc(cupMatches.matchOrder))
+      .limit(25);
+
+    const choices = rows
+      .filter(
+        (r) =>
+          query.length === 0 ||
+          r.matchKey.toLowerCase().includes(query) ||
+          r.stageLabel.toLowerCase().includes(query),
+      )
+      .map((r) => ({
+        name: `${r.matchKey} — ${r.stageLabel} (${r.status})`.slice(0, 100),
+        value: r.matchKey,
+      }));
+
+    await interaction.respond(choices);
+    return;
+  }
+
   await interaction.respond([]);
 }
 
@@ -216,6 +347,10 @@ export async function handleInteraction(
     }
 
     if (interaction.isButton()) {
+      if (interaction.customId.startsWith("wfr:cup:")) {
+        await handleCupButtonInteraction(interaction, ctx);
+        return;
+      }
       await handlePickupButtonInteraction(interaction, ctx);
       return;
     }
@@ -281,6 +416,9 @@ export async function handleInteraction(
         return;
       case "pickup":
         await handlePickupStaffCommand(interaction, ctx);
+        return;
+      case "cup":
+        await handleCupCommand(interaction, ctx);
         return;
       default:
         return;

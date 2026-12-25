@@ -7,6 +7,10 @@ import { handleInteraction } from "./handlers/interactions.js";
 import { announceRepoppedPickup } from "./handlers/pickupCommands.js";
 import { handleTextMessage } from "./handlers/textRouter.js";
 import { defaultLogger, serializeError } from "./logger.js";
+import {
+  CompetitionCoordinator,
+  provisionCupMatchAndNotify,
+} from "./services/competitionCoordinator.js";
 import { MatchIngestListener } from "./services/matchListener.js";
 import { StickyPanelManager } from "./services/stickyPanel.js";
 import { PickupSweeper } from "./services/sweeper.js";
@@ -64,12 +68,21 @@ export async function startBot(): Promise<void> {
     defaultLogger,
   );
 
+  const competitionCoordinator = new CompetitionCoordinator(
+    dbConn.db,
+    client,
+    workerClient,
+    env,
+    defaultLogger,
+  );
+
   const matchListener = new MatchIngestListener(
     dbConn.db,
     client,
     stickyPanels,
     env,
     defaultLogger,
+    competitionCoordinator,
   );
 
   const ctx: BotRuntimeContext = {
@@ -79,6 +92,22 @@ export async function startBot(): Promise<void> {
     webClient,
     workerClient,
     stickyPanels,
+    competitionCoordinator: {
+      handleEvent: (event) => competitionCoordinator.handleEvent(event),
+      sweepPendingEvents: () => competitionCoordinator.sweepPendingEvents(),
+      provisionMatchAndNotify: (competitionId, cupMatchId) =>
+        provisionCupMatchAndNotify(
+          {
+            db: dbConn.db,
+            discordClient: client,
+            workerClient,
+            env,
+            logger: defaultLogger,
+          },
+          competitionId,
+          cupMatchId,
+        ),
+    },
     logger: defaultLogger,
   };
 
@@ -89,6 +118,7 @@ export async function startBot(): Promise<void> {
     env.sweeperIntervalMs,
     defaultLogger,
     (repopped) => announceRepoppedPickup(ctx, repopped),
+    () => competitionCoordinator.sweepPendingEvents(),
   );
 
   const touchHealthFile = async () => {

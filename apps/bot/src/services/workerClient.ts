@@ -1,4 +1,5 @@
 import type {
+  BotInternalCompetitionProvision,
   BotInternalProvision,
   BotInternalReroll,
 } from "@warfork-ranked/shared";
@@ -20,9 +21,17 @@ export interface BotProvisionResponse {
   warning?: string;
 }
 
+export interface BotCupProvisionResponse extends BotProvisionResponse {
+  poolSwitched: boolean;
+  mapSlug: string | null;
+}
+
 export interface WorkerBotClient {
   provisionServer(payload: BotInternalProvision): Promise<BotProvisionResponse>;
   rerollServer(payload: BotInternalReroll): Promise<BotProvisionResponse>;
+  provisionCupMatchServer(
+    payload: BotInternalCompetitionProvision,
+  ): Promise<BotCupProvisionResponse>;
 }
 
 export interface WorkerBotClientOptions {
@@ -80,6 +89,19 @@ function normalizeResponse(raw: unknown): BotProvisionResponse {
   };
 }
 
+function normalizeCupResponse(raw: unknown): BotCupProvisionResponse {
+  const base = normalizeResponse(raw);
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  return {
+    ...base,
+    poolSwitched: obj.poolSwitched === true,
+    mapSlug:
+      typeof obj.mapSlug === "string" && obj.mapSlug.trim().length > 0
+        ? obj.mapSlug.trim()
+        : null,
+  };
+}
+
 export function createWorkerBotClient(
   options: WorkerBotClientOptions,
 ): WorkerBotClient {
@@ -89,15 +111,13 @@ export function createWorkerBotClient(
   const fetchFn = options.fetchFn ?? fetch;
   const logger = options.logger ?? defaultLogger;
 
-  async function postJson(
+  async function postRawJson(
     path: string,
     payload: unknown,
-  ): Promise<BotProvisionResponse> {
+  ): Promise<{ ok: true; body: unknown } | { ok: false; warning: string }> {
     if (!token) {
       return {
         ok: false,
-        server: null,
-        mapSwitched: false,
         warning: "Worker bot-internal API token is not configured.",
       };
     }
@@ -130,13 +150,11 @@ export function createWorkerBotClient(
         });
         return {
           ok: false,
-          server: null,
-          mapSwitched: false,
           warning: GENERIC_WORKER_UNAVAILABLE,
         };
       }
 
-      return normalizeResponse(body);
+      return { ok: true, body };
     } catch (err: unknown) {
       logger.warn("worker_bot_client_network_error", {
         path,
@@ -144,11 +162,25 @@ export function createWorkerBotClient(
       });
       return {
         ok: false,
-        server: null,
-        mapSwitched: false,
         warning: GENERIC_WORKER_UNAVAILABLE,
       };
     }
+  }
+
+  async function postJson(
+    path: string,
+    payload: unknown,
+  ): Promise<BotProvisionResponse> {
+    const res = await postRawJson(path, payload);
+    if (!res.ok) {
+      return {
+        ok: false,
+        server: null,
+        mapSwitched: false,
+        warning: res.warning,
+      };
+    }
+    return normalizeResponse(res.body);
   }
 
   return {
@@ -156,5 +188,22 @@ export function createWorkerBotClient(
       postJson("/api/bot-internal/servers/provision", payload),
     rerollServer: (payload) =>
       postJson("/api/bot-internal/servers/reroll", payload),
+    provisionCupMatchServer: async (payload) => {
+      const res = await postRawJson(
+        "/api/bot-internal/competitions/provision",
+        payload,
+      );
+      if (!res.ok) {
+        return {
+          ok: false,
+          server: null,
+          mapSwitched: false,
+          poolSwitched: false,
+          mapSlug: null,
+          warning: res.warning,
+        };
+      }
+      return normalizeCupResponse(res.body);
+    },
   };
 }

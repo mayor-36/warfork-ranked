@@ -147,4 +147,96 @@ describe("WorkerBotClient (/api/bot-internal/*)", () => {
     expect(netRes.warning).toMatch(/temporarily unavailable/i);
     expect(netRes.warning).not.toContain("ECONNREFUSED");
   });
+
+  it("sends competition provision payload to /api/bot-internal/competitions/provision and normalizes pool/map fields", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          server: {
+            id: 7,
+            slug: "eu-duel-2",
+            name: "Warfork EU Duel #2",
+            host: "198.51.100.10",
+            udpPort: 44401,
+            connectAddress: "198.51.100.10:44401",
+          },
+          mapSwitched: true,
+          poolSwitched: true,
+          mapSlug: "wfdm5",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const client = createWorkerBotClient({
+      baseUrl: "http://worker:4322/",
+      token: "cup-bot-token",
+      fetchFn: fetchMock,
+    });
+
+    const res = await client.provisionCupMatchServer({
+      competitionId: 4,
+      cupMatchId: 19,
+      poolSlug: "winter-cup-1",
+      regions: ["eu-west", "eu-east"],
+      mappoolSlugs: ["wfdm2", "wfdm5", "wfdm12"],
+      playerNames: ["Alice", "Bob"],
+      reservedServerIds: [],
+    });
+
+    expect(res).toEqual({
+      ok: true,
+      server: {
+        id: 7,
+        slug: "eu-duel-2",
+        name: "Warfork EU Duel #2",
+        host: "198.51.100.10",
+        udpPort: 44401,
+        connectAddress: "198.51.100.10:44401",
+      },
+      mapSwitched: true,
+      poolSwitched: true,
+      mapSlug: "wfdm5",
+    });
+
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe(
+      "http://worker:4322/api/bot-internal/competitions/provision",
+    );
+    expect((init?.headers as Record<string, string>).Authorization).toBe(
+      "Bearer cup-bot-token",
+    );
+  });
+
+  it("handles competition provision failures gracefully", async () => {
+    const errorClient = createWorkerBotClient({
+      baseUrl: "http://worker:4322",
+      token: "tok",
+      fetchFn: vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ error: "boom" }), { status: 500 }),
+        ),
+    });
+
+    const res = await errorClient.provisionCupMatchServer({
+      competitionId: 4,
+      cupMatchId: 19,
+      poolSlug: "winter-cup-1",
+      regions: ["eu-west"],
+      mappoolSlugs: ["wfdm2"],
+      playerNames: ["Alice", "Bob"],
+      reservedServerIds: [],
+    });
+
+    expect(res).toEqual({
+      ok: false,
+      server: null,
+      mapSwitched: false,
+      poolSwitched: false,
+      mapSlug: null,
+      warning: "Server control service is temporarily unavailable.",
+    });
+  });
 });

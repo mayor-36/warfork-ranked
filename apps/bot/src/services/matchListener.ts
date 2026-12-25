@@ -6,8 +6,13 @@ import {
   PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL,
   type Database,
 } from "@warfork-ranked/db";
+import { COMPETITION_EVENT_NOTIFY_CHANNEL } from "@warfork-ranked/shared";
 import type { BotEnv } from "../env.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
+import {
+  parseCompetitionEventPayload,
+  type CompetitionCoordinator,
+} from "./competitionCoordinator.js";
 import { buildMatchEndedEdit, buildMatchResultEmbed } from "./embeds.js";
 import {
   claimFeedChannelsForMatch,
@@ -124,6 +129,10 @@ export class MatchIngestListener {
       "databaseUrl" | "publicSiteUrl" | "r2PublicBaseUrl" | "sweeperIntervalMs"
     >,
     private readonly logger: Logger = defaultLogger,
+    private readonly competitionCoordinator?: Pick<
+      CompetitionCoordinator,
+      "handleEvent" | "sweepPendingEvents"
+    >,
   ) {}
 
   start(): void {
@@ -205,6 +214,20 @@ export class MatchIngestListener {
         }
         return;
       }
+      if (msg.channel === COMPETITION_EVENT_NOTIFY_CHANNEL) {
+        const parsedComp = parseCompetitionEventPayload(msg.payload);
+        if (parsedComp && this.competitionCoordinator) {
+          void this.competitionCoordinator
+            .handleEvent(parsedComp)
+            .catch((err: unknown) => {
+              this.logger.warn("competition_event_dispatch_failed", {
+                event: parsedComp,
+                error: serializeError(err),
+              });
+            });
+        }
+        return;
+      }
       if (msg.channel !== MATCH_INGESTED_NOTIFY_CHANNEL) {
         return;
       }
@@ -240,15 +263,26 @@ export class MatchIngestListener {
       await client.connect();
       await client.query(`LISTEN ${MATCH_INGESTED_NOTIFY_CHANNEL}`);
       await client.query(`LISTEN ${PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL}`);
+      await client.query(`LISTEN ${COMPETITION_EVENT_NOTIFY_CHANNEL}`);
       this.reconnectDelayMs = INITIAL_RECONNECT_MS;
       this.logger.info("match_listener_connected", {
         channels: [
           MATCH_INGESTED_NOTIFY_CHANNEL,
           PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL,
+          COMPETITION_EVENT_NOTIFY_CHANNEL,
         ],
       });
-      // Catch up any matches ingested while disconnected
+      // Catch up any matches or competition events emitted while disconnected
       void this.sweepRecentMatches();
+      if (this.competitionCoordinator) {
+        void this.competitionCoordinator
+          .sweepPendingEvents()
+          .catch((err: unknown) => {
+            this.logger.warn("competition_catchup_sweep_failed", {
+              error: serializeError(err),
+            });
+          });
+      }
     } catch (err: unknown) {
       this.logger.warn("match_listener_connect_failed", {
         error: serializeError(err),

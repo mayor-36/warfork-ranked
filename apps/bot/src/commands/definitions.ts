@@ -446,6 +446,136 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
         ),
     );
 
+  const cupCmd = new SlashCommandBuilder()
+    .setName("cup")
+    .setDescription("Browse, join, check in, and manage Warfork Ranked Duel Cups")
+    .addSubcommand((sub) =>
+      sub
+        .setName("list")
+        .setDescription("List upcoming, open, and live Warfork Ranked Duel Cups"),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("info")
+        .setDescription("Show cup details with Register, Withdraw, and Check In buttons")
+        .addStringOption((opt) =>
+          opt
+            .setName("cup")
+            .setDescription("Cup slug")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(3)
+            .setMaxLength(48),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("join")
+        .setDescription("Register for a Warfork Ranked Duel Cup (or join the waitlist)")
+        .addStringOption((opt) =>
+          opt
+            .setName("cup")
+            .setDescription("Cup slug")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(3)
+            .setMaxLength(48),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("leave")
+        .setDescription("Withdraw your registration from a Warfork Ranked Duel Cup")
+        .addStringOption((opt) =>
+          opt
+            .setName("cup")
+            .setDescription("Cup slug")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(3)
+            .setMaxLength(48),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("checkin")
+        .setDescription("Check in for a Warfork Ranked Duel Cup during the check-in window")
+        .addStringOption((opt) =>
+          opt
+            .setName("cup")
+            .setDescription("Cup slug")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(3)
+            .setMaxLength(48),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("bracket")
+        .setDescription("Show current matchups, live series scores, and the bracket link")
+        .addStringOption((opt) =>
+          opt
+            .setName("cup")
+            .setDescription("Cup slug")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(3)
+            .setMaxLength(48),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("bind")
+        .setDescription("Bind this channel to receive announcements for a cup")
+        .addStringOption((opt) =>
+          opt
+            .setName("cup")
+            .setDescription("Cup slug")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(3)
+            .setMaxLength(48),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("unbind")
+        .setDescription("Unbind this channel from a cup's announcements")
+        .addStringOption((opt) =>
+          opt
+            .setName("cup")
+            .setDescription("Cup slug")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(3)
+            .setMaxLength(48),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("provision")
+        .setDescription("Manually assign or retry an RCON game server for a cup match")
+        .addStringOption((opt) =>
+          opt
+            .setName("cup")
+            .setDescription("Cup slug")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(3)
+            .setMaxLength(48),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("match_key")
+            .setDescription("Bracket match key (e.g. W1-1, L2-1, GF-1)")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(2)
+            .setMaxLength(16),
+        ),
+    );
+
   return [
     linkCmd.toJSON(),
     unlinkCmd.toJSON(),
@@ -466,5 +596,6 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     setupCmd.toJSON(),
     mappoolCmd.toJSON(),
     pickupCmd.toJSON(),
+    cupCmd.toJSON(),
   ];
 }
