@@ -3,7 +3,9 @@ import {
   formatUnrankedReason,
   MIN_SEARCH_QUERY_LENGTH,
 } from "../src/lib/format.js";
-import { extractClientIp } from "../src/lib/rateLimit.js";
+import { extractClientIp, normalizeRateLimitIp } from "../src/lib/rateLimit.js";
+import { clearMapImageCache, resolveMapImageUrl } from "../src/lib/mapImages.js";
+import { TtlCache } from "../src/lib/ttlCache.js";
 import {
   isMatchDemoDownloadPath,
   selectRateLimiterBucket,
@@ -71,5 +73,31 @@ describe("Phase 1 audit web fixes (M7, M10, M11, M12, M13)", () => {
     expect(selectRateLimiterBucket("/matches/42/demo", "GET")).toBe("demoDownload");
     expect(selectRateLimiterBucket("/matches/42/flag", "POST")).toBe("matchFlag");
     expect(selectRateLimiterBucket("/matches/42", "GET")).toBe("page");
+  });
+
+  it("normalizes IPv6 rate-limit keys to /64 prefixes and unwraps IPv4-mapped IPv6", () => {
+    expect(normalizeRateLimitIp("198.51.100.42")).toBe("198.51.100.42");
+    expect(normalizeRateLimitIp("::ffff:198.51.100.42")).toBe("198.51.100.42");
+    expect(normalizeRateLimitIp("2001:db8:1:2::1")).toBe("2001:0db8:0001:0002::/64");
+    expect(normalizeRateLimitIp("2001:0DB8:0001:0002:abcd:ef01:2345:6789")).toBe(
+      "2001:0db8:0001:0002::/64",
+    );
+    expect(normalizeRateLimitIp("::1")).toBe("0000:0000:0000:0000::/64");
+  });
+
+  it("caches local map image lookups and TTL cache entries cleanly", () => {
+    clearMapImageCache();
+    const first = resolveMapImageUrl("wfdm12", null);
+    const second = resolveMapImageUrl("wfdm12", null);
+    expect(first).toBe(second);
+
+    const cache = new TtlCache<number>({ ttlMs: 1_000, maxEntries: 2 });
+    cache.set("a", 1, 1_000, 100);
+    cache.set("b", 2, 1_000, 100);
+    expect(cache.get("a", 500)).toBe(1);
+    expect(cache.get("a", 1_101)).toBeUndefined();
+    cache.set("c", 3, 1_000, 500);
+    cache.set("d", 4, 1_000, 500);
+    expect(cache.size).toBe(2);
   });
 });

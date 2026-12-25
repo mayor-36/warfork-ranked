@@ -7,7 +7,23 @@ import {
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import { maps, matches, type Database } from "@warfork-ranked/db";
+import { TtlCache } from "../ttlCache.js";
 import { notBotMatchCondition } from "./matches.js";
+
+const MAPS_CACHE_TTL_MS = 30_000;
+const registeredMapsCache = new TtlCache<RegisteredMapOption[]>({
+  ttlMs: MAPS_CACHE_TTL_MS,
+  maxEntries: 16,
+});
+const mapsWithStatsCache = new TtlCache<MapWithStats[]>({
+  ttlMs: MAPS_CACHE_TTL_MS,
+  maxEntries: 8,
+});
+
+export function clearMapsCache(): void {
+  registeredMapsCache.clear();
+  mapsWithStatsCache.clear();
+}
 
 export interface RegisteredMapOption {
   slug: string;
@@ -34,6 +50,12 @@ export async function getRegisteredMapsForGametype(
   db: Database,
   gametype = "duel",
 ): Promise<RegisteredMapOption[]> {
+  const cacheKey = gametype.trim().toLowerCase() || "duel";
+  const cached = registeredMapsCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const rows = await db
     .select({
       slug: maps.slug,
@@ -43,7 +65,7 @@ export async function getRegisteredMapsForGametype(
     .where(and(eq(maps.isActive, true), sql`${gametype} = ANY(${maps.gametypes})`))
     .orderBy(asc(maps.slug));
 
-  return rows
+  const result = rows
     .map((m) => ({
       slug: normalizeMapSlug(m.slug),
       displayName: normalizeMapSlug(m.displayName) || normalizeMapSlug(m.slug),
@@ -51,9 +73,16 @@ export async function getRegisteredMapsForGametype(
     .sort((a, b) =>
       a.slug.localeCompare(b.slug, undefined, { numeric: true }),
     );
+  registeredMapsCache.set(cacheKey, result);
+  return result;
 }
 
 export async function getMapsWithStats(db: Database): Promise<MapWithStats[]> {
+  const cached = mapsWithStatsCache.get("all");
+  if (cached) {
+    return cached;
+  }
+
   const [mapRows, duelCounts, rankedRegionRows] = await Promise.all([
     db.select().from(maps).where(eq(maps.isActive, true)).orderBy(asc(maps.slug)),
     db
@@ -103,7 +132,7 @@ export async function getMapsWithStats(db: Database): Promise<MapWithStats[]> {
     regionSetBySlug.set(slug, set);
   }
 
-  return mapRows
+  const result = mapRows
     .map((m) => {
       const slug = normalizeMapSlug(m.slug);
       const regionSet = regionSetBySlug.get(slug);
@@ -132,4 +161,6 @@ export async function getMapsWithStats(db: Database): Promise<MapWithStats[]> {
         b.duelMatchCount - a.duelMatchCount ||
         a.slug.localeCompare(b.slug, undefined, { numeric: true }),
     );
+  mapsWithStatsCache.set("all", result);
+  return result;
 }

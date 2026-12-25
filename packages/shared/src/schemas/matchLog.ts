@@ -3,6 +3,8 @@ import { z } from "zod";
 export const STEAM_ID_64_REGEX = /^7656119\d{10}$/;
 export const MAX_PG_INT = 2_147_483_647;
 export const MIN_PG_INT = -2_147_483_648;
+export const MAX_DURATION_CLOCK_DRIFT_SECONDS = 60;
+export const MAX_MATCH_WALL_CLOCK_SECONDS = 86_400;
 
 export const steamId64Schema = z
   .string()
@@ -155,12 +157,32 @@ export const matchLogSchema = z
   .superRefine((data, ctx) => {
     const startMs = Date.parse(data.startedAt);
     const endMs = Date.parse(data.endedAt);
-    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs < startMs) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["endedAt"],
-        message: "endedAt must be greater than or equal to startedAt",
-      });
+    if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      if (endMs < startMs) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["endedAt"],
+          message: "endedAt must be greater than or equal to startedAt",
+        });
+      } else {
+        const wallClockSeconds = Math.round((endMs - startMs) / 1000);
+        if (wallClockSeconds > MAX_MATCH_WALL_CLOCK_SECONDS) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["endedAt"],
+            message: `endedAt - startedAt exceeds maximum ${MAX_MATCH_WALL_CLOCK_SECONDS} seconds`,
+          });
+        } else if (
+          data.durationSeconds >
+          wallClockSeconds + MAX_DURATION_CLOCK_DRIFT_SECONDS
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["durationSeconds"],
+            message: `durationSeconds (${data.durationSeconds}) exceeds wall-clock duration (${wallClockSeconds}s) by more than ${MAX_DURATION_CLOCK_DRIFT_SECONDS}s`,
+          });
+        }
+      }
     }
 
     const seenTeamIndices = new Set<number>();

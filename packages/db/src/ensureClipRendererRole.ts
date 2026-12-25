@@ -123,6 +123,23 @@ export async function ensureClipRendererRole(
             v_user
           );
         END IF;
+
+        -- RLS policies allowing clip-renderer operational access on RLS-enabled clip tables
+        FOREACH tbl IN ARRAY ARRAY[
+          'clips',
+          'clip_exports',
+          'clip_render_jobs'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_clip_renderer_all', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR ALL TO %I USING (true) WITH CHECK (true)',
+              tbl || '_clip_renderer_all',
+              tbl,
+              v_user
+            );
+          END IF;
+        END LOOP;
       END
       $$;
     `);

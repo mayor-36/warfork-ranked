@@ -2,6 +2,7 @@ import { and, asc, count, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
   buildTwitchUrl,
+  buildYoutubeUrl,
   DEFAULT_REGION,
   extractYoutubeSlurCheckText,
   getProvisionalMatchThreshold,
@@ -368,7 +369,7 @@ export async function getLeaderboard(
           !socialsSuppressed &&
           profile?.youtubeUrl &&
           !modCtx.isTextSlur(extractYoutubeSlurCheckText(profile.youtubeUrl))
-            ? profile.youtubeUrl
+            ? buildYoutubeUrl(profile.youtubeUrl)
             : null;
         const profileDefaultRegion: EnabledRegionSlug | null =
           profile?.defaultRegion && isEnabledRegion(profile.defaultRegion)
@@ -453,7 +454,7 @@ export async function getLeaderboard(
       !socialsSuppressed &&
       profile?.youtubeUrl &&
       !modCtx.isTextSlur(extractYoutubeSlurCheckText(profile.youtubeUrl))
-        ? profile.youtubeUrl
+        ? buildYoutubeUrl(profile.youtubeUrl)
         : null;
     const profileDefaultRegion: EnabledRegionSlug | null =
       profile?.defaultRegion && isEnabledRegion(profile.defaultRegion)

@@ -2,25 +2,40 @@
 node_modules
 **/node_modules
 .pnpm-store
+**/.pnpm-store
 coverage
+**/coverage
 *.tsbuildinfo
+**/*.tsbuildinfo
 
 # VCS & local secrets
 .git
+**/.git
 .gitignore
+**/.gitignore
 .env
+**/.env
 .env.*
-!.env.example
+**/.env.*
+!/.env.example
 secrets
+**/secrets
 *.key
+**/*.key
 *.pem
+**/*.pem
 id_ed25519*
+**/id_ed25519*
 
-# Build artifacts
+# Build artifacts & local exports/scratch
 dist
 **/dist
 .astro
 **/.astro
+exports
+**/exports
+.tmp
+**/.tmp
 
 # Local-only game reference scripts, packaging scripts & test fixtures
 gametypes/reference
@@ -36,4 +51,6 @@ DEPLOY.md
 specs
 README.md
 .DS_Store
+**/.DS_Store
 Thumbs.db
+**/Thumbs.db

@@ -2,6 +2,7 @@
 import {
   ACHIEVEMENT_CATEGORIES,
   ALL_MAPS_SCOPE,
+  buildYoutubeUrl,
   getRegionLabel,
   isEnabledRegion,
   normalizeMapSlug,
@@ -52,7 +53,22 @@ const playerClips = profile ? await getClipsForPlayer(getDb(), steamId, 8) : [];
 
 if (!profile) {
   Astro.response.status = 404;
+} else {
+  const totalMatchPages = Math.max(1, Math.ceil(profile.matches.total / pageSize));
+  if (profile.matches.total > 0 && page > totalMatchPages) {
+    const clampedParams = new URLSearchParams(Astro.url.searchParams);
+    if (totalMatchPages > 1) {
+      clampedParams.set("page", String(totalMatchPages));
+    } else {
+      clampedParams.delete("page");
+    }
+    const qs = clampedParams.toString();
+    const base = `/players/${encodeURIComponent(steamId)}`;
+    return Astro.redirect(qs ? `${base}?${qs}` : base, 302);
+  }
 }
+
+const safeYoutubeHref = profile ? buildYoutubeUrl(profile.player.youtubeUrl) : null;
 
 const activeRegionLabel = profile ? getRegionLabel(profile.activeRegion) : "";
 const activeMap = profile?.activeMap ?? ALL_MAPS_SCOPE;
@@ -223,9 +239,9 @@ const tierClassMap = {
                       <span>Twitch</span>
                     </a>
                   )}
-                  {profile.player.youtubeUrl && (
+                  {safeYoutubeHref && (
                     <a
-                      href={profile.player.youtubeUrl}
+                      href={safeYoutubeHref}
                       target="_blank"
                       rel="noopener noreferrer ugc nofollow"
                       title="YouTube Channel"

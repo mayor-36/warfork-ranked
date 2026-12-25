@@ -153,12 +153,16 @@ export async function ensureAdminWebRole(
           END IF;
         END LOOP;
 
-        -- RLS policies allowing warfork_admin full staff access on RLS-enabled Phase 3 tables
+        -- RLS policies allowing warfork_admin full staff access on RLS-enabled tables
         FOREACH tbl IN ARRAY ARRAY[
           'player_profiles',
           'match_review_flags',
           'discord_links',
-          'discord_link_tokens'
+          'discord_link_tokens',
+          'clips',
+          'clip_exports',
+          'clip_render_jobs',
+          'clip_permissions'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_admin_all', tbl);

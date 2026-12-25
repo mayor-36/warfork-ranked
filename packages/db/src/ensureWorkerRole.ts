@@ -188,11 +188,35 @@ export async function ensureWorkerRole(
           END IF;
         END LOOP;
 
-        -- RLS policy allowing worker to sweep expired Discord link tokens
+        -- RLS policies allowing worker operational access on RLS-enabled tables
         IF to_regclass('public.discord_link_tokens') IS NOT NULL THEN
           EXECUTE 'DROP POLICY IF EXISTS discord_link_tokens_worker_sweep ON public.discord_link_tokens';
           EXECUTE format(
             'CREATE POLICY discord_link_tokens_worker_sweep ON public.discord_link_tokens FOR ALL TO %I USING (true) WITH CHECK (true)',
+            v_user
+          );
+        END IF;
+
+        FOREACH tbl IN ARRAY ARRAY[
+          'clips',
+          'clip_exports',
+          'clip_render_jobs'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_worker_all', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR ALL TO %I USING (true) WITH CHECK (true)',
+              tbl || '_worker_all',
+              tbl,
+              v_user
+            );
+          END IF;
+        END LOOP;
+
+        IF to_regclass('public.clip_permissions') IS NOT NULL THEN
+          EXECUTE 'DROP POLICY IF EXISTS clip_permissions_worker_select ON public.clip_permissions';
+          EXECUTE format(
+            'CREATE POLICY clip_permissions_worker_select ON public.clip_permissions FOR SELECT TO %I USING (true)',
             v_user
           );
         END IF;

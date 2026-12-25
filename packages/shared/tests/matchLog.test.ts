@@ -402,4 +402,27 @@ describe("matchLogSchema", () => {
     validForfeit.forfeitWinnerTeam = 1;
     expect(matchLogSchema.safeParse(validForfeit).success).toBe(true);
   });
+
+  it("cross-checks durationSeconds against endedAt - startedAt while allowing timeout pauses", () => {
+    // 10-minute match with 2 minutes of timeout pauses: wall clock 720s, play duration 600s -> valid
+    const withTimeouts = createValidDuelPayload();
+    withTimeouts.startedAt = "2026-08-27T17:10:00Z";
+    withTimeouts.endedAt = "2026-08-27T17:22:00Z";
+    withTimeouts.durationSeconds = 600;
+    expect(matchLogSchema.safeParse(withTimeouts).success).toBe(true);
+
+    // Slight clock jitter (<= 60s) -> valid
+    const smallJitter = createValidDuelPayload();
+    smallJitter.startedAt = "2026-08-27T17:10:00Z";
+    smallJitter.endedAt = "2026-08-27T17:20:00Z";
+    smallJitter.durationSeconds = 650;
+    expect(matchLogSchema.safeParse(smallJitter).success).toBe(true);
+
+    // Forged durationSeconds far exceeding wall-clock span -> rejected
+    const forgedDuration = createValidDuelPayload();
+    forgedDuration.startedAt = "2026-08-27T17:10:00Z";
+    forgedDuration.endedAt = "2026-08-27T17:10:30Z";
+    forgedDuration.durationSeconds = 600;
+    expect(matchLogSchema.safeParse(forgedDuration).success).toBe(false);
+  });
 });

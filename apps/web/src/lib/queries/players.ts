@@ -11,6 +11,7 @@ import {
 import {
   ALL_MAPS_SCOPE,
   buildTwitchUrl,
+  buildYoutubeUrl,
   calculateAccuracy,
   DEFAULT_REGION,
   extractYoutubeSlurCheckText,
@@ -661,7 +662,7 @@ export async function getPlayerProfile(
       opponent:
         opp && oppResolved
           ? {
-              steamId: opp.steamId,
+              steamId: oppProfileHidden ? null : opp.steamId,
               nameClean: oppResolved.nameClean,
               nameRaw: oppResolved.nameRaw,
               isBot: opp.isBot,
@@ -689,7 +690,7 @@ export async function getPlayerProfile(
     !socialsSuppressed &&
     selfProfile?.youtubeUrl &&
     !selfModCtx.isTextSlur(extractYoutubeSlurCheckText(selfProfile.youtubeUrl))
-      ? selfProfile.youtubeUrl
+      ? buildYoutubeUrl(selfProfile.youtubeUrl)
       : null;
 
   const sanitizedAliases = resolvedSelf.isObscured

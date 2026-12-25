@@ -9,7 +9,7 @@ import {
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import WeaponIcon from "../../components/WeaponIcon.astro";
-import { getDb, getPlayerDb } from "../../lib/db.js";
+import { getDb, getPlayerDb, withPlayerScope } from "../../lib/db.js";
 import { buildR2PublicUrl, getWebEnv } from "../../lib/env.js";
 import { formatBytes, formatUtcTimestamp } from "../../lib/format.js";
 import {
@@ -86,16 +86,37 @@ let activeJobs: Awaited<ReturnType<typeof getClipJobStatus>> = [];
 
 if (clip && visible) {
   if (player && playerDb) {
-    const [permRows, presetRows, exportRows, jobs] = await Promise.all([
-      playerDb
-        .select({
-          allowedExportTiers: clipPermissions.allowedExportTiers,
-          canExportAnyClip: clipPermissions.canExportAnyClip,
-          dailyExportLimit: clipPermissions.dailyExportLimit,
-        })
-        .from(clipPermissions)
-        .where(eq(clipPermissions.steamId, player.steamId))
-        .limit(1),
+    const [scopedData, presetRows, jobs] = await Promise.all([
+      withPlayerScope(playerDb, player.steamId, async (tx) => {
+        const permRows = await tx
+          .select({
+            allowedExportTiers: clipPermissions.allowedExportTiers,
+            canExportAnyClip: clipPermissions.canExportAnyClip,
+            dailyExportLimit: clipPermissions.dailyExportLimit,
+          })
+          .from(clipPermissions)
+          .where(eq(clipPermissions.steamId, player.steamId))
+          .limit(1);
+        const exportRows = await tx
+          .select({
+            id: clipExports.id,
+            tier: clipExports.tier,
+            status: clipExports.status,
+            r2Key: clipExports.r2Key,
+            fileSizeBytes: clipExports.fileSizeBytes,
+            expiresAt: clipExports.expiresAt,
+          })
+          .from(clipExports)
+          .where(
+            and(
+              eq(clipExports.clipId, clip.id),
+              eq(clipExports.requestedBySteamId, player.steamId),
+            ),
+          )
+          .orderBy(desc(clipExports.id))
+          .limit(10);
+        return { permRows, exportRows };
+      }),
       playerDb
         .select({
           id: clipRenderPresets.id,
@@ -105,29 +126,11 @@ if (clip && visible) {
         .from(clipRenderPresets)
         .where(eq(clipRenderPresets.isActive, true))
         .orderBy(desc(clipRenderPresets.isDefault), clipRenderPresets.name),
-      playerDb
-        .select({
-          id: clipExports.id,
-          tier: clipExports.tier,
-          status: clipExports.status,
-          r2Key: clipExports.r2Key,
-          fileSizeBytes: clipExports.fileSizeBytes,
-          expiresAt: clipExports.expiresAt,
-        })
-        .from(clipExports)
-        .where(
-          and(
-            eq(clipExports.clipId, clip.id),
-            eq(clipExports.requestedBySteamId, player.steamId),
-          ),
-        )
-        .orderBy(desc(clipExports.id))
-        .limit(10),
       getClipJobStatus(getDb(), clip.id, viewer),
     ]);
-    permission = permRows[0] ?? null;
+    permission = scopedData.permRows[0] ?? null;
     presets = presetRows;
-    myExports = exportRows;
+    myExports = scopedData.exportRows;
     activeJobs = jobs;
   } else {
     activeJobs = await getClipJobStatus(getDb(), clip.id, viewer);

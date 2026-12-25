@@ -1,3 +1,5 @@
+import net from "node:net";
+
 export interface RateLimiterOptions {
   windowMs: number;
   maxRequests: number;
@@ -137,4 +139,81 @@ export function extractClientIp(
 
 export function isLoopbackIp(ip: string): boolean {
   return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
+function expandIpv6Groups(rawIp: string): string[] | null {
+  let ip = rawIp.toLowerCase();
+  const zoneIdx = ip.indexOf("%");
+  if (zoneIdx !== -1) {
+    ip = ip.slice(0, zoneIdx);
+  }
+
+  // Handle embedded IPv4 suffix (e.g. ::ffff:192.0.2.1 or 2001:db8::192.0.2.1)
+  const lastColon = ip.lastIndexOf(":");
+  if (lastColon !== -1 && ip.includes(".")) {
+    const v4Part = ip.slice(lastColon + 1);
+    if (!net.isIPv4(v4Part)) {
+      return null;
+    }
+    const octets = v4Part.split(".").map((n) => Number.parseInt(n, 10));
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    ip = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = ip.split("::");
+  if (halves.length > 2) {
+    return null;
+  }
+
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && left.length !== 8) {
+    return null;
+  }
+  if (halves.length === 2 && missing < 1) {
+    return null;
+  }
+
+  const groups =
+    halves.length === 2
+      ? [...left, ...Array<string>(missing).fill("0"), ...right]
+      : left;
+  if (groups.length !== 8) {
+    return null;
+  }
+  return groups.map((g) => g.padStart(4, "0"));
+}
+
+/**
+ * Normalizes client IPs for rate-limit bucketing:
+ * - Unwraps IPv4-mapped IPv6 (`::ffff:a.b.c.d` -> `a.b.c.d`)
+ * - Leaves IPv4 addresses unchanged
+ * - Collapses IPv6 addresses to their `/64` prefix so rotating the low 64 bits
+ *   cannot bypass per-IP rate limits.
+ */
+export function normalizeRateLimitIp(ip: string): string {
+  const trimmed = ip.trim();
+  if (!trimmed) {
+    return "unknown";
+  }
+
+  if (net.isIPv4(trimmed)) {
+    return trimmed;
+  }
+
+  const v4Mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(trimmed);
+  if (v4Mapped?.[1] && net.isIPv4(v4Mapped[1])) {
+    return v4Mapped[1];
+  }
+
+  if (net.isIPv6(trimmed)) {
+    const groups = expandIpv6Groups(trimmed);
+    if (groups) {
+      return `${groups[0]}:${groups[1]}:${groups[2]}:${groups[3]}::/64`;
+    }
+  }
+
+  return trimmed;
 }

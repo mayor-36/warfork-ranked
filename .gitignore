@@ -23,5 +23,7 @@ Thumbs.db
 .reference/
 gametypes/reference/
 
-# Local-only project specs
+# Local-only project specs & exports
 specs/
+exports/
+.tmp/

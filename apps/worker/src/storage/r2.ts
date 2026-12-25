@@ -24,6 +24,7 @@ export interface UploadDemoParams {
   gametype: string;
   startedAt: Date | string;
   demoFilename: string;
+  serverSlug?: string;
   matchUuid?: string;
   body: Buffer | Uint8Array;
 }
@@ -150,14 +151,32 @@ export function sanitizeContentDispositionFilename(filename: string): string {
   return cleaned.length > 0 ? cleaned : "demo.wfdz22";
 }
 
+function normalizeServerSlugSegment(
+  serverSlug: string | undefined,
+): string | null {
+  if (serverSlug === undefined) {
+    return null;
+  }
+  const normalized = serverSlug
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "");
+  if (normalized.length === 0) {
+    throw new Error(`Invalid serverSlug for R2 demo key: "${serverSlug}"`);
+  }
+  return normalized;
+}
+
 /**
  * Builds the canonical Cloudflare R2 object key for a demo file:
- * `demos/{gametype}/{YYYY}/{MM}/{demoFilename}` (UTC year and zero-padded UTC month).
+ * `demos/{gametype}/{YYYY}/{MM}/{serverSlug}/{demoFilename}` when `serverSlug`
+ * is provided, or `demos/{gametype}/{YYYY}/{MM}/{demoFilename}` otherwise.
  */
 export function buildDemoR2Key(
   gametype: string,
   startedAt: Date | string,
   demoFilename: string,
+  serverSlug?: string,
 ): string {
   const date = startedAt instanceof Date ? startedAt : new Date(startedAt);
   if (Number.isNaN(date.getTime())) {
@@ -193,20 +212,25 @@ export function buildDemoR2Key(
     throw new Error(`Invalid demoFilename for R2 demo key: "${demoFilename}"`);
   }
 
+  const safeServerSlug = normalizeServerSlugSegment(serverSlug);
   const year = String(date.getUTCFullYear()).padStart(4, "0");
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
 
-  return `demos/${normalizedGametype}/${year}/${month}/${safeFilename}`;
+  return safeServerSlug
+    ? `demos/${normalizedGametype}/${year}/${month}/${safeServerSlug}/${safeFilename}`
+    : `demos/${normalizedGametype}/${year}/${month}/${safeFilename}`;
 }
 
 /**
  * Builds a privacy-safe neutral R2 object key for a demo file that never embeds
- * raw player names: `demos/{gametype}/{YYYY}/{MM}/{matchUuid}.wfdz22`.
+ * raw player names: `demos/{gametype}/{YYYY}/{MM}/{serverSlug}/{matchUuid}.wfdz22`
+ * (or without `{serverSlug}` when omitted).
  */
 export function buildNeutralDemoR2Key(
   gametype: string,
   startedAt: Date | string,
   matchUuid: string,
+  serverSlug?: string,
 ): string {
   const trimmedUuid = matchUuid.trim();
   if (
@@ -224,7 +248,7 @@ export function buildNeutralDemoR2Key(
   const neutralFilename = safeStem.toLowerCase().endsWith(".wfdz22")
     ? safeStem
     : `${safeStem}.wfdz22`;
-  return buildDemoR2Key(gametype, startedAt, neutralFilename);
+  return buildDemoR2Key(gametype, startedAt, neutralFilename, serverSlug);
 }
 
 /**
@@ -306,11 +330,13 @@ export function createR2Uploader(
             params.gametype,
             params.startedAt,
             params.matchUuid,
+            params.serverSlug,
           )
         : buildDemoR2Key(
             params.gametype,
             params.startedAt,
             params.demoFilename,
+            params.serverSlug,
           );
       const dispositionBase = params.matchUuid
         ? (key.split("/").pop() ?? `${params.matchUuid}.wfdz22`)

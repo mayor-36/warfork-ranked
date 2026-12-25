@@ -251,6 +251,7 @@ describe("Worker internal HTTP API", () => {
       getModerationSnapshotFn: getModSnapshotSpy,
       getClipPermissionsSnapshotFn: getClipPermsSnapshotSpy,
       recordModerationEventsFn: recordModEventsSpy,
+      now: () => Date.parse("2026-08-27T17:25:00Z"),
     });
     const port = await startInternalApiServer(server, "127.0.0.1", 0);
     baseUrl = `http://127.0.0.1:${port}`;
@@ -544,5 +545,35 @@ describe("Worker internal HTTP API", () => {
       },
     });
     expect(res304WeakGzip.status).toBe(304);
+  });
+
+  it("rejects future and expired (>30 days old) match logs on /api/internal/matches/ingest", async () => {
+    const futureMatch = createSampleMatchLog({
+      startedAt: "2026-08-27T18:00:00Z",
+      endedAt: "2026-08-27T18:10:00Z",
+    });
+    const futureRes = await fetch(`${baseUrl}/api/internal/matches/ingest`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(futureMatch),
+    });
+    expect(futureRes.status).toBe(400);
+
+    const oldMatch = createSampleMatchLog({
+      startedAt: "2026-07-01T17:10:00Z",
+      endedAt: "2026-07-01T17:20:00Z",
+    });
+    const oldRes = await fetch(`${baseUrl}/api/internal/matches/ingest`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(oldMatch),
+    });
+    expect(oldRes.status).toBe(400);
   });
 });

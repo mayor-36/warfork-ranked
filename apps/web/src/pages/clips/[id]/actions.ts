@@ -22,7 +22,7 @@ import {
   normalizeClipTiming,
   parseClipTimeInput,
 } from "../../../lib/clips/timing.js";
-import { getAdminDb } from "../../../lib/db.js";
+import { getAdminDb, withPlayerScope } from "../../../lib/db.js";
 
 const MAX_TIMING_EDITS_PER_CLIP_HOUR = 6;
 
@@ -33,6 +33,15 @@ export const POST: APIRoute = async (context) => {
   }
   const { viewer, clip, playerDb, player, formData } = auth.ctx;
   const action = formString(formData, "action");
+  const isOwnerOrPov =
+    clip.creatorSteamId === viewer.steamId ||
+    clip.povSteamId === viewer.steamId;
+  const runScopedClipTx = <T>(
+    fn: Parameters<typeof withPlayerScope<T>>[2],
+  ): Promise<T> =>
+    viewer.isAdmin && !isOwnerOrPov
+      ? getAdminDb().transaction(fn)
+      : withPlayerScope(playerDb, player.steamId, fn);
 
   if (action === "update_timing") {
     if (!canEditClipTiming(viewer, clip)) {
@@ -58,7 +67,7 @@ export const POST: APIRoute = async (context) => {
 
     const presetId = await getDefaultPresetId(playerDb);
     const now = new Date();
-    const editResult = await playerDb.transaction(async (tx) => {
+    const editResult = await runScopedClipTx(async (tx) => {
       await tx.execute(
         sql`SELECT pg_advisory_xact_lock(hashtext(${`clip_timing:${clip.id}`}))`,
       );
@@ -156,7 +165,7 @@ export const POST: APIRoute = async (context) => {
       });
     }
     const now = new Date();
-    await playerDb.transaction(async (tx) => {
+    await runScopedClipTx(async (tx) => {
       await tx
         .update(clips)
         .set({
@@ -183,9 +192,6 @@ export const POST: APIRoute = async (context) => {
         );
     });
 
-    const isOwnerOrPov =
-      clip.creatorSteamId === viewer.steamId ||
-      clip.povSteamId === viewer.steamId;
     if (viewer.isAdmin && !isOwnerOrPov) {
       const adminDb = getAdminDb();
       const adminSession = await resolveAdminSession(

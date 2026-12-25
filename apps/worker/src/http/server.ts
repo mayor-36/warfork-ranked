@@ -36,6 +36,7 @@ import {
   type RegionRatingsSnapshot,
 } from "../ingest/ranks.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
+import { MAX_FUTURE_SKEW_MS, MAX_MATCH_AGE_MS } from "../sftp/poller.js";
 import {
   authenticateServerToken,
   extractBearerToken,
@@ -84,6 +85,8 @@ export interface InternalApiDependencies {
   allowPublicRcon?: boolean;
   getRemoteAddressFn?: (req: IncomingMessage) => string | undefined;
   botInternalDeps?: Partial<BotInternalDeps>;
+  now?: () => number;
+  maxMatchAgeMs?: number;
   logger?: Logger;
 }
 
@@ -458,6 +461,30 @@ export function createInternalApiServer(
           });
           sendJson(res, 403, {
             error: `Match serverSlug "${parsedMatch.serverSlug}" is not authorized for token belonging to "${auth.server.slug}".`,
+          });
+          return;
+        }
+
+        const nowMs = (deps.now ?? Date.now)();
+        const maxAgeMs = deps.maxMatchAgeMs ?? MAX_MATCH_AGE_MS;
+        const parsedEndedMs = Date.parse(parsedMatch.endedAt);
+        if (
+          Number.isFinite(parsedEndedMs) &&
+          parsedEndedMs > nowMs + MAX_FUTURE_SKEW_MS
+        ) {
+          sendJson(res, 400, {
+            error: "Match endedAt timestamp is too far in the future.",
+          });
+          return;
+        }
+        if (
+          Number.isFinite(parsedEndedMs) &&
+          Number.isFinite(maxAgeMs) &&
+          maxAgeMs > 0 &&
+          parsedEndedMs < nowMs - maxAgeMs
+        ) {
+          sendJson(res, 400, {
+            error: "Match endedAt timestamp exceeds maximum accepted age.",
           });
           return;
         }

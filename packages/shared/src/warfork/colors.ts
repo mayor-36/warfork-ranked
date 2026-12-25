@@ -85,6 +85,18 @@ export function stripWarforkColors(raw: string): string {
 }
 
 /**
+ * Strips Warfork color codes and trims whitespace, falling back to `fallback`
+ * when a nickname consists solely of color codes or whitespace (e.g. `"^1"`).
+ */
+export function resolveCleanPlayerName(
+  rawName: string,
+  fallback = "Unnamed",
+): string {
+  const cleaned = stripWarforkColors(rawName).trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+/**
  * Renders a Warfork color-coded string as safe HTML.
  * Escapes HTML entities (&, <, >, ", ') BEFORE wrapping color spans.
  */

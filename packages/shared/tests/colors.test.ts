@@ -3,6 +3,7 @@ import {
   WARFORK_COLOR_MAP,
   parseWarforkColors,
   renderWarforkColorsHtml,
+  resolveCleanPlayerName,
   stripWarforkColors,
 } from "../src/index.js";
 
@@ -57,5 +58,12 @@ describe("Warfork color utilities", () => {
     const attrHtml = renderWarforkColorsHtml(attrInjection);
     expect(attrHtml).toContain("&#39; onmouseover=&#39;alert(1)&amp;&quot;");
     expect(attrHtml).not.toMatch(/onmouseover='alert/);
+  });
+
+  it("resolveCleanPlayerName falls back when color-only or blank names strip to empty", () => {
+    expect(stripWarforkColors("^1")).toBe("");
+    expect(resolveCleanPlayerName("^1")).toBe("Unnamed");
+    expect(resolveCleanPlayerName("^1^2   ", "Player")).toBe("Player");
+    expect(resolveCleanPlayerName("  ^4Quake^7Pro  ")).toBe("QuakePro");
   });
 });

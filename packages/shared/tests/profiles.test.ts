@@ -3,6 +3,7 @@ import {
   adminProfileClearSchema,
   adminProfileLocksSchema,
   buildTwitchUrl,
+  buildYoutubeUrl,
   COUNTRY_CODES,
   countVisibleGraphemes,
   DISCORD_LINK_ALPHABET,
@@ -122,6 +123,14 @@ describe("Twitch & YouTube canonicalizers", () => {
     expect(() => normalizeYoutubeInput("https://evil.com/@WarforkDuel")).toThrow();
     expect(() => normalizeYoutubeInput("javascript:alert(1)")).toThrow();
     expect(() => normalizeYoutubeInput("plainhandle")).toThrow();
+
+    expect(buildYoutubeUrl("https://www.youtube.com/@WarforkDuel")).toBe(
+      "https://www.youtube.com/@WarforkDuel",
+    );
+    expect(buildYoutubeUrl("javascript:alert(1)")).toBeNull();
+    expect(buildYoutubeUrl("https://evil.com/@WarforkDuel")).toBeNull();
+    expect(buildYoutubeUrl("https://www.youtube.com/@WarforkDuel?sub=1")).toBeNull();
+    expect(buildYoutubeUrl(null)).toBeNull();
   });
 });
 

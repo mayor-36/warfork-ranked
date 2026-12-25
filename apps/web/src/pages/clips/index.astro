@@ -35,6 +35,17 @@ const [options, result] = await Promise.all([
     region: region || undefined,
   }),
 ]);
+const totalPages = Math.max(1, Math.ceil(result.total / CLIPS_PAGE_SIZE));
+if (result.total > 0 && page > totalPages) {
+  const clampedParams = new URLSearchParams(params);
+  if (totalPages > 1) {
+    clampedParams.set("page", String(totalPages));
+  } else {
+    clampedParams.delete("page");
+  }
+  const qs = clampedParams.toString();
+  return Astro.redirect(qs ? `/clips?${qs}` : "/clips", 302);
+}
 const siteUrl = new URL(env.publicSiteUrl).origin;
 ---
 

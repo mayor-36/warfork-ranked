@@ -7,6 +7,7 @@ import {
   clipRenderJobs,
   clipRenderPresets,
 } from "@warfork-ranked/db";
+import { withPlayerScope } from "../../../lib/db.js";
 import { formString } from "../../../lib/admin/pageHelpers.js";
 import {
   clipRedirect,
@@ -30,15 +31,17 @@ export const POST: APIRoute = async (context) => {
   }
   const { viewer, clip, playerDb, player, formData } = auth.ctx;
 
-  const permRows = await playerDb
-    .select({
-      allowedExportTiers: clipPermissions.allowedExportTiers,
-      canExportAnyClip: clipPermissions.canExportAnyClip,
-      dailyExportLimit: clipPermissions.dailyExportLimit,
-    })
-    .from(clipPermissions)
-    .where(eq(clipPermissions.steamId, player.steamId))
-    .limit(1);
+  const permRows = await withPlayerScope(playerDb, player.steamId, (tx) =>
+    tx
+      .select({
+        allowedExportTiers: clipPermissions.allowedExportTiers,
+        canExportAnyClip: clipPermissions.canExportAnyClip,
+        dailyExportLimit: clipPermissions.dailyExportLimit,
+      })
+      .from(clipPermissions)
+      .where(eq(clipPermissions.steamId, player.steamId))
+      .limit(1),
+  );
   const permission = permRows[0] ?? null;
 
   const allowedTiers = getAllowedExportTiers(viewer, clip, permission);
@@ -105,32 +108,30 @@ export const POST: APIRoute = async (context) => {
     endSec = timing.endSec;
   }
 
-  const txResult = await playerDb.transaction(async (tx) => {
+  const txResult = await withPlayerScope(playerDb, player.steamId, async (tx) => {
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(hashtext(${`clip_export:${player.steamId}`}))`,
     );
 
-    const [activeRows, dailyRows] = await Promise.all([
-      tx
-        .select({ n: sql<number>`count(*)::int` })
-        .from(clipExports)
-        .where(
-          and(
-            eq(clipExports.requestedBySteamId, player.steamId),
-            inArray(clipExports.status, ["queued", "rendering"]),
-          ),
+    const activeRows = await tx
+      .select({ n: sql<number>`count(*)::int` })
+      .from(clipExports)
+      .where(
+        and(
+          eq(clipExports.requestedBySteamId, player.steamId),
+          inArray(clipExports.status, ["queued", "rendering"]),
         ),
-      tx
-        .select({ n: sql<number>`count(*)::int` })
-        .from(clipExports)
-        .where(
-          and(
-            eq(clipExports.requestedBySteamId, player.steamId),
-            ne(clipExports.status, "failed"),
-            gt(clipExports.createdAt, sql`now() - interval '24 hours'`),
-          ),
+      );
+    const dailyRows = await tx
+      .select({ n: sql<number>`count(*)::int` })
+      .from(clipExports)
+      .where(
+        and(
+          eq(clipExports.requestedBySteamId, player.steamId),
+          ne(clipExports.status, "failed"),
+          gt(clipExports.createdAt, sql`now() - interval '24 hours'`),
         ),
-    ]);
+      );
 
     const quota = evaluateExportQuota({
       isAdmin: viewer.isAdmin,

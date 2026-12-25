@@ -16,8 +16,9 @@ const {
 } = Astro.props;
 
 const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-const hasPrev = currentPage > 1;
-const hasNext = currentPage < totalPages;
+const safePage = Math.min(totalPages, Math.max(1, currentPage));
+const hasPrev = safePage > 1;
+const hasNext = safePage < totalPages;
 
 function buildHref(page: number): string {
   const params = new URLSearchParams();
@@ -41,12 +42,12 @@ function buildHref(page: number): string {
       class="mt-3 flex items-center justify-between text-sm"
     >
       <span class="text-muted tabular-mono">
-        Page {currentPage} / {totalPages} ({totalItems})
+        Page {safePage} / {totalPages} ({totalItems})
       </span>
       <div class="flex items-center gap-1.5">
         {hasPrev ? (
           <a
-            href={buildHref(currentPage - 1)}
+            href={buildHref(safePage - 1)}
             class="border-border bg-surface text-ink hover:border-fork hover:text-fork border px-2.5 py-1 font-medium no-underline hover:no-underline"
           >
             &larr; Prev
@@ -58,7 +59,7 @@ function buildHref(page: number): string {
         )}
         {hasNext ? (
           <a
-            href={buildHref(currentPage + 1)}
+            href={buildHref(safePage + 1)}
             class="border-border bg-surface text-ink hover:border-fork hover:text-fork border px-2.5 py-1 font-medium no-underline hover:no-underline"
           >
             Next &rarr;

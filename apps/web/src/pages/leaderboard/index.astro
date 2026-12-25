@@ -69,6 +69,17 @@ const leaderboard = await getLeaderboard(db, {
   offset,
 });
 
+const totalPages = Math.max(1, Math.ceil(leaderboard.total / pageSize));
+if (leaderboard.total > 0 && page > totalPages) {
+  const clampedParams = new URLSearchParams(params);
+  if (totalPages > 1) {
+    clampedParams.set("page", String(totalPages));
+  } else {
+    clampedParams.delete("page");
+  }
+  return Astro.redirect(`/leaderboard?${clampedParams.toString()}`, 302);
+}
+
 const provisionalThreshold = leaderboard.provisionalThreshold;
 const scopeLabel = isMapView ? `${regionLabel} · ${activeMap}` : regionLabel;
 

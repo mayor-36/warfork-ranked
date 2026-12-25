@@ -399,3 +399,11 @@ SHELL=/bin/bash
 - [ ] Live Warfork `setu steam_id 76561198000000099` anti-spoofing test passed on `sv_useSteamAuth "1"`.
 - [ ] `web` connects as `warfork_web` (`SELECT`-only), `worker` as `warfork_worker` (non-superuser), and `clip-renderer` as `warfork_clip_renderer` (non-superuser) — only `migrate` uses `POSTGRES_USER`.
 - [ ] Security headers & rate limiting verified against `https://example.com/api/v1/leaderboard`.
+
+---
+
+## 10. Trust Model & Server Operator Assumptions
+
+- **Registered Game Servers Are Trusted Match Authorities:** Any server registered in `servers` with active SFTP polling or a valid Bearer API token (`api_token_hash`) can emit match logs for any SteamID64, and the hub worker will rate those matches into that server's region pool. Register **only** operator-controlled or vetted community servers, rotate/revoke tokens immediately if a game node is compromised (`pnpm servers:revoke-token <slug>`), and keep SFTP host-key pinning enabled (`SFTP_STRICT_HOST_KEY=true`).
+- **Engine-Enforced SteamID64 Authenticity:** Match identity depends on the Warfork dedicated server enforcing `sv_useSteamAuth "1"` and locking the `steam_id` userinfo key against client `setu steam_id ...` spoofing. Always run the live anti-spoofing test documented in `gametypes/warfork_ranked/README.md` after upgrading the Warfork server binary.
+- **Unverified UDP Live Roster:** Warfork's connectionless UDP `getstatus` protocol returns player nicknames only (no SteamID64), so live server rosters on `/servers` and `/api/v1/servers` are treated as unverified nicknames and never linked to SteamID64 profiles.

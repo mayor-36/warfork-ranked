@@ -91,47 +91,49 @@ export async function ensureReadOnlyWebRole(
         EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
-        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA public TO %I', v_user);
         EXECUTE format(
-          'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM %I',
+          'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I',
           v_user
         );
 
-        IF to_regclass('public.player_profiles') IS NOT NULL THEN
-          EXECUTE 'DROP POLICY IF EXISTS player_profiles_web_select ON public.player_profiles';
-          EXECUTE format(
-            'CREATE POLICY player_profiles_web_select ON public.player_profiles FOR SELECT TO %I USING (true)',
-            v_user
-          );
-        END IF;
-
-        -- Keep admin auth/session/audit/job/moderation-event, player session,
-        -- internal R2 telemetry, clip permissions, personal exports, match review
-        -- flags, and Discord link tables unreadable to the public web role
+        -- Explicit allowlist of public read-only tables (new tables remain unreadable by default)
         FOREACH tbl IN ARRAY ARRAY[
-          'admin_users',
-          'admin_sessions',
-          'admin_audit_logs',
-          'admin_jobs',
-          'moderation_events',
-          'player_sessions',
-          'r2_usage_snapshots',
-          'clip_permissions',
-          'clip_exports',
-          'match_review_flags',
-          'discord_link_tokens',
-          'discord_links',
-          'discord_server_configs',
-          'discord_channel_configs',
-          'pickup_user_prefs',
-          'pickup_queue_entries',
-          'pickup_matches',
-          'pickup_match_players',
-          'pickup_active_players',
-          'discord_feed_deliveries'
+          'players',
+          'player_aliases',
+          'match_participants',
+          'player_ratings',
+          'rating_history',
+          'maps',
+          'live_server_snapshots',
+          'player_achievements',
+          'slur_rules',
+          'slur_allowlist',
+          'clip_render_presets',
+          'clip_hud_assets',
+          'clips',
+          'clip_render_jobs',
+          'player_profiles',
+          'pickup_mappools'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
-            EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
+            EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
+          END IF;
+        END LOOP;
+
+        -- Permissive SELECT RLS policies on RLS-enabled public tables
+        FOREACH tbl IN ARRAY ARRAY[
+          'player_profiles',
+          'clips',
+          'clip_render_jobs'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_web_select', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR SELECT TO %I USING (true)',
+              tbl || '_web_select',
+              tbl,
+              v_user
+            );
           END IF;
         END LOOP;
 

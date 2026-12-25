@@ -441,4 +441,22 @@ describe("evaluateDuelEligibility", () => {
       unrankedReason: "invalid_forfeit",
     });
   });
+
+  it("allow-lists gametypeVariant for ranked duel eligibility", () => {
+    expect(
+      evaluateDuelEligibility(createDuelMatch({ gametypeVariant: "duel_ranked" })),
+    ).toEqual({ isRanked: true, unrankedReason: null });
+
+    expect(
+      evaluateDuelEligibility(createDuelMatch({ gametypeVariant: "admin_manual" })),
+    ).toEqual({ isRanked: true, unrankedReason: null });
+
+    expect(
+      evaluateDuelEligibility(createDuelMatch({ gametypeVariant: "duel_instagib" })),
+    ).toEqual({ isRanked: false, unrankedReason: "unsupported_gametype" });
+
+    expect(
+      evaluateDuelEligibility(createDuelMatch({ gametypeVariant: "duel" })),
+    ).toEqual({ isRanked: false, unrankedReason: "unsupported_gametype" });
+  });
 });

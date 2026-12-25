@@ -330,7 +330,7 @@ services:
       - internal
 
   bearlytics:
-    image: ghcr.io/hermanmartinus/bearlytics:latest
+    image: ghcr.io/hermanmartinus/bearlytics@sha256:06f83ae4ddd1cc6ecc87a1da4632078e3d39d9fee3521884ed62aa959f841b15
     profiles:
       - analytics
     restart: unless-stopped
@@ -340,8 +340,8 @@ services:
     environment:
       DEBUG: "False"
       DB_PATH: /app/data/analytics.db
-      SECRET_KEY: ${BEARLYTICS_SECRET_KEY:-}
-      SALT_SECRET: ${BEARLYTICS_SALT_SECRET:-}
+      SECRET_KEY: ${BEARLYTICS_SECRET_KEY:?BEARLYTICS_SECRET_KEY must be set in .env}
+      SALT_SECRET: ${BEARLYTICS_SALT_SECRET:?BEARLYTICS_SALT_SECRET must be set in .env}
       ALLOWED_HOSTS: ${PUBLIC_SITE_DOMAIN:-example.com},localhost,127.0.0.1
       CSRF_TRUSTED_ORIGINS: ${PUBLIC_SITE_URL:-https://example.com}
       SCRIPT_NAME: /analytics

@@ -79,19 +79,32 @@ export const servers = pgTable(
   (table) => [
     uniqueIndex("servers_api_token_hash_uidx").on(table.apiTokenHash),
     index("servers_archived_at_idx").on(table.archivedAt),
+    check(
+      "servers_region_chk",
+      sql`${table.region} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
+    ),
   ],
 );
 
 // 2. players
-export const players = pgTable("players", {
-  steamId: varchar("steam_id", { length: 20 }).primaryKey(),
-  latestName: text("latest_name").notNull(),
-  latestNameRaw: text("latest_name_raw").notNull(),
-  countryCode: varchar("country_code", { length: 2 }),
-  featuredAchievementId: text("featured_achievement_id"),
-  firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull(),
-  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull(),
-});
+export const players = pgTable(
+  "players",
+  {
+    steamId: varchar("steam_id", { length: 20 }).primaryKey(),
+    latestName: text("latest_name").notNull(),
+    latestNameRaw: text("latest_name_raw").notNull(),
+    countryCode: varchar("country_code", { length: 2 }),
+    featuredAchievementId: text("featured_achievement_id"),
+    firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull(),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    check(
+      "players_steam_id_chk",
+      sql`${table.steamId} ~ '^7656119[0-9]{10}$'`,
+    ),
+  ],
+);
 
 // 3. player_aliases
 export const playerAliases = pgTable(
@@ -164,6 +177,14 @@ export const matches = pgTable(
     index("matches_ended_at_idx").on(table.endedAt),
     index("matches_is_hidden_idx").on(table.isHidden),
     index("matches_clips_processed_at_idx").on(table.clipsProcessedAt),
+    check(
+      "matches_winner_team_chk",
+      sql`${table.winnerTeam} IS NULL OR (${table.winnerTeam} >= 0 AND ${table.winnerTeam} <= 16)`,
+    ),
+    check(
+      "matches_region_chk",
+      sql`${table.region} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
+    ),
   ],
 );
 
@@ -203,6 +224,14 @@ export const matchParticipants = pgTable(
   (table) => [
     index("match_participants_match_id_idx").on(table.matchId),
     index("match_participants_steam_id_idx").on(table.steamId),
+    uniqueIndex("match_participants_match_team_uidx").on(
+      table.matchId,
+      table.teamIndex,
+    ),
+    check(
+      "match_participants_steam_id_chk",
+      sql`${table.steamId} IS NULL OR ${table.steamId} ~ '^7656119[0-9]{10}$'`,
+    ),
   ],
 );
 
@@ -251,6 +280,10 @@ export const playerRatings = pgTable(
       table.isProvisional,
       table.displayRating.desc(),
     ),
+    check(
+      "player_ratings_region_chk",
+      sql`${table.region} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
+    ),
   ],
 );
 
@@ -293,6 +326,18 @@ export const ratingHistory = pgTable(
       table.matchId,
       table.region,
       table.mapName,
+    ),
+    uniqueIndex("rating_history_match_steam_scope_uidx").on(
+      table.matchId,
+      table.steamId,
+      table.gametype,
+      table.seasonId,
+      table.region,
+      table.mapName,
+    ),
+    check(
+      "rating_history_region_chk",
+      sql`${table.region} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
     ),
   ],
 );

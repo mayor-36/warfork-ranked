@@ -48,6 +48,18 @@ const [matchResult, availableMaps] = await Promise.all([
   }),
   getAvailableMatchMaps(db),
 ]);
+
+const totalPages = Math.max(1, Math.ceil(matchResult.total / pageSize));
+if (matchResult.total > 0 && page > totalPages) {
+  const clampedParams = new URLSearchParams(params);
+  if (totalPages > 1) {
+    clampedParams.set("page", String(totalPages));
+  } else {
+    clampedParams.delete("page");
+  }
+  const qs = clampedParams.toString();
+  return Astro.redirect(qs ? `/matches?${qs}` : "/matches", 302);
+}
 ---
 
 <BaseLayout

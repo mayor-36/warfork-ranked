@@ -40,6 +40,7 @@ import {
   MIN_SEARCH_QUERY_LENGTH,
   sanitizeSearchQuery,
 } from "../format.js";
+import { TtlCache } from "../ttlCache.js";
 import {
   getMatchAchievements,
   type MatchAchievementItem,
@@ -173,6 +174,15 @@ export interface AvailableMapOption {
 }
 
 export const MAX_PLAYER_SEARCH_CANDIDATES = 500;
+const AVAILABLE_MATCH_MAPS_CACHE_TTL_MS = 30_000;
+const availableMatchMapsCache = new TtlCache<AvailableMapOption[]>({
+  ttlMs: AVAILABLE_MATCH_MAPS_CACHE_TTL_MS,
+  maxEntries: 8,
+});
+
+export function clearAvailableMatchMapsCache(): void {
+  availableMatchMapsCache.clear();
+}
 
 export function notBotMatchCondition(): SQL {
   return sql`(${matches.unrankedReason} IS DISTINCT FROM 'bot_present' AND NOT EXISTS (SELECT 1 FROM match_participants bot_mp WHERE bot_mp.match_id = ${matches.id} AND bot_mp.is_bot = true))`;
@@ -505,7 +515,7 @@ export async function getMatches(
     const list = participantsByMatch.get(p.matchId) ?? [];
     list.push({
       id: p.id,
-      steamId: p.steamId,
+      steamId: profileHidden ? null : p.steamId,
       teamIndex: p.teamIndex,
       nameClean: resolved.nameClean,
       nameRaw: resolved.nameRaw,
@@ -591,6 +601,11 @@ export async function getMatches(
 export async function getAvailableMatchMaps(
   db: Database,
 ): Promise<AvailableMapOption[]> {
+  const cached = availableMatchMapsCache.get("duel");
+  if (cached) {
+    return cached;
+  }
+
   const [seededMaps, playedMaps] = await Promise.all([
     db
       .select({ slug: maps.slug, displayName: maps.displayName })
@@ -619,9 +634,11 @@ export async function getAvailableMatchMaps(
     }
   }
 
-  return [...bySlug.values()].sort((a, b) =>
+  const result = [...bySlug.values()].sort((a, b) =>
     a.slug.localeCompare(b.slug, undefined, { numeric: true }),
   );
+  availableMatchMapsCache.set("duel", result);
+  return result;
 }
 
 export async function getMatchDetail(
@@ -762,7 +779,7 @@ export async function getMatchDetail(
       : null;
     return {
       id: p.id,
-      steamId: p.steamId,
+      steamId: profileHidden ? null : p.steamId,
       teamIndex: p.teamIndex,
       nameClean: resolved.nameClean,
       nameRaw: resolved.nameRaw,

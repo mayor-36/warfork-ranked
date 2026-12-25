@@ -180,6 +180,27 @@ export function normalizeYoutubeInput(
 }
 
 /**
+ * Re-validates a stored YouTube channel URL at read/render time, returning a
+ * canonical `https://www.youtube.com/...` URL or `null` if invalid/unsafe.
+ */
+export function buildYoutubeUrl(
+  raw: string | null | undefined,
+): string | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const normalized = normalizeYoutubeInput(raw);
+    if (!normalized || !normalized.startsWith("https://www.youtube.com/")) {
+      return null;
+    }
+    return normalized;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Extracts the handle/path segment of a canonical YouTube URL for slur checking.
  */
 export function extractYoutubeSlurCheckText(

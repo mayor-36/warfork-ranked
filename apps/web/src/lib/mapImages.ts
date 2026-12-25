@@ -1,10 +1,12 @@
-import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readdirSync } from "node:fs";
+import { dirname, extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildR2PublicUrl, getWebEnv, type WebEnv } from "./env.js";
 
 const MAP_IMAGE_EXTENSIONS = [".webp", ".jpg", ".jpeg", ".png", ".svg"] as const;
 const SAFE_MAP_SLUG_REGEX = /^[a-z0-9_-]+$/;
+
+let cachedLocalMapImages: Map<string, string> | null = null;
 
 function getMapImageDirectories(): string[] {
   const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -25,9 +27,52 @@ function getMapImageDirectories(): string[] {
   return Array.from(new Set(candidates)).filter((dir) => existsSync(dir));
 }
 
+function getLocalMapImageIndex(): Map<string, string> {
+  if (cachedLocalMapImages !== null) {
+    return cachedLocalMapImages;
+  }
+
+  const index = new Map<string, string>();
+  const rankBySlug = new Map<string, number>();
+  const dirs = getMapImageDirectories();
+
+  for (const dir of dirs) {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      continue;
+    }
+
+    for (const filename of entries) {
+      const ext = extname(filename).toLowerCase();
+      const extRank = (MAP_IMAGE_EXTENSIONS as readonly string[]).indexOf(ext);
+      if (extRank === -1) {
+        continue;
+      }
+      const slug = filename.slice(0, filename.length - ext.length).toLowerCase();
+      if (!SAFE_MAP_SLUG_REGEX.test(slug)) {
+        continue;
+      }
+      const existingRank = rankBySlug.get(slug);
+      if (existingRank === undefined || extRank < existingRank) {
+        rankBySlug.set(slug, extRank);
+        index.set(slug, `/maps/${filename}`);
+      }
+    }
+  }
+
+  cachedLocalMapImages = index;
+  return index;
+}
+
+export function clearMapImageCache(): void {
+  cachedLocalMapImages = null;
+}
+
 /**
  * Resolves the thumbnail URL for a map, preferring `${R2_PUBLIC_BASE_URL}/${thumbnailR2Key}`
- * when `thumbnailR2Key` is set and falling back to local `/maps/<slug>.<ext>` assets.
+ * when `thumbnailR2Key` is set and falling back to cached local `/maps/<slug>.<ext>` assets.
  */
 export function resolveMapImageUrl(
   slug: string,
@@ -46,19 +91,5 @@ export function resolveMapImageUrl(
     return null;
   }
 
-  const dirs = getMapImageDirectories();
-  if (dirs.length === 0) {
-    return null;
-  }
-
-  for (const ext of MAP_IMAGE_EXTENSIONS) {
-    const filename = `${safeSlug}${ext}`;
-    for (const dir of dirs) {
-      if (existsSync(join(dir, filename))) {
-        return `/maps/${filename}`;
-      }
-    }
-  }
-
-  return null;
+  return getLocalMapImageIndex().get(safeSlug) ?? null;
 }

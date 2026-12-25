@@ -154,6 +154,17 @@ describe("buildDemoR2Key", () => {
     ).toBe(
       "demos/duel/2026/12/2026-12-20_22-53_duel_ranked_wfdm5__tag__vs__p2_.wfdz22",
     );
+
+    expect(
+      buildDemoR2Key(
+        "duel",
+        "2026-12-20T22:53:00Z",
+        "2026-12-20_22-53_duel_ranked_wfdm5_a_vs_b.wfdz22",
+        "eu-duel-1",
+      ),
+    ).toBe(
+      "demos/duel/2026/12/eu-duel-1/2026-12-20_22-53_duel_ranked_wfdm5_a_vs_b.wfdz22",
+    );
   });
 
   it("throws on invalid date or empty/unsafe filename", () => {

@@ -230,6 +230,12 @@ function extractRestForMatch(
   return null;
 }
 
+export interface DemoStabilityObservation {
+  sizeBytes: number | null;
+  mtimeMs: number | null;
+  firstSeenAtMs: number;
+}
+
 /**
  * Returns true once a demo file's mtime is at least `minAgeMs` older than `nowMs`,
  * indicating the Warfork server has finished flushing and closing the file.
@@ -247,6 +253,55 @@ export function isDemoFileStable(
     return false;
   }
   return nowMs - mtimeMs >= minAgeMs;
+}
+
+/**
+ * Determines whether a demo candidate is finished writing using EITHER:
+ * 1. mtime age >= `minAgeMs` relative to `nowMs`, OR
+ * 2. unchanged positive `sizeBytes` + `mtimeMs` observed across polls for at least
+ *    `minAgeMs` on the hub's own clock (immune to fast game-server clocks).
+ */
+export function isDemoCandidateStable(
+  candidate: DemoFileCandidate,
+  nowMs: number,
+  observationCache: Map<string, DemoStabilityObservation>,
+  minAgeMs: number = DEFAULT_DEMO_MIN_STABLE_AGE_MS,
+): boolean {
+  const sizeBytes =
+    typeof candidate.sizeBytes === "number" && Number.isFinite(candidate.sizeBytes)
+      ? candidate.sizeBytes
+      : null;
+  const mtimeMs =
+    typeof candidate.mtimeMs === "number" && Number.isFinite(candidate.mtimeMs)
+      ? candidate.mtimeMs
+      : null;
+
+  const prev = observationCache.get(candidate.filename);
+  const unchanged =
+    prev !== undefined &&
+    prev.sizeBytes === sizeBytes &&
+    prev.mtimeMs === mtimeMs;
+  const obs: DemoStabilityObservation = unchanged
+    ? prev
+    : { sizeBytes, mtimeMs, firstSeenAtMs: nowMs };
+  observationCache.set(candidate.filename, obs);
+
+  if (mtimeMs !== null && isDemoFileStable(mtimeMs, nowMs, minAgeMs)) {
+    return true;
+  }
+
+  if (
+    unchanged &&
+    sizeBytes !== null &&
+    sizeBytes > 0 &&
+    Number.isFinite(nowMs) &&
+    Number.isFinite(minAgeMs) &&
+    nowMs - obs.firstSeenAtMs >= minAgeMs
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 /**

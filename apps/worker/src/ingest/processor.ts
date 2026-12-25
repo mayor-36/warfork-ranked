@@ -6,7 +6,7 @@ import {
   matchLogSchema,
   normalizeMapSlug,
   normalizeRegionSlug,
-  stripWarforkColors,
+  resolveCleanPlayerName,
   type MatchLog,
   type UnrankedReason,
 } from "@warfork-ranked/shared";
@@ -244,7 +244,7 @@ export async function ingestMatch(
           continue;
         }
 
-        const cleanName = stripWarforkColors(participant.rawName);
+        const cleanName = resolveCleanPlayerName(participant.rawName);
 
         await tx
           .insert(players)
@@ -341,7 +341,7 @@ export async function ingestMatch(
         matchId: insertedMatch.id,
         steamId: !player.isBot && player.steamId !== null ? player.steamId : null,
         teamIndex: team.teamIndex,
-        nameClean: stripWarforkColors(player.rawName),
+        nameClean: resolveCleanPlayerName(player.rawName),
         nameRaw: player.rawName,
         isBot: player.isBot,
         score: player.score,
@@ -497,8 +497,8 @@ export async function ingestMatch(
           : Promise.resolve(new Map<string, number>()),
       ]);
 
-      const p0Clean = stripWarforkColors(player0.rawName);
-      const p1Clean = stripWarforkColors(player1.rawName);
+      const p0Clean = resolveCleanPlayerName(player0.rawName);
+      const p1Clean = resolveCleanPlayerName(player1.rawName);
 
       unlockedAchievements = await evaluateAndPersistMatchAchievements(tx, {
         matchId: insertedMatch.id,

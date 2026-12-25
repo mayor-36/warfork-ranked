@@ -5,6 +5,8 @@ import {
   MAX_UDP_PACKET_BYTES,
   MAX_UDP_PLAYERS,
   parseStatusResponse,
+  pollActiveServersUdp,
+  queryServerStatus,
   sendRconCommand,
 } from "../src/udp/query.js";
 
@@ -185,18 +187,101 @@ describe("parseStatusResponse", () => {
     ).toThrow(/malformed player line/i);
   });
 
-  it("rejects oversized UDP packets and excessive player counts", () => {
+  it("rejects oversized UDP packets and caps excessive player counts at MAX_UDP_PLAYERS", () => {
     const oversized = Buffer.alloc(MAX_UDP_PACKET_BYTES + 1, 0xff);
     expect(() => parseStatusResponse(oversized)).toThrow(/exceeds/i);
 
     const manyPlayers = Array.from(
-      { length: MAX_UDP_PLAYERS + 1 },
+      { length: MAX_UDP_PLAYERS + 5 },
       (_, idx) => `0 10 "Player${idx}" 0`,
     );
     const packet = buildOobPacket(
       ["statusResponse", "\\sv_hostname\\Flood\\mapname\\wfdm12", ...manyPlayers].join("\n"),
     );
-    expect(() => parseStatusResponse(packet)).toThrow(/player count exceeds/i);
+    const parsed = parseStatusResponse(packet);
+    expect(parsed.players).toHaveLength(MAX_UDP_PLAYERS);
+  });
+
+  it("verifies getstatus challenge and ignores malformed/wrong-challenge packets until valid reply arrives", async () => {
+    const server = dgram.createSocket("udp4");
+    await new Promise<void>((resolve) => server.bind(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    try {
+      server.on("message", (msg, rinfo) => {
+        const text = msg.subarray(4).toString("ascii").trim();
+        const challenge = text.split(/\s+/)[1] ?? "";
+        // 1. Send malformed garbage packet first
+        server.send(Buffer.from("garbage"), rinfo.port, rinfo.address);
+        // 2. Send wrong-challenge packet second
+        server.send(
+          buildOobPacket(
+            "statusResponse\n\\challenge\\wrongchal\\sv_hostname\\Spoof\\mapname\\wfdm1\n",
+          ),
+          rinfo.port,
+          rinfo.address,
+        );
+        // 3. Send valid packet with echoed challenge
+        setTimeout(() => {
+          server.send(
+            buildOobPacket(
+              `statusResponse\n\\challenge\\${challenge}\\sv_hostname\\RealServer\\mapname\\wfdm12\\sv_maxclients\\16\n`,
+            ),
+            rinfo.port,
+            rinfo.address,
+          );
+        }, 20);
+      });
+
+      const res = await queryServerStatus("127.0.0.1", port, 1000);
+      expect(res.isOnline).toBe(true);
+      if (res.isOnline) {
+        expect(res.status.hostnameClean).toBe("RealServer");
+        expect(res.status.mapName).toBe("wfdm12");
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  it("isolates per-server errors in pollActiveServersUdp so remaining servers are still polled", async () => {
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: async () => [
+            { id: 1, slug: "bad-srv", host: "127.0.0.1", udpPort: 44400 },
+            { id: 2, slug: "good-srv", host: "127.0.0.1", udpPort: 44401 },
+          ],
+        }),
+      }),
+    } as unknown as Parameters<typeof pollActiveServersUdp>[0];
+
+    const outcomes = await pollActiveServersUdp(fakeDb, {
+      dryRun: true,
+      queryFn: async (_host, port) => {
+        if (port === 44400) {
+          throw new Error("simulated per-server failure");
+        }
+        return {
+          isOnline: true,
+          latencyMs: 5,
+          status: {
+            info: {},
+            hostnameRaw: "Good",
+            hostnameClean: "Good",
+            mapName: "wfdm12",
+            gametype: "duel_ranked",
+            maxPlayers: 16,
+            clients: 0,
+            players: [],
+          },
+        };
+      },
+    });
+
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]?.slug).toBe("good-srv");
+    expect(outcomes[0]?.result.isOnline).toBe(true);
   });
 });
 

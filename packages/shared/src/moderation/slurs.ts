@@ -1,4 +1,7 @@
-import { stripWarforkColors } from "../warfork/colors.js";
+import {
+  resolveCleanPlayerName,
+  stripWarforkColors,
+} from "../warfork/colors.js";
 
 export const REDACTED_NAME = "[Redacted]";
 
@@ -1518,7 +1521,9 @@ export function resolvePublicPlayerName(params: {
   slurRules: readonly SlurRuleLike[];
   slurAllowlist?: readonly string[];
 }): ResolvedPublicPlayerName {
-  const cleanName = params.cleanName ?? stripWarforkColors(params.rawName);
+  const rawClean = (params.cleanName ?? stripWarforkColors(params.rawName)).trim();
+  const cleanName =
+    rawClean.length > 0 ? rawClean : resolveCleanPlayerName(params.rawName);
   const allowlist = params.slurAllowlist ?? [];
 
   if (params.moderation?.obscureName) {

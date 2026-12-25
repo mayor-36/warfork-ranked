@@ -111,3 +111,7 @@ After playing your first test match on a live `sv_useSteamAuth "1"` server, insp
   - **If the engine ignores `setu` and preserves your real SteamID64:** The key is server-authoritative and safe for ranked play.
   - **If the match log records the spoofed ID (`76561198000000099`) or if human players show `"steamId": null`:** Your Warfork server build does not lock that userinfo key against client `userinfo` updates (or exposes SteamID via a different engine binding such as `client.steamId`). Do **not** enable ranked ingestion from untrusted players until `WF_Ranked_ExtractSteamId()` in `progs/gametypes/ranked/ranked_logger.as` reads a server-locked property, then re-run `pnpm gametype:package` and redeploy.
 - Note: `ranked_logger.as` fails closed whenever `sv_useSteamAuth` is `"0"` or when a client's SteamID changes mid-match (`SECURITY WARNING: SteamID changed mid-match...`), emitting `"steamId": null` so the worker ingests the match safely as unranked (`is_ranked = false`) without affecting OpenSkill ratings.
+
+## Trust Model
+
+Any registered game server with SFTP polling enabled or a valid sidecar Bearer token is trusted by the Warfork Ranked hub to emit authoritative match logs for any SteamID64 in its configured region. Only register servers operated by trusted admins, pin SSH host keys on every node, and verify the live `sv_useSteamAuth "1"` / `setu steam_id` anti-spoofing check before enabling ranked play on a new engine build.

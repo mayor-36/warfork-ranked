@@ -1,8 +1,12 @@
+import { randomBytes } from "node:crypto";
 import dgram from "node:dgram";
 import dns from "node:dns/promises";
 import net from "node:net";
 import { and, eq, isNull } from "drizzle-orm";
-import { stripWarforkColors } from "@warfork-ranked/shared";
+import {
+  resolveCleanPlayerName,
+  stripWarforkColors,
+} from "@warfork-ranked/shared";
 import {
   liveServerSnapshots,
   servers,
@@ -181,9 +185,7 @@ export function parseStatusResponse(buffer: Buffer): ParsedServerStatus {
       continue;
     }
     if (players.length >= MAX_UDP_PLAYERS) {
-      throw new Error(
-        `Invalid statusResponse packet: player count exceeds ${MAX_UDP_PLAYERS}`,
-      );
+      break;
     }
 
     const match = PLAYER_LINE_REGEX.exec(rawLine);
@@ -213,7 +215,7 @@ export function parseStatusResponse(buffer: Buffer): ParsedServerStatus {
       score,
       ping,
       rawName: boundedRawName,
-      cleanName: stripWarforkColors(boundedRawName),
+      cleanName: resolveCleanPlayerName(boundedRawName),
       team,
     });
   }
@@ -274,15 +276,17 @@ export async function queryServerStatus(
     }
   }
 
+  const challenge = randomBytes(8).toString("hex");
   const packet = Buffer.concat([
     OOB_PREFIX,
-    Buffer.from("getstatus\n", "ascii"),
+    Buffer.from(`getstatus ${challenge}\n`, "ascii"),
   ]);
 
   return new Promise<UdpServerQueryResult>((resolve) => {
     const socket = dgram.createSocket("udp4");
     const startedAt = Date.now();
     let settled = false;
+    let lastError: string | null = null;
 
     const finish = (result: UdpServerQueryResult): void => {
       if (settled) {
@@ -301,7 +305,9 @@ export async function queryServerStatus(
     const timer = setTimeout(() => {
       finish({
         isOnline: false,
-        error: `UDP getstatus timed out after ${timeoutMs}ms (${host}:${port})`,
+        error:
+          lastError ??
+          `UDP getstatus timed out after ${timeoutMs}ms (${host}:${port})`,
       });
     }, timeoutMs);
 
@@ -318,16 +324,18 @@ export async function queryServerStatus(
       }
       try {
         const status = parseStatusResponse(msg);
+        const echoedChallenge = getInfoValue(status.info, "challenge");
+        if (echoedChallenge !== challenge) {
+          lastError = `UDP statusResponse challenge mismatch (${host}:${port})`;
+          return;
+        }
         finish({
           isOnline: true,
           status,
           latencyMs: Math.max(0, Date.now() - startedAt),
         });
       } catch (err: unknown) {
-        finish({
-          isOnline: false,
-          error: `Failed to parse statusResponse (${host}:${port}): ${serializeError(err).message}`,
-        });
+        lastError = `Failed to parse statusResponse (${host}:${port}): ${serializeError(err).message}`;
       }
     });
 
@@ -541,28 +549,17 @@ export async function pollActiveServersUdp(
   const outcomes: PollUdpServerOutcome[] = [];
 
   for (const server of activeServers) {
-    const result = await queryFn(server.host, server.udpPort, timeoutMs);
-    const polledAt = now();
+    try {
+      const result = await queryFn(server.host, server.udpPort, timeoutMs);
+      const polledAt = now();
 
-    if (result.isOnline) {
-      const playersJson = toLiveServerPlayers(result.status.players);
-      if (!dryRun) {
-        await db
-          .insert(liveServerSnapshots)
-          .values({
-            serverId: server.id,
-            isOnline: true,
-            hostnameRaw: result.status.hostnameRaw,
-            gametype: result.status.gametype,
-            mapName: result.status.mapName,
-            playerCount: result.status.players.length,
-            maxPlayers: result.status.maxPlayers,
-            playersJson,
-            polledAt,
-          })
-          .onConflictDoUpdate({
-            target: liveServerSnapshots.serverId,
-            set: {
+      if (result.isOnline) {
+        const playersJson = toLiveServerPlayers(result.status.players);
+        if (!dryRun) {
+          await db
+            .insert(liveServerSnapshots)
+            .values({
+              serverId: server.id,
               isOnline: true,
               hostnameRaw: result.status.hostnameRaw,
               gametype: result.status.gametype,
@@ -571,40 +568,40 @@ export async function pollActiveServersUdp(
               maxPlayers: result.status.maxPlayers,
               playersJson,
               polledAt,
-            },
-          });
-      }
+            })
+            .onConflictDoUpdate({
+              target: liveServerSnapshots.serverId,
+              set: {
+                isOnline: true,
+                hostnameRaw: result.status.hostnameRaw,
+                gametype: result.status.gametype,
+                mapName: result.status.mapName,
+                playerCount: result.status.players.length,
+                maxPlayers: result.status.maxPlayers,
+                playersJson,
+                polledAt,
+              },
+            });
+        }
 
-      logger.info("udp_server_polled", {
-        serverSlug: server.slug,
-        host: server.host,
-        udpPort: server.udpPort,
-        isOnline: true,
-        mapName: result.status.mapName,
-        gametype: result.status.gametype,
-        playerCount: result.status.players.length,
-        maxPlayers: result.status.maxPlayers,
-        latencyMs: result.latencyMs,
-        dryRun,
-      });
-    } else {
-      if (!dryRun) {
-        await db
-          .insert(liveServerSnapshots)
-          .values({
-            serverId: server.id,
-            isOnline: false,
-            hostnameRaw: null,
-            gametype: null,
-            mapName: null,
-            playerCount: 0,
-            maxPlayers: 0,
-            playersJson: [],
-            polledAt,
-          })
-          .onConflictDoUpdate({
-            target: liveServerSnapshots.serverId,
-            set: {
+        logger.info("udp_server_polled", {
+          serverSlug: server.slug,
+          host: server.host,
+          udpPort: server.udpPort,
+          isOnline: true,
+          mapName: result.status.mapName,
+          gametype: result.status.gametype,
+          playerCount: result.status.players.length,
+          maxPlayers: result.status.maxPlayers,
+          latencyMs: result.latencyMs,
+          dryRun,
+        });
+      } else {
+        if (!dryRun) {
+          await db
+            .insert(liveServerSnapshots)
+            .values({
+              serverId: server.id,
               isOnline: false,
               hostnameRaw: null,
               gametype: null,
@@ -613,27 +610,48 @@ export async function pollActiveServersUdp(
               maxPlayers: 0,
               playersJson: [],
               polledAt,
-            },
-          });
+            })
+            .onConflictDoUpdate({
+              target: liveServerSnapshots.serverId,
+              set: {
+                isOnline: false,
+                hostnameRaw: null,
+                gametype: null,
+                mapName: null,
+                playerCount: 0,
+                maxPlayers: 0,
+                playersJson: [],
+                polledAt,
+              },
+            });
+        }
+
+        logger.warn("udp_server_offline", {
+          serverSlug: server.slug,
+          host: server.host,
+          udpPort: server.udpPort,
+          error: result.error,
+          dryRun,
+        });
       }
 
-      logger.warn("udp_server_offline", {
+      outcomes.push({
+        serverId: server.id,
+        slug: server.slug,
+        host: server.host,
+        udpPort: server.udpPort,
+        polledAt,
+        result,
+      });
+    } catch (err: unknown) {
+      logger.error("udp_server_poll_error", {
+        serverId: server.id,
         serverSlug: server.slug,
         host: server.host,
         udpPort: server.udpPort,
-        error: result.error,
-        dryRun,
+        error: serializeError(err),
       });
     }
-
-    outcomes.push({
-      serverId: server.id,
-      slug: server.slug,
-      host: server.host,
-      udpPort: server.udpPort,
-      polledAt,
-      result,
-    });
   }
 
   return outcomes;

@@ -11,7 +11,18 @@ import {
 } from "@warfork-ranked/db";
 import type { WebEnv } from "../env.js";
 import { resolveMapImageUrl } from "../mapImages.js";
+import { TtlCache } from "../ttlCache.js";
 import { loadPublicModerationContext } from "./moderation.js";
+
+const SERVERS_CACHE_TTL_MS = 15_000;
+const activeServersCache = new TtlCache<LiveServerView[]>({
+  ttlMs: SERVERS_CACHE_TTL_MS,
+  maxEntries: 4,
+});
+
+export function clearServersCache(): void {
+  activeServersCache.clear();
+}
 
 export interface LiveServerPlayerView extends LiveServerPlayer {
   steamId: string | null;
@@ -278,6 +289,11 @@ async function fetchLivePlayerLookup(
 export async function getActiveServersWithSnapshots(
   db: Database,
 ): Promise<LiveServerView[]> {
+  const cached = activeServersCache.get("active");
+  if (cached) {
+    return cached;
+  }
+
   const rows = await db
     .select({
       id: servers.id,
@@ -319,7 +335,7 @@ export async function getActiveServersWithSnapshots(
     .filter((id): id is string => id !== null);
   const modCtx = await loadPublicModerationContext(db, resolvedSteamIds);
 
-  return sortLiveServers(
+  const result = sortLiveServers(
     rows.map((row) => ({
       id: row.id,
       slug: row.slug,
@@ -353,12 +369,13 @@ export async function getActiveServersWithSnapshots(
                       p.nameRaw,
                       p.nameClean,
                     );
-                    const hidden = modCtx.isProfileHidden(matchedSteamId);
+                    // UDP getstatus packets only contain nicknames (no verified SteamID64),
+                    // so never emit a spoofable name-matched steamId in the live roster.
                     return {
                       ...p,
                       nameRaw: resolvedName.nameRaw,
                       nameClean: resolvedName.nameClean,
-                      steamId: hidden ? null : matchedSteamId,
+                      steamId: null,
                     };
                   },
                 ),
@@ -368,4 +385,6 @@ export async function getActiveServersWithSnapshots(
           : null,
     })),
   );
+  activeServersCache.set("active", result);
+  return result;
 }

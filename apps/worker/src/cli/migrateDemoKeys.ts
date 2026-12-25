@@ -11,6 +11,7 @@ import {
   matchParticipants,
   playerBans,
   playerModeration,
+  servers,
   slurAllowlist,
   slurRules,
   type Database,
@@ -80,8 +81,10 @@ export async function syncDemoKeysWithModeration(
           startedAt: matches.startedAt,
           demoFilename: matches.demoFilename,
           demoR2Key: matches.demoR2Key,
+          serverSlug: servers.slug,
         })
         .from(matches)
+        .leftJoin(servers, eq(matches.serverId, servers.id))
         .where(isNotNull(matches.demoR2Key)),
       db
         .select({
@@ -185,13 +188,30 @@ export async function syncDemoKeysWithModeration(
       needsPrivacy = true;
     }
 
-    const targetKey = needsPrivacy
+    const serverSlug = row.serverSlug ?? undefined;
+    const legacyTargetKey = needsPrivacy
       ? buildNeutralDemoR2Key(row.gametype, row.startedAt, row.matchUuid)
       : row.demoFilename
         ? buildDemoR2Key(row.gametype, row.startedAt, row.demoFilename)
         : row.demoR2Key;
+    const scopedTargetKey = needsPrivacy
+      ? buildNeutralDemoR2Key(
+          row.gametype,
+          row.startedAt,
+          row.matchUuid,
+          serverSlug,
+        )
+      : row.demoFilename
+        ? buildDemoR2Key(
+            row.gametype,
+            row.startedAt,
+            row.demoFilename,
+            serverSlug,
+          )
+        : row.demoR2Key;
+    const targetKey = scopedTargetKey;
 
-    if (row.demoR2Key === targetKey) {
+    if (row.demoR2Key === scopedTargetKey || row.demoR2Key === legacyTargetKey) {
       unchanged += 1;
       continue;
     }
@@ -217,6 +237,7 @@ export async function syncDemoKeysWithModeration(
         gametype: row.gametype,
         startedAt: row.startedAt,
         demoFilename: row.demoFilename ?? `${row.matchUuid}.wfdz22`,
+        ...(serverSlug ? { serverSlug } : {}),
         ...(needsPrivacy ? { matchUuid: row.matchUuid } : {}),
         body,
       });

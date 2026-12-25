@@ -6,6 +6,10 @@ export const PROVISIONAL_MATCH_THRESHOLD = 5;
 export const MAP_PROVISIONAL_MATCH_THRESHOLD = 3;
 export const MIN_DUEL_DURATION_SECONDS = 120;
 export const MIN_FORFEIT_DURATION_SECONDS = 60;
+export const ALLOWED_RANKED_DUEL_VARIANTS: ReadonlySet<string> = new Set([
+  "duel_ranked",
+  "admin_manual",
+]);
 
 /**
  * Normalizes a map slug or name to trimmed lowercase.
@@ -148,6 +152,12 @@ export function hasBotParticipant(match: Pick<MatchLog, "teams">): boolean {
  */
 export function evaluateDuelEligibility(match: MatchLog): DuelEligibilityResult {
   if (match.gametype !== "duel") {
+    return { isRanked: false, unrankedReason: "unsupported_gametype" };
+  }
+
+  if (
+    !ALLOWED_RANKED_DUEL_VARIANTS.has(match.gametypeVariant.trim().toLowerCase())
+  ) {
     return { isRanked: false, unrankedReason: "unsupported_gametype" };
   }
 

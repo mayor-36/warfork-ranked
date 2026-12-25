@@ -12,6 +12,7 @@ import {
   createRateLimiter,
   extractClientIp,
   isLoopbackIp,
+  normalizeRateLimitIp,
 } from "./lib/rateLimit.js";
 
 const apiLimiter = createRateLimiter({
@@ -124,7 +125,7 @@ function applySecurityHeaders(
   response: Response,
   isHttps: boolean,
   r2PublicBaseUrl: string | null,
-  options: { isApiRoute: boolean; isPrivileged: boolean },
+  options: { isApiRoute: boolean; isPublicV1Api: boolean; isPrivileged: boolean },
 ): Response {
   const headers = new Headers(response.headers);
   headers.set("Content-Security-Policy", buildCspHeader(isHttps, r2PublicBaseUrl));
@@ -136,7 +137,16 @@ function applySecurityHeaders(
     "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
   );
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
-  headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  headers.set(
+    "Cross-Origin-Resource-Policy",
+    options.isPublicV1Api ? "cross-origin" : "same-origin",
+  );
+
+  if (options.isPublicV1Api) {
+    headers.set("Access-Control-Allow-Origin", "*");
+    headers.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    headers.set("Access-Control-Allow-Headers", "Accept, Content-Type");
+  }
 
   if (options.isPrivileged) {
     headers.set("Cache-Control", "no-store, private");
@@ -162,10 +172,27 @@ export const onRequest = defineMiddleware(async (context, next) => {
   const isHttps = env.publicSiteUrl.startsWith("https://");
   const pathname = url.pathname;
   const isApiRoute = pathname.startsWith("/api/");
+  const isPublicV1Api = pathname.startsWith("/api/v1/");
   const isPlayerMatchFlagStatus = isPlayerMatchFlagStatusPath(pathname);
   const isPlayerAction = isPlayerActionPath(pathname);
   const isPrivileged = isPrivilegedPath(pathname) || isPlayerAction;
   const allowsPost = isPrivileged && !isPlayerMatchFlagStatus;
+
+  // 0. CORS preflight for public read-only /api/v1/* endpoints
+  if (isPublicV1Api && request.method === "OPTIONS") {
+    const preflight = new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Max-Age": "86400",
+        "Cache-Control": "public, max-age=86400",
+      },
+    });
+    return applySecurityHeaders(preflight, isHttps, env.r2PublicBaseUrl, {
+      isApiRoute: true,
+      isPublicV1Api: true,
+      isPrivileged: false,
+    });
+  }
 
   // 1. Strict HTTP method enforcement (POST allowed strictly on /auth/*, /admin/* and player action routes)
   const methodAllowed = allowsPost
@@ -180,9 +207,17 @@ export const onRequest = defineMiddleware(async (context, next) => {
       : new Response("Method Not Allowed", { status: 405 });
     const secured = applySecurityHeaders(res, isHttps, env.r2PublicBaseUrl, {
       isApiRoute,
+      isPublicV1Api,
       isPrivileged,
     });
-    secured.headers.set("Allow", allowsPost ? "GET, HEAD, POST" : "GET, HEAD");
+    secured.headers.set(
+      "Allow",
+      allowsPost
+        ? "GET, HEAD, POST"
+        : isPublicV1Api
+          ? "GET, HEAD, OPTIONS"
+          : "GET, HEAD",
+    );
     return secured;
   }
 
@@ -196,7 +231,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
         }),
         isHttps,
         env.r2PublicBaseUrl,
-        { isApiRoute: false, isPrivileged: true },
+        { isApiRoute: false, isPublicV1Api: false, isPrivileged: true },
       );
     }
   }
@@ -211,7 +246,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
       new Response("Not Found", { status: 404 }),
       isHttps,
       env.r2PublicBaseUrl,
-      { isApiRoute: false, isPrivileged },
+      { isApiRoute: false, isPublicV1Api: false, isPrivileged },
     );
   }
 
@@ -222,7 +257,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
 
   if (!isLocalHealthCheck) {
     const limiter = RATE_LIMITERS[selectRateLimiterBucket(pathname, request.method)];
-    const rate = limiter.check(ip);
+    const rate = limiter.check(normalizeRateLimitIp(ip));
     if (!rate.allowed) {
       const res = isApiRoute
         ? errorResponse(
@@ -239,6 +274,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
           });
       const secured = applySecurityHeaders(res, isHttps, env.r2PublicBaseUrl, {
         isApiRoute,
+        isPublicV1Api,
         isPrivileged,
       });
       secured.headers.set("Retry-After", String(rate.retryAfterSeconds));
@@ -249,6 +285,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
   const response = await next();
   return applySecurityHeaders(response, isHttps, env.r2PublicBaseUrl, {
     isApiRoute,
+    isPublicV1Api,
     isPrivileged,
   });
 });

@@ -17,6 +17,7 @@ import {
   sftpAuthFromEnv,
   type SftpServerTarget,
 } from "./sftp/poller.js";
+import type { DemoStabilityObservation } from "./sftp/demoMatcher.js";
 import { createR2Uploader } from "./storage/r2.js";
 import { pollActiveServersUdp } from "./udp/query.js";
 import {
@@ -305,7 +306,12 @@ export async function startWorkerDaemon(
   );
 
   const sftpFailureCountsByServer = new Map<number, Map<string, number>>();
+  const sftpDemoObservationsByServer = new Map<
+    number,
+    Map<string, DemoStabilityObservation>
+  >();
   const MAX_TRACKED_FAILURES_PER_SERVER = 2_000;
+  const MAX_TRACKED_DEMOS_PER_SERVER = 2_000;
 
   const sftpLoop = startIndependentSftpPoller({
     intervalMs: env.sftpPollIntervalMs,
@@ -338,7 +344,7 @@ export async function startWorkerDaemon(
               env.sftpHost.trim().toLowerCase(),
         );
       if (!hasPinnedHostKey) {
-        logger.warn("sftp_unpinned_host_key_skipping_poll", {
+        logger.error("sftp_unpinned_host_key_skipping_poll", {
           serverSlug: server.slug,
           host: server.host,
         });
@@ -360,6 +366,14 @@ export async function startWorkerDaemon(
         failureCounts.clear();
       }
 
+      let demoObservationCache = sftpDemoObservationsByServer.get(server.id);
+      if (!demoObservationCache) {
+        demoObservationCache = new Map<string, DemoStabilityObservation>();
+        sftpDemoObservationsByServer.set(server.id, demoObservationCache);
+      } else if (demoObservationCache.size > MAX_TRACKED_DEMOS_PER_SERVER) {
+        demoObservationCache.clear();
+      }
+
       const summary = await pollServerSftp(db, server, {
         dryRun: cliArgs.dryRun,
         archiveProcessed: env.sftpArchiveProcessed,
@@ -368,6 +382,7 @@ export async function startWorkerDaemon(
         pollTimeoutMs: env.sftpPollTimeoutMs,
         operationTimeoutMs: env.sftpOperationTimeoutMs,
         failureCounts,
+        demoObservationCache,
         signal,
         onDemoAttachedFn: cliArgs.dryRun
           ? undefined

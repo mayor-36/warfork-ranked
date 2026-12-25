@@ -43,3 +43,8 @@ services:
   bot:
     profiles:
       - discord
+
+  bearlytics:
+    environment:
+      SECRET_KEY: ${BEARLYTICS_SECRET_KEY:-smoke_bearlytics_secret}
+      SALT_SECRET: ${BEARLYTICS_SALT_SECRET:-smoke_bearlytics_salt}

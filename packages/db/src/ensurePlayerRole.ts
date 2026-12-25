@@ -91,32 +91,29 @@ export async function ensurePlayerWebRole(
         EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
-        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA public TO %I', v_user);
         EXECUTE format(
-          'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM %I',
+          'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I',
           v_user
         );
 
-        -- Explicitly keep admin, moderation-event, internal R2 telemetry,
-        -- and Discord/pickup operational tables unreadable to the player role
+        -- Explicit allowlist of public read-only tables (new tables remain unreadable by default)
         FOREACH tbl IN ARRAY ARRAY[
-          'admin_users',
-          'admin_sessions',
-          'admin_audit_logs',
-          'admin_jobs',
-          'moderation_events',
-          'r2_usage_snapshots',
-          'discord_server_configs',
-          'discord_channel_configs',
-          'pickup_user_prefs',
-          'pickup_queue_entries',
-          'pickup_matches',
-          'pickup_match_players',
-          'pickup_active_players',
-          'discord_feed_deliveries'
+          'players',
+          'player_aliases',
+          'match_participants',
+          'player_ratings',
+          'rating_history',
+          'maps',
+          'live_server_snapshots',
+          'player_achievements',
+          'slur_rules',
+          'slur_allowlist',
+          'clip_render_presets',
+          'clip_hud_assets',
+          'pickup_mappools'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
-            EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
+            EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
           END IF;
         END LOOP;
 
@@ -202,27 +199,80 @@ export async function ensurePlayerWebRole(
           );
         END IF;
 
-        -- Players never insert or hard-delete clips (soft-hide & timing edits use UPDATE)
-        IF to_regclass('public.clips') IS NOT NULL THEN
+        -- Players may read only their own clip permissions row
+        IF to_regclass('public.clip_permissions') IS NOT NULL THEN
+          EXECUTE format('GRANT SELECT ON TABLE public.clip_permissions TO %I', v_user);
+          EXECUTE 'ALTER TABLE public.clip_permissions ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS clip_permissions_player_select ON public.clip_permissions';
           EXECUTE format(
-            'GRANT SELECT, UPDATE ON TABLE public.clips TO %I',
+            'CREATE POLICY clip_permissions_player_select ON public.clip_permissions FOR SELECT TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
             v_user
           );
         END IF;
 
-        FOREACH tbl IN ARRAY ARRAY[
-          'clip_exports',
-          'clip_render_jobs',
-          'player_profiles'
-        ] LOOP
-          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
-            EXECUTE format(
-              'GRANT SELECT, INSERT, UPDATE ON TABLE public.%I TO %I',
-              tbl,
-              v_user
-            );
-          END IF;
-        END LOOP;
+        -- Players never insert or hard-delete clips; UPDATE is column-scoped and RLS-restricted to creator/POV
+        IF to_regclass('public.clips') IS NOT NULL THEN
+          EXECUTE format('GRANT SELECT ON TABLE public.clips TO %I', v_user);
+          EXECUTE format(
+            'GRANT UPDATE (start_sec, end_sec, preview_status, last_error, is_hidden, hidden_by_steam_id, hidden_at, updated_at) ON TABLE public.clips TO %I',
+            v_user
+          );
+          EXECUTE 'ALTER TABLE public.clips ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS clips_player_select ON public.clips';
+          EXECUTE 'DROP POLICY IF EXISTS clips_player_update ON public.clips';
+          EXECUTE format(
+            'CREATE POLICY clips_player_select ON public.clips FOR SELECT TO %I USING (true)',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY clips_player_update ON public.clips FOR UPDATE TO %I USING (creator_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR pov_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')) WITH CHECK (creator_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR pov_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+        END IF;
+
+        -- Players can read and request only their own clip exports
+        IF to_regclass('public.clip_exports') IS NOT NULL THEN
+          EXECUTE format('GRANT SELECT, INSERT ON TABLE public.clip_exports TO %I', v_user);
+          EXECUTE 'ALTER TABLE public.clip_exports ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS clip_exports_player_select ON public.clip_exports';
+          EXECUTE 'DROP POLICY IF EXISTS clip_exports_player_insert ON public.clip_exports';
+          EXECUTE format(
+            'CREATE POLICY clip_exports_player_select ON public.clip_exports FOR SELECT TO %I USING (requested_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY clip_exports_player_insert ON public.clip_exports FOR INSERT TO %I WITH CHECK (requested_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+        END IF;
+
+        -- Players can read public preview or own export jobs, insert own jobs, and update/cancel queued public_preview jobs on their own clips
+        IF to_regclass('public.clip_render_jobs') IS NOT NULL THEN
+          EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE public.clip_render_jobs TO %I', v_user);
+          EXECUTE 'ALTER TABLE public.clip_render_jobs ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS clip_render_jobs_player_select ON public.clip_render_jobs';
+          EXECUTE 'DROP POLICY IF EXISTS clip_render_jobs_player_insert ON public.clip_render_jobs';
+          EXECUTE 'DROP POLICY IF EXISTS clip_render_jobs_player_update ON public.clip_render_jobs';
+          EXECUTE format(
+            'CREATE POLICY clip_render_jobs_player_select ON public.clip_render_jobs FOR SELECT TO %I USING (job_kind = ''public_preview'' OR requested_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY clip_render_jobs_player_insert ON public.clip_render_jobs FOR INSERT TO %I WITH CHECK (requested_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') AND (job_kind = ''high_quality_export'' OR (job_kind = ''public_preview'' AND EXISTS (SELECT 1 FROM public.clips c WHERE c.id = clip_render_jobs.clip_id AND (c.creator_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR c.pov_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))))))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY clip_render_jobs_player_update ON public.clip_render_jobs FOR UPDATE TO %I USING (job_kind = ''public_preview'' AND status = ''queued'' AND EXISTS (SELECT 1 FROM public.clips c WHERE c.id = clip_render_jobs.clip_id AND (c.creator_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR c.pov_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))) WITH CHECK (job_kind = ''public_preview'' AND status IN (''queued'', ''cancelled'') AND EXISTS (SELECT 1 FROM public.clips c WHERE c.id = clip_render_jobs.clip_id AND (c.creator_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR c.pov_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))))',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.player_profiles') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, INSERT, UPDATE ON TABLE public.player_profiles TO %I',
+            v_user
+          );
+        END IF;
 
         -- Row-level security on player_profiles: public read, write strictly own row
         IF to_regclass('public.player_profiles') IS NOT NULL THEN

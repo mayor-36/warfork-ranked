@@ -225,7 +225,29 @@ export function parseServersCliArgs(
     }
 
     const parsed = serverEntrySchema.parse(draft);
-    return { command: "upsert", entry: parsed };
+    const preservedEntry: ServerEntryInput = {
+      slug: parsed.slug,
+      name: parsed.name,
+      host: parsed.host,
+      region: parsed.region,
+      ...(draft.rconHost !== undefined ? { rconHost: parsed.rconHost } : {}),
+      ...(draft.udpPort !== undefined ? { udpPort: parsed.udpPort } : {}),
+      ...(draft.sftpEnabled !== undefined
+        ? { sftpEnabled: parsed.sftpEnabled }
+        : {}),
+      ...(draft.sftpBasePath !== undefined
+        ? { sftpBasePath: parsed.sftpBasePath }
+        : {}),
+      ...(draft.sftpPort !== undefined ? { sftpPort: parsed.sftpPort } : {}),
+      ...(draft.sftpUsername !== undefined
+        ? { sftpUsername: parsed.sftpUsername }
+        : {}),
+      ...(draft.sftpHostKeyFingerprint !== undefined
+        ? { sftpHostKeyFingerprint: parsed.sftpHostKeyFingerprint }
+        : {}),
+      ...(draft.isActive !== undefined ? { isActive: parsed.isActive } : {}),
+    };
+    return { command: "upsert", entry: preservedEntry };
   }
 
   if (subcommand === "rotate-token" || subcommand === "revoke-token") {
@@ -277,12 +299,47 @@ export async function listServers(
 
 /**
  * Validates and idempotently inserts or updates a game server row keyed by `slug`.
+ * On conflict, only fields explicitly provided on `entry` overwrite existing values
+ * so omitted optional fields (such as `sftpHostKeyFingerprint`, `sftpPort`,
+ * `sftpUsername`, `sftpBasePath`, `isActive`, `sftpEnabled`) are preserved.
  */
 export async function upsertServer(
   db: ServersDbClient,
   entry: ServerEntryInput,
 ): Promise<Server> {
   const validated = serverEntrySchema.parse(entry);
+  const now = new Date();
+  const updateSet: Partial<typeof servers.$inferInsert> = {
+    name: validated.name,
+    host: validated.host,
+    region: validated.region,
+    updatedAt: now,
+  };
+  if (entry.rconHost !== undefined) {
+    updateSet.rconHost = validated.rconHost ?? null;
+  }
+  if (entry.udpPort !== undefined) {
+    updateSet.udpPort = validated.udpPort;
+  }
+  if (entry.sftpEnabled !== undefined) {
+    updateSet.sftpEnabled = validated.sftpEnabled;
+  }
+  if (entry.sftpBasePath !== undefined) {
+    updateSet.sftpBasePath = validated.sftpBasePath;
+  }
+  if (entry.sftpPort !== undefined) {
+    updateSet.sftpPort = validated.sftpPort;
+  }
+  if (entry.sftpUsername !== undefined) {
+    updateSet.sftpUsername = validated.sftpUsername;
+  }
+  if (entry.sftpHostKeyFingerprint !== undefined) {
+    updateSet.sftpHostKeyFingerprint = validated.sftpHostKeyFingerprint;
+  }
+  if (entry.isActive !== undefined) {
+    updateSet.isActive = validated.isActive;
+  }
+
   const [row] = await db
     .insert(servers)
     .values({
@@ -298,24 +355,11 @@ export async function upsertServer(
       sftpUsername: validated.sftpUsername,
       sftpHostKeyFingerprint: validated.sftpHostKeyFingerprint,
       isActive: validated.isActive,
-      updatedAt: new Date(),
+      updatedAt: now,
     })
     .onConflictDoUpdate({
       target: servers.slug,
-      set: {
-        name: validated.name,
-        host: validated.host,
-        rconHost: validated.rconHost ?? null,
-        udpPort: validated.udpPort,
-        region: validated.region,
-        sftpEnabled: validated.sftpEnabled,
-        sftpBasePath: validated.sftpBasePath,
-        sftpPort: validated.sftpPort,
-        sftpUsername: validated.sftpUsername,
-        sftpHostKeyFingerprint: validated.sftpHostKeyFingerprint,
-        isActive: validated.isActive,
-        updatedAt: new Date(),
-      },
+      set: updateSet,
     })
     .returning();
 
@@ -327,7 +371,7 @@ export async function upsertServer(
 
 /**
  * Enables or disables (retires) a server by slug without deleting historical match records.
- * Disabling also disables SFTP polling for that server.
+ * Disabling also disables SFTP polling for that server; re-enabling restores `sftpEnabled = true`.
  */
 export async function setServerActive(
   db: ServersDbClient,
@@ -340,7 +384,7 @@ export async function setServerActive(
   }
 
   const updateFields = active
-    ? { isActive: true, updatedAt: new Date() }
+    ? { isActive: true, sftpEnabled: true, updatedAt: new Date() }
     : { isActive: false, sftpEnabled: false, updatedAt: new Date() };
 
   const [updated] = await db

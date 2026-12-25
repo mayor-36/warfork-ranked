@@ -194,7 +194,7 @@ export function parseWorkerEnv(
       source,
       "SFTP_HOST_KEY_FINGERPRINT",
     ),
-    sftpStrictHostKey: readBoolean(source, "SFTP_STRICT_HOST_KEY", isProd),
+    sftpStrictHostKey: readBoolean(source, "SFTP_STRICT_HOST_KEY", true),
     sftpAllowPasswordAuth: readBoolean(
       source,
       "SFTP_ALLOW_PASSWORD_AUTH",

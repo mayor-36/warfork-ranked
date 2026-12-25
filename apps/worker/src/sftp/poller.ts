@@ -2,7 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
 import SftpClient from "ssh2-sftp-client";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { hasBotParticipant, matchLogSchema } from "@warfork-ranked/shared";
 import { matches, type Database, type Server } from "@warfork-ranked/db";
 import {
@@ -19,9 +19,10 @@ import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import type { R2Uploader } from "../storage/r2.js";
 import {
   DEFAULT_DEMO_MIN_STABLE_AGE_MS,
-  isDemoFileStable,
+  isDemoCandidateStable,
   matchDemoFile,
   type DemoFileCandidate,
+  type DemoStabilityObservation,
 } from "./demoMatcher.js";
 
 export const MAX_MATCHLOG_BYTES = 256 * 1024;
@@ -29,6 +30,7 @@ export const MAX_DEMO_BYTES = 50 * 1024 * 1024;
 export const MAX_FILES_PER_POLL = 100;
 export const MAX_FILE_PROCESSING_RETRIES = 3;
 export const MAX_FUTURE_SKEW_MS = 10 * 60 * 1000;
+export const MAX_MATCH_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const SFTP_READY_TIMEOUT_MS = 15_000;
 export const SFTP_KEEPALIVE_INTERVAL_MS = 10_000;
 export const SFTP_KEEPALIVE_COUNT_MAX = 3;
@@ -120,6 +122,7 @@ export interface ExistingMatchRecord {
   matchUuid: string;
   matchId: number;
   hasDemo: boolean;
+  demoFilename?: string | null;
 }
 
 export interface AttachMatchDemoInput {
@@ -147,6 +150,10 @@ export interface PollServerSftpOptions {
     matchUuids: readonly string[],
     serverId?: number,
   ) => Promise<Map<string, ExistingMatchRecord>>;
+  findClaimedDemoFilenamesFn?: (
+    serverId: number,
+    filenames: readonly string[],
+  ) => Promise<Set<string>>;
   attachMatchDemoFn?: (
     matchId: number,
     demo: AttachMatchDemoInput,
@@ -165,11 +172,13 @@ export interface PollServerSftpOptions {
   now?: () => number;
   minDemoStableAgeMs?: number;
   missingDemoGraceMs?: number;
+  maxMatchAgeMs?: number;
   pollTimeoutMs?: number;
   operationTimeoutMs?: number;
   getTimeoutMs?: number;
   maxProcessingRetries?: number;
   failureCounts?: Map<string, number>;
+  demoObservationCache?: Map<string, DemoStabilityObservation>;
   signal?: AbortSignal;
 }
 
@@ -394,7 +403,7 @@ export async function resolveSftpConnectConfig(
   }
   const port = resolveSftpPort(auth, target.sftpPort);
 
-  const strictHostKey = auth.strictHostKey ?? false;
+  const strictHostKey = auth.strictHostKey ?? true;
   const hostKeyFingerprint = resolveHostKeyFingerprint(
     auth,
     target.sftpHostKeyFingerprint,
@@ -601,6 +610,7 @@ async function queryExistingMatches(
   db: Database,
   serverId: number,
   matchUuids: readonly string[],
+  r2Enabled: boolean,
 ): Promise<Map<string, ExistingMatchRecord>> {
   if (matchUuids.length === 0) {
     return new Map();
@@ -625,16 +635,49 @@ async function queryExistingMatches(
       result.set(row.matchUuid, {
         matchUuid: row.matchUuid,
         matchId: row.id,
+        demoFilename: row.demoFilename,
         // Stored bot_present matches intentionally skip R2 demo uploads so they
         // should be treated as complete and not re-polled when archiveProcessed=false.
+        // When R2 is enabled, a match that only has demo_filename (e.g. from the HTTP path)
+        // still requires R2 upload & backfill of demo_r2_key.
         hasDemo:
-          row.demoFilename !== null ||
           row.demoR2Key !== null ||
-          row.unrankedReason === "bot_present",
+          row.unrankedReason === "bot_present" ||
+          (!r2Enabled && row.demoFilename !== null),
       });
     }
   }
   return result;
+}
+
+async function queryClaimedDemoFilenames(
+  db: Database,
+  serverId: number,
+  filenames: readonly string[],
+): Promise<Set<string>> {
+  if (filenames.length === 0) {
+    return new Set();
+  }
+  const claimed = new Set<string>();
+  for (let i = 0; i < filenames.length; i += EXISTING_MATCH_QUERY_CHUNK_SIZE) {
+    const chunk = filenames.slice(i, i + EXISTING_MATCH_QUERY_CHUNK_SIZE);
+    const rows = await db
+      .select({ demoFilename: matches.demoFilename })
+      .from(matches)
+      .where(
+        and(
+          eq(matches.serverId, serverId),
+          isNotNull(matches.demoFilename),
+          inArray(matches.demoFilename, chunk),
+        ),
+      );
+    for (const row of rows) {
+      if (row.demoFilename !== null) {
+        claimed.add(row.demoFilename);
+      }
+    }
+  }
+  return claimed;
 }
 
 async function attachMatchDemo(
@@ -643,6 +686,10 @@ async function attachMatchDemo(
   matchId: number,
   demo: AttachMatchDemoInput,
 ): Promise<void> {
+  const needsUpdateCond =
+    demo.demoR2Key !== null
+      ? or(isNull(matches.demoFilename), isNull(matches.demoR2Key))
+      : isNull(matches.demoFilename);
   await db
     .update(matches)
     .set({
@@ -654,7 +701,7 @@ async function attachMatchDemo(
       and(
         eq(matches.id, matchId),
         eq(matches.serverId, serverId),
-        isNull(matches.demoFilename),
+        needsUpdateCond,
       ),
     );
 }
@@ -678,6 +725,9 @@ export async function pollServerSftp(
     options.minDemoStableAgeMs ?? DEFAULT_DEMO_MIN_STABLE_AGE_MS;
   const missingDemoGraceMs =
     options.missingDemoGraceMs ?? DEFAULT_MISSING_DEMO_GRACE_MS;
+  const maxMatchAgeMs = options.maxMatchAgeMs ?? MAX_MATCH_AGE_MS;
+  const demoObservationCache =
+    options.demoObservationCache ?? new Map<string, DemoStabilityObservation>();
   const pollTimeoutMs =
     options.pollTimeoutMs ?? DEFAULT_SFTP_SERVER_POLL_TIMEOUT_MS;
   const operationTimeoutMs =
@@ -852,7 +902,22 @@ export async function pollServerSftp(
     if (!db) {
       return new Map();
     }
-    return queryExistingMatches(db, server.id, uuids);
+    return queryExistingMatches(db, server.id, uuids, options.r2Uploader.enabled);
+  };
+
+  const findClaimedDemos = async (
+    filenames: readonly string[],
+  ): Promise<Set<string>> => {
+    if (filenames.length === 0) {
+      return new Set();
+    }
+    if (options.findClaimedDemoFilenamesFn) {
+      return options.findClaimedDemoFilenamesFn(server.id, filenames);
+    }
+    if (!db) {
+      return new Set();
+    }
+    return queryClaimedDemoFilenames(db, server.id, filenames);
   };
 
   const attachDemoFn =
@@ -974,6 +1039,13 @@ export async function pollServerSftp(
         serverSlug: server.slug,
         demosDir,
       });
+    }
+
+    const demoCandidateNames = new Set(demoCandidates.map((d) => d.filename));
+    for (const cachedName of demoObservationCache.keys()) {
+      if (!demoCandidateNames.has(cachedName)) {
+        demoObservationCache.delete(cachedName);
+      }
     }
 
     const latestDemos = [...demoCandidates]
@@ -1150,6 +1222,10 @@ export async function pollServerSftp(
       });
     };
 
+    const claimedDemoFilenames = await findClaimedDemos(
+      demoCandidates.map((d) => d.filename),
+    );
+
     const uploadMatchedDemo = async (
       filename: string,
       parsedMatch: {
@@ -1161,7 +1237,12 @@ export async function pollServerSftp(
         }[];
       },
       matchedDemo: DemoFileCandidate,
-    ): Promise<{ r2Key: string | null; demoBuffer: Buffer | null }> => {
+    ): Promise<{
+      r2Key: string | null;
+      demoBuffer: Buffer | null;
+      demoSizeBytes: number | null;
+      oversized: boolean;
+    }> => {
       const participants = parsedMatch.teams.flatMap((t) =>
         t.players.map((p) => ({ steamId: p.steamId, rawName: p.rawName })),
       );
@@ -1189,7 +1270,12 @@ export async function pollServerSftp(
             sizeBytes: matchedDemo.sizeBytes,
             maxBytes: MAX_DEMO_BYTES,
           });
-          return { r2Key: null, demoBuffer: null };
+          return {
+            r2Key: null,
+            demoBuffer: null,
+            demoSizeBytes: null,
+            oversized: true,
+          };
         }
 
         const remoteDemoPath = posix.join(demosDir, matchedDemo.filename);
@@ -1206,13 +1292,19 @@ export async function pollServerSftp(
             sizeBytes: demoBuffer.byteLength,
             maxBytes: MAX_DEMO_BYTES,
           });
-          return { r2Key: null, demoBuffer: null };
+          return {
+            r2Key: null,
+            demoBuffer: null,
+            demoSizeBytes: null,
+            oversized: true,
+          };
         }
 
         const uploadedKey = await options.r2Uploader.uploadDemo({
           gametype: parsedMatch.gametype,
           startedAt: parsedMatch.startedAt,
           demoFilename: matchedDemo.filename,
+          serverSlug: server.slug,
           ...(useNeutralKey ? { matchUuid: parsedMatch.matchUuid } : {}),
           body: demoBuffer,
         });
@@ -1220,7 +1312,12 @@ export async function pollServerSftp(
         if (uploadedKey !== null) {
           demosUploaded += 1;
         }
-        return { r2Key: uploadedKey, demoBuffer };
+        return {
+          r2Key: uploadedKey,
+          demoBuffer,
+          demoSizeBytes: demoBuffer.byteLength,
+          oversized: false,
+        };
       }
 
       // Invoke no-op uploader without downloading demo bytes over SFTP
@@ -1228,10 +1325,16 @@ export async function pollServerSftp(
         gametype: parsedMatch.gametype,
         startedAt: parsedMatch.startedAt,
         demoFilename: matchedDemo.filename,
+        serverSlug: server.slug,
         ...(useNeutralKey ? { matchUuid: parsedMatch.matchUuid } : {}),
         body: Buffer.alloc(0),
       });
-      return { r2Key, demoBuffer: null };
+      return {
+        r2Key,
+        demoBuffer: null,
+        demoSizeBytes: matchedDemo.sizeBytes ?? null,
+        oversized: false,
+      };
     };
 
     // Handle already-complete duplicates first (bounded archiving when archiveProcessed=true)
@@ -1395,6 +1498,25 @@ export async function pollServerSftp(
           continue;
         }
 
+        if (
+          Number.isFinite(parsedEndedMs) &&
+          Number.isFinite(maxMatchAgeMs) &&
+          maxMatchAgeMs > 0 &&
+          parsedEndedMs < now() - maxMatchAgeMs
+        ) {
+          invalid += 1;
+          logger.error("sftp_match_too_old", {
+            serverSlug: server.slug,
+            filename,
+            matchUuid: parsedMatch.matchUuid,
+            endedAt: parsedMatch.endedAt,
+            maxMatchAgeMs,
+          });
+          await quarantineRejectedFile(filename, "too_old");
+          failureCounts.delete(filename);
+          continue;
+        }
+
         // If JSON matchUuid differs from filename stem, check DB before downloading/uploading demo
         if (!existingRecord && parsedMatch.matchUuid !== stemUuid) {
           const foundByPayload = await findExistingMatches([
@@ -1422,9 +1544,16 @@ export async function pollServerSftp(
         }
 
         const isBotMatch = hasBotParticipant(parsedMatch);
+        const ownedDemoFilename = existingRecord?.demoFilename ?? null;
+        const availableDemoCandidates = demoCandidates.filter(
+          (candidate) =>
+            !claimedDemoFilenames.has(candidate.filename) ||
+            (ownedDemoFilename !== null &&
+              candidate.filename === ownedDemoFilename),
+        );
         const matchedDemo = isBotMatch
           ? null
-          : matchDemoFile(parsedMatch, demoCandidates);
+          : matchDemoFile(parsedMatch, availableDemoCandidates);
 
         if (!isBotMatch) {
           if (matchedDemo === null) {
@@ -1454,9 +1583,17 @@ export async function pollServerSftp(
               });
               continue;
             }
-          } else if (matchedDemo.mtimeMs != null) {
+          } else if (
+            matchedDemo.mtimeMs != null ||
+            matchedDemo.sizeBytes != null
+          ) {
             if (
-              !isDemoFileStable(matchedDemo.mtimeMs, now(), minDemoStableAgeMs)
+              !isDemoCandidateStable(
+                matchedDemo,
+                now(),
+                demoObservationCache,
+                minDemoStableAgeMs,
+              )
             ) {
               deferred += 1;
               logger.info("sftp_demo_unstable_deferring", {
@@ -1465,6 +1602,7 @@ export async function pollServerSftp(
                 matchUuid: parsedMatch.matchUuid,
                 demoFilename: matchedDemo.filename,
                 mtimeMs: matchedDemo.mtimeMs,
+                sizeBytes: matchedDemo.sizeBytes,
                 minDemoStableAgeMs,
               });
               continue;
@@ -1474,16 +1612,51 @@ export async function pollServerSftp(
 
         let demoR2Key: string | null = null;
         let uploadedDemoBuffer: Buffer | null = null;
+        let resolvedDemoFilename: string | null = matchedDemo?.filename ?? null;
+        let resolvedDemoSizeBytes: number | null =
+          matchedDemo?.sizeBytes ?? null;
+        let demoOversized = false;
+        let r2UploadFailed = false;
+
         if (matchedDemo !== null) {
           checkNotAborted();
-          const uploaded = await uploadMatchedDemo(
-            filename,
-            parsedMatch,
-            matchedDemo,
-          );
-          demoR2Key = uploaded.r2Key;
-          uploadedDemoR2KeyForCleanup = uploaded.r2Key;
-          uploadedDemoBuffer = uploaded.demoBuffer;
+          try {
+            const uploaded = await uploadMatchedDemo(
+              filename,
+              parsedMatch,
+              matchedDemo,
+            );
+            demoR2Key = uploaded.r2Key;
+            uploadedDemoR2KeyForCleanup = uploaded.r2Key;
+            uploadedDemoBuffer = uploaded.demoBuffer;
+            resolvedDemoSizeBytes = uploaded.demoSizeBytes;
+            demoOversized = uploaded.oversized;
+            if (demoOversized) {
+              resolvedDemoFilename = null;
+              resolvedDemoSizeBytes = null;
+            }
+          } catch (uploadErr: unknown) {
+            if (
+              abortedReason !== null ||
+              uploadErr instanceof SftpTimeoutError
+            ) {
+              throw abortedReason ?? uploadErr;
+            }
+            // Decouple R2 outages from rating ingestion: ingest match without demo and retry demo backfill on a later poll.
+            r2UploadFailed = true;
+            errors += 1;
+            resolvedDemoFilename = null;
+            resolvedDemoSizeBytes = null;
+            demoR2Key = null;
+            logger.error("sftp_demo_r2_upload_failed", {
+              serverSlug: server.slug,
+              filename,
+              matchUuid: parsedMatch.matchUuid,
+              demoFilename: matchedDemo.filename,
+              existingMatch: Boolean(existingRecord),
+              error: serializeError(uploadErr),
+            });
+          }
         }
 
         const triggerDemoAttachedHook = async (matchId: number): Promise<void> => {
@@ -1508,31 +1681,39 @@ export async function pollServerSftp(
 
         if (existingRecord && !existingRecord.hasDemo) {
           checkNotAborted();
+          if (r2UploadFailed) {
+            // Defer backfill until R2 recovers without archiving or counting toward quarantine retries
+            deferred += 1;
+            continue;
+          }
           skippedDuplicates += 1;
-          if (matchedDemo !== null) {
+          if (matchedDemo !== null && !demoOversized && resolvedDemoFilename !== null) {
             await attachDemoFn(
               existingRecord.matchId,
               {
-                demoFilename: matchedDemo.filename,
-                demoSizeBytes: matchedDemo.sizeBytes ?? null,
+                demoFilename: resolvedDemoFilename,
+                demoSizeBytes: resolvedDemoSizeBytes,
                 demoR2Key,
               },
               server.id,
             );
             uploadedDemoR2KeyForCleanup = null;
-            existingRecord.hasDemo = true;
+            claimedDemoFilenames.add(resolvedDemoFilename);
+            existingRecord.hasDemo =
+              demoR2Key !== null || !options.r2Uploader.enabled;
+            existingRecord.demoFilename = resolvedDemoFilename;
             logger.info("sftp_match_demo_backfilled", {
               serverSlug: server.slug,
               filename,
               matchUuid: parsedMatch.matchUuid,
               matchId: existingRecord.matchId,
-              demoFilename: matchedDemo.filename,
+              demoFilename: resolvedDemoFilename,
               demoR2Key,
             });
             if (parsedMatch.clips.length > 0) {
               await triggerDemoAttachedHook(existingRecord.matchId);
             }
-          } else {
+          } else if (!demoOversized) {
             logger.info("sftp_match_demo_backfill_expired", {
               serverSlug: server.slug,
               filename,
@@ -1542,7 +1723,7 @@ export async function pollServerSftp(
           }
 
           failureCounts.delete(filename);
-          if (options.archiveProcessed) {
+          if (options.archiveProcessed && !demoOversized) {
             await archiveJsonFile(filename);
           }
           continue;
@@ -1550,8 +1731,8 @@ export async function pollServerSftp(
 
         checkNotAborted();
         const ingestResult = await ingestFn(db as Database, parsedMatch, {
-          demoFilename: matchedDemo?.filename ?? null,
-          demoSizeBytes: matchedDemo?.sizeBytes ?? null,
+          demoFilename: resolvedDemoFilename,
+          demoSizeBytes: resolvedDemoSizeBytes,
           demoR2Key,
           logger,
         });
@@ -1566,15 +1747,26 @@ export async function pollServerSftp(
             source: "ingest",
           });
         } else {
+          if (resolvedDemoFilename !== null && !demoOversized && !r2UploadFailed) {
+            claimedDemoFilenames.add(resolvedDemoFilename);
+          }
+          const completedDemo =
+            !r2UploadFailed &&
+            !demoOversized &&
+            ((ingestResult.status === "ingested" &&
+              (demoR2Key !== null ||
+                ingestResult.unrankedReason === "bot_present" ||
+                (!options.r2Uploader.enabled &&
+                  ingestResult.demoFilename !== null))) ||
+              ingestResult.status === "skipped_duplicate");
           existingMatches.set(parsedMatch.matchUuid, {
             matchUuid: parsedMatch.matchUuid,
             matchId: ingestResult.matchId,
-            hasDemo:
-              (ingestResult.status === "ingested" &&
-                (ingestResult.demoFilename !== null ||
-                  demoR2Key !== null ||
-                  ingestResult.unrankedReason === "bot_present")) ||
-              ingestResult.status === "skipped_duplicate",
+            demoFilename:
+              ingestResult.status === "ingested"
+                ? ingestResult.demoFilename
+                : resolvedDemoFilename,
+            hasDemo: completedDemo,
           });
 
           if (ingestResult.status === "ingested") {
@@ -1588,6 +1780,7 @@ export async function pollServerSftp(
               unrankedReason: ingestResult.unrankedReason,
               demoFilename: ingestResult.demoFilename,
               demoR2Key,
+              ...(r2UploadFailed ? { r2UploadDeferred: true } : {}),
               ...(ingestResult.outOfOrderReplayed
                 ? { outOfOrderReplayed: true }
                 : {}),
@@ -1597,12 +1790,17 @@ export async function pollServerSftp(
             }
           } else {
             skippedDuplicates += 1;
-            if (matchedDemo !== null) {
+            if (
+              matchedDemo !== null &&
+              !demoOversized &&
+              !r2UploadFailed &&
+              resolvedDemoFilename !== null
+            ) {
               await attachDemoFn(
                 ingestResult.matchId,
                 {
-                  demoFilename: matchedDemo.filename,
-                  demoSizeBytes: matchedDemo.sizeBytes ?? null,
+                  demoFilename: resolvedDemoFilename,
+                  demoSizeBytes: resolvedDemoSizeBytes,
                   demoR2Key,
                 },
                 server.id,
@@ -1612,7 +1810,7 @@ export async function pollServerSftp(
                 filename,
                 matchUuid: ingestResult.matchUuid,
                 matchId: ingestResult.matchId,
-                demoFilename: matchedDemo.filename,
+                demoFilename: resolvedDemoFilename,
                 demoR2Key,
               });
               if (parsedMatch.clips.length > 0) {
@@ -1631,7 +1829,7 @@ export async function pollServerSftp(
         }
 
         failureCounts.delete(filename);
-        if (options.archiveProcessed) {
+        if (options.archiveProcessed && !r2UploadFailed) {
           await archiveJsonFile(filename);
         }
       } catch (err: unknown) {

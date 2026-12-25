@@ -61,7 +61,7 @@ export interface PlayerAchievementsSummary {
 }
 
 export interface MatchAchievementItem {
-  steamId: string;
+  steamId: string | null;
   playerNameClean: string;
   playerNameRaw: string;
   profileHidden: boolean;
@@ -307,11 +307,12 @@ export async function getMatchAchievements(
       p?.nameRaw ?? row.steamId,
       p?.nameClean ?? row.steamId,
     );
+    const profileHidden = modCtx.isProfileHidden(row.steamId);
     result.push({
-      steamId: row.steamId,
+      steamId: profileHidden ? null : row.steamId,
       playerNameClean: resolved.nameClean,
       playerNameRaw: resolved.nameRaw,
-      profileHidden: modCtx.isProfileHidden(row.steamId),
+      profileHidden,
       id: def.id,
       name: def.name,
       description: def.description,

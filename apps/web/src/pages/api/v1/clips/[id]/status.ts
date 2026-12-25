@@ -26,8 +26,13 @@ export const GET: APIRoute = async ({ params, request }) => {
     }
 
     const env = getWebEnv();
+    const requestOrigin = request.headers.get("origin");
+    const siteOrigin = new URL(env.publicSiteUrl).origin;
+    const isCrossOrigin =
+      requestOrigin !== null && requestOrigin !== siteOrigin;
+
     let viewer = null;
-    if (hasPlayerSessionCookie(request, env)) {
+    if (!isCrossOrigin && hasPlayerSessionCookie(request, env)) {
       const player = await resolvePlayerSession(getPlayerDb(), request, env);
       viewer = await resolveClipViewer(request, env, player);
     }

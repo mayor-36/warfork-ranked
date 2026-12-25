@@ -390,12 +390,44 @@ describe("Server management PostgreSQL integration", () => {
     expect(retiredEu?.isActive).toBe(false);
     expect(retiredEu?.sftpEnabled).toBe(false);
 
-    // 4. Re-enable eu-duel-1 and disable na-east-1
+    // 4. Re-enable eu-duel-1 (restoring sftpEnabled) and disable na-east-1
     const reenabled = await setServerActive(db, "eu-duel-1", true);
     expect(reenabled.isActive).toBe(true);
+    expect(reenabled.sftpEnabled).toBe(true);
 
     const disabled = await setServerActive(db, "na-east-1", false);
     expect(disabled.isActive).toBe(false);
     expect(disabled.sftpEnabled).toBe(false);
+
+    // 5. Partial upsert preserves omitted optional fields (fingerprint, port, username, basePath, isActive, sftpEnabled)
+    const fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    await upsertServer(db, {
+      slug: "na-east-1",
+      name: "Warfork Ranked NA-East #1",
+      host: "203.0.113.50",
+      region: "na-east",
+      sftpHostKeyFingerprint: fp,
+      sftpPort: 2222,
+      sftpUsername: "warfork",
+      sftpBasePath: "/home/warfork/.local/share/warfork-2.1/basewf",
+      isActive: false,
+      sftpEnabled: false,
+    });
+    const partialUpdated = await upsertServer(db, {
+      slug: "na-east-1",
+      name: "Warfork Ranked NA-East #1 Renamed",
+      host: "203.0.113.51",
+      region: "na-east",
+    });
+    expect(partialUpdated.name).toBe("Warfork Ranked NA-East #1 Renamed");
+    expect(partialUpdated.host).toBe("203.0.113.51");
+    expect(partialUpdated.sftpHostKeyFingerprint).toBe(fp);
+    expect(partialUpdated.sftpPort).toBe(2222);
+    expect(partialUpdated.sftpUsername).toBe("warfork");
+    expect(partialUpdated.sftpBasePath).toBe(
+      "/home/warfork/.local/share/warfork-2.1/basewf",
+    );
+    expect(partialUpdated.isActive).toBe(false);
+    expect(partialUpdated.sftpEnabled).toBe(false);
   });
 });

@@ -303,12 +303,23 @@ String WF_Ranked_SanitizeFileToken( const String &in input )
     return jsonOut;
 }
 
-String WF_Ranked_RandomHex6()
+String WF_Ranked_TruncateUtf8( const String &in input, uint maxBytes )
+{
+    if ( input.len() <= maxBytes )
+        return input;
+
+    uint cut = maxBytes;
+    while ( cut > 0 && ( input[cut] & 0xC0 ) == 0x80 )
+        cut--;
+    return input.substr( 0, cut );
+}
+
+String WF_Ranked_RandomHex12()
 {
     String jsonOut = "";
-    for ( int i = 0; i < 6; i++ )
+    for ( int i = 0; i < 12; i++ )
     {
-        int mixed = ( rand() ^ int( ( levelTime >> i ) + localTime + i * 31 ) ) & 15;
+        int mixed = ( rand() ^ int( ( levelTime >> ( i & 7 ) ) + localTime + i * 31 ) ) & 15;
         jsonOut += WF_Ranked_HexDigit( mixed );
     }
     return jsonOut;
@@ -507,11 +518,9 @@ void WF_Ranked_CaptureSlotFromEntity( WfRankedPlayerSlot @slot, Entity @ent )
         }
     }
 
-    String name = client.name;
+    String name = WF_Ranked_TruncateUtf8( client.name, 128 );
     if ( name.empty() )
         name = "Player" + slot.clientNum;
-    if ( name.len() > 128 )
-        name = name.substr( 0, 128 );
     slot.rawName = name;
 
     slot.score = client.stats.score;
@@ -776,17 +785,15 @@ void WF_Ranked_WriteMatchLog()
     if ( g_wfRankedMatchWritten )
         return;
 
-    // Refresh final stats from any players still on the teams
-    WF_Ranked_SnapshotActiveTeams();
+    // Refresh final stats from any players still on the teams (preserve forfeit snapshots)
+    if ( !g_wfRankedForfeit )
+        WF_Ranked_SnapshotActiveTeams();
 
     if ( !g_wfRankedTeam0.active && !g_wfRankedTeam1.active )
     {
         g_wfRankedMatchActive = false;
         return;
     }
-
-    g_wfRankedMatchWritten = true;
-    g_wfRankedMatchActive = false;
 
     int64 endUnix = localTime;
     int64 startUnix = g_wfRankedStartUnix;
@@ -819,7 +826,7 @@ void WF_Ranked_WriteMatchLog()
 
     String mapName = WF_Ranked_GetMapName();
     String safeMapToken = WF_Ranked_SanitizeFileToken( mapName );
-    String randomHex = WF_Ranked_RandomHex6();
+    String randomHex = WF_Ranked_RandomHex12();
     String matchUuid = "" + startUnix + "_duel_" + safeMapToken + "_" + randomHex;
     String serverSlug = WF_Ranked_GetServerSlug();
     String variant = gametype.name;
@@ -866,7 +873,16 @@ void WF_Ranked_WriteMatchLog()
 
     String filePath = "matchlogs/" + matchUuid + ".json";
     G_WriteFile( filePath, json );
-    G_Print( "[warfork-ranked] Wrote match log: " + filePath + "\n" );
+    if ( G_FileExists( filePath ) )
+    {
+        g_wfRankedMatchWritten = true;
+        g_wfRankedMatchActive = false;
+        G_Print( "[warfork-ranked] Wrote match log: " + filePath + "\n" );
+    }
+    else
+    {
+        G_Print( "[warfork-ranked] ERROR: Failed to write match log: " + filePath + "\n" );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,7 +1047,7 @@ void WF_Ranked_OnThink()
         }
     }
 
-    if ( levelTime - g_wfRankedLastSnapshotTime >= WF_RANKED_SNAPSHOT_INTERVAL_MS )
+    if ( !g_wfRankedForfeit && levelTime - g_wfRankedLastSnapshotTime >= WF_RANKED_SNAPSHOT_INTERVAL_MS )
     {
         g_wfRankedLastSnapshotTime = levelTime;
         WF_Ranked_SnapshotActiveTeams();
@@ -1202,6 +1218,9 @@ void WF_Ranked_OnScoreEvent( Client @client, const String &in score_event, const
 void WF_Ranked_OnPlayerTeamChange( Entity @ent, int old_team, int new_team )
 {
     if ( !g_wfRankedMatchActive || match.getState() != MATCH_STATE_PLAYTIME )
+        return;
+
+    if ( g_wfRankedForfeit )
         return;
 
     if ( @ent == null || old_team == new_team )
