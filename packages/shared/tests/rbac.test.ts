@@ -46,6 +46,13 @@ describe("Admin RBAC & permissions", () => {
     expect(getPermissionsForRole(null)).toEqual([]);
   });
 
+  it("grants competitions:manage to moderator, operator, and owner", () => {
+    for (const role of ["moderator", "operator", "owner"] as const) {
+      expect(hasPermission(role, "competitions:manage")).toBe(true);
+    }
+    expect(hasPermission(null, "competitions:manage")).toBe(false);
+  });
+
   it("gates clip asset management to operator/owner and clip moderation to all staff", () => {
     for (const role of ["moderator", "operator", "owner"] as const) {
       expect(hasPermission(role, "clips:manage")).toBe(true);
@@ -196,6 +203,33 @@ describe("Admin schemas", () => {
     ).toBe(false);
     expect(
       rconCommandSchema.safeParse({ command: "kick", clientId: -1 }).success,
+    ).toBe(false);
+    expect(
+      rconCommandSchema.parse({
+        command: "competition_mappool",
+        poolSlug: " Winter-Cup_2026 ",
+      }),
+    ).toEqual({
+      command: "competition_mappool",
+      poolSlug: "winter-cup_2026",
+    });
+    expect(
+      rconCommandSchema.safeParse({
+        command: "competition_mappool",
+        poolSlug: "bad;quit",
+      }).success,
+    ).toBe(false);
+    expect(
+      rconCommandSchema.safeParse({
+        command: "competition_mappool",
+        poolSlug: "-leading-hyphen",
+      }).success,
+    ).toBe(false);
+    expect(
+      rconCommandSchema.safeParse({
+        command: "competition_mappool",
+        poolSlug: "a".repeat(49),
+      }).success,
     ).toBe(false);
   });
 

@@ -20,9 +20,12 @@ export interface EnsureClipRendererRoleResult {
  * (`warfork_clip_renderer`) used exclusively by `apps/clip-renderer`.
  *
  * Grants strictly `SELECT, UPDATE` on `clip_render_jobs`, `clips`, `clip_exports`,
- * `SELECT` on `clip_render_presets`, `clip_hud_assets`, `maps`, and column-level
- * `SELECT (id, demo_r2_key, demo_filename)` on `matches`. Never grants access to
- * `servers`, `players`, `player_ratings`, `admin_*`, `discord_*`, or session tables.
+ * and `cup_vods`; `SELECT` on `clip_render_presets`, `clip_hud_assets`, `maps`,
+ * `competitions`, `cup_matches`, and `cup_match_games`; and minimal column-level
+ * `SELECT` on `matches (id, demo_r2_key, demo_filename)` plus player display-name
+ * fields (`players`, `player_profiles`, `player_moderation`) for VOD title cards.
+ * Never grants access to `servers`, `player_ratings`, `admin_*`, `discord_*`, or
+ * session tables.
  * Skips cleanly when `POSTGRES_CLIP_RENDERER_PASSWORD` is unset (e.g. local dev).
  */
 export async function ensureClipRendererRole(
@@ -94,7 +97,8 @@ export async function ensureClipRendererRole(
         FOREACH tbl IN ARRAY ARRAY[
           'clip_render_jobs',
           'clips',
-          'clip_exports'
+          'clip_exports',
+          'cup_vods'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -105,11 +109,14 @@ export async function ensureClipRendererRole(
           END IF;
         END LOOP;
 
-        -- Read-only render presets and persistent asset metadata
+        -- Read-only render presets, persistent asset metadata, and competition context
         FOREACH tbl IN ARRAY ARRAY[
           'clip_render_presets',
           'clip_hud_assets',
-          'maps'
+          'maps',
+          'competitions',
+          'cup_matches',
+          'cup_match_games'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
@@ -124,17 +131,57 @@ export async function ensureClipRendererRole(
           );
         END IF;
 
-        -- RLS policies allowing clip-renderer operational access on RLS-enabled clip tables
+        -- Minimal player display-name columns for stitched cup VOD title cards
+        IF to_regclass('public.players') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT (steam_id, latest_name, latest_name_raw) ON TABLE public.players TO %I',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.player_profiles') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT (steam_id, preferred_name_clean, preferred_name_raw) ON TABLE public.player_profiles TO %I',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.player_moderation') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT (steam_id, obscure_name, display_name_override) ON TABLE public.player_moderation TO %I',
+            v_user
+          );
+        END IF;
+
+        -- RLS policies allowing clip-renderer operational access on RLS-enabled clip & VOD tables
         FOREACH tbl IN ARRAY ARRAY[
           'clips',
           'clip_exports',
-          'clip_render_jobs'
+          'clip_render_jobs',
+          'cup_vods'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_clip_renderer_all', tbl);
             EXECUTE format(
               'CREATE POLICY %I ON public.%I FOR ALL TO %I USING (true) WITH CHECK (true)',
               tbl || '_clip_renderer_all',
+              tbl,
+              v_user
+            );
+          END IF;
+        END LOOP;
+
+        FOREACH tbl IN ARRAY ARRAY[
+          'competitions',
+          'cup_matches',
+          'cup_match_games',
+          'player_profiles'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_clip_renderer_select', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR SELECT TO %I USING (true)',
+              tbl || '_clip_renderer_select',
               tbl,
               v_user
             );

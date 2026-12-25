@@ -103,7 +103,13 @@ export async function ensureBotRole(
           'player_moderation',
           'slur_rules',
           'slur_allowlist',
-          'admin_users'
+          'admin_users',
+          'competition_host_permissions',
+          'competitions',
+          'competition_admins',
+          'cup_settings',
+          'cup_match_games',
+          'cup_vods'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
@@ -129,7 +135,10 @@ export async function ensureBotRole(
           'pickup_matches',
           'pickup_match_players',
           'pickup_active_players',
-          'discord_feed_deliveries'
+          'discord_feed_deliveries',
+          'cup_registrations',
+          'competition_discord_channels',
+          'competition_event_deliveries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -139,6 +148,18 @@ export async function ensureBotRole(
             );
           END IF;
         END LOOP;
+
+        -- Column-scoped UPDATE on cup_matches for server assignment & notification timestamps
+        IF to_regclass('public.cup_matches') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT ON TABLE public.cup_matches TO %I',
+            v_user
+          );
+          EXECUTE format(
+            'GRANT UPDATE (server_id, server_provisioned_at, ready_notified_at, result_notified_at, updated_at) ON TABLE public.cup_matches TO %I',
+            v_user
+          );
+        END IF;
 
         -- Atomic Discord link token redemption only (never INSERT or DELETE)
         IF to_regclass('public.discord_link_tokens') IS NOT NULL THEN
@@ -161,7 +182,8 @@ export async function ensureBotRole(
           'pickup_mappools_id_seq',
           'pickup_queue_entries_id_seq',
           'pickup_matches_id_seq',
-          'admin_audit_logs_id_seq'
+          'admin_audit_logs_id_seq',
+          'cup_registrations_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(
@@ -203,7 +225,10 @@ export async function ensureBotRole(
 
         FOREACH tbl IN ARRAY ARRAY[
           'discord_links',
-          'discord_link_tokens'
+          'discord_link_tokens',
+          'cup_registrations',
+          'competition_discord_channels',
+          'competition_event_deliveries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_bot_all', tbl);
@@ -215,6 +240,35 @@ export async function ensureBotRole(
             );
           END IF;
         END LOOP;
+
+        -- RLS SELECT policies on Phase 6 competition & cup tables
+        FOREACH tbl IN ARRAY ARRAY[
+          'competition_host_permissions',
+          'competitions',
+          'competition_admins',
+          'cup_settings',
+          'cup_matches',
+          'cup_match_games',
+          'cup_vods'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_bot_select', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR SELECT TO %I USING (true)',
+              tbl || '_bot_select',
+              tbl,
+              v_user
+            );
+          END IF;
+        END LOOP;
+
+        IF to_regclass('public.cup_matches') IS NOT NULL THEN
+          EXECUTE 'DROP POLICY IF EXISTS cup_matches_bot_update ON public.cup_matches';
+          EXECUTE format(
+            'CREATE POLICY cup_matches_bot_update ON public.cup_matches FOR UPDATE TO %I USING (true) WITH CHECK (true)',
+            v_user
+          );
+        END IF;
       END
       $$;
     `);

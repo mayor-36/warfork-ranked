@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import net from "node:net";
 import SftpClient from "ssh2-sftp-client";
 import {
+  COMPETITION_POOL_SLUG_REGEX,
   rconCommandSchema,
   type AdminPermission,
   type RconCommandInput,
@@ -84,6 +85,13 @@ export function buildAllowlistedRconCommand(
     case "say":
       wireCommand = `say ${parsed.message}`;
       break;
+    case "competition_mappool": {
+      if (!COMPETITION_POOL_SLUG_REGEX.test(parsed.poolSlug)) {
+        throw new Error(`Invalid competition pool slug "${parsed.poolSlug}".`);
+      }
+      wireCommand = `set wf_ranked_mappool_req ${parsed.poolSlug}`;
+      break;
+    }
     case "fs_restart":
       wireCommand = "fs_restart";
       break;

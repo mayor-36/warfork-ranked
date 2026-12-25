@@ -3,6 +3,7 @@ export * from "./achievements/evaluator.js";
 export * from "./admin/rbac.js";
 export * from "./admin/schemas.js";
 export * from "./clips/index.js";
+export * from "./competitions/index.js";
 export * from "./discord/linking.js";
 export * from "./moderation/slurs.js";
 export * from "./pickup/index.js";

@@ -113,10 +113,28 @@ export async function ensureReadOnlyWebRole(
           'clips',
           'clip_render_jobs',
           'player_profiles',
-          'pickup_mappools'
+          'pickup_mappools',
+          'competitions',
+          'competition_admins',
+          'cup_settings',
+          'cup_registrations',
+          'cup_matches',
+          'cup_match_games',
+          'cup_vods'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
+          END IF;
+        END LOOP;
+
+        -- Explicit defense-in-depth revocation of private competition operational tables
+        FOREACH tbl IN ARRAY ARRAY[
+          'competition_host_permissions',
+          'competition_discord_channels',
+          'competition_event_deliveries'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
           END IF;
         END LOOP;
 
@@ -124,7 +142,14 @@ export async function ensureReadOnlyWebRole(
         FOREACH tbl IN ARRAY ARRAY[
           'player_profiles',
           'clips',
-          'clip_render_jobs'
+          'clip_render_jobs',
+          'competitions',
+          'competition_admins',
+          'cup_settings',
+          'cup_registrations',
+          'cup_matches',
+          'cup_match_games',
+          'cup_vods'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_web_select', tbl);

@@ -19,6 +19,8 @@ import type {
   ClipCapturedKill,
   ClipMarkerEntry,
   ClipNearbyEvent,
+  CupBestOfRules,
+  CupVodChapter,
   MatchClip,
   MatchLog,
   PlayerHighlights,
@@ -1266,6 +1268,476 @@ export const discordFeedDeliveries = pgTable(
   ],
 );
 
+// 41. competition_host_permissions (Phase 6 organizer permissions)
+export const competitionHostPermissions = pgTable(
+  "competition_host_permissions",
+  {
+    steamId: varchar("steam_id", { length: 20 }).primaryKey(),
+    allowedTypes: text("allowed_types")
+      .array()
+      .notNull()
+      .default(sql`'{cup}'::text[]`),
+    isActive: boolean("is_active").notNull().default(true),
+    maxActiveCompetitions: integer("max_active_competitions")
+      .notNull()
+      .default(3),
+    note: text("note"),
+    updatedBySteamId: varchar("updated_by_steam_id", { length: 20 }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("competition_host_permissions_active_idx").on(table.isActive),
+    check(
+      "competition_host_permissions_max_active_chk",
+      sql`${table.maxActiveCompetitions} >= 1`,
+    ),
+  ],
+);
+
+// 42. competitions (Phase 6 extensible competition base table)
+export const competitions = pgTable(
+  "competitions",
+  {
+    id: serial("id").primaryKey(),
+    slug: text("slug").notNull().unique(),
+    type: text("type").notNull().default("cup"),
+    title: text("title").notNull(),
+    description: text("description"),
+    gametype: text("gametype").notNull().default("duel"),
+    superRegion: text("super_region").notNull(),
+    regions: text("regions").array().notNull(),
+    mappoolSlugs: text("mappool_slugs").array().notNull(),
+    startsAt: timestamp("starts_at", { withTimezone: true }).notNull(),
+    endsAt: timestamp("ends_at", { withTimezone: true }),
+    status: text("status").notNull().default("draft"),
+    createdBySteamId: varchar("created_by_steam_id", { length: 20 }).notNull(),
+    winnerSteamId: varchar("winner_steam_id", { length: 20 }),
+    runnerUpSteamId: varchar("runner_up_steam_id", { length: 20 }),
+    thirdPlaceSteamId: varchar("third_place_steam_id", { length: 20 }),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("competitions_status_starts_idx").on(table.status, table.startsAt),
+    index("competitions_type_status_starts_idx").on(
+      table.type,
+      table.status,
+      table.startsAt,
+    ),
+    index("competitions_super_region_status_idx").on(
+      table.superRegion,
+      table.status,
+    ),
+    index("competitions_created_by_idx").on(table.createdBySteamId),
+    check(
+      "competitions_slug_chk",
+      sql`${table.slug} ~ '^[a-z0-9][a-z0-9-]{2,47}$'`,
+    ),
+    check("competitions_type_chk", sql`${table.type} IN ('cup')`),
+    check(
+      "competitions_super_region_chk",
+      sql`${table.superRegion} IN ('eu', 'na')`,
+    ),
+    check(
+      "competitions_regions_nonempty_chk",
+      sql`cardinality(${table.regions}) >= 1`,
+    ),
+    check(
+      "competitions_mappool_size_chk",
+      sql`cardinality(${table.mappoolSlugs}) >= 1 AND cardinality(${table.mappoolSlugs}) <= 32`,
+    ),
+    check(
+      "competitions_status_chk",
+      sql`${table.status} IN ('draft', 'registration', 'check_in', 'check_in_closed', 'in_progress', 'completed', 'cancelled')`,
+    ),
+  ],
+);
+
+// 43. competition_admins (Phase 6 per-competition co-admins)
+export const competitionAdmins = pgTable(
+  "competition_admins",
+  {
+    competitionId: integer("competition_id")
+      .notNull()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    addedBySteamId: varchar("added_by_steam_id", { length: 20 }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    primaryKey({
+      name: "competition_admins_pk",
+      columns: [table.competitionId, table.steamId],
+    }),
+    index("competition_admins_steam_id_idx").on(table.steamId),
+  ],
+);
+
+// 44. competition_discord_channels (Phase 6 per-competition bound Discord channels)
+export const competitionDiscordChannels = pgTable(
+  "competition_discord_channels",
+  {
+    competitionId: integer("competition_id")
+      .notNull()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    channelId: varchar("channel_id", { length: 32 }).notNull(),
+    discordServerId: varchar("discord_server_id", { length: 32 }).notNull(),
+    boundByDiscordId: varchar("bound_by_discord_id", { length: 32 }).notNull(),
+    boundBySteamId: varchar("bound_by_steam_id", { length: 20 }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    primaryKey({
+      name: "competition_discord_channels_pk",
+      columns: [table.competitionId, table.channelId],
+    }),
+    index("competition_discord_channels_server_idx").on(table.discordServerId),
+  ],
+);
+
+// 45. competition_event_deliveries (Phase 6 Discord notification idempotency ledger)
+export const competitionEventDeliveries = pgTable(
+  "competition_event_deliveries",
+  {
+    competitionId: integer("competition_id")
+      .notNull()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    eventKey: text("event_key").notNull(),
+    channelId: varchar("channel_id", { length: 32 }).notNull(),
+    deliveredAt: timestamp("delivered_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    primaryKey({
+      name: "competition_event_deliveries_pk",
+      columns: [table.competitionId, table.eventKey, table.channelId],
+    }),
+  ],
+);
+
+// 46. cup_settings (Phase 6 1v1 Duel Cup format & rule settings)
+export const cupSettings = pgTable(
+  "cup_settings",
+  {
+    competitionId: integer("competition_id")
+      .primaryKey()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    format: text("format").notNull(),
+    checkInOpensAt: timestamp("check_in_opens_at", {
+      withTimezone: true,
+    }).notNull(),
+    checkInClosesAt: timestamp("check_in_closes_at", {
+      withTimezone: true,
+    }).notNull(),
+    minPlayers: integer("min_players").notNull().default(4),
+    maxPlayers: integer("max_players").notNull().default(32),
+    seedingMode: text("seeding_mode").notNull().default("auto_ordinal"),
+    allowAnyMapAutoPull: boolean("allow_any_map_auto_pull")
+      .notNull()
+      .default(false),
+    hasThirdPlaceMatch: boolean("has_third_place_match")
+      .notNull()
+      .default(false),
+    grandFinalReset: boolean("grand_final_reset").notNull().default(true),
+    bestOfRulesJson: jsonb("best_of_rules_json")
+      .$type<CupBestOfRules>()
+      .notNull(),
+    autoProvisionServers: boolean("auto_provision_servers")
+      .notNull()
+      .default(true),
+    bracketGeneratedAt: timestamp("bracket_generated_at", {
+      withTimezone: true,
+    }),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      "cup_settings_format_chk",
+      sql`${table.format} IN ('single_elim', 'double_elim')`,
+    ),
+    check(
+      "cup_settings_min_players_chk",
+      sql`${table.minPlayers} >= 2 AND ${table.minPlayers} <= 128`,
+    ),
+    check(
+      "cup_settings_max_players_chk",
+      sql`${table.maxPlayers} >= 2 AND ${table.maxPlayers} <= 128`,
+    ),
+    check(
+      "cup_settings_minmax_chk",
+      sql`${table.minPlayers} <= ${table.maxPlayers}`,
+    ),
+    check(
+      "cup_settings_seeding_mode_chk",
+      sql`${table.seedingMode} IN ('auto_ordinal', 'manual')`,
+    ),
+  ],
+);
+
+// 47. cup_registrations (Phase 6 cup signups, waitlist & check-in records)
+export const cupRegistrations = pgTable(
+  "cup_registrations",
+  {
+    id: serial("id").primaryKey(),
+    competitionId: integer("competition_id")
+      .notNull()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    status: text("status").notNull(),
+    wasWaitlisted: boolean("was_waitlisted").notNull().default(false),
+    seed: integer("seed"),
+    seedOrdinalSnapshot: doublePrecision("seed_ordinal_snapshot"),
+    seedRatingSnapshot: integer("seed_rating_snapshot"),
+    seedRegionSnapshot: text("seed_region_snapshot"),
+    registeredAt: timestamp("registered_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    checkedInAt: timestamp("checked_in_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("cup_registrations_comp_steam_uidx").on(
+      table.competitionId,
+      table.steamId,
+    ),
+    index("cup_registrations_comp_status_reg_idx").on(
+      table.competitionId,
+      table.status,
+      table.registeredAt,
+    ),
+    index("cup_registrations_steam_id_idx").on(table.steamId),
+    check(
+      "cup_registrations_status_chk",
+      sql`${table.status} IN ('registered', 'waitlisted', 'checked_in', 'no_show', 'withdrawn', 'disqualified')`,
+    ),
+  ],
+);
+
+// 48. cup_matches (Phase 6 bracket series nodes)
+export const cupMatches = pgTable(
+  "cup_matches",
+  {
+    id: serial("id").primaryKey(),
+    competitionId: integer("competition_id")
+      .notNull()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    matchKey: text("match_key").notNull(),
+    bracketSection: text("bracket_section").notNull(),
+    roundNumber: integer("round_number").notNull(),
+    matchOrder: integer("match_order").notNull(),
+    stageLabel: text("stage_label").notNull(),
+    bestOf: integer("best_of").notNull().default(3),
+    status: text("status").notNull().default("pending"),
+    player1SteamId: varchar("player1_steam_id", { length: 20 }),
+    player1Seed: integer("player1_seed"),
+    player1Wins: integer("player1_wins").notNull().default(0),
+    player2SteamId: varchar("player2_steam_id", { length: 20 }),
+    player2Seed: integer("player2_seed"),
+    player2Wins: integer("player2_wins").notNull().default(0),
+    winnerSteamId: varchar("winner_steam_id", { length: 20 }),
+    loserSteamId: varchar("loser_steam_id", { length: 20 }),
+    isWalkover: boolean("is_walkover").notNull().default(false),
+    manualOverride: boolean("manual_override").notNull().default(false),
+    adminNote: text("admin_note"),
+    nextWinnerMatchId: integer("next_winner_match_id"),
+    nextWinnerSlot: integer("next_winner_slot"),
+    nextLoserMatchId: integer("next_loser_match_id"),
+    nextLoserSlot: integer("next_loser_slot"),
+    serverId: integer("server_id").references(() => servers.id, {
+      onDelete: "set null",
+    }),
+    serverProvisionedAt: timestamp("server_provisioned_at", {
+      withTimezone: true,
+    }),
+    externalVodUrl: text("external_vod_url"),
+    readyAt: timestamp("ready_at", { withTimezone: true }),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    readyNotifiedAt: timestamp("ready_notified_at", { withTimezone: true }),
+    resultNotifiedAt: timestamp("result_notified_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("cup_matches_comp_match_key_uidx").on(
+      table.competitionId,
+      table.matchKey,
+    ),
+    index("cup_matches_comp_bracket_round_order_idx").on(
+      table.competitionId,
+      table.bracketSection,
+      table.roundNumber,
+      table.matchOrder,
+    ),
+    index("cup_matches_status_players_idx").on(
+      table.status,
+      table.player1SteamId,
+      table.player2SteamId,
+    ),
+    uniqueIndex("cup_matches_active_server_uidx")
+      .on(table.serverId)
+      .where(
+        sql`${table.status} IN ('ready', 'in_progress') AND ${table.serverId} IS NOT NULL`,
+      ),
+    check(
+      "cup_matches_bracket_section_chk",
+      sql`${table.bracketSection} IN ('winners', 'losers', 'grand_final', 'third_place')`,
+    ),
+    check("cup_matches_best_of_chk", sql`${table.bestOf} IN (1, 3, 5)`),
+    check(
+      "cup_matches_status_chk",
+      sql`${table.status} IN ('pending', 'ready', 'in_progress', 'completed', 'bye')`,
+    ),
+    check(
+      "cup_matches_next_winner_slot_chk",
+      sql`${table.nextWinnerSlot} IS NULL OR ${table.nextWinnerSlot} IN (1, 2)`,
+    ),
+    check(
+      "cup_matches_next_loser_slot_chk",
+      sql`${table.nextLoserSlot} IS NULL OR ${table.nextLoserSlot} IN (1, 2)`,
+    ),
+  ],
+);
+
+// 49. cup_match_games (Phase 6 individual map games inside a cup series)
+export const cupMatchGames = pgTable(
+  "cup_match_games",
+  {
+    id: serial("id").primaryKey(),
+    cupMatchId: integer("cup_match_id")
+      .notNull()
+      .references(() => cupMatches.id, { onDelete: "cascade" }),
+    competitionId: integer("competition_id")
+      .notNull()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    gameNumber: integer("game_number").notNull(),
+    matchId: integer("match_id")
+      .unique()
+      .references(() => matches.id, { onDelete: "set null" }),
+    mapName: text("map_name"),
+    player1Score: integer("player1_score"),
+    player2Score: integer("player2_score"),
+    winnerSteamId: varchar("winner_steam_id", { length: 20 }).notNull(),
+    forfeit: boolean("forfeit").notNull().default(false),
+    source: text("source").notNull(),
+    recordedBySteamId: varchar("recorded_by_steam_id", { length: 20 }),
+    playedAt: timestamp("played_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("cup_match_games_match_game_num_uidx").on(
+      table.cupMatchId,
+      table.gameNumber,
+    ),
+    index("cup_match_games_comp_played_at_idx").on(
+      table.competitionId,
+      table.playedAt.desc(),
+    ),
+    check(
+      "cup_match_games_source_chk",
+      sql`${table.source} IN ('auto_pulled', 'manual_linked', 'manual_score')`,
+    ),
+  ],
+);
+
+// 50. cup_vods (Phase 6 stitched full-series VOD render jobs & 7-day R2 artifacts)
+export const cupVods = pgTable(
+  "cup_vods",
+  {
+    id: serial("id").primaryKey(),
+    competitionId: integer("competition_id")
+      .notNull()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    cupMatchId: integer("cup_match_id")
+      .notNull()
+      .references(() => cupMatches.id, { onDelete: "cascade" }),
+    requestedBySteamId: varchar("requested_by_steam_id", {
+      length: 20,
+    }).notNull(),
+    povMode: text("pov_mode").notNull(),
+    povSteamId: varchar("pov_steam_id", { length: 20 }),
+    tier: text("tier").notNull(),
+    codec: text("codec").notNull(),
+    presetId: integer("preset_id").references(() => clipRenderPresets.id, {
+      onDelete: "set null",
+    }),
+    includeTitleCards: boolean("include_title_cards").notNull().default(true),
+    sourceMatchIds: integer("source_match_ids").array().notNull(),
+    status: text("status").notNull().default("queued"),
+    progressPct: integer("progress_pct").notNull().default(0),
+    stageText: text("stage_text"),
+    attempts: integer("attempts").notNull().default(0),
+    errorText: text("error_text"),
+    workerHeartbeatAt: timestamp("worker_heartbeat_at", { withTimezone: true }),
+    r2Key: text("r2_key"),
+    fileSizeBytes: bigint("file_size_bytes", { mode: "number" }),
+    durationSec: doublePrecision("duration_sec"),
+    chaptersJson: jsonb("chapters_json")
+      .$type<CupVodChapter[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("cup_vods_status_created_idx").on(
+      table.status,
+      table.createdAt.asc(),
+    ),
+    index("cup_vods_match_created_idx").on(
+      table.cupMatchId,
+      table.createdAt.desc(),
+    ),
+    index("cup_vods_status_expires_idx").on(table.status, table.expiresAt),
+    check(
+      "cup_vods_pov_mode_chk",
+      sql`${table.povMode} IN ('player1', 'player2', 'auto_chase')`,
+    ),
+    check("cup_vods_tier_chk", sql`${table.tier} IN ('720p60', '1080p60')`),
+    check("cup_vods_codec_chk", sql`${table.codec} IN ('h264', 'hevc')`),
+    check(
+      "cup_vods_status_chk",
+      sql`${table.status} IN ('queued', 'rendering', 'ready', 'failed', 'expired', 'cancelled')`,
+    ),
+    check(
+      "cup_vods_progress_pct_chk",
+      sql`${table.progressPct} >= 0 AND ${table.progressPct} <= 100`,
+    ),
+  ],
+);
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
@@ -1470,6 +1942,113 @@ export const discordFeedDeliveriesRelations = relations(
   }),
 );
 
+export const competitionsRelations = relations(
+  competitions,
+  ({ one, many }) => ({
+    admins: many(competitionAdmins),
+    discordChannels: many(competitionDiscordChannels),
+    eventDeliveries: many(competitionEventDeliveries),
+    cupSettings: one(cupSettings, {
+      fields: [competitions.id],
+      references: [cupSettings.competitionId],
+    }),
+    registrations: many(cupRegistrations),
+    matches: many(cupMatches),
+    matchGames: many(cupMatchGames),
+    vods: many(cupVods),
+  }),
+);
+
+export const competitionAdminsRelations = relations(
+  competitionAdmins,
+  ({ one }) => ({
+    competition: one(competitions, {
+      fields: [competitionAdmins.competitionId],
+      references: [competitions.id],
+    }),
+  }),
+);
+
+export const competitionDiscordChannelsRelations = relations(
+  competitionDiscordChannels,
+  ({ one }) => ({
+    competition: one(competitions, {
+      fields: [competitionDiscordChannels.competitionId],
+      references: [competitions.id],
+    }),
+  }),
+);
+
+export const competitionEventDeliveriesRelations = relations(
+  competitionEventDeliveries,
+  ({ one }) => ({
+    competition: one(competitions, {
+      fields: [competitionEventDeliveries.competitionId],
+      references: [competitions.id],
+    }),
+  }),
+);
+
+export const cupSettingsRelations = relations(cupSettings, ({ one }) => ({
+  competition: one(competitions, {
+    fields: [cupSettings.competitionId],
+    references: [competitions.id],
+  }),
+}));
+
+export const cupRegistrationsRelations = relations(
+  cupRegistrations,
+  ({ one }) => ({
+    competition: one(competitions, {
+      fields: [cupRegistrations.competitionId],
+      references: [competitions.id],
+    }),
+  }),
+);
+
+export const cupMatchesRelations = relations(cupMatches, ({ one, many }) => ({
+  competition: one(competitions, {
+    fields: [cupMatches.competitionId],
+    references: [competitions.id],
+  }),
+  server: one(servers, {
+    fields: [cupMatches.serverId],
+    references: [servers.id],
+  }),
+  games: many(cupMatchGames),
+  vods: many(cupVods),
+}));
+
+export const cupMatchGamesRelations = relations(cupMatchGames, ({ one }) => ({
+  cupMatch: one(cupMatches, {
+    fields: [cupMatchGames.cupMatchId],
+    references: [cupMatches.id],
+  }),
+  competition: one(competitions, {
+    fields: [cupMatchGames.competitionId],
+    references: [competitions.id],
+  }),
+  match: one(matches, {
+    fields: [cupMatchGames.matchId],
+    references: [matches.id],
+  }),
+}));
+
+export const cupVodsRelations = relations(cupVods, ({ one }) => ({
+  competition: one(competitions, {
+    fields: [cupVods.competitionId],
+    references: [competitions.id],
+  }),
+  cupMatch: one(cupMatches, {
+    fields: [cupVods.cupMatchId],
+    references: [cupMatches.id],
+  }),
+  preset: one(clipRenderPresets, {
+    fields: [cupVods.presetId],
+    references: [clipRenderPresets.id],
+  }),
+}));
+
 // Inferred Select & Insert Types
 export type Server = typeof servers.$inferSelect;
 export type NewServer = typeof servers.$inferInsert;
@@ -1589,3 +2168,39 @@ export type NewPickupActivePlayer = typeof pickupActivePlayers.$inferInsert;
 
 export type DiscordFeedDelivery = typeof discordFeedDeliveries.$inferSelect;
 export type NewDiscordFeedDelivery = typeof discordFeedDeliveries.$inferInsert;
+
+export type CompetitionHostPermission =
+  typeof competitionHostPermissions.$inferSelect;
+export type NewCompetitionHostPermission =
+  typeof competitionHostPermissions.$inferInsert;
+
+export type Competition = typeof competitions.$inferSelect;
+export type NewCompetition = typeof competitions.$inferInsert;
+
+export type CompetitionAdmin = typeof competitionAdmins.$inferSelect;
+export type NewCompetitionAdmin = typeof competitionAdmins.$inferInsert;
+
+export type CompetitionDiscordChannel =
+  typeof competitionDiscordChannels.$inferSelect;
+export type NewCompetitionDiscordChannel =
+  typeof competitionDiscordChannels.$inferInsert;
+
+export type CompetitionEventDelivery =
+  typeof competitionEventDeliveries.$inferSelect;
+export type NewCompetitionEventDelivery =
+  typeof competitionEventDeliveries.$inferInsert;
+
+export type CupSetting = typeof cupSettings.$inferSelect;
+export type NewCupSetting = typeof cupSettings.$inferInsert;
+
+export type CupRegistration = typeof cupRegistrations.$inferSelect;
+export type NewCupRegistration = typeof cupRegistrations.$inferInsert;
+
+export type CupMatch = typeof cupMatches.$inferSelect;
+export type NewCupMatch = typeof cupMatches.$inferInsert;
+
+export type CupMatchGame = typeof cupMatchGames.$inferSelect;
+export type NewCupMatchGame = typeof cupMatchGames.$inferInsert;
+
+export type CupVod = typeof cupVods.$inferSelect;
+export type NewCupVod = typeof cupVods.$inferInsert;

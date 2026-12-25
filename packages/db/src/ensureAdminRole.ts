@@ -115,7 +115,17 @@ export async function ensureAdminWebRole(
           'match_review_flags',
           'discord_link_tokens',
           'discord_links',
-          'pickup_mappools'
+          'pickup_mappools',
+          'competition_host_permissions',
+          'competitions',
+          'competition_admins',
+          'competition_discord_channels',
+          'competition_event_deliveries',
+          'cup_settings',
+          'cup_registrations',
+          'cup_matches',
+          'cup_match_games',
+          'cup_vods'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -142,7 +152,12 @@ export async function ensureAdminWebRole(
           'clip_render_jobs_id_seq',
           'match_review_flags_id_seq',
           'discord_link_tokens_id_seq',
-          'pickup_mappools_id_seq'
+          'pickup_mappools_id_seq',
+          'competitions_id_seq',
+          'cup_registrations_id_seq',
+          'cup_matches_id_seq',
+          'cup_match_games_id_seq',
+          'cup_vods_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(
@@ -162,7 +177,17 @@ export async function ensureAdminWebRole(
           'clips',
           'clip_exports',
           'clip_render_jobs',
-          'clip_permissions'
+          'clip_permissions',
+          'competition_host_permissions',
+          'competitions',
+          'competition_admins',
+          'competition_discord_channels',
+          'competition_event_deliveries',
+          'cup_settings',
+          'cup_registrations',
+          'cup_matches',
+          'cup_match_games',
+          'cup_vods'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_admin_all', tbl);

@@ -4,6 +4,7 @@ import {
   steamId64Schema,
   type MatchLog,
 } from "../schemas/matchLog.js";
+import { COMPETITION_POOL_SLUG_REGEX } from "../competitions/constants.js";
 import {
   SLUR_CATEGORIES,
   SLUR_MATCH_MODES,
@@ -321,6 +322,19 @@ export const rconCommandSchema = z.discriminatedUnion("command", [
         .refine(
           (val) => !hasControlOrInjectionChars(val),
           "Message contains disallowed control or command-delimiter characters",
+        ),
+    })
+    .strict(),
+  z
+    .object({
+      command: z.literal("competition_mappool"),
+      poolSlug: z
+        .string()
+        .trim()
+        .toLowerCase()
+        .regex(
+          COMPETITION_POOL_SLUG_REGEX,
+          "Pool slug must be 1-48 lowercase alphanumeric, '_' or '-' characters starting with a-z or 0-9",
         ),
     })
     .strict(),

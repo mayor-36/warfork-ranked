@@ -360,6 +360,194 @@ export async function ensurePlayerWebRole(
           );
         END IF;
 
+        -- Phase 6: competitions & cup RLS isolation keyed on warfork.steam_id
+        IF to_regclass('public.competition_event_deliveries') IS NOT NULL THEN
+          EXECUTE format(
+            'REVOKE ALL ON TABLE public.competition_event_deliveries FROM %I',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.competition_host_permissions') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT ON TABLE public.competition_host_permissions TO %I',
+            v_user
+          );
+          EXECUTE 'ALTER TABLE public.competition_host_permissions ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS competition_host_permissions_player_select ON public.competition_host_permissions';
+          EXECUTE format(
+            'CREATE POLICY competition_host_permissions_player_select ON public.competition_host_permissions FOR SELECT TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.competitions') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, INSERT ON TABLE public.competitions TO %I',
+            v_user
+          );
+          EXECUTE format(
+            'GRANT UPDATE (slug, title, description, gametype, super_region, regions, mappool_slugs, starts_at, ends_at, status, winner_steam_id, runner_up_steam_id, third_place_steam_id, started_at, completed_at, updated_at) ON TABLE public.competitions TO %I',
+            v_user
+          );
+          EXECUTE 'ALTER TABLE public.competitions ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS competitions_player_select ON public.competitions';
+          EXECUTE 'DROP POLICY IF EXISTS competitions_player_insert ON public.competitions';
+          EXECUTE 'DROP POLICY IF EXISTS competitions_player_update ON public.competitions';
+          EXECUTE format(
+            'CREATE POLICY competitions_player_select ON public.competitions FOR SELECT TO %I USING (status <> ''draft'' OR created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = competitions.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY competitions_player_insert ON public.competitions FOR INSERT TO %I WITH CHECK (created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') AND EXISTS (SELECT 1 FROM public.competition_host_permissions chp WHERE chp.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') AND chp.is_active = true AND competitions.type = ANY(chp.allowed_types)))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY competitions_player_update ON public.competitions FOR UPDATE TO %I USING (created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = competitions.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))) WITH CHECK (created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = competitions.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.competition_admins') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, INSERT, DELETE ON TABLE public.competition_admins TO %I',
+            v_user
+          );
+          EXECUTE 'ALTER TABLE public.competition_admins ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS competition_admins_player_select ON public.competition_admins';
+          EXECUTE 'DROP POLICY IF EXISTS competition_admins_player_insert ON public.competition_admins';
+          EXECUTE 'DROP POLICY IF EXISTS competition_admins_player_delete ON public.competition_admins';
+          -- Unconditional public SELECT prevents RLS recursion with competitions policies
+          EXECUTE format(
+            'CREATE POLICY competition_admins_player_select ON public.competition_admins FOR SELECT TO %I USING (true)',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY competition_admins_player_insert ON public.competition_admins FOR INSERT TO %I WITH CHECK (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = competition_admins.competition_id AND c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY competition_admins_player_delete ON public.competition_admins FOR DELETE TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = competition_admins.competition_id AND c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.cup_settings') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, INSERT, UPDATE ON TABLE public.cup_settings TO %I',
+            v_user
+          );
+          EXECUTE 'ALTER TABLE public.cup_settings ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS cup_settings_player_select ON public.cup_settings';
+          EXECUTE 'DROP POLICY IF EXISTS cup_settings_player_insert ON public.cup_settings';
+          EXECUTE 'DROP POLICY IF EXISTS cup_settings_player_update ON public.cup_settings';
+          EXECUTE format(
+            'CREATE POLICY cup_settings_player_select ON public.cup_settings FOR SELECT TO %I USING (true)',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY cup_settings_player_insert ON public.cup_settings FOR INSERT TO %I WITH CHECK (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_settings.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY cup_settings_player_update ON public.cup_settings FOR UPDATE TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_settings.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))))) WITH CHECK (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_settings.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.cup_registrations') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.cup_registrations TO %I',
+            v_user
+          );
+          EXECUTE 'ALTER TABLE public.cup_registrations ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS cup_registrations_player_select ON public.cup_registrations';
+          EXECUTE 'DROP POLICY IF EXISTS cup_registrations_player_insert ON public.cup_registrations';
+          EXECUTE 'DROP POLICY IF EXISTS cup_registrations_player_update ON public.cup_registrations';
+          EXECUTE 'DROP POLICY IF EXISTS cup_registrations_player_delete ON public.cup_registrations';
+          EXECUTE format(
+            'CREATE POLICY cup_registrations_player_select ON public.cup_registrations FOR SELECT TO %I USING (true)',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY cup_registrations_player_insert ON public.cup_registrations FOR INSERT TO %I WITH CHECK (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY cup_registrations_player_update ON public.cup_registrations FOR UPDATE TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))))) WITH CHECK (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY cup_registrations_player_delete ON public.cup_registrations FOR DELETE TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            v_user
+          );
+        END IF;
+
+        FOREACH tbl IN ARRAY ARRAY[
+          'cup_matches',
+          'cup_match_games',
+          'cup_vods'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format(
+              'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I',
+              tbl,
+              v_user
+            );
+            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_select', tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_insert', tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_update', tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_delete', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR SELECT TO %I USING (true)',
+              tbl || '_player_select',
+              tbl,
+              v_user
+            );
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR INSERT TO %I WITH CHECK (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+              tbl || '_player_insert',
+              tbl,
+              v_user,
+              tbl
+            );
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR UPDATE TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))))) WITH CHECK (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+              tbl || '_player_update',
+              tbl,
+              v_user,
+              tbl,
+              tbl
+            );
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR DELETE TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+              tbl || '_player_delete',
+              tbl,
+              v_user,
+              tbl
+            );
+          END IF;
+        END LOOP;
+
+        IF to_regclass('public.competition_discord_channels') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, DELETE ON TABLE public.competition_discord_channels TO %I',
+            v_user
+          );
+          EXECUTE 'ALTER TABLE public.competition_discord_channels ENABLE ROW LEVEL SECURITY';
+          EXECUTE 'DROP POLICY IF EXISTS competition_discord_channels_player_select ON public.competition_discord_channels';
+          EXECUTE 'DROP POLICY IF EXISTS competition_discord_channels_player_delete ON public.competition_discord_channels';
+          EXECUTE format(
+            'CREATE POLICY competition_discord_channels_player_select ON public.competition_discord_channels FOR SELECT TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = competition_discord_channels.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY competition_discord_channels_player_delete ON public.competition_discord_channels FOR DELETE TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = competition_discord_channels.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            v_user
+          );
+        END IF;
+
         IF to_regprocedure('public.player_unlink_own_discord()') IS NOT NULL THEN
           EXECUTE format(
             'GRANT EXECUTE ON FUNCTION public.player_unlink_own_discord() TO %I',
@@ -378,7 +566,12 @@ export async function ensurePlayerWebRole(
           'clip_exports_id_seq',
           'clip_render_jobs_id_seq',
           'match_review_flags_id_seq',
-          'discord_link_tokens_id_seq'
+          'discord_link_tokens_id_seq',
+          'competitions_id_seq',
+          'cup_registrations_id_seq',
+          'cup_matches_id_seq',
+          'cup_match_games_id_seq',
+          'cup_vods_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(

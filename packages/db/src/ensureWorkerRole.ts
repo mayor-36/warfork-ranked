@@ -110,7 +110,13 @@ export async function ensureWorkerRole(
           'clip_exports',
           'clip_render_jobs',
           'r2_usage_snapshots',
-          'discord_link_tokens'
+          'discord_link_tokens',
+          'competitions',
+          'cup_settings',
+          'cup_registrations',
+          'cup_matches',
+          'cup_match_games',
+          'cup_vods'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -137,7 +143,8 @@ export async function ensureWorkerRole(
           'slur_rules',
           'slur_allowlist',
           'clip_permissions',
-          'clip_render_presets'
+          'clip_render_presets',
+          'pickup_mappools'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
@@ -158,7 +165,12 @@ export async function ensureWorkerRole(
           'clips_id_seq',
           'clip_exports_id_seq',
           'clip_render_jobs_id_seq',
-          'r2_usage_snapshots_id_seq'
+          'r2_usage_snapshots_id_seq',
+          'competitions_id_seq',
+          'cup_registrations_id_seq',
+          'cup_matches_id_seq',
+          'cup_match_games_id_seq',
+          'cup_vods_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(
@@ -181,7 +193,11 @@ export async function ensureWorkerRole(
           'pickup_queue_entries',
           'pickup_match_players',
           'pickup_active_players',
-          'discord_feed_deliveries'
+          'discord_feed_deliveries',
+          'competition_host_permissions',
+          'competition_admins',
+          'competition_discord_channels',
+          'competition_event_deliveries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);
@@ -200,7 +216,13 @@ export async function ensureWorkerRole(
         FOREACH tbl IN ARRAY ARRAY[
           'clips',
           'clip_exports',
-          'clip_render_jobs'
+          'clip_render_jobs',
+          'competitions',
+          'cup_settings',
+          'cup_registrations',
+          'cup_matches',
+          'cup_match_games',
+          'cup_vods'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_worker_all', tbl);
