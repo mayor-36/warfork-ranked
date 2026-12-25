@@ -1922,4 +1922,242 @@ describe("startIndependentSftpPoller", () => {
     expect(outageFiles.has(`${BASE_PATH}/matchlogs/${matchA.matchUuid}.json`)).toBe(true);
     expect(outageFiles.has(`${BASE_PATH}/matchlogs/processed/${matchA.matchUuid}.json`)).toBe(false);
   });
+
+  it("archives already-ingested oversized-demo matches when archiveProcessed=true (P1B-09)", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const demoFilename =
+      "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_TETO_Maine_auto9417.wfdz22";
+    const validMatch = createValidMatchLog({ demoFilename: null });
+
+    const { client, files } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoFilename,
+            type: "-",
+            size: MAX_DEMO_BYTES + 1024,
+            modifyTime: nowMs - 30_000,
+          },
+        ],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: `${validMatch.matchUuid}.json`,
+            type: "-",
+            size: 1000,
+            modifyTime: nowMs - 30_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/${validMatch.matchUuid}.json`]:
+          JSON.stringify(validMatch),
+      },
+    });
+
+    const uploadDemoSpy = vi.fn();
+    const attachDemoSpy = vi.fn();
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: { enabled: true, uploadDemo: uploadDemoSpy },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: vi.fn(),
+      findExistingMatchesFn: async () =>
+        new Map([
+          [
+            validMatch.matchUuid,
+            { matchUuid: validMatch.matchUuid, matchId: 55, hasDemo: false },
+          ],
+        ]),
+      attachMatchDemoFn: attachDemoSpy,
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(summary.skippedDuplicates).toBe(1);
+    expect(summary.archived).toBe(1);
+    expect(uploadDemoSpy).not.toHaveBeenCalled();
+    expect(attachDemoSpy).not.toHaveBeenCalled();
+    expect(
+      entries.some((e) => e.event === "sftp_demo_oversized_skipping_upload"),
+    ).toBe(true);
+    expect(
+      files.has(`${BASE_PATH}/matchlogs/processed/${validMatch.matchUuid}.json`),
+    ).toBe(true);
+  });
+
+  it("stops re-polling oversized-demo and expired demo-less matches when archiveProcessed=false, while still retrying transient R2 failures (P1B-09)", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const oversizedDemo =
+      "2026-08-27_17-10_duel_wfdm12_ESCAPE_twinks_vs_TETO_Maine_auto9417.wfdz22";
+    const matchOversized = createValidMatchLog({
+      matchUuid: "1787850600_duel_wfdm12_over01",
+      demoFilename: null,
+    });
+    const matchExpired = createValidMatchLog({
+      matchUuid: "1787850600_duel_wfdm12_expr01",
+      map: "wfdm2",
+      demoFilename: null,
+    });
+    const r2Demo =
+      "2026-08-27_17-20_duel_wfdm5_ESCAPE_twinks_vs_TETO_Maine_auto9418.wfdz22";
+    const matchR2Retry = createValidMatchLog({
+      matchUuid: "1787851200_duel_wfdm5_r2rt01",
+      map: "wfdm5",
+      startedAt: "2026-08-27T17:20:00Z",
+      endedAt: "2026-08-27T17:30:00Z",
+      demoFilename: null,
+    });
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: oversizedDemo,
+            type: "-",
+            size: MAX_DEMO_BYTES + 1,
+            modifyTime: nowMs - 60_000,
+          },
+          {
+            name: r2Demo,
+            type: "-",
+            size: 128,
+            modifyTime: nowMs - 60_000,
+          },
+        ],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: `${matchOversized.matchUuid}.json`,
+            type: "-",
+            size: 1000,
+            modifyTime: nowMs - 120_000,
+          },
+          {
+            name: `${matchExpired.matchUuid}.json`,
+            type: "-",
+            size: 1000,
+            modifyTime: nowMs - 120_000,
+          },
+          {
+            name: `${matchR2Retry.matchUuid}.json`,
+            type: "-",
+            size: 1000,
+            modifyTime: nowMs - 120_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/${matchOversized.matchUuid}.json`]:
+          JSON.stringify(matchOversized),
+        [`${BASE_PATH}/matchlogs/${matchExpired.matchUuid}.json`]:
+          JSON.stringify(matchExpired),
+        [`${BASE_PATH}/matchlogs/${matchR2Retry.matchUuid}.json`]:
+          JSON.stringify(matchR2Retry),
+        [`${BASE_PATH}/demos/server/${r2Demo}`]: Buffer.from("valid-demo-data"),
+      },
+    });
+
+    const getSpy = vi.spyOn(client, "get");
+    const terminalDemoBackfillUuids = new Set<string>();
+    const existingMap = new Map([
+      [
+        matchOversized.matchUuid,
+        { matchUuid: matchOversized.matchUuid, matchId: 61, hasDemo: false },
+      ],
+      [
+        matchExpired.matchUuid,
+        { matchUuid: matchExpired.matchUuid, matchId: 62, hasDemo: false },
+      ],
+      [
+        matchR2Retry.matchUuid,
+        { matchUuid: matchR2Retry.matchUuid, matchId: 63, hasDemo: false },
+      ],
+    ]);
+
+    const attachDemoSpy = vi.fn(async () => {});
+    let r2ShouldFail = true;
+    const uploadDemoSpy = vi.fn(async () => {
+      if (r2ShouldFail) {
+        throw new Error("R2 transient 503");
+      }
+      return "demos/duel/2026/08/auto9418.wfdz22";
+    });
+
+    // Poll 1: oversized & expired become terminal; R2 outage defers matchR2Retry
+    const poll1 = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: false,
+      r2Uploader: { enabled: true, uploadDemo: uploadDemoSpy },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: vi.fn(),
+      findExistingMatchesFn: async () => new Map(existingMap),
+      attachMatchDemoFn: attachDemoSpy,
+      terminalDemoBackfillUuids,
+      logger,
+      now: () => nowMs,
+      missingDemoGraceMs: 45_000,
+    });
+
+    expect(poll1.skippedDuplicates).toBe(2);
+    expect(poll1.deferred).toBe(1);
+    expect(poll1.errors).toBe(1);
+    expect(terminalDemoBackfillUuids.has(matchOversized.matchUuid)).toBe(true);
+    expect(terminalDemoBackfillUuids.has(matchExpired.matchUuid)).toBe(true);
+    expect(terminalDemoBackfillUuids.has(matchR2Retry.matchUuid)).toBe(false);
+
+    const oversizedLogsAfterPoll1 = entries.filter(
+      (e) => e.event === "sftp_demo_oversized_skipping_upload",
+    ).length;
+    expect(oversizedLogsAfterPoll1).toBe(1);
+
+    // Poll 2: R2 recovers. Oversized & expired MUST be skipped in prefilter (zero get() calls for them),
+    // while matchR2Retry MUST still be downloaded and backfilled.
+    getSpy.mockClear();
+    r2ShouldFail = false;
+
+    const poll2 = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: false,
+      r2Uploader: { enabled: true, uploadDemo: uploadDemoSpy },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: vi.fn(),
+      findExistingMatchesFn: async () => new Map(existingMap),
+      attachMatchDemoFn: attachDemoSpy,
+      terminalDemoBackfillUuids,
+      logger,
+      now: () => nowMs + 45_000,
+      missingDemoGraceMs: 45_000,
+    });
+
+    expect(poll2.skippedDuplicates).toBe(3);
+    expect(poll2.demosUploaded).toBe(1);
+    expect(attachDemoSpy).toHaveBeenCalledTimes(1);
+    expect(attachDemoSpy).toHaveBeenCalledWith(
+      63,
+      expect.objectContaining({
+        demoFilename: r2Demo,
+        demoR2Key: "demos/duel/2026/08/auto9418.wfdz22",
+      }),
+      SAMPLE_SERVER.id,
+    );
+
+    // Verify oversized & expired JSON files were NOT re-downloaded in Poll 2
+    const fetchedPaths = getSpy.mock.calls.map((c) => c[0]);
+    expect(fetchedPaths).not.toContain(
+      `${BASE_PATH}/matchlogs/${matchOversized.matchUuid}.json`,
+    );
+    expect(fetchedPaths).not.toContain(
+      `${BASE_PATH}/matchlogs/${matchExpired.matchUuid}.json`,
+    );
+    expect(
+      entries.filter((e) => e.event === "sftp_demo_oversized_skipping_upload")
+        .length,
+    ).toBe(1);
+  });
 });

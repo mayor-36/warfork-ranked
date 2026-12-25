@@ -28,6 +28,7 @@ import {
   type ApplyDuelRatingResult,
 } from "./applyDuelRating.js";
 import { recalculateRegionRatingsTx } from "./replayRegion.js";
+import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
 import type { Logger } from "../logger.js";
 import {
   queryLeaderboardRanksForScope,
@@ -184,7 +185,7 @@ export async function ingestMatch(
   const resolvedDemoSizeBytes = options.demoSizeBytes ?? null;
   const resolvedDemoR2Key = options.demoR2Key ?? null;
 
-  return db.transaction(async (tx) => {
+  const ingestResult: IngestMatchResult = await db.transaction(async (tx) => {
     // 1. Server resolution (needed for per-region lock and (server_id, match_uuid) uniqueness)
     const serverRows = await tx
       .select({ id: servers.id, region: servers.region })
@@ -394,14 +395,60 @@ export async function ingestMatch(
 
       const includeRankDeltas = options.includeRankDeltas === true;
       const steamIds = [player0.steamId, player1.steamId];
-      const mapRegistered = await isMapRegisteredForGametype(
-        tx,
-        normalizedMap,
-        match.gametype,
-      );
+      const [mapRegistered, newerRegionMatches] = await Promise.all([
+        isMapRegisteredForGametype(tx, normalizedMap, match.gametype),
+        tx
+          .select({ id: matches.id })
+          .from(matches)
+          .where(
+            and(
+              eq(matches.gametype, match.gametype),
+              eq(matches.region, matchRegion),
+              eq(matches.isRanked, true),
+              eq(matches.isHidden, false),
+              ne(matches.id, insertedMatch.id),
+              gt(matches.endedAt, endedAt),
+            ),
+          )
+          .limit(1),
+      ]);
 
-      const [ranksBeforeOverall, ranksBeforeMap, newerRegionMatches] =
-        await Promise.all([
+      let dualResult;
+      let ranksBeforeOverall: Map<string, number>;
+      let ranksBeforeMap: Map<string, number>;
+      let ranksAfterOverall: Map<string, number>;
+      let ranksAfterMap: Map<string, number>;
+
+      if (newerRegionMatches.length > 0) {
+        const replay = await recalculateRegionRatingsTx(tx, {
+          gametype: match.gametype,
+          seasonId,
+          region: matchRegion,
+          targetMatchId: insertedMatch.id,
+          captureTargetRanksBefore: includeRankDeltas,
+          captureTargetRanksAfter: true,
+        });
+        outOfOrderReplayed = true;
+        options.logger?.warn("match_ingested_out_of_order_replayed", {
+          matchId: insertedMatch.id,
+          matchUuid: match.matchUuid,
+          region: matchRegion,
+          gametype: match.gametype,
+          endedAt: endedAt.toISOString(),
+          matchesReplayed: replay.matchesReplayed,
+        });
+        if (!replay.targetResult) {
+          throw new Error(
+            `Scoped regional replay did not produce rating result for match id=${insertedMatch.id}`,
+          );
+        }
+        dualResult = replay.targetResult;
+        ranksBeforeOverall = replay.targetRanksBeforeOverall;
+        ranksBeforeMap = replay.targetRanksBeforeMap;
+        ranksAfterOverall = replay.targetRanksAfterOverall;
+        ranksAfterMap = replay.targetRanksAfterMap;
+      } else {
+        [ranksBeforeOverall, ranksBeforeMap] = await Promise.all([
           includeRankDeltas
             ? queryLeaderboardRanksForScope(tx, {
                 gametype: match.gametype,
@@ -420,46 +467,8 @@ export async function ingestMatch(
                 steamIds,
               })
             : Promise.resolve(new Map<string, number>()),
-          tx
-            .select({ id: matches.id })
-            .from(matches)
-            .where(
-              and(
-                eq(matches.gametype, match.gametype),
-                eq(matches.region, matchRegion),
-                eq(matches.isRanked, true),
-                eq(matches.isHidden, false),
-                ne(matches.id, insertedMatch.id),
-                gt(matches.endedAt, endedAt),
-              ),
-            )
-            .limit(1),
         ]);
 
-      let dualResult;
-      if (newerRegionMatches.length > 0) {
-        const replay = await recalculateRegionRatingsTx(tx, {
-          gametype: match.gametype,
-          seasonId,
-          region: matchRegion,
-          targetMatchId: insertedMatch.id,
-        });
-        outOfOrderReplayed = true;
-        options.logger?.warn("match_ingested_out_of_order_replayed", {
-          matchId: insertedMatch.id,
-          matchUuid: match.matchUuid,
-          region: matchRegion,
-          gametype: match.gametype,
-          endedAt: endedAt.toISOString(),
-          matchesReplayed: replay.matchesReplayed,
-        });
-        if (!replay.targetResult) {
-          throw new Error(
-            `Scoped regional replay did not produce rating result for match id=${insertedMatch.id}`,
-          );
-        }
-        dualResult = replay.targetResult;
-      } else {
         dualResult = await applyDuelMatchRatingsForScopes(tx, {
           matchId: insertedMatch.id,
           gametype: match.gametype,
@@ -474,28 +483,28 @@ export async function ingestMatch(
           team0Index: team0.teamIndex,
           team1Index: team1.teamIndex,
         });
+
+        [ranksAfterOverall, ranksAfterMap] = await Promise.all([
+          queryLeaderboardRanksForScope(tx, {
+            gametype: match.gametype,
+            seasonId,
+            region: matchRegion,
+            mapName: ALL_MAPS_SCOPE,
+            steamIds,
+          }),
+          dualResult.map !== null
+            ? queryLeaderboardRanksForScope(tx, {
+                gametype: match.gametype,
+                seasonId,
+                region: matchRegion,
+                mapName: normalizedMap,
+                steamIds,
+              })
+            : Promise.resolve(new Map<string, number>()),
+        ]);
       }
       ratingResult = dualResult.overall;
       mapRatingResult = dualResult.map;
-
-      const [ranksAfterOverall, ranksAfterMap] = await Promise.all([
-        queryLeaderboardRanksForScope(tx, {
-          gametype: match.gametype,
-          seasonId,
-          region: matchRegion,
-          mapName: ALL_MAPS_SCOPE,
-          steamIds,
-        }),
-        dualResult.map !== null
-          ? queryLeaderboardRanksForScope(tx, {
-              gametype: match.gametype,
-              seasonId,
-              region: matchRegion,
-              mapName: normalizedMap,
-              steamIds,
-            })
-          : Promise.resolve(new Map<string, number>()),
-      ]);
 
       const p0Clean = resolveCleanPlayerName(player0.rawName);
       const p1Clean = resolveCleanPlayerName(player1.rawName);
@@ -622,6 +631,12 @@ export async function ingestMatch(
       outOfOrderReplayed,
     };
   });
+
+  if (ingestResult.status === "ingested") {
+    invalidateRatingsSnapshotCache(ingestResult.region);
+  }
+
+  return ingestResult;
 }
 
 export {

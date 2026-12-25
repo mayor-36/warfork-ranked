@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { normalizeMapSlug } from "@warfork-ranked/shared";
+import { ALL_MAPS_SCOPE, normalizeMapSlug } from "@warfork-ranked/shared";
 import {
   maps,
   matches,
@@ -13,17 +13,26 @@ import {
   type DbTransaction,
   type DualScopeDuelRatingResult,
 } from "./applyDuelRating.js";
+import { queryLeaderboardRanksForScope } from "./ranks.js";
 
 export interface RecalculateRegionRatingsParams {
   gametype: string;
   seasonId: string;
   region: string;
   targetMatchId?: number;
+  captureTargetRanksBefore?: boolean;
+  captureTargetRanksAfter?: boolean;
+  applyMatchRatingsFn?: typeof applyDuelMatchRatingsForScopes;
+  queryRanksFn?: typeof queryLeaderboardRanksForScope;
 }
 
 export interface RecalculateRegionRatingsResult {
   matchesReplayed: number;
   targetResult: DualScopeDuelRatingResult | null;
+  targetRanksBeforeOverall: Map<string, number>;
+  targetRanksBeforeMap: Map<string, number>;
+  targetRanksAfterOverall: Map<string, number>;
+  targetRanksAfterMap: Map<string, number>;
 }
 
 /**
@@ -115,7 +124,15 @@ export async function recalculateRegionRatingsTx(
     }
   }
 
+  const applyRatings =
+    params.applyMatchRatingsFn ?? applyDuelMatchRatingsForScopes;
+  const queryRanks = params.queryRanksFn ?? queryLeaderboardRanksForScope;
+
   let targetResult: DualScopeDuelRatingResult | null = null;
+  let targetRanksBeforeOverall = new Map<string, number>();
+  let targetRanksBeforeMap = new Map<string, number>();
+  let targetRanksAfterOverall = new Map<string, number>();
+  let targetRanksAfterMap = new Map<string, number>();
 
   for (const match of rankedMatches) {
     const participants = participantsByMatch.get(match.id) ?? [];
@@ -139,8 +156,31 @@ export async function recalculateRegionRatingsTx(
 
     const normalizedMap = normalizeMapSlug(match.mapName);
     const isMapRegistered = registeredMaps.has(normalizedMap);
+    const isTarget = targetMatchId !== undefined && match.id === targetMatchId;
+    const targetSteamIds = isTarget ? [player0.steamId, player1.steamId] : [];
 
-    const dual = await applyDuelMatchRatingsForScopes(tx, {
+    if (isTarget && params.captureTargetRanksBefore) {
+      [targetRanksBeforeOverall, targetRanksBeforeMap] = await Promise.all([
+        queryRanks(tx, {
+          gametype: match.gametype,
+          seasonId,
+          region: match.region,
+          mapName: ALL_MAPS_SCOPE,
+          steamIds: targetSteamIds,
+        }),
+        isMapRegistered
+          ? queryRanks(tx, {
+              gametype: match.gametype,
+              seasonId,
+              region: match.region,
+              mapName: normalizedMap,
+              steamIds: targetSteamIds,
+            })
+          : Promise.resolve(new Map<string, number>()),
+      ]);
+    }
+
+    const dual = await applyRatings(tx, {
       matchId: match.id,
       gametype: match.gametype,
       region: match.region,
@@ -155,13 +195,37 @@ export async function recalculateRegionRatingsTx(
       team1Index: player1.teamIndex,
     });
 
-    if (targetMatchId !== undefined && match.id === targetMatchId) {
+    if (isTarget) {
       targetResult = dual;
+      if (params.captureTargetRanksAfter) {
+        [targetRanksAfterOverall, targetRanksAfterMap] = await Promise.all([
+          queryRanks(tx, {
+            gametype: match.gametype,
+            seasonId,
+            region: match.region,
+            mapName: ALL_MAPS_SCOPE,
+            steamIds: targetSteamIds,
+          }),
+          dual.map !== null
+            ? queryRanks(tx, {
+                gametype: match.gametype,
+                seasonId,
+                region: match.region,
+                mapName: normalizedMap,
+                steamIds: targetSteamIds,
+              })
+            : Promise.resolve(new Map<string, number>()),
+        ]);
+      }
     }
   }
 
   return {
     matchesReplayed: rankedMatches.length,
     targetResult,
+    targetRanksBeforeOverall,
+    targetRanksBeforeMap,
+    targetRanksAfterOverall,
+    targetRanksAfterMap,
   };
 }

@@ -211,7 +211,7 @@ export async function redactMatchIngestNames(
     ]),
   ];
 
-  const [ruleRows, allowRows, modRows] = await Promise.all([
+  const [ruleRows, allowRows, modRows, hiddenBanRows] = await Promise.all([
     db
       .select({
         id: slurRules.id,
@@ -233,6 +233,22 @@ export async function redactMatchIngestNames(
           .from(playerModeration)
           .where(inArray(playerModeration.steamId, steamIds))
       : Promise.resolve([]),
+    steamIds.length > 0
+      ? db
+          .select({ steamId: playerBans.steamId })
+          .from(playerBans)
+          .where(
+            and(
+              inArray(playerBans.steamId, steamIds),
+              eq(playerBans.hideProfile, true),
+              isNull(playerBans.revokedAt),
+              or(
+                isNull(playerBans.expiresAt),
+                sql`${playerBans.expiresAt} > NOW()`,
+              ),
+            ),
+          )
+      : Promise.resolve([]),
   ]);
 
   const rules: SlurRuleLike[] = ruleRows.map((r) => ({
@@ -250,12 +266,25 @@ export async function redactMatchIngestNames(
       },
     ]),
   );
+  const hiddenBanSteamIds = new Set(hiddenBanRows.map((b) => b.steamId));
+
+  const getModerationForSteam = (
+    steamId: string,
+  ): PlayerModerationOverride | null => {
+    if (hiddenBanSteamIds.has(steamId)) {
+      return {
+        obscureName: true,
+        displayNameOverride: null,
+      };
+    }
+    return modBySteam.get(steamId) ?? null;
+  };
 
   const redactedPlayers = players.map((p) => {
     const resolved = resolvePublicPlayerName({
       rawName: p.rawName,
       cleanName: p.cleanName,
-      moderation: modBySteam.get(p.steamId) ?? null,
+      moderation: getModerationForSteam(p.steamId),
       slurRules: rules,
       slurAllowlist: allowlist,
     });
@@ -270,7 +299,7 @@ export async function redactMatchIngestNames(
     const resolved = resolvePublicPlayerName({
       rawName: a.rawName,
       cleanName: a.cleanName,
-      moderation: modBySteam.get(a.steamId) ?? null,
+      moderation: getModerationForSteam(a.steamId),
       slurRules: rules,
       slurAllowlist: allowlist,
     });

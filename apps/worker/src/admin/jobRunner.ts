@@ -24,6 +24,7 @@ import {
 } from "@warfork-ranked/db";
 import { recalculateRatings } from "../cli/recalculate.js";
 import type { WorkerEnv } from "../env.js";
+import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
 import { shouldUseNeutralDemoKey } from "../ingest/moderation.js";
 import { ingestMatch } from "../ingest/processor.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
@@ -445,6 +446,7 @@ export async function executeClaimedAdminJob(
         }
 
         await db.update(maps).set(updates).where(eq(maps.slug, slug));
+        invalidateRatingsSnapshotCache();
         result.slug = slug;
         break;
       }
@@ -526,6 +528,7 @@ export async function executeClaimedAdminJob(
           localThumbnailsDir: deps.env.localMapThumbnailsDir,
           logger,
         });
+        invalidateRatingsSnapshotCache();
         result = syncRes as unknown as Record<string, unknown>;
         break;
       }
@@ -541,6 +544,7 @@ export async function executeClaimedAdminJob(
             : "all-time";
         const recalcFn = deps.recalculateRatingsFn ?? recalculateRatings;
         const summary = await recalcFn(db, { gametype, seasonId });
+        invalidateRatingsSnapshotCache();
         result = {
           gametype: summary.gametype,
           seasonId: summary.seasonId,
@@ -759,6 +763,10 @@ export async function executeClaimedAdminJob(
             await recalcFn(db, { gametype: validated.gametype });
             replayed = true;
           }
+        }
+
+        if (ingestRes.status === "ingested") {
+          invalidateRatingsSnapshotCache(ingestRes.region);
         }
 
         result = {

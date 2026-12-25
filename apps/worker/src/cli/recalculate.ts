@@ -17,6 +17,7 @@ import {
   type MatchParticipant,
 } from "@warfork-ranked/db";
 import { isMainModule, loadWorkspaceEnv } from "../env.js";
+import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
 import {
   applyDuelMatchRatingsForScopes,
   DEFAULT_SEASON_ID,
@@ -122,7 +123,7 @@ export async function recalculateRatings(
     );
   }
 
-  return db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
     // Prevent concurrent deterministic rating replays and live ingestions from racing
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,
@@ -343,6 +344,9 @@ export async function recalculateRatings(
       topRatings: sortedOverallTop,
     };
   });
+
+  invalidateRatingsSnapshotCache();
+  return result;
 }
 
 async function main(): Promise<void> {

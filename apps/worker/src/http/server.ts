@@ -27,6 +27,7 @@ import {
 import {
   determineWinnerTeam,
   ingestMatch,
+  DEFAULT_SEASON_ID,
   type IngestMatchOptions,
   type IngestMatchResult,
 } from "../ingest/processor.js";
@@ -50,8 +51,31 @@ import {
   verifyBotInternalToken,
   type BotInternalDeps,
 } from "./botInternal.js";
+import {
+  createFixedWindowLimiter,
+  DEFAULT_INTERNAL_AUTH_FAIL_MAX,
+  DEFAULT_INTERNAL_AUTH_FAIL_WINDOW_MS,
+  DEFAULT_INTERNAL_RATE_LIMIT_MAX,
+  DEFAULT_INTERNAL_RATE_LIMIT_WINDOW_MS,
+  extractInternalClientIp,
+} from "./rateLimit.js";
+import {
+  createInternalSnapshotCache,
+  invalidateRatingsSnapshotCache,
+  type CachedSnapshotEntry,
+} from "./snapshotCache.js";
 
 export const MAX_INTERNAL_BODY_BYTES = 256 * 1024;
+export const MAX_INTERNAL_QUERY_PARAM_LENGTH = 32;
+export const SUPPORTED_INTERNAL_GAMETYPES: ReadonlySet<string> = new Set([
+  "duel",
+]);
+export const SUPPORTED_INTERNAL_SEASONS: ReadonlySet<string> = new Set([
+  DEFAULT_SEASON_ID,
+]);
+export const DEFAULT_INTERNAL_KEEP_ALIVE_TIMEOUT_MS = 5_000;
+export const DEFAULT_INTERNAL_HEADERS_TIMEOUT_MS = 10_000;
+export const DEFAULT_INTERNAL_REQUEST_TIMEOUT_MS = 30_000;
 
 export interface InternalApiDependencies {
   db?: Database;
@@ -88,6 +112,13 @@ export interface InternalApiDependencies {
   now?: () => number;
   maxMatchAgeMs?: number;
   logger?: Logger;
+  generalRateLimit?: { windowMs: number; maxRequests: number };
+  authFailureRateLimit?: { windowMs: number; maxFailures: number };
+  ratingsCacheTtlMs?: number;
+  moderationCacheTtlMs?: number;
+  clipPermissionsCacheTtlMs?: number;
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
 }
 
 class PayloadTooLargeError extends Error {
@@ -117,12 +148,48 @@ function sendJson(
   res.end(payload);
 }
 
+function sendPayloadTooLarge(
+  req: IncomingMessage,
+  res: ServerResponse,
+  message: string,
+): void {
+  req.pause();
+  const payload = JSON.stringify({ error: message });
+  res.writeHead(413, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    Connection: "close",
+  });
+  res.end(payload);
+}
+
+function sendCachedSnapshot(
+  req: IncomingMessage,
+  res: ServerResponse,
+  cached: CachedSnapshotEntry,
+): void {
+  if (matchesIfNoneMatch(req.headers["if-none-match"], cached.version)) {
+    res.writeHead(304, {
+      ETag: cached.etag,
+      "Cache-Control": "no-store",
+    });
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ETag: cached.etag,
+  });
+  res.end(cached.serializedBody);
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const contentLengthHeader = req.headers["content-length"];
   if (typeof contentLengthHeader === "string") {
     const declared = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declared) && declared > MAX_INTERNAL_BODY_BYTES) {
-      req.resume();
       throw new PayloadTooLargeError();
     }
   }
@@ -176,6 +243,29 @@ export function createInternalApiServer(
   deps: InternalApiDependencies,
 ): Server {
   const logger = deps.logger ?? defaultLogger;
+  const nowFn = deps.now ?? Date.now;
+
+  const generalLimiter = createFixedWindowLimiter({
+    windowMs:
+      deps.generalRateLimit?.windowMs ?? DEFAULT_INTERNAL_RATE_LIMIT_WINDOW_MS,
+    maxRequests:
+      deps.generalRateLimit?.maxRequests ?? DEFAULT_INTERNAL_RATE_LIMIT_MAX,
+  });
+
+  const authFailLimiter = createFixedWindowLimiter({
+    windowMs:
+      deps.authFailureRateLimit?.windowMs ??
+      DEFAULT_INTERNAL_AUTH_FAIL_WINDOW_MS,
+    maxRequests:
+      deps.authFailureRateLimit?.maxFailures ?? DEFAULT_INTERNAL_AUTH_FAIL_MAX,
+  });
+
+  const snapshotCache = createInternalSnapshotCache({
+    ratingsTtlMs: deps.ratingsCacheTtlMs,
+    moderationTtlMs: deps.moderationCacheTtlMs,
+    clipPermissionsTtlMs: deps.clipPermissionsCacheTtlMs,
+    now: nowFn,
+  });
 
   const lookupServer =
     deps.findServerByTokenHashFn ??
@@ -246,320 +336,387 @@ export function createInternalApiServer(
       return redactMatchIngestNames(deps.db, players, achievements);
     });
 
-  return createServer(async (req, res) => {
+  const authenticateInternalRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    clientIp: string,
+  ): Promise<AuthenticatedServer | null> => {
+    const blocked = authFailLimiter.isBlocked(clientIp, nowFn());
+    if (blocked.blocked) {
+      logger.warn("internal_api_auth_rate_limited", {
+        clientIp,
+        retryAfterSeconds: blocked.retryAfterSeconds,
+      });
+      sendJson(
+        res,
+        429,
+        { error: "Too Many Requests" },
+        { "Retry-After": String(blocked.retryAfterSeconds) },
+      );
+      return null;
+    }
+
+    const token = extractBearerToken(req.headers.authorization);
+    const auth = await authenticateServerToken(token, lookupServer);
+    if (!auth.ok) {
+      authFailLimiter.record(clientIp, nowFn());
+      sendJson(res, auth.status, { error: auth.error });
+      return null;
+    }
+
+    return auth.server;
+  };
+
+  const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
       const pathname = url.pathname;
       const method = (req.method ?? "GET").toUpperCase();
 
-      if (pathname === "/api/internal/health") {
-        if (method !== "GET") {
-          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
-          return;
-        }
-        sendJson(res, 200, { status: "ok" });
-        return;
-      }
-
-      if (pathname === "/api/internal/ratings") {
-        if (method !== "GET") {
-          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
-          return;
-        }
-
-        const token = extractBearerToken(req.headers.authorization);
-        const auth = await authenticateServerToken(token, lookupServer);
-        if (!auth.ok) {
-          sendJson(res, auth.status, { error: auth.error });
-          return;
-        }
-
-        const gametype = url.searchParams.get("gametype")?.trim() || undefined;
-        const seasonId = url.searchParams.get("season")?.trim() || undefined;
-
-        const snapshot = await getSnapshot({
-          region: auth.server.region,
-          gametype,
-          seasonId,
-        });
-        const etag = `"${snapshot.version}"`;
-
-        if (matchesIfNoneMatch(req.headers["if-none-match"], snapshot.version)) {
-          res.writeHead(304, {
-            ETag: etag,
-            "Cache-Control": "no-store",
+      if (pathname.startsWith("/api/internal/")) {
+        const clientIp = extractInternalClientIp(req, deps.getRemoteAddressFn);
+        const rate = generalLimiter.check(clientIp, nowFn());
+        if (!rate.allowed) {
+          logger.warn("internal_api_rate_limited", {
+            clientIp,
+            pathname,
+            retryAfterSeconds: rate.retryAfterSeconds,
           });
-          res.end();
+          sendJson(
+            res,
+            429,
+            { error: "Too Many Requests" },
+            { "Retry-After": String(rate.retryAfterSeconds) },
+          );
           return;
         }
 
-        sendJson(res, 200, snapshot, { ETag: etag });
-        return;
-      }
-
-      if (pathname === "/api/internal/moderation") {
-        if (method !== "GET") {
-          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
-          return;
-        }
-
-        const token = extractBearerToken(req.headers.authorization);
-        const auth = await authenticateServerToken(token, lookupServer);
-        if (!auth.ok) {
-          sendJson(res, auth.status, { error: auth.error });
-          return;
-        }
-
-        const snapshot = await getModSnapshot();
-        const etag = `"${snapshot.version}"`;
-
-        if (matchesIfNoneMatch(req.headers["if-none-match"], snapshot.version)) {
-          res.writeHead(304, {
-            ETag: etag,
-            "Cache-Control": "no-store",
-          });
-          res.end();
-          return;
-        }
-
-        sendJson(res, 200, snapshot, { ETag: etag });
-        return;
-      }
-
-      if (pathname === "/api/internal/clips/permissions") {
-        if (method !== "GET") {
-          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
-          return;
-        }
-
-        const token = extractBearerToken(req.headers.authorization);
-        const auth = await authenticateServerToken(token, lookupServer);
-        if (!auth.ok) {
-          sendJson(res, auth.status, { error: auth.error });
-          return;
-        }
-
-        const snapshot = await getClipPermsSnapshot();
-        const etag = `"${snapshot.version}"`;
-
-        if (matchesIfNoneMatch(req.headers["if-none-match"], snapshot.version)) {
-          res.writeHead(304, {
-            ETag: etag,
-            "Cache-Control": "no-store",
-          });
-          res.end();
-          return;
-        }
-
-        sendJson(res, 200, snapshot, { ETag: etag });
-        return;
-      }
-
-      if (pathname === "/api/internal/moderation/events") {
-        if (method !== "POST") {
-          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
-          return;
-        }
-
-        const token = extractBearerToken(req.headers.authorization);
-        const auth = await authenticateServerToken(token, lookupServer);
-        if (!auth.ok) {
-          sendJson(res, auth.status, { error: auth.error });
-          return;
-        }
-
-        let rawPayload: unknown;
-        try {
-          rawPayload = await readJsonBody(req);
-        } catch (err: unknown) {
-          if (err instanceof PayloadTooLargeError) {
-            sendJson(res, 413, { error: err.message });
+        if (pathname === "/api/internal/health") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
             return;
           }
-          if (err instanceof InvalidJsonError) {
-            sendJson(res, 400, { error: err.message });
+          sendJson(res, 200, { status: "ok" });
+          return;
+        }
+
+        if (pathname === "/api/internal/ratings") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
             return;
           }
-          throw err;
-        }
 
-        const validation = internalModerationEventsBatchSchema.safeParse(rawPayload);
-        if (!validation.success) {
-          sendJson(res, 400, {
-            error: "Invalid moderation events payload.",
-            issues: validation.error.issues.map((issue) => ({
-              path: issue.path.join("."),
-              message: issue.message,
-            })),
-          });
-          return;
-        }
-
-        const recordedCount = await saveModEvents(
-          auth.server.id,
-          validation.data.events,
-        );
-        logger.info("internal_api_moderation_events_recorded", {
-          serverSlug: auth.server.slug,
-          serverId: auth.server.id,
-          count: recordedCount,
-        });
-
-        sendJson(res, 200, {
-          status: "recorded",
-          count: recordedCount,
-        });
-        return;
-      }
-
-      if (pathname === "/api/internal/matches/ingest") {
-        if (method !== "POST") {
-          sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
-          return;
-        }
-
-        const token = extractBearerToken(req.headers.authorization);
-        const auth = await authenticateServerToken(token, lookupServer);
-        if (!auth.ok) {
-          sendJson(res, auth.status, { error: auth.error });
-          return;
-        }
-
-        let rawPayload: unknown;
-        try {
-          rawPayload = await readJsonBody(req);
-        } catch (err: unknown) {
-          if (err instanceof PayloadTooLargeError) {
-            sendJson(res, 413, { error: err.message });
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
             return;
           }
-          if (err instanceof InvalidJsonError) {
-            sendJson(res, 400, { error: err.message });
+
+          const rawGametype = url.searchParams.get("gametype")?.trim() ?? "";
+          let gametype = "duel";
+          if (rawGametype.length > 0) {
+            const normalizedGametype = rawGametype.toLowerCase();
+            if (
+              rawGametype.length > MAX_INTERNAL_QUERY_PARAM_LENGTH ||
+              !SUPPORTED_INTERNAL_GAMETYPES.has(normalizedGametype)
+            ) {
+              sendJson(res, 400, {
+                error: "Unsupported gametype. Supported values: duel.",
+              });
+              return;
+            }
+            gametype = normalizedGametype;
+          }
+
+          const rawSeason = url.searchParams.get("season")?.trim() ?? "";
+          let seasonId = DEFAULT_SEASON_ID;
+          if (rawSeason.length > 0) {
+            if (
+              rawSeason.length > MAX_INTERNAL_QUERY_PARAM_LENGTH ||
+              !SUPPORTED_INTERNAL_SEASONS.has(rawSeason)
+            ) {
+              sendJson(res, 400, {
+                error: `Unsupported season. Supported values: ${DEFAULT_SEASON_ID}.`,
+              });
+              return;
+            }
+            seasonId = rawSeason;
+          }
+
+          const cached = await snapshotCache.getRatings(
+            { region: authServer.region, gametype, seasonId },
+            () =>
+              getSnapshot({
+                region: authServer.region,
+                gametype,
+                seasonId,
+              }),
+          );
+          sendCachedSnapshot(req, res, cached);
+          return;
+        }
+
+        if (pathname === "/api/internal/moderation") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
             return;
           }
-          throw err;
-        }
 
-        const validation = matchLogSchema.safeParse(rawPayload);
-        if (!validation.success) {
-          sendJson(res, 400, {
-            error: "Invalid match log payload.",
-            issues: validation.error.issues.map((issue) => ({
-              path: issue.path.join("."),
-              message: issue.message,
-            })),
-          });
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
+            return;
+          }
+
+          const cached = await snapshotCache.getModeration(() =>
+            getModSnapshot(),
+          );
+          sendCachedSnapshot(req, res, cached);
           return;
         }
 
-        const parsedMatch = validation.data;
-        if (parsedMatch.serverSlug !== auth.server.slug) {
-          logger.warn("internal_api_server_slug_mismatch", {
-            authenticatedSlug: auth.server.slug,
-            payloadServerSlug: parsedMatch.serverSlug,
-            matchUuid: parsedMatch.matchUuid,
-          });
-          sendJson(res, 403, {
-            error: `Match serverSlug "${parsedMatch.serverSlug}" is not authorized for token belonging to "${auth.server.slug}".`,
-          });
+        if (pathname === "/api/internal/clips/permissions") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
+            return;
+          }
+
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
+            return;
+          }
+
+          const cached = await snapshotCache.getClipPermissions(() =>
+            getClipPermsSnapshot(),
+          );
+          sendCachedSnapshot(req, res, cached);
           return;
         }
 
-        const nowMs = (deps.now ?? Date.now)();
-        const maxAgeMs = deps.maxMatchAgeMs ?? MAX_MATCH_AGE_MS;
-        const parsedEndedMs = Date.parse(parsedMatch.endedAt);
-        if (
-          Number.isFinite(parsedEndedMs) &&
-          parsedEndedMs > nowMs + MAX_FUTURE_SKEW_MS
-        ) {
-          sendJson(res, 400, {
-            error: "Match endedAt timestamp is too far in the future.",
-          });
-          return;
-        }
-        if (
-          Number.isFinite(parsedEndedMs) &&
-          Number.isFinite(maxAgeMs) &&
-          maxAgeMs > 0 &&
-          parsedEndedMs < nowMs - maxAgeMs
-        ) {
-          sendJson(res, 400, {
-            error: "Match endedAt timestamp exceeds maximum accepted age.",
-          });
-          return;
-        }
+        if (pathname === "/api/internal/moderation/events") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+            return;
+          }
 
-        const ingestResult = await runIngest(parsedMatch, {
-          expectedServerSlug: auth.server.slug,
-          includeRankDeltas: true,
-          logger,
-        });
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
+            return;
+          }
 
-        if (ingestResult.status === "skipped_duplicate") {
+          let rawPayload: unknown;
+          try {
+            rawPayload = await readJsonBody(req);
+          } catch (err: unknown) {
+            if (err instanceof PayloadTooLargeError) {
+              sendPayloadTooLarge(req, res, err.message);
+              return;
+            }
+            if (err instanceof InvalidJsonError) {
+              sendJson(res, 400, { error: err.message });
+              return;
+            }
+            throw err;
+          }
+
+          const validation =
+            internalModerationEventsBatchSchema.safeParse(rawPayload);
+          if (!validation.success) {
+            sendJson(res, 400, {
+              error: "Invalid moderation events payload.",
+              issues: validation.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+            return;
+          }
+
+          const recordedCount = await saveModEvents(
+            authServer.id,
+            validation.data.events,
+          );
+          logger.info("internal_api_moderation_events_recorded", {
+            serverSlug: authServer.slug,
+            serverId: authServer.id,
+            count: recordedCount,
+          });
+
           sendJson(res, 200, {
-            status: "duplicate",
+            status: "recorded",
+            count: recordedCount,
+          });
+          return;
+        }
+
+        if (pathname === "/api/internal/matches/ingest") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+            return;
+          }
+
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
+            return;
+          }
+
+          let rawPayload: unknown;
+          try {
+            rawPayload = await readJsonBody(req);
+          } catch (err: unknown) {
+            if (err instanceof PayloadTooLargeError) {
+              sendPayloadTooLarge(req, res, err.message);
+              return;
+            }
+            if (err instanceof InvalidJsonError) {
+              sendJson(res, 400, { error: err.message });
+              return;
+            }
+            throw err;
+          }
+
+          const validation = matchLogSchema.safeParse(rawPayload);
+          if (!validation.success) {
+            sendJson(res, 400, {
+              error: "Invalid match log payload.",
+              issues: validation.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+            return;
+          }
+
+          const parsedMatch = validation.data;
+          if (parsedMatch.serverSlug !== authServer.slug) {
+            logger.warn("internal_api_server_slug_mismatch", {
+              authenticatedSlug: authServer.slug,
+              payloadServerSlug: parsedMatch.serverSlug,
+              matchUuid: parsedMatch.matchUuid,
+            });
+            sendJson(res, 403, {
+              error: `Match serverSlug "${parsedMatch.serverSlug}" is not authorized for token belonging to "${authServer.slug}".`,
+            });
+            return;
+          }
+
+          const nowMs = nowFn();
+          const maxAgeMs = deps.maxMatchAgeMs ?? MAX_MATCH_AGE_MS;
+          const parsedEndedMs = Date.parse(parsedMatch.endedAt);
+          if (
+            Number.isFinite(parsedEndedMs) &&
+            parsedEndedMs > nowMs + MAX_FUTURE_SKEW_MS
+          ) {
+            sendJson(res, 400, {
+              error: "Match endedAt timestamp is too far in the future.",
+            });
+            return;
+          }
+          if (
+            Number.isFinite(parsedEndedMs) &&
+            Number.isFinite(maxAgeMs) &&
+            maxAgeMs > 0 &&
+            parsedEndedMs < nowMs - maxAgeMs
+          ) {
+            sendJson(res, 400, {
+              error: "Match endedAt timestamp exceeds maximum accepted age.",
+            });
+            return;
+          }
+
+          const ingestResult = await runIngest(parsedMatch, {
+            expectedServerSlug: authServer.slug,
+            includeRankDeltas: true,
+            logger,
+          });
+
+          if (ingestResult.status === "skipped_duplicate") {
+            sendJson(res, 200, {
+              status: "duplicate",
+              matchUuid: ingestResult.matchUuid,
+              matchId: ingestResult.matchId,
+            });
+            return;
+          }
+
+          if (ingestResult.status === "skipped_bot") {
+            const resolvedRegion = ingestResult.region ?? authServer.region;
+            logger.info("internal_api_match_skipped_bot", {
+              serverSlug: authServer.slug,
+              matchUuid: ingestResult.matchUuid,
+            });
+            sendJson(res, 200, {
+              status: "ingested",
+              skipped: true,
+              matchUuid: ingestResult.matchUuid,
+              matchId: null,
+              region: resolvedRegion,
+              regionLabel: getRegionLabel(resolvedRegion),
+              map: ingestResult.mapName ?? parsedMatch.map.toLowerCase(),
+              isRanked: false,
+              unrankedReason: "bot_present",
+              winnerTeam: determineWinnerTeam(parsedMatch),
+              forfeit: parsedMatch.forfeit,
+              players: [],
+              achievements: [],
+            });
+            return;
+          }
+
+          const resolvedRegion = ingestResult.region ?? authServer.region;
+          snapshotCache.invalidateRatings(resolvedRegion);
+          invalidateRatingsSnapshotCache(resolvedRegion);
+
+          logger.info("internal_api_match_ingested", {
+            serverSlug: authServer.slug,
             matchUuid: ingestResult.matchUuid,
             matchId: ingestResult.matchId,
+            isRanked: ingestResult.isRanked,
+            unrankedReason: ingestResult.unrankedReason,
+            ...(ingestResult.outOfOrderReplayed
+              ? { outOfOrderReplayed: true }
+              : {}),
           });
-          return;
-        }
 
-        if (ingestResult.status === "skipped_bot") {
-          const resolvedRegion = ingestResult.region ?? auth.server.region;
-          logger.info("internal_api_match_skipped_bot", {
-            serverSlug: auth.server.slug,
-            matchUuid: ingestResult.matchUuid,
-          });
+          const redacted = await redactIngest(
+            ingestResult.rankDeltas ?? [],
+            ingestResult.achievements ?? [],
+          );
+
           sendJson(res, 200, {
             status: "ingested",
-            skipped: true,
             matchUuid: ingestResult.matchUuid,
-            matchId: null,
+            matchId: ingestResult.matchId,
             region: resolvedRegion,
             regionLabel: getRegionLabel(resolvedRegion),
             map: ingestResult.mapName ?? parsedMatch.map.toLowerCase(),
-            isRanked: false,
-            unrankedReason: "bot_present",
-            winnerTeam: determineWinnerTeam(parsedMatch),
+            isRanked: ingestResult.isRanked,
+            unrankedReason: ingestResult.unrankedReason,
+            winnerTeam: ingestResult.winnerTeam,
             forfeit: parsedMatch.forfeit,
-            players: [],
-            achievements: [],
+            players: redacted.players,
+            achievements: redacted.achievements,
           });
           return;
         }
-
-        const resolvedRegion = ingestResult.region ?? auth.server.region;
-        logger.info("internal_api_match_ingested", {
-          serverSlug: auth.server.slug,
-          matchUuid: ingestResult.matchUuid,
-          matchId: ingestResult.matchId,
-          isRanked: ingestResult.isRanked,
-          unrankedReason: ingestResult.unrankedReason,
-          ...(ingestResult.outOfOrderReplayed
-            ? { outOfOrderReplayed: true }
-            : {}),
-        });
-
-        const redacted = await redactIngest(
-          ingestResult.rankDeltas ?? [],
-          ingestResult.achievements ?? [],
-        );
-
-        sendJson(res, 200, {
-          status: "ingested",
-          matchUuid: ingestResult.matchUuid,
-          matchId: ingestResult.matchId,
-          region: resolvedRegion,
-          regionLabel: getRegionLabel(resolvedRegion),
-          map: ingestResult.mapName ?? parsedMatch.map.toLowerCase(),
-          isRanked: ingestResult.isRanked,
-          unrankedReason: ingestResult.unrankedReason,
-          winnerTeam: ingestResult.winnerTeam,
-          forfeit: parsedMatch.forfeit,
-          players: redacted.players,
-          achievements: redacted.achievements,
-        });
-        return;
       }
 
       if (
@@ -614,7 +771,7 @@ export function createInternalApiServer(
           rawPayload = await readJsonBody(req);
         } catch (err: unknown) {
           if (err instanceof PayloadTooLargeError) {
-            sendJson(res, 413, { error: err.message });
+            sendPayloadTooLarge(req, res, err.message);
             return;
           }
           if (err instanceof InvalidJsonError) {
@@ -698,6 +855,14 @@ export function createInternalApiServer(
       }
     }
   });
+
+  server.keepAliveTimeout = DEFAULT_INTERNAL_KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout =
+    deps.headersTimeoutMs ?? DEFAULT_INTERNAL_HEADERS_TIMEOUT_MS;
+  server.requestTimeout =
+    deps.requestTimeoutMs ?? DEFAULT_INTERNAL_REQUEST_TIMEOUT_MS;
+
+  return server;
 }
 
 export async function startInternalApiServer(
@@ -735,5 +900,6 @@ export async function stopInternalApiServer(server: Server): Promise<void> {
         resolve();
       }
     });
+    server.closeIdleConnections?.();
   });
 }

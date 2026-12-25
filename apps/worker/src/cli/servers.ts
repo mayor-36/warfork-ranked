@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { asc, eq, notInArray } from "drizzle-orm";
+import { and, asc, eq, isNull, notInArray } from "drizzle-orm";
 import {
   serverEntrySchema,
   serversConfigSchema,
@@ -406,10 +406,36 @@ export async function setServerActive(
 export async function rotateServerApiToken(
   db: ServersDbClient,
   rawSlug: string,
-): Promise<{ slug: string; token: string; tokenHash: string }> {
+): Promise<{
+  slug: string;
+  token: string;
+  tokenHash: string;
+  isActive: boolean;
+  warning?: string;
+}> {
   const slug = rawSlug.trim().toLowerCase();
   if (!slug) {
     throw new Error("Server slug must not be empty.");
+  }
+
+  const [existing] = await db
+    .select({
+      slug: servers.slug,
+      isActive: servers.isActive,
+      archivedAt: servers.archivedAt,
+    })
+    .from(servers)
+    .where(eq(servers.slug, slug))
+    .limit(1);
+
+  if (!existing) {
+    throw new Error(`No server found with slug "${slug}".`);
+  }
+
+  if (existing.archivedAt !== null) {
+    throw new Error(
+      `Cannot rotate API token for archived server "${existing.slug}". Restore the server before rotating its token.`,
+    );
   }
 
   const token = generateApiToken();
@@ -417,15 +443,27 @@ export async function rotateServerApiToken(
 
   const [updated] = await db
     .update(servers)
-    .set({ apiTokenHash: tokenHash })
-    .where(eq(servers.slug, slug))
-    .returning({ slug: servers.slug });
+    .set({ apiTokenHash: tokenHash, updatedAt: new Date() })
+    .where(and(eq(servers.slug, slug), isNull(servers.archivedAt)))
+    .returning({ slug: servers.slug, isActive: servers.isActive });
 
   if (!updated) {
-    throw new Error(`No server found with slug "${slug}".`);
+    throw new Error(
+      `Cannot rotate API token for archived server "${existing.slug}". Restore the server before rotating its token.`,
+    );
   }
 
-  return { slug: updated.slug, token, tokenHash };
+  return {
+    slug: updated.slug,
+    token,
+    tokenHash,
+    isActive: updated.isActive,
+    ...(updated.isActive
+      ? {}
+      : {
+          warning: `Server "${updated.slug}" is currently inactive (isActive=false); its token will be rejected with 403 until enabled.`,
+        }),
+  };
 }
 
 /**
@@ -442,7 +480,7 @@ export async function revokeServerApiToken(
 
   const [updated] = await db
     .update(servers)
-    .set({ apiTokenHash: null })
+    .set({ apiTokenHash: null, updatedAt: new Date() })
     .where(eq(servers.slug, slug))
     .returning();
 
@@ -584,6 +622,9 @@ async function main(): Promise<void> {
         console.log(
           `Rotated API token for server "${rotated.slug}".`,
         );
+        if (rotated.warning) {
+          console.warn(`Warning: ${rotated.warning}`);
+        }
         console.log(
           `Save this plaintext token once in the game node's sidecar config (chmod 600):`,
         );

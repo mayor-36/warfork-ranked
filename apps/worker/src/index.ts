@@ -310,6 +310,7 @@ export async function startWorkerDaemon(
     number,
     Map<string, DemoStabilityObservation>
   >();
+  const sftpTerminalDemoBackfillsByServer = new Map<number, Set<string>>();
   const MAX_TRACKED_FAILURES_PER_SERVER = 2_000;
   const MAX_TRACKED_DEMOS_PER_SERVER = 2_000;
 
@@ -374,6 +375,16 @@ export async function startWorkerDaemon(
         demoObservationCache.clear();
       }
 
+      let terminalDemoBackfillUuids =
+        sftpTerminalDemoBackfillsByServer.get(server.id);
+      if (!terminalDemoBackfillUuids) {
+        terminalDemoBackfillUuids = new Set<string>();
+        sftpTerminalDemoBackfillsByServer.set(
+          server.id,
+          terminalDemoBackfillUuids,
+        );
+      }
+
       const summary = await pollServerSftp(db, server, {
         dryRun: cliArgs.dryRun,
         archiveProcessed: env.sftpArchiveProcessed,
@@ -383,6 +394,7 @@ export async function startWorkerDaemon(
         operationTimeoutMs: env.sftpOperationTimeoutMs,
         failureCounts,
         demoObservationCache,
+        terminalDemoBackfillUuids,
         signal,
         onDemoAttachedFn: cliArgs.dryRun
           ? undefined

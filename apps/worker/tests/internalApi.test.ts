@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Server } from "node:http";
+import http, { type Server } from "node:http";
 import type { MatchLog } from "@warfork-ranked/shared";
 import {
   extractBearerToken,
@@ -10,10 +10,14 @@ import {
 } from "../src/http/auth.js";
 import {
   createInternalApiServer,
+  DEFAULT_INTERNAL_HEADERS_TIMEOUT_MS,
+  DEFAULT_INTERNAL_KEEP_ALIVE_TIMEOUT_MS,
+  DEFAULT_INTERNAL_REQUEST_TIMEOUT_MS,
   MAX_INTERNAL_BODY_BYTES,
   startInternalApiServer,
   stopInternalApiServer,
 } from "../src/http/server.js";
+import { normalizeClientIp } from "../src/http/rateLimit.js";
 import type { ClipPermissionsSnapshot } from "../src/clips/permissions.js";
 import type { IngestMatchResult } from "../src/ingest/processor.js";
 import type { ModerationSnapshot } from "../src/ingest/moderation.js";
@@ -575,5 +579,416 @@ describe("Worker internal HTTP API", () => {
       body: JSON.stringify(oldMatch),
     });
     expect(oldRes.status).toBe(400);
+  });
+});
+
+describe("P1B-05 & P1B-12.1: Internal API rate limiting, query validation, snapshot caching, 413 framing, and timeouts", () => {
+  const token = generateApiToken();
+  const serverRecord: AuthenticatedServer = {
+    id: 10,
+    slug: "eu-duel-1",
+    name: "EU Duel 1",
+    region: "eu-west",
+    isActive: true,
+    apiTokenHash: hashApiToken(token),
+  };
+
+  it("validates ?gametype and ?season on /api/internal/ratings without calling getSnapshotFn", async () => {
+    const getSnapshotSpy = vi.fn(async (): Promise<RegionRatingsSnapshot> => ({
+      version: "aaaa1111bbbb2222",
+      region: "eu-west",
+      regionLabel: "EU",
+      gametype: "duel",
+      seasonId: "all-time",
+      registeredMaps: ["wfdm12"],
+      players: {},
+    }));
+
+    const srv = createInternalApiServer({
+      findServerByTokenHashFn: async (hash) =>
+        hash === serverRecord.apiTokenHash ? serverRecord : null,
+      getSnapshotFn: getSnapshotSpy,
+    });
+    const port = await startInternalApiServer(srv, "127.0.0.1", 0);
+    const url = `http://127.0.0.1:${port}`;
+
+    try {
+      const badGt = await fetch(`${url}/api/internal/ratings?gametype=ca`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(badGt.status).toBe(400);
+
+      const longGt = await fetch(
+        `${url}/api/internal/ratings?gametype=${"a".repeat(40)}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(longGt.status).toBe(400);
+
+      const badSeason = await fetch(
+        `${url}/api/internal/ratings?season=random-cache-bust`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(badSeason.status).toBe(400);
+
+      expect(getSnapshotSpy).not.toHaveBeenCalled();
+
+      const okRes = await fetch(
+        `${url}/api/internal/ratings?gametype=DUEL&season=all-time`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(okRes.status).toBe(200);
+      expect(getSnapshotSpy).toHaveBeenCalledTimes(1);
+      expect(getSnapshotSpy).toHaveBeenCalledWith({
+        region: "eu-west",
+        gametype: "duel",
+        seasonId: "all-time",
+      });
+    } finally {
+      await stopInternalApiServer(srv);
+    }
+  });
+
+  it("caches ratings, moderation, and clip-permissions snapshots for zero-DB 304s, invalidates on ingest, and refreshes after TTL", async () => {
+    let nowMs = Date.parse("2026-08-27T17:25:00Z");
+    let ratingsVersion = "1111111111111111";
+
+    const getSnapshotSpy = vi.fn(async (): Promise<RegionRatingsSnapshot> => ({
+      version: ratingsVersion,
+      region: "eu-west",
+      regionLabel: "EU",
+      gametype: "duel",
+      seasonId: "all-time",
+      registeredMaps: ["wfdm12"],
+      players: {},
+    }));
+    const getModSpy = vi.fn(async (): Promise<ModerationSnapshot> => ({
+      version: "2222222222222222",
+      generatedAt: "2026-08-27T17:25:00.000Z",
+      bans: [],
+      slurRules: [],
+      allowlist: [],
+    }));
+    const getClipSpy = vi.fn(async (): Promise<ClipPermissionsSnapshot> => ({
+      version: "3333333333333333",
+      generatedAt: "2026-08-27T17:25:00.000Z",
+      allowedSteamIds: [],
+    }));
+    const ingestSpy = vi.fn(async (): Promise<IngestMatchResult> => ({
+      status: "ingested",
+      matchUuid: "1787850600_duel_wfdm12_a4f9c2",
+      matchId: 202,
+      region: "eu-west",
+      mapName: "wfdm12",
+      isRanked: true,
+      unrankedReason: null,
+      winnerTeam: 0,
+      demoFilename: null,
+      ratingResult: null,
+      mapRatingResult: null,
+      rankDeltas: [],
+      achievements: [],
+    }));
+
+    const srv = createInternalApiServer({
+      findServerByTokenHashFn: async (hash) =>
+        hash === serverRecord.apiTokenHash ? serverRecord : null,
+      getSnapshotFn: getSnapshotSpy,
+      getModerationSnapshotFn: getModSpy,
+      getClipPermissionsSnapshotFn: getClipSpy,
+      ingestMatchFn: ingestSpy,
+      ratingsCacheTtlMs: 15_000,
+      moderationCacheTtlMs: 10_000,
+      clipPermissionsCacheTtlMs: 10_000,
+      now: () => nowMs,
+    });
+    const port = await startInternalApiServer(srv, "127.0.0.1", 0);
+    const url = `http://127.0.0.1:${port}`;
+
+    try {
+      // Ratings: 200 -> 304 -> 200 all served from cache (1 DB call)
+      const r1 = await fetch(`${url}/api/internal/ratings`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(r1.status).toBe(200);
+      const r2 = await fetch(`${url}/api/internal/ratings`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "If-None-Match": `"${ratingsVersion}"`,
+        },
+      });
+      expect(r2.status).toBe(304);
+      const r3 = await fetch(`${url}/api/internal/ratings`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(r3.status).toBe(200);
+      expect(getSnapshotSpy).toHaveBeenCalledTimes(1);
+
+      // Ingest invalidates eu-west ratings cache immediately
+      ratingsVersion = "4444444444444444";
+      const ingestRes = await fetch(`${url}/api/internal/matches/ingest`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(createSampleMatchLog()),
+      });
+      expect(ingestRes.status).toBe(200);
+
+      const r4 = await fetch(`${url}/api/internal/ratings`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "If-None-Match": `"1111111111111111"`,
+        },
+      });
+      expect(r4.status).toBe(200);
+      expect(r4.headers.get("etag")).toBe(`"4444444444444444"`);
+      expect(getSnapshotSpy).toHaveBeenCalledTimes(2);
+
+      // Moderation & clip permissions cached for 304s within TTL
+      const m1 = await fetch(`${url}/api/internal/moderation`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(m1.status).toBe(200);
+      const m2 = await fetch(`${url}/api/internal/moderation`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "If-None-Match": `"2222222222222222"`,
+        },
+      });
+      expect(m2.status).toBe(304);
+      expect(getModSpy).toHaveBeenCalledTimes(1);
+
+      const c1 = await fetch(`${url}/api/internal/clips/permissions`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(c1.status).toBe(200);
+      const c2 = await fetch(`${url}/api/internal/clips/permissions`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "If-None-Match": `"3333333333333333"`,
+        },
+      });
+      expect(c2.status).toBe(304);
+      expect(getClipSpy).toHaveBeenCalledTimes(1);
+
+      // Advancing past TTL triggers refresh
+      nowMs += 20_000;
+      const r5 = await fetch(`${url}/api/internal/ratings`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "If-None-Match": `"4444444444444444"`,
+        },
+      });
+      expect(r5.status).toBe(304);
+      expect(getSnapshotSpy).toHaveBeenCalledTimes(3);
+
+      const m3 = await fetch(`${url}/api/internal/moderation`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "If-None-Match": `"2222222222222222"`,
+        },
+      });
+      expect(m3.status).toBe(304);
+      expect(getModSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      await stopInternalApiServer(srv);
+    }
+  });
+
+  it("enforces per-IP general rate limit and failed-auth throttling without hitting DB once blocked", async () => {
+    let nowMs = 1_700_000_000_000;
+    const lookupSpy = vi.fn(async (hash: string) =>
+      hash === serverRecord.apiTokenHash ? serverRecord : null,
+    );
+
+    const srv = createInternalApiServer({
+      findServerByTokenHashFn: lookupSpy,
+      getSnapshotFn: async () => ({
+        version: "aaaa1111bbbb2222",
+        region: "eu-west",
+        regionLabel: "EU",
+        gametype: "duel",
+        seasonId: "all-time",
+        registeredMaps: [],
+        players: {},
+      }),
+      generalRateLimit: { windowMs: 60_000, maxRequests: 6 },
+      authFailureRateLimit: { windowMs: 60_000, maxFailures: 2 },
+      now: () => nowMs,
+    });
+    const port = await startInternalApiServer(srv, "127.0.0.1", 0);
+    const url = `http://127.0.0.1:${port}`;
+
+    try {
+      // 2 failed auth attempts hit lookupSpy -> 401
+      const f1 = await fetch(`${url}/api/internal/ratings`, {
+        headers: {
+          Authorization: "Bearer wfr_bad_1",
+          "CF-Connecting-IP": "198.51.100.10",
+        },
+      });
+      expect(f1.status).toBe(401);
+
+      const f2 = await fetch(`${url}/api/internal/ratings`, {
+        headers: {
+          Authorization: "Bearer wfr_bad_2",
+          "CF-Connecting-IP": "198.51.100.10",
+        },
+      });
+      expect(f2.status).toBe(401);
+      expect(lookupSpy).toHaveBeenCalledTimes(2);
+
+      // 3rd attempt from same IP is blocked with 429 BEFORE lookupSpy is called
+      const f3 = await fetch(`${url}/api/internal/ratings`, {
+        headers: {
+          Authorization: "Bearer wfr_bad_3",
+          "CF-Connecting-IP": "198.51.100.10",
+        },
+      });
+      expect(f3.status).toBe(429);
+      expect(Number(f3.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+      expect(lookupSpy).toHaveBeenCalledTimes(2);
+
+      // Rotating IPv6 low 64 bits within same /64 shares the same bucket
+      expect(normalizeClientIp("2001:db8:abcd:0012::1")).toBe(
+        normalizeClientIp("2001:db8:abcd:0012:ffff:ffff:ffff:ffff"),
+      );
+      const v6Fail1 = await fetch(`${url}/api/internal/ratings`, {
+        headers: {
+          Authorization: "Bearer wfr_bad_v6_1",
+          "CF-Connecting-IP": "2001:db8:abcd:12::1",
+        },
+      });
+      expect(v6Fail1.status).toBe(401);
+      const v6Fail2 = await fetch(`${url}/api/internal/ratings`, {
+        headers: {
+          Authorization: "Bearer wfr_bad_v6_2",
+          "CF-Connecting-IP": "2001:db8:abcd:12::9999",
+        },
+      });
+      expect(v6Fail2.status).toBe(401);
+      const v6Blocked = await fetch(`${url}/api/internal/ratings`, {
+        headers: {
+          Authorization: "Bearer wfr_bad_v6_3",
+          "CF-Connecting-IP": "2001:db8:abcd:12::abcd",
+        },
+      });
+      expect(v6Blocked.status).toBe(429);
+
+      // General rate limit on a fresh IP (6 allowed, 7th returns 429)
+      for (let i = 0; i < 6; i++) {
+        const res = await fetch(`${url}/api/internal/health`, {
+          headers: { "CF-Connecting-IP": "198.51.100.20" },
+        });
+        expect(res.status).toBe(200);
+      }
+      const overLimit = await fetch(`${url}/api/internal/health`, {
+        headers: { "CF-Connecting-IP": "198.51.100.20" },
+      });
+      expect(overLimit.status).toBe(429);
+      expect(Number(overLimit.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    } finally {
+      await stopInternalApiServer(srv);
+    }
+  });
+
+  it("ignores spoofed proxy headers when socket peer is a public IP", async () => {
+    const srv = createInternalApiServer({
+      getRemoteAddressFn: () => "203.0.113.77",
+      generalRateLimit: { windowMs: 60_000, maxRequests: 2 },
+    });
+    const port = await startInternalApiServer(srv, "127.0.0.1", 0);
+    const url = `http://127.0.0.1:${port}`;
+
+    try {
+      // Attacker sends different CF-Connecting-IP headers on each request,
+      // but because socket peer is public, all bucket under 203.0.113.77
+      const r1 = await fetch(`${url}/api/internal/health`, {
+        headers: { "CF-Connecting-IP": "198.51.100.1" },
+      });
+      expect(r1.status).toBe(200);
+      const r2 = await fetch(`${url}/api/internal/health`, {
+        headers: { "CF-Connecting-IP": "198.51.100.2" },
+      });
+      expect(r2.status).toBe(200);
+      const r3 = await fetch(`${url}/api/internal/health`, {
+        headers: { "CF-Connecting-IP": "198.51.100.3" },
+      });
+      expect(r3.status).toBe(429);
+    } finally {
+      await stopInternalApiServer(srv);
+    }
+  });
+
+  it("sets Connection: close on 413 (Content-Length and chunked), configures timeouts, and calls closeIdleConnections on stop", async () => {
+    const srv = createInternalApiServer({
+      findServerByTokenHashFn: async (hash) =>
+        hash === serverRecord.apiTokenHash ? serverRecord : null,
+    });
+
+    expect(srv.keepAliveTimeout).toBe(DEFAULT_INTERNAL_KEEP_ALIVE_TIMEOUT_MS);
+    expect(srv.headersTimeout).toBe(DEFAULT_INTERNAL_HEADERS_TIMEOUT_MS);
+    expect(srv.requestTimeout).toBe(DEFAULT_INTERNAL_REQUEST_TIMEOUT_MS);
+
+    const closeIdleSpy = vi.spyOn(srv, "closeIdleConnections");
+    const port = await startInternalApiServer(srv, "127.0.0.1", 0);
+
+    try {
+      // 1. Oversized Content-Length -> 413 + Connection: close
+      const clRes = await fetch(`http://127.0.0.1:${port}/api/internal/matches/ingest`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: "x".repeat(MAX_INTERNAL_BODY_BYTES + 64),
+      });
+      expect(clRes.status).toBe(413);
+      expect(clRes.headers.get("connection")?.toLowerCase()).toBe("close");
+
+      // 2. Oversized chunked transfer-encoding (no Content-Length) -> 413 + Connection: close
+      const chunkedOutcome = await new Promise<{
+        statusCode: number | undefined;
+        connectionHeader: string | undefined;
+      }>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/api/internal/matches/ingest",
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+              "Transfer-Encoding": "chunked",
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve({
+              statusCode: res.statusCode,
+              connectionHeader: res.headers.connection,
+            });
+          },
+        );
+        req.on("error", (err) => {
+          // Ignore ECONNRESET after response if server destroys unread body
+          if ((err as NodeJS.ErrnoException).code === "ECONNRESET") {
+            return;
+          }
+          reject(err);
+        });
+        req.write("a".repeat(MAX_INTERNAL_BODY_BYTES + 1024));
+        req.end();
+      });
+
+      expect(chunkedOutcome.statusCode).toBe(413);
+      expect(chunkedOutcome.connectionHeader?.toLowerCase()).toBe("close");
+    } finally {
+      await stopInternalApiServer(srv);
+    }
+
+    expect(closeIdleSpy).toHaveBeenCalled();
   });
 });
