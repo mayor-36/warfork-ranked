@@ -715,11 +715,15 @@ describe("pollServerSftp", () => {
     });
 
     expect(ingestMatchSpy).toHaveBeenCalledTimes(1);
-    expect(ingestMatchSpy).toHaveBeenCalledWith(null, validMatch, {
-      demoFilename,
-      demoSizeBytes: demoPayload.byteLength,
-      demoR2Key: expectedKey,
-    });
+    expect(ingestMatchSpy).toHaveBeenCalledWith(
+      null,
+      validMatch,
+      expect.objectContaining({
+        demoFilename,
+        demoSizeBytes: demoPayload.byteLength,
+        demoR2Key: expectedKey,
+      }),
+    );
 
     expect(client.mkdir).toHaveBeenCalledWith(
       `${BASE_PATH}/matchlogs/processed`,
@@ -805,11 +809,15 @@ describe("pollServerSftp", () => {
     expect(summary.archived).toBe(0);
     expect(client.get).toHaveBeenCalledTimes(1); // Only JSON downloaded, not demo
     expect(client.rename).not.toHaveBeenCalled();
-    expect(ingestMatchSpy).toHaveBeenCalledWith(null, validMatch, {
-      demoFilename,
-      demoSizeBytes: 184320,
-      demoR2Key: null,
-    });
+    expect(ingestMatchSpy).toHaveBeenCalledWith(
+      null,
+      validMatch,
+      expect.objectContaining({
+        demoFilename,
+        demoSizeBytes: 184320,
+        demoR2Key: null,
+      }),
+    );
     expect(
       entries.some((e) => e.event === "r2_disabled_skipping_upload"),
     ).toBe(true);
@@ -913,11 +921,15 @@ describe("pollServerSftp", () => {
     expect(summary.deferred).toBe(0);
     expect(summary.ingested).toBe(1);
     expect(summary.archived).toBe(1);
-    expect(ingestMatchSpy).toHaveBeenCalledWith(null, validMatch, {
-      demoFilename: null,
-      demoSizeBytes: null,
-      demoR2Key: null,
-    });
+    expect(ingestMatchSpy).toHaveBeenCalledWith(
+      null,
+      validMatch,
+      expect.objectContaining({
+        demoFilename: null,
+        demoSizeBytes: null,
+        demoR2Key: null,
+      }),
+    );
   });
 
   it("enforces SSH host-key pinning and disables password fallback when strict mode is enabled", async () => {
@@ -1174,11 +1186,15 @@ describe("pollServerSftp", () => {
     expect(poll2.demosUploaded).toBe(1);
     expect(poll2.archived).toBe(1);
     expect(ingestMatchSpy).not.toHaveBeenCalled();
-    expect(attachMatchDemoSpy).toHaveBeenCalledWith(42, {
-      demoFilename,
-      demoSizeBytes: 4096,
-      demoR2Key: "demos/duel/2026/08/auto9417.wfdz22",
-    });
+    expect(attachMatchDemoSpy).toHaveBeenCalledWith(
+      42,
+      {
+        demoFilename,
+        demoSizeBytes: 4096,
+        demoR2Key: "demos/duel/2026/08/auto9417.wfdz22",
+      },
+      SAMPLE_SERVER.id,
+    );
     expect(entries.some((e) => e.event === "sftp_match_demo_backfilled")).toBe(true);
     expect(files.has(`${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`)).toBe(true);
   });
@@ -1237,7 +1253,7 @@ describe("pollServerSftp", () => {
     expect(files.has(`${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`)).toBe(true);
   });
 
-  it("skips bot matches without uploading demos or ingesting and archives JSON to processed/", async () => {
+  it("ingests bot matches as unranked without uploading bot demos and archives JSON to processed/ (M8)", async () => {
     const { logger, entries } = createTestLogger();
     const nowMs = 1_787_851_200_000;
     const demoFilename =
@@ -1273,7 +1289,19 @@ describe("pollServerSftp", () => {
     });
 
     const uploadDemoSpy = vi.fn(async () => "demos/duel/2026/08/should-not-upload.wfdz22");
-    const ingestMatchSpy = vi.fn();
+    const ingestMatchSpy = vi.fn(async () => ({
+      status: "ingested" as const,
+      matchUuid: botMatch.matchUuid,
+      matchId: 77,
+      region: "eu-west",
+      mapName: "wfdm12",
+      isRanked: false,
+      unrankedReason: "bot_present" as const,
+      winnerTeam: 0,
+      demoFilename: null,
+      ratingResult: null,
+      mapRatingResult: null,
+    }));
 
     const summary = await pollServerSftp(null, SAMPLE_SERVER, {
       dryRun: false,
@@ -1287,17 +1315,163 @@ describe("pollServerSftp", () => {
       now: () => nowMs,
     });
 
-    expect(summary.skippedBots).toBe(1);
-    expect(summary.ingested).toBe(0);
+    expect(summary.skippedBots).toBe(0);
+    expect(summary.ingested).toBe(1);
     expect(summary.demosUploaded).toBe(0);
     expect(summary.archived).toBe(1);
     expect(summary.deferred).toBe(0);
     expect(uploadDemoSpy).not.toHaveBeenCalled();
-    expect(ingestMatchSpy).not.toHaveBeenCalled();
-    expect(entries.some((e) => e.event === "sftp_match_skipped_bot")).toBe(true);
+    expect(ingestMatchSpy).toHaveBeenCalledTimes(1);
+    expect(entries.some((e) => e.event === "sftp_match_ingested")).toBe(true);
     expect(
       files.has(`${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`),
     ).toBe(true);
+  });
+
+  it("quarantines persistently failing files after maxProcessingRetries even when archiveProcessed=false (M4, M5)", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const matchLog = createValidMatchLog({
+      matchUuid: "1787850600_duel_wfdm12_retry1",
+      demoFilename: null,
+    });
+
+    const { client, files } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [],
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: "1787850600_duel_wfdm12_retry1.json",
+            type: "-",
+            size: 1200,
+            modifyTime: nowMs - 120_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850600_duel_wfdm12_retry1.json`]:
+          JSON.stringify(matchLog),
+      },
+    });
+
+    const failureCounts = new Map<string, number>();
+    const failingIngest = vi.fn(async () => {
+      throw new Error("Simulated persistent DB failure");
+    });
+
+    // Poll 1: fails (attempt 1 of 2), not yet quarantined
+    const first = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: false,
+      r2Uploader: { enabled: false, uploadDemo: vi.fn(async () => null) },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: failingIngest,
+      findExistingMatchesFn: async () => new Map(),
+      maxProcessingRetries: 2,
+      failureCounts,
+      logger,
+      now: () => nowMs,
+    });
+    expect(first.errors).toBe(1);
+    expect(files.has(`${BASE_PATH}/matchlogs/rejected/1787850600_duel_wfdm12_retry1.json`)).toBe(false);
+
+    // Poll 2: fails (attempt 2 of 2) -> quarantined to rejected/ even though archiveProcessed=false
+    const second = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: false,
+      r2Uploader: { enabled: false, uploadDemo: vi.fn(async () => null) },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: failingIngest,
+      findExistingMatchesFn: async () => new Map(),
+      maxProcessingRetries: 2,
+      failureCounts,
+      logger,
+      now: () => nowMs,
+    });
+    expect(second.errors).toBe(1);
+    expect(files.has(`${BASE_PATH}/matchlogs/rejected/1787850600_duel_wfdm12_retry1.json`)).toBe(true);
+    expect(entries.some((e) => e.event === "sftp_match_quarantined_after_retries")).toBe(true);
+  });
+
+  it("filters known complete matches before MAX_FILES_PER_POLL cap so new matches are never starved when archiveProcessed=false (M5, M6)", async () => {
+    const { logger } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const matchEntries = [];
+    const fileMap: Record<string, string | Buffer> = {};
+    const existingSet = new Set<string>();
+
+    // Create 105 older already-ingested files
+    for (let i = 0; i < 105; i++) {
+      const uuid = `1787800${String(i).padStart(3, "0")}_duel_wfdm12_old${String(i).padStart(3, "0")}`;
+      const name = `${uuid}.json`;
+      existingSet.add(uuid);
+      matchEntries.push({
+        name,
+        type: "-",
+        size: 500,
+        modifyTime: nowMs - 600_000 + i * 1000,
+      });
+      fileMap[`${BASE_PATH}/matchlogs/${name}`] = "{}";
+    }
+
+    // Add 1 brand-new pending match at the end
+    const newUuid = "1787850600_duel_wfdm12_newest";
+    const newMatch = createValidMatchLog({
+      matchUuid: newUuid,
+      demoFilename: null,
+    });
+    matchEntries.push({
+      name: `${newUuid}.json`,
+      type: "-",
+      size: 1200,
+      modifyTime: nowMs - 120_000,
+    });
+    fileMap[`${BASE_PATH}/matchlogs/${newUuid}.json`] = JSON.stringify(newMatch);
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [],
+        [`${BASE_PATH}/matchlogs`]: matchEntries,
+      },
+      files: fileMap,
+    });
+
+    let receivedServerId: number | undefined;
+    const ingestSpy = vi.fn(async () => ({
+      status: "ingested" as const,
+      matchUuid: newUuid,
+      matchId: 999,
+      region: "eu-west",
+      mapName: "wfdm12",
+      isRanked: true,
+      unrankedReason: null,
+      winnerTeam: 0,
+      demoFilename: null,
+      ratingResult: null,
+      mapRatingResult: null,
+    }));
+
+    const summary = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: false,
+      r2Uploader: { enabled: false, uploadDemo: vi.fn(async () => null) },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestSpy,
+      findExistingMatchUuidsFn: async (uuids, serverId) => {
+        receivedServerId = serverId;
+        return new Set(uuids.filter((u) => existingSet.has(u)));
+      },
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(receivedServerId).toBe(SAMPLE_SERVER.id);
+    expect(summary.skippedDuplicates).toBe(105);
+    expect(summary.ingested).toBe(1);
+    expect(ingestSpy).toHaveBeenCalledTimes(1);
   });
 
   it("buildSsh2ConnectOptions applies keepalive and readyTimeout defaults while honoring explicit overrides", () => {

@@ -9,6 +9,8 @@ services:
       POSTGRES_ADMIN_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-smoke_admin}
       POSTGRES_PLAYER_PASSWORD: ${POSTGRES_PLAYER_PASSWORD:-smoke_player}
       POSTGRES_BOT_PASSWORD: ${POSTGRES_BOT_PASSWORD:-smoke_bot}
+      POSTGRES_WORKER_PASSWORD: ${POSTGRES_WORKER_PASSWORD:-smoke_worker}
+      POSTGRES_CLIP_RENDERER_PASSWORD: ${POSTGRES_CLIP_RENDERER_PASSWORD:-smoke_clip_renderer}
 
   web:
     ports:
@@ -23,11 +25,16 @@ services:
     command: ["--dry-run"]
     volumes: !reset []
     environment:
+      DATABASE_URL: postgresql://warfork_worker:${POSTGRES_WORKER_PASSWORD:-smoke_worker}@postgres:5432/warfork_ranked
       SFTP_HOST: ""
       SFTP_PASSWORD: ""
       SFTP_PRIVATE_KEY_PATH: ""
       SFTP_STRICT_HOST_KEY: "false"
       SFTP_ALLOW_PASSWORD_AUTH: "false"
+
+  clip-renderer:
+    environment:
+      DATABASE_URL: postgresql://warfork_clip_renderer:${POSTGRES_CLIP_RENDERER_PASSWORD:-smoke_clip_renderer}@postgres:5432/warfork_ranked
 
   caddy:
     profiles:

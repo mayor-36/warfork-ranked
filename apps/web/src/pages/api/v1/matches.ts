@@ -6,6 +6,7 @@ import {
   ALLOWED_GAMETYPES,
   isAllowedGametype,
   MAX_API_OFFSET,
+  MIN_SEARCH_QUERY_LENGTH,
   parseBooleanParam,
   parseIntParam,
   sanitizeSearchQuery,
@@ -34,6 +35,13 @@ export const GET: APIRoute = async ({ url }) => {
     }
     const map = sanitizeSearchQuery(params.get("map"));
     const player = sanitizeSearchQuery(params.get("player"));
+    if (player.length > 0 && player.length < MIN_SEARCH_QUERY_LENGTH) {
+      return errorResponse(
+        "BAD_REQUEST",
+        `Player search query must be at least ${MIN_SEARCH_QUERY_LENGTH} characters.`,
+        400,
+      );
+    }
     const rankedOnly = parseBooleanParam(params.get("rankedOnly"), false);
     const limit = parseIntParam(params.get("limit"), 25, 1, 100);
     const offset = parseIntParam(params.get("offset"), 0, 0, MAX_API_OFFSET);

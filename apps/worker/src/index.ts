@@ -304,6 +304,9 @@ export async function startWorkerDaemon(
     logger,
   );
 
+  const sftpFailureCountsByServer = new Map<number, Map<string, number>>();
+  const MAX_TRACKED_FAILURES_PER_SERVER = 2_000;
+
   const sftpLoop = startIndependentSftpPoller({
     intervalMs: env.sftpPollIntervalMs,
     fetchServers: async () =>
@@ -349,6 +352,14 @@ export async function startWorkerDaemon(
         return;
       }
 
+      let failureCounts = sftpFailureCountsByServer.get(server.id);
+      if (!failureCounts) {
+        failureCounts = new Map<string, number>();
+        sftpFailureCountsByServer.set(server.id, failureCounts);
+      } else if (failureCounts.size > MAX_TRACKED_FAILURES_PER_SERVER) {
+        failureCounts.clear();
+      }
+
       const summary = await pollServerSftp(db, server, {
         dryRun: cliArgs.dryRun,
         archiveProcessed: env.sftpArchiveProcessed,
@@ -356,6 +367,7 @@ export async function startWorkerDaemon(
         sftpConfig: sftpAuth,
         pollTimeoutMs: env.sftpPollTimeoutMs,
         operationTimeoutMs: env.sftpOperationTimeoutMs,
+        failureCounts,
         signal,
         onDemoAttachedFn: cliArgs.dryRun
           ? undefined

@@ -1,4 +1,4 @@
-import { and, asc, count, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, count, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
   buildTwitchUrl,
@@ -8,7 +8,6 @@ import {
   isEnabledRegion,
   normalizeCountryCode,
   normalizeMapSlug,
-  REDACTED_NAME,
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import {
@@ -18,7 +17,11 @@ import {
   players,
   type Database,
 } from "@warfork-ranked/db";
-import { sanitizeSearchQuery } from "../format.js";
+import {
+  escapeLikePattern,
+  MIN_SEARCH_QUERY_LENGTH,
+  sanitizeSearchQuery,
+} from "../format.js";
 import {
   loadPublicModerationContext,
   notActivelyBannedSql,
@@ -26,6 +29,59 @@ import {
 
 export const DEFAULT_GAMETYPE = "duel";
 export const DEFAULT_SEASON_ID = "all-time";
+export const MAX_LEADERBOARD_SEARCH_CANDIDATES = 500;
+export const LEADERBOARD_CACHE_TTL_MS = 30_000;
+const MAX_LEADERBOARD_CACHE_ENTRIES = 256;
+
+interface LeaderboardCacheEntry {
+  expiresAtMs: number;
+  value: LeaderboardResult;
+}
+
+const leaderboardCache = new Map<string, LeaderboardCacheEntry>();
+
+export function clearLeaderboardCache(): void {
+  leaderboardCache.clear();
+}
+
+function getCachedLeaderboard(key: string, nowMs: number): LeaderboardResult | null {
+  const entry = leaderboardCache.get(key);
+  if (!entry) {
+    return null;
+  }
+  if (entry.expiresAtMs <= nowMs) {
+    leaderboardCache.delete(key);
+    return null;
+  }
+  // Refresh LRU recency
+  leaderboardCache.delete(key);
+  leaderboardCache.set(key, entry);
+  return entry.value;
+}
+
+function setCachedLeaderboard(
+  key: string,
+  value: LeaderboardResult,
+  nowMs: number,
+): void {
+  if (leaderboardCache.size >= MAX_LEADERBOARD_CACHE_ENTRIES) {
+    for (const [k, entry] of leaderboardCache) {
+      if (entry.expiresAtMs <= nowMs) {
+        leaderboardCache.delete(k);
+      }
+    }
+    if (leaderboardCache.size >= MAX_LEADERBOARD_CACHE_ENTRIES) {
+      const oldestKey = leaderboardCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        leaderboardCache.delete(oldestKey);
+      }
+    }
+  }
+  leaderboardCache.set(key, {
+    expiresAtMs: nowMs + LEADERBOARD_CACHE_TTL_MS,
+    value,
+  });
+}
 
 export interface LeaderboardQueryOptions {
   gametype?: string;
@@ -94,6 +150,36 @@ export async function getLeaderboard(
   const limit = Math.min(200, Math.max(1, options.limit ?? 50));
   const offset = Math.min(10_000, Math.max(0, options.offset ?? 0));
 
+  if (q.length > 0 && q.length < MIN_SEARCH_QUERY_LENGTH) {
+    return {
+      items: [],
+      total: 0,
+      gametype,
+      seasonId,
+      region,
+      map: mapScope,
+      provisionalThreshold,
+      q,
+      limit,
+      offset,
+    };
+  }
+
+  const nowMs = Date.now();
+  const cacheKey = JSON.stringify([
+    gametype,
+    seasonId,
+    region,
+    mapScope,
+    q.toLowerCase(),
+    limit,
+    offset,
+  ]);
+  const cached = getCachedLeaderboard(cacheKey, nowMs);
+  if (cached) {
+    return cached;
+  }
+
   const baseConditions = [
     eq(playerRatings.gametype, gametype),
     eq(playerRatings.seasonId, seasonId),
@@ -134,13 +220,70 @@ export async function getLeaderboard(
     .as("ranked_leaderboard");
 
   if (q.length > 0) {
-    // Search privacy: never match against obscured original names/aliases or slur-redacted names/aliases.
-    const allRows = await db
+    const searchModCtx = await loadPublicModerationContext(db, []);
+    if (searchModCtx.isTextSlur(q)) {
+      const emptyResult: LeaderboardResult = {
+        items: [],
+        total: 0,
+        gametype,
+        seasonId,
+        region,
+        map: mapScope,
+        provisionalThreshold,
+        q,
+        limit,
+        offset,
+      };
+      setCachedLeaderboard(cacheKey, emptyResult, nowMs);
+      return emptyResult;
+    }
+
+    // Filter candidate players in PostgreSQL (backed by pg_trgm GIN indexes) with a hard LIMIT
+    // so ?q= never loads the entire ranked player table or all aliases into Node memory.
+    const pattern = `%${escapeLikePattern(q)}%`;
+    const obscuredOverrideMatchSql = sql`EXISTS (
+      SELECT 1 FROM player_moderation pm
+      WHERE pm.steam_id = ${rankedSubquery.steamId}
+        AND pm.obscure_name = true
+        AND COALESCE(NULLIF(btrim(pm.display_name_override), ''), '[Redacted]') ILIKE ${pattern}
+    )`;
+    const notObscuredSql = sql`NOT EXISTS (
+      SELECT 1 FROM player_moderation pm
+      WHERE pm.steam_id = ${rankedSubquery.steamId}
+        AND pm.obscure_name = true
+    )`;
+    const preferredNameMatchSql = sql`EXISTS (
+      SELECT 1 FROM player_profiles pp
+      WHERE pp.steam_id = ${rankedSubquery.steamId}
+        AND pp.preferred_name_clean ILIKE ${pattern}
+    )`;
+    const aliasMatchSql = sql`EXISTS (
+      SELECT 1 FROM player_aliases pa
+      WHERE pa.steam_id = ${rankedSubquery.steamId}
+        AND pa.name ILIKE ${pattern}
+    )`;
+
+    const candidateRows = await db
       .select()
       .from(rankedSubquery)
-      .orderBy(asc(rankedSubquery.rank));
+      .where(
+        or(
+          ilike(rankedSubquery.steamId, pattern),
+          obscuredOverrideMatchSql,
+          and(
+            notObscuredSql,
+            or(
+              ilike(rankedSubquery.latestName, pattern),
+              preferredNameMatchSql,
+              aliasMatchSql,
+            ),
+          ),
+        ),
+      )
+      .orderBy(asc(rankedSubquery.rank))
+      .limit(MAX_LEADERBOARD_SEARCH_CANDIDATES);
 
-    const steamIds = allRows.map((r) => r.steamId);
+    const steamIds = candidateRows.map((r) => r.steamId);
     const [modCtx, aliasRows] = await Promise.all([
       loadPublicModerationContext(db, steamIds),
       steamIds.length > 0
@@ -151,7 +294,12 @@ export async function getLeaderboard(
               nameRaw: playerAliases.nameRaw,
             })
             .from(playerAliases)
-            .where(inArray(playerAliases.steamId, steamIds))
+            .where(
+              and(
+                inArray(playerAliases.steamId, steamIds),
+                ilike(playerAliases.name, pattern),
+              ),
+            )
         : Promise.resolve([]),
     ]);
 
@@ -163,26 +311,11 @@ export async function getLeaderboard(
     }
 
     const qLower = q.toLowerCase();
-    const qCouldMatchRedacted = REDACTED_NAME.toLowerCase().includes(qLower);
     const filtered: LeaderboardEntry[] = [];
-    for (const row of allRows) {
+    for (const row of candidateRows) {
       const matchesSteamId = row.steamId.toLowerCase().includes(qLower);
       const profile = modCtx.getProfile(row.steamId);
-      const isObscured = modCtx.isNameObscured(row.steamId);
       const playerAliasList = aliasesBySteam.get(row.steamId) ?? [];
-
-      // Cheap pre-filter before running expensive NFKD/homoglyph slur checks on non-matching rows
-      const rawCandidateHit =
-        matchesSteamId ||
-        isObscured ||
-        qCouldMatchRedacted ||
-        (profile?.preferredNameClean?.toLowerCase().includes(qLower) ?? false) ||
-        row.latestName.toLowerCase().includes(qLower) ||
-        playerAliasList.some((a) => a.name.toLowerCase().includes(qLower));
-
-      if (!rawCandidateHit) {
-        continue;
-      }
 
       const resolved = modCtx.resolveIdentityName(
         row.steamId,
@@ -270,7 +403,7 @@ export async function getLeaderboard(
       }
     }
 
-    return {
+    const searchResult: LeaderboardResult = {
       items: filtered.slice(offset, offset + limit),
       total: filtered.length,
       gametype,
@@ -282,6 +415,8 @@ export async function getLeaderboard(
       limit,
       offset,
     };
+    setCachedLeaderboard(cacheKey, searchResult, nowMs);
+    return searchResult;
   }
 
   const [countRows, rows] = await Promise.all([
@@ -352,7 +487,7 @@ export async function getLeaderboard(
     };
   });
 
-  return {
+  const result: LeaderboardResult = {
     items,
     total,
     gametype,
@@ -364,4 +499,6 @@ export async function getLeaderboard(
     limit,
     offset,
   };
+  setCachedLeaderboard(cacheKey, result, nowMs);
+  return result;
 }

@@ -1,9 +1,8 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, gt, ne, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
   evaluateDuelEligibility,
   getProvisionalMatchThreshold,
-  hasBotParticipant,
   matchLogSchema,
   normalizeMapSlug,
   normalizeRegionSlug,
@@ -23,10 +22,13 @@ import {
   applyDuelMatchRatingsForScopes,
   DEFAULT_SEASON_ID,
   isMapRegisteredForGametype,
+  RATING_REGION_ADVISORY_LOCK_NAMESPACE,
   RATING_REPLAY_ADVISORY_LOCK_KEY,
   type AppliedPlayerRating,
   type ApplyDuelRatingResult,
 } from "./applyDuelRating.js";
+import { recalculateRegionRatingsTx } from "./replayRegion.js";
+import type { Logger } from "../logger.js";
 import {
   queryLeaderboardRanksForScope,
   type PlayerMatchRatingDelta,
@@ -46,6 +48,7 @@ export interface IngestMatchOptions {
   seasonId?: string;
   expectedServerSlug?: string;
   includeRankDeltas?: boolean;
+  logger?: Logger;
 }
 
 export type IngestMatchResult =
@@ -76,15 +79,24 @@ export type IngestMatchResult =
       mapRatingResult?: ApplyDuelRatingResult | null;
       rankDeltas?: PlayerMatchRatingDelta[] | null;
       achievements?: UnlockedMatchAchievement[];
+      outOfOrderReplayed?: boolean;
     };
 
 /**
  * Determines the winning team index (0, 1, ...) or null for a draw.
- * Honors `forfeitWinnerTeam` when `forfeit === true`.
+ * Honors `forfeitWinnerTeam` when `forfeit === true` and `forfeitWinnerTeam`
+ * matches a team present in `match.teams`. Returns null for malformed forfeits
+ * with a missing or unknown winner team so they are never rated from raw score.
  */
 export function determineWinnerTeam(match: MatchLog): number | null {
-  if (match.forfeit && match.forfeitWinnerTeam !== null) {
-    return match.forfeitWinnerTeam;
+  if (match.forfeit) {
+    if (
+      match.forfeitWinnerTeam !== null &&
+      match.teams.some((team) => team.teamIndex === match.forfeitWinnerTeam)
+    ) {
+      return match.forfeitWinnerTeam;
+    }
+    return null;
   }
 
   if (match.teams.length < 2) {
@@ -160,15 +172,6 @@ export async function ingestMatch(
     );
   }
 
-  if (hasBotParticipant(match)) {
-    return {
-      status: "skipped_bot",
-      matchUuid: match.matchUuid,
-      matchId: null,
-      mapName: normalizeMapSlug(match.map),
-      unrankedReason: "bot_present",
-    };
-  }
   const seasonId = options.seasonId ?? DEFAULT_SEASON_ID;
 
   const startedAt = new Date(match.startedAt);
@@ -182,27 +185,7 @@ export async function ingestMatch(
   const resolvedDemoR2Key = options.demoR2Key ?? null;
 
   return db.transaction(async (tx) => {
-    // Serialize cleanly against exclusive recalculateRatings() replays while allowing concurrent live ingests
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock_shared(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,
-    );
-
-    // 1. Idempotency check
-    const existingMatch = await tx
-      .select({ id: matches.id })
-      .from(matches)
-      .where(eq(matches.matchUuid, match.matchUuid))
-      .limit(1);
-
-    if (existingMatch[0]) {
-      return {
-        status: "skipped_duplicate",
-        matchUuid: match.matchUuid,
-        matchId: existingMatch[0].id,
-      };
-    }
-
-    // 2. Server resolution
+    // 1. Server resolution (needed for per-region lock and (server_id, match_uuid) uniqueness)
     const serverRows = await tx
       .select({ id: servers.id, region: servers.region })
       .from(servers)
@@ -219,11 +202,42 @@ export async function ingestMatch(
     const matchRegion =
       normalizeRegionSlug(server.region) ?? server.region.trim().toLowerCase();
 
-    // 3. Eligibility & outcome
+    // 2. Lock ordering: global shared replay lock FIRST, then exclusive per-region lock SECOND.
+    // This prevents concurrent rating lost-updates within a region while never deadlocking
+    // against recalculateRatings()'s exclusive global lock.
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock_shared(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,
+    );
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(${RATING_REGION_ADVISORY_LOCK_NAMESPACE}, hashtext(${matchRegion}))`,
+    );
+
+    // 3. Fast-path idempotency check scoped to (server_id, match_uuid)
+    const existingMatch = await tx
+      .select({ id: matches.id })
+      .from(matches)
+      .where(
+        and(
+          eq(matches.serverId, server.id),
+          eq(matches.matchUuid, match.matchUuid),
+        ),
+      )
+      .limit(1);
+
+    if (existingMatch[0]) {
+      return {
+        status: "skipped_duplicate",
+        matchUuid: match.matchUuid,
+        matchId: existingMatch[0].id,
+      };
+    }
+
+    // 4. Eligibility & outcome
     const eligibility = evaluateDuelEligibility(match);
     const winnerTeam = determineWinnerTeam(match);
 
-    // 4. Upsert players & player_aliases for every human participant with valid SteamID64
+    // 5. Upsert players & player_aliases for every human participant with valid SteamID64
+    // (never creates player rows for bots)
     for (const team of match.teams) {
       for (const participant of team.players) {
         if (participant.isBot || participant.steamId === null) {
@@ -271,7 +285,7 @@ export async function ingestMatch(
       }
     }
 
-    // 5. Insert matches & match_participants
+    // 6. Atomic insert into matches with ON CONFLICT DO NOTHING on (server_id, match_uuid)
     const insertedMatches = await tx
       .insert(matches)
       .values({
@@ -295,10 +309,30 @@ export async function ingestMatch(
         clips: match.clips,
         rawJson: match,
       })
+      .onConflictDoNothing({
+        target: [matches.serverId, matches.matchUuid],
+      })
       .returning({ id: matches.id });
 
     const insertedMatch = insertedMatches[0];
     if (!insertedMatch) {
+      const concurrentExisting = await tx
+        .select({ id: matches.id })
+        .from(matches)
+        .where(
+          and(
+            eq(matches.serverId, server.id),
+            eq(matches.matchUuid, match.matchUuid),
+          ),
+        )
+        .limit(1);
+      if (concurrentExisting[0]) {
+        return {
+          status: "skipped_duplicate",
+          matchUuid: match.matchUuid,
+          matchId: concurrentExisting[0].id,
+        };
+      }
       throw new Error(`Failed to insert match "${match.matchUuid}"`);
     }
 
@@ -328,11 +362,12 @@ export async function ingestMatch(
       await tx.insert(matchParticipants).values(participantRows);
     }
 
-    // 6. OpenSkill rating update (only when eligible ranked Duel)
+    // 7. OpenSkill rating update (only when eligible ranked Duel)
     let ratingResult: ApplyDuelRatingResult | null = null;
     let mapRatingResult: ApplyDuelRatingResult | null = null;
     let rankDeltas: PlayerMatchRatingDelta[] | null = null;
     let unlockedAchievements: UnlockedMatchAchievement[] = [];
+    let outOfOrderReplayed = false;
     const normalizedMap = normalizeMapSlug(match.map);
 
     if (eligibility.isRanked) {
@@ -365,41 +400,81 @@ export async function ingestMatch(
         match.gametype,
       );
 
-      const [ranksBeforeOverall, ranksBeforeMap] = includeRankDeltas
-        ? await Promise.all([
-            queryLeaderboardRanksForScope(tx, {
-              gametype: match.gametype,
-              seasonId,
-              region: matchRegion,
-              mapName: ALL_MAPS_SCOPE,
-              steamIds,
-            }),
-            mapRegistered
-              ? queryLeaderboardRanksForScope(tx, {
-                  gametype: match.gametype,
-                  seasonId,
-                  region: matchRegion,
-                  mapName: normalizedMap,
-                  steamIds,
-                })
-              : Promise.resolve(new Map<string, number>()),
-          ])
-        : [new Map<string, number>(), new Map<string, number>()];
+      const [ranksBeforeOverall, ranksBeforeMap, newerRegionMatches] =
+        await Promise.all([
+          includeRankDeltas
+            ? queryLeaderboardRanksForScope(tx, {
+                gametype: match.gametype,
+                seasonId,
+                region: matchRegion,
+                mapName: ALL_MAPS_SCOPE,
+                steamIds,
+              })
+            : Promise.resolve(new Map<string, number>()),
+          includeRankDeltas && mapRegistered
+            ? queryLeaderboardRanksForScope(tx, {
+                gametype: match.gametype,
+                seasonId,
+                region: matchRegion,
+                mapName: normalizedMap,
+                steamIds,
+              })
+            : Promise.resolve(new Map<string, number>()),
+          tx
+            .select({ id: matches.id })
+            .from(matches)
+            .where(
+              and(
+                eq(matches.gametype, match.gametype),
+                eq(matches.region, matchRegion),
+                eq(matches.isRanked, true),
+                eq(matches.isHidden, false),
+                ne(matches.id, insertedMatch.id),
+                gt(matches.endedAt, endedAt),
+              ),
+            )
+            .limit(1),
+        ]);
 
-      const dualResult = await applyDuelMatchRatingsForScopes(tx, {
-        matchId: insertedMatch.id,
-        gametype: match.gametype,
-        region: matchRegion,
-        matchMapName: normalizedMap,
-        isMapRegistered: mapRegistered,
-        seasonId,
-        endedAt,
-        winnerTeam,
-        team0SteamId: player0.steamId,
-        team1SteamId: player1.steamId,
-        team0Index: team0.teamIndex,
-        team1Index: team1.teamIndex,
-      });
+      let dualResult;
+      if (newerRegionMatches.length > 0) {
+        const replay = await recalculateRegionRatingsTx(tx, {
+          gametype: match.gametype,
+          seasonId,
+          region: matchRegion,
+          targetMatchId: insertedMatch.id,
+        });
+        outOfOrderReplayed = true;
+        options.logger?.warn("match_ingested_out_of_order_replayed", {
+          matchId: insertedMatch.id,
+          matchUuid: match.matchUuid,
+          region: matchRegion,
+          gametype: match.gametype,
+          endedAt: endedAt.toISOString(),
+          matchesReplayed: replay.matchesReplayed,
+        });
+        if (!replay.targetResult) {
+          throw new Error(
+            `Scoped regional replay did not produce rating result for match id=${insertedMatch.id}`,
+          );
+        }
+        dualResult = replay.targetResult;
+      } else {
+        dualResult = await applyDuelMatchRatingsForScopes(tx, {
+          matchId: insertedMatch.id,
+          gametype: match.gametype,
+          region: matchRegion,
+          matchMapName: normalizedMap,
+          isMapRegistered: mapRegistered,
+          seasonId,
+          endedAt,
+          winnerTeam,
+          team0SteamId: player0.steamId,
+          team1SteamId: player1.steamId,
+          team0Index: team0.teamIndex,
+          team1Index: team1.teamIndex,
+        });
+      }
       ratingResult = dualResult.overall;
       mapRatingResult = dualResult.map;
 
@@ -544,6 +619,7 @@ export async function ingestMatch(
       mapRatingResult,
       rankDeltas,
       achievements: unlockedAchievements,
+      outOfOrderReplayed,
     };
   });
 }

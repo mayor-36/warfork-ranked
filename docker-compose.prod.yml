@@ -60,6 +60,10 @@ services:
       POSTGRES_PLAYER_PASSWORD: ${POSTGRES_PLAYER_PASSWORD:?POSTGRES_PLAYER_PASSWORD must be set in .env}
       POSTGRES_BOT_USER: ${POSTGRES_BOT_USER:-warfork_bot}
       POSTGRES_BOT_PASSWORD: ${POSTGRES_BOT_PASSWORD:-}
+      POSTGRES_WORKER_USER: ${POSTGRES_WORKER_USER:-warfork_worker}
+      POSTGRES_WORKER_PASSWORD: ${POSTGRES_WORKER_PASSWORD:?POSTGRES_WORKER_PASSWORD must be set in .env}
+      POSTGRES_CLIP_RENDERER_USER: ${POSTGRES_CLIP_RENDERER_USER:-warfork_clip_renderer}
+      POSTGRES_CLIP_RENDERER_PASSWORD: ${POSTGRES_CLIP_RENDERER_PASSWORD:?POSTGRES_CLIP_RENDERER_PASSWORD must be set in .env}
       GAME_SERVER_SLUG: ${GAME_SERVER_SLUG:-eu-duel-1}
       GAME_SERVER_NAME: "${GAME_SERVER_NAME:-Warfork Ranked EU Duel #1}"
       GAME_SERVER_HOST: ${GAME_SERVER_HOST:-your.gameserver.ip}
@@ -70,7 +74,7 @@ services:
     command:
       - sh
       - -c
-      - "node packages/db/dist/migrate.js && node packages/db/dist/seed.js && node packages/db/dist/ensureReadOnlyRole.js && node packages/db/dist/ensureAdminRole.js && node packages/db/dist/ensurePlayerRole.js && node packages/db/dist/ensureBotRole.js"
+      - "node packages/db/dist/migrate.js && node packages/db/dist/seed.js && node packages/db/dist/ensureReadOnlyRole.js && node packages/db/dist/ensureAdminRole.js && node packages/db/dist/ensurePlayerRole.js && node packages/db/dist/ensureBotRole.js && node packages/db/dist/ensureWorkerRole.js && node packages/db/dist/ensureClipRendererRole.js"
     read_only: true
     tmpfs:
       - /tmp:noexec,nosuid,size=16m
@@ -88,6 +92,9 @@ services:
     build:
       context: .
       dockerfile: docker/web.Dockerfile
+      args:
+        PUBLIC_SITE_DOMAIN: ${PUBLIC_SITE_DOMAIN:-warforkranked.com}
+        PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-https://warforkranked.com}
     image: warfork-ranked-web:latest
     restart: unless-stopped
     depends_on:
@@ -140,7 +147,7 @@ services:
         condition: service_completed_successfully
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-warfork}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
+      DATABASE_URL: postgresql://${POSTGRES_WORKER_USER:-warfork_worker}:${POSTGRES_WORKER_PASSWORD:?POSTGRES_WORKER_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
       SFTP_HOST: ${SFTP_HOST:-}
       SFTP_PORT: ${SFTP_PORT:-22}
       SFTP_USERNAME: ${SFTP_USERNAME:-warfork}
@@ -251,7 +258,7 @@ services:
         condition: service_completed_successfully
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-warfork}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
+      DATABASE_URL: postgresql://${POSTGRES_CLIP_RENDERER_USER:-warfork_clip_renderer}:${POSTGRES_CLIP_RENDERER_PASSWORD:?POSTGRES_CLIP_RENDERER_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
       R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
       R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}

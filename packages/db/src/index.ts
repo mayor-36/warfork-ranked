@@ -34,6 +34,18 @@ export {
   type EnsureBotRoleResult,
 } from "./ensureBotRole.js";
 export {
+  ensureWorkerRole,
+  DEFAULT_WORKER_DB_USER,
+  type EnsureWorkerRoleOptions,
+  type EnsureWorkerRoleResult,
+} from "./ensureWorkerRole.js";
+export {
+  ensureClipRendererRole,
+  DEFAULT_CLIP_RENDERER_DB_USER,
+  type EnsureClipRendererRoleOptions,
+  type EnsureClipRendererRoleResult,
+} from "./ensureClipRendererRole.js";
+export {
   adminUnlinkDiscordAccount,
   DEFAULT_DISCORD_LINK_TOKEN_RETENTION_MS,
   PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL,

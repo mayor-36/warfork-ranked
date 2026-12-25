@@ -61,6 +61,8 @@ export type DuelOutcome = "team0_win" | "team1_win" | "draw";
 export type UnrankedReason =
   | "unsupported_gametype"
   | "invalid_team_size"
+  | "invalid_team_index"
+  | "invalid_forfeit"
   | "bot_present"
   | "missing_steam_id"
   | "duplicate_steam_id"
@@ -157,6 +159,21 @@ export function evaluateDuelEligibility(match: MatchLog): DuelEligibilityResult 
   const team1 = match.teams[1];
   if (!team0 || !team1 || team0.players.length !== 1 || team1.players.length !== 1) {
     return { isRanked: false, unrankedReason: "invalid_team_size" };
+  }
+
+  const validTeamIndices =
+    (team0.teamIndex === 0 && team1.teamIndex === 1) ||
+    (team0.teamIndex === 1 && team1.teamIndex === 0);
+  if (!validTeamIndices) {
+    return { isRanked: false, unrankedReason: "invalid_team_index" };
+  }
+
+  if (
+    match.forfeit &&
+    match.forfeitWinnerTeam !== 0 &&
+    match.forfeitWinnerTeam !== 1
+  ) {
+    return { isRanked: false, unrankedReason: "invalid_forfeit" };
   }
 
   const player0 = team0.players[0];

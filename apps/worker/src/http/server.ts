@@ -465,6 +465,7 @@ export function createInternalApiServer(
         const ingestResult = await runIngest(parsedMatch, {
           expectedServerSlug: auth.server.slug,
           includeRankDeltas: true,
+          logger,
         });
 
         if (ingestResult.status === "skipped_duplicate") {
@@ -507,6 +508,9 @@ export function createInternalApiServer(
           matchId: ingestResult.matchId,
           isRanked: ingestResult.isRanked,
           unrankedReason: ingestResult.unrankedReason,
+          ...(ingestResult.outOfOrderReplayed
+            ? { outOfOrderReplayed: true }
+            : {}),
         });
 
         const redacted = await redactIngest(

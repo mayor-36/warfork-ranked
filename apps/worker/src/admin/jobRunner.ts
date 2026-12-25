@@ -4,7 +4,6 @@ import { basename, resolve } from "node:path";
 import { and, eq, gte, inArray, isNull, lt, ne, sql } from "drizzle-orm";
 import {
   getRequiredPermissionForJob,
-  hasBotParticipant,
   isSafeHudAssetFilename,
   matchLogSchema,
   normalizeMapSlug,
@@ -567,39 +566,35 @@ export async function executeClaimedAdminJob(
 
         const validated = matchLogSchema.parse(rawPayload);
 
-        if (hasBotParticipant(validated)) {
-          if (typeof params.demoStagedFile === "string") {
-            stagedFilesToClean.push(
-              resolveStagedUploadPath(
-                deps.env.adminUploadDir,
-                params.demoStagedFile,
-              ),
-            );
-          }
-          result = {
-            status: "skipped_bot",
-            matchId: null,
-            matchUuid: validated.matchUuid,
-            demoR2Key: null,
-            replayed: false,
-          };
-          break;
-        }
-
         let demoFilename: string | null = validated.demoFilename;
         let demoSizeBytes: number | null = null;
         let demoR2Key: string | null = null;
 
-        // Check whether this matchUuid already exists before uploading any demo to R2
-        const existingMatchRows = await db
-          .select({
-            id: matches.id,
-            demoFilename: matches.demoFilename,
-            demoR2Key: matches.demoR2Key,
-          })
-          .from(matches)
-          .where(eq(matches.matchUuid, validated.matchUuid))
+        // Resolve server first so duplicate check is strictly scoped to (server_id, match_uuid)
+        const targetServerRows = await db
+          .select({ id: servers.id })
+          .from(servers)
+          .where(eq(servers.slug, validated.serverSlug))
           .limit(1);
+        const targetServer = targetServerRows[0] ?? null;
+
+        // Check whether this (server_id, match_uuid) already exists before uploading any demo to R2
+        const existingMatchRows = targetServer
+          ? await db
+              .select({
+                id: matches.id,
+                demoFilename: matches.demoFilename,
+                demoR2Key: matches.demoR2Key,
+              })
+              .from(matches)
+              .where(
+                and(
+                  eq(matches.serverId, targetServer.id),
+                  eq(matches.matchUuid, validated.matchUuid),
+                ),
+              )
+              .limit(1)
+          : [];
         const existingMatch = existingMatchRows[0] ?? null;
 
         if (existingMatch) {
@@ -740,9 +735,11 @@ export async function executeClaimedAdminJob(
           }
         }
 
-        let replayed = false;
-        if (ingestRes.status === "ingested" && ingestRes.isRanked) {
-          // If this match ended at or before another ranked match, replay deterministically
+        let replayed =
+          ingestRes.status === "ingested" &&
+          Boolean(ingestRes.outOfOrderReplayed);
+        if (ingestRes.status === "ingested" && ingestRes.isRanked && !replayed) {
+          // If this match ended at or before another ranked match and wasn't already replayed inline, replay deterministically
           const newerRows = await db
             .select({ id: matches.id })
             .from(matches)

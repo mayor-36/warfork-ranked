@@ -57,22 +57,40 @@ Provision a clean Ubuntu/Debian VPS and harden the host before deploying contain
 
    *(Replace `ubuntu` with `debian` if running Debian.)*
 
-4. **Lock the VPS firewall (`ufw`) to SSH + Cloudflare Edge IPs on `443/tcp` only:**
+4. **Lock the VPS firewall (`ufw` + `DOCKER-USER`) to SSH + Cloudflare Edge IPs on `443/tcp` only:**
 
-   Keep port `80` closed (Cloudflare handles HTTP-to-HTTPS redirects at the edge), and allow `443/tcp` **only** from Cloudflare's proxy IPv4/IPv6 ranges so attackers cannot bypass Cloudflare WAF/rate limits or discover/hit the origin directly:
+   Keep port `80` closed (Cloudflare handles HTTP-to-HTTPS redirects at the edge).
+
+   > **Important (Docker + UFW):** Docker publishes container ports (`443:443`) via `iptables` `PREROUTING`/`FORWARD` rules that **bypass UFW's `INPUT` chain**. You **must** also restrict the `DOCKER-USER` chain (or enable Cloudflare Authenticated Origin Pulls below) so direct non-Cloudflare hits to port `443` are dropped before reaching Caddy.
 
    ```bash
    sudo ufw default deny incoming
    sudo ufw default allow outgoing
    sudo ufw allow OpenSSH
-
-   for ip in $(curl -fsSL https://www.cloudflare.com/ips-v4) $(curl -fsSL https://www.cloudflare.com/ips-v6); do
-     sudo ufw allow proto tcp from "$ip" to any port 443 comment "Cloudflare Proxy"
-   done
-
    sudo ufw enable
-   sudo ufw status numbered
+
+   # Restrict Docker-published 443/tcp in DOCKER-USER to Cloudflare IPs only
+   # Replace eth0 with your public interface (`ip route show default`)
+   WAN_IF="$(ip route show default | awk '/default/ {print $5; exit}')"
+
+   sudo iptables -F DOCKER-USER
+   sudo iptables -A DOCKER-USER -i "$WAN_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+   for ip in $(curl -fsSL https://www.cloudflare.com/ips-v4); do
+     sudo iptables -A DOCKER-USER -i "$WAN_IF" -p tcp --dport 443 -s "$ip" -j RETURN
+   done
+   sudo iptables -A DOCKER-USER -i "$WAN_IF" -p tcp --dport 443 -j DROP
+   sudo iptables -A DOCKER-USER -j RETURN
+
+   sudo ip6tables -F DOCKER-USER
+   sudo ip6tables -A DOCKER-USER -i "$WAN_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+   for ip in $(curl -fsSL https://www.cloudflare.com/ips-v6); do
+     sudo ip6tables -A DOCKER-USER -i "$WAN_IF" -p tcp --dport 443 -s "$ip" -j RETURN
+   done
+   sudo ip6tables -A DOCKER-USER -i "$WAN_IF" -p tcp --dport 443 -j DROP
+   sudo ip6tables -A DOCKER-USER -j RETURN
    ```
+
+   Persist these `DOCKER-USER` rules across reboots (e.g. via `iptables-persistent` / `netfilter-persistent save` or a systemd oneshot unit after `docker.service`). As defense-in-depth, `deploy/Caddyfile` also strips `CF-Connecting-IP` and `True-Client-IP` whenever the direct TCP peer (`remote_ip`) is not a Cloudflare IP.
 
    *(Consider restricting `OpenSSH` to your admin IP or VPN CIDR as well.)*
 
@@ -106,6 +124,19 @@ Provision a clean Ubuntu/Debian VPS and harden the host before deploying contain
    chmod 600 /opt/warfork-ranked/secrets/cf-origin.pem /opt/warfork-ranked/secrets/cf-origin.key
    ```
 
+4. **Recommended: Enable Cloudflare Authenticated Origin Pulls (mTLS):**
+   - In Cloudflare Dashboard -> **SSL/TLS -> Origin Server -> Authenticated Origin Pulls**, enable Authenticated Origin Pulls and download Cloudflare's Origin Pull CA certificate (`authenticated_origin_pull_ca.pem`) to `./secrets/cf-aop-ca.pem` (`chmod 600`).
+   - Mount `./secrets/cf-aop-ca.pem:/run/secrets/cf-aop-ca.pem:ro` in the `caddy` service and add `client_auth` to Caddy's `tls` block:
+     ```caddyfile
+     tls {$CADDY_TLS_CERT:/run/secrets/cf-origin.pem} {$CADDY_TLS_KEY:/run/secrets/cf-origin.key} {
+         client_auth {
+             mode require_and_verify
+             trusted_ca_cert_file /run/secrets/cf-aop-ca.pem
+         }
+     }
+     ```
+   - This cryptographically rejects any TLS connection to port `443` that did not originate from Cloudflare's edge, even if host firewall rules are misconfigured.
+
 ---
 
 ## 3. Clone Repository, Secrets & `.env`
@@ -117,18 +148,25 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-Generate separate passwords for the migration/worker owner role and the read-only `web` role:
+Generate separate passwords for the migration superuser role and each least-privilege service role (`web`, `admin`, `player`, `worker`, `clip-renderer`, and optional `bot`):
 
 ```bash
-openssl rand -hex 24  # -> POSTGRES_PASSWORD
+openssl rand -hex 24  # -> POSTGRES_PASSWORD (migrate only)
 openssl rand -hex 24  # -> POSTGRES_WEB_PASSWORD
+openssl rand -hex 24  # -> POSTGRES_ADMIN_PASSWORD
+openssl rand -hex 24  # -> POSTGRES_PLAYER_PASSWORD
+openssl rand -hex 24  # -> POSTGRES_WORKER_PASSWORD
+openssl rand -hex 24  # -> POSTGRES_CLIP_RENDERER_PASSWORD
 ```
 
 Edit `.env` with production values:
 
-- `POSTGRES_PASSWORD=<strong-owner-password>`
-- `POSTGRES_WEB_USER=warfork_web`
-- `POSTGRES_WEB_PASSWORD=<strong-readonly-web-password>`
+- `POSTGRES_PASSWORD=<strong-owner-password>` *(used only by `migrate`, never by `web`, `worker`, `clip-renderer`, or `bot`)*
+- `POSTGRES_WEB_USER=warfork_web`, `POSTGRES_WEB_PASSWORD=<strong-readonly-web-password>`
+- `POSTGRES_ADMIN_USER=warfork_admin`, `POSTGRES_ADMIN_PASSWORD=<strong-admin-password>`
+- `POSTGRES_PLAYER_USER=warfork_player`, `POSTGRES_PLAYER_PASSWORD=<strong-player-password>`
+- `POSTGRES_WORKER_USER=warfork_worker`, `POSTGRES_WORKER_PASSWORD=<strong-worker-password>`
+- `POSTGRES_CLIP_RENDERER_USER=warfork_clip_renderer`, `POSTGRES_CLIP_RENDERER_PASSWORD=<strong-clip-renderer-password>`
 - `PUBLIC_SITE_DOMAIN=example.com`
 - `PUBLIC_SITE_URL=https://example.com`
 - `TRUST_CLOUDFLARE_PROXY=true`
@@ -252,17 +290,19 @@ docker compose -p warfork-ranked-smoke \
 ## 7. Operations & Multi-Region Server Management
 
 ```bash
-# Preferred: run migrations, seed, and all four DB role-provisioning scripts idempotently
+# Preferred: run migrations, seed, and all DB role-provisioning scripts idempotently
 docker compose -f docker-compose.prod.yml run --rm migrate
 
 # Or run individual migration / seed / role-provisioning steps via the migrate service
-# (migrate carries POSTGRES_WEB_PASSWORD, POSTGRES_ADMIN_PASSWORD, POSTGRES_PLAYER_PASSWORD, and POSTGRES_BOT_PASSWORD)
+# (migrate carries POSTGRES_*_PASSWORD for all least-privilege roles; only migrate connects as superuser)
 docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:migrate
 docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:seed
 docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-ro-role
 docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-admin-role
 docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-player-role
 docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-bot-role
+docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-worker-role
+docker compose -f docker-compose.prod.yml run --rm --entrypoint /usr/local/bin/worker-entrypoint.sh migrate db:ensure-clip-renderer-role
 
 # Deterministic full OpenSkill rating replay
 docker compose -f docker-compose.prod.yml run --rm worker rating:recalculate --gametype=duel
@@ -353,9 +393,9 @@ SHELL=/bin/bash
 
 - [ ] `example.com` and `files.example.com` are **Proxied (Orange Cloud)** in Cloudflare with **Full (Strict)** TLS.
 - [ ] `./secrets/cf-origin.pem`, `./secrets/cf-origin.key`, `./secrets/sftp_id_ed25519`, and `.env` all have `chmod 600` (`secrets/` `chmod 700`).
-- [ ] Hub VPS UFW has port `80` closed and `443/tcp` open **only** to Cloudflare IP ranges.
+- [ ] Hub VPS `DOCKER-USER` iptables/ip6tables rules (and/or Cloudflare Authenticated Origin Pulls) drop direct non-Cloudflare hits to `443/tcp`, and port `80` is closed.
 - [ ] Game node UFW restricts `22/tcp` **only** to `<HUB_VPS_IP>` and runs Warfork as non-root user `warfork`.
 - [ ] Every active SFTP server has a pinned `SHA256:...` host key fingerprint in PostgreSQL / `.env`.
 - [ ] Live Warfork `setu steam_id 76561198000000099` anti-spoofing test passed on `sv_useSteamAuth "1"`.
-- [ ] `web` connects as `warfork_web` (`SELECT`-only) — verify `INSERT`/`UPDATE` fails in `web` DB session.
+- [ ] `web` connects as `warfork_web` (`SELECT`-only), `worker` as `warfork_worker` (non-superuser), and `clip-renderer` as `warfork_clip_renderer` (non-superuser) — only `migrate` uses `POSTGRES_USER`.
 - [ ] Security headers & rate limiting verified against `https://example.com/api/v1/leaderboard`.

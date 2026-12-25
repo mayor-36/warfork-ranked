@@ -19,7 +19,9 @@ function sanitizeDispositionFilename(filename: string): string {
   return cleaned.length > 0 ? cleaned : "demo.wfdz22";
 }
 
-export const GET: APIRoute = async ({ params }) => {
+export const UPSTREAM_HEADERS_TIMEOUT_MS = 15_000;
+
+export const GET: APIRoute = async ({ params, request }) => {
   const rawId = params.id ?? "";
   if (!/^\d+$/.test(rawId)) {
     return new Response("Not Found", { status: 404 });
@@ -105,16 +107,34 @@ export const GET: APIRoute = async ({ params }) => {
     demoMeta.demoFilename ?? `match_${row.id}.wfdz22`,
   );
 
+  const upstreamController = new AbortController();
+  const onClientAbort = (): void => {
+    upstreamController.abort(new Error("Client disconnected"));
+  };
+  if (request.signal.aborted) {
+    return new Response(null, { status: 499 });
+  }
+  request.signal.addEventListener("abort", onClientAbort, { once: true });
+
+  const headerTimer = setTimeout(() => {
+    upstreamController.abort(new Error("Upstream headers timeout"));
+  }, UPSTREAM_HEADERS_TIMEOUT_MS);
+
   let upstream: Response;
   try {
     upstream = await fetch(upstreamUrl, {
-      signal: AbortSignal.timeout(30_000),
+      signal: upstreamController.signal,
     });
   } catch {
+    clearTimeout(headerTimer);
+    request.signal.removeEventListener("abort", onClientAbort);
     return new Response("Upstream demo storage unavailable.", { status: 502 });
   }
+  // Clear timeout once headers arrive so slow demo body streams are never truncated.
+  clearTimeout(headerTimer);
 
   if (!upstream.ok || !upstream.body) {
+    request.signal.removeEventListener("abort", onClientAbort);
     return new Response(
       upstream.status === 404 ? "Not Found" : "Upstream demo fetch failed.",
       { status: upstream.status === 404 ? 404 : 502 },

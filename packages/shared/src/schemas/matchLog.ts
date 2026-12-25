@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 export const STEAM_ID_64_REGEX = /^7656119\d{10}$/;
+export const MAX_PG_INT = 2_147_483_647;
+export const MIN_PG_INT = -2_147_483_648;
 
 export const steamId64Schema = z
   .string()
@@ -11,9 +13,9 @@ export const steamId64Schema = z
 
 export const weaponStatsSchema = z
   .object({
-    shots: z.number().int().nonnegative(),
-    hits: z.number().int().nonnegative(),
-    damage: z.number().int().nonnegative(),
+    shots: z.number().int().min(0).max(MAX_PG_INT),
+    hits: z.number().int().min(0).max(MAX_PG_INT),
+    damage: z.number().int().min(0).max(MAX_PG_INT),
   })
   .strict();
 
@@ -32,27 +34,33 @@ export const playerWeaponsSchema = z
 
 export const playerItemsSchema = z
   .object({
-    megaHealth: z.number().int().nonnegative().default(0),
-    redArmor: z.number().int().nonnegative().default(0),
-    yellowArmor: z.number().int().nonnegative().default(0),
-    greenArmor: z.number().int().nonnegative().default(0),
-    armorShards: z.number().int().nonnegative().default(0),
+    megaHealth: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    redArmor: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    yellowArmor: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    greenArmor: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    armorShards: z.number().int().min(0).max(MAX_PG_INT).default(0),
   })
   .strict();
 
 export const playerHighlightsSchema = z
   .object({
-    midairKills: z.number().int().nonnegative().default(0),
-    gunbladeMeleeKills: z.number().int().nonnegative().default(0),
-    telefrags: z.number().int().nonnegative().default(0),
-    maxDeficit: z.number().int().nonnegative().default(0),
+    midairKills: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    gunbladeMeleeKills: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    telefrags: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    maxDeficit: z.number().int().min(0).max(MAX_PG_INT).default(0),
     buzzerBeater: z.boolean().default(false),
     firstBlood: z.boolean().default(false),
-    maxKillstreak: z.number().int().nonnegative().default(0),
-    speedKills: z.number().int().nonnegative().default(0),
-    maxKillSpeed: z.number().int().nonnegative().default(0),
-    lowHpKills: z.number().int().nonnegative().default(0),
-    regulationDamageDiff: z.number().int().nonnegative().nullable().default(null),
+    maxKillstreak: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    speedKills: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    maxKillSpeed: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    lowHpKills: z.number().int().min(0).max(MAX_PG_INT).default(0),
+    regulationDamageDiff: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_PG_INT)
+      .nullable()
+      .default(null),
   })
   .strict();
 
@@ -74,14 +82,14 @@ export const matchPlayerSchema = z
     clientNum: z.number().int().nonnegative().max(255),
     rawName: z.string().min(1).max(128),
     isBot: z.boolean(),
-    score: z.number().int(),
-    frags: z.number().int(),
-    deaths: z.number().int().nonnegative(),
-    suicides: z.number().int().nonnegative(),
-    damageGiven: z.number().int().nonnegative(),
-    damageTaken: z.number().int().nonnegative(),
-    healthTaken: z.number().int().nonnegative(),
-    armorTaken: z.number().int().nonnegative(),
+    score: z.number().int().min(MIN_PG_INT).max(MAX_PG_INT),
+    frags: z.number().int().min(MIN_PG_INT).max(MAX_PG_INT),
+    deaths: z.number().int().min(0).max(MAX_PG_INT),
+    suicides: z.number().int().min(0).max(MAX_PG_INT),
+    damageGiven: z.number().int().min(0).max(MAX_PG_INT),
+    damageTaken: z.number().int().min(0).max(MAX_PG_INT),
+    healthTaken: z.number().int().min(0).max(MAX_PG_INT),
+    armorTaken: z.number().int().min(0).max(MAX_PG_INT),
     items: playerItemsSchema,
     weapons: playerWeaponsSchema,
     highlights: playerHighlightsSchema.optional(),
@@ -91,7 +99,7 @@ export const matchPlayerSchema = z
 export const matchTeamSchema = z
   .object({
     teamIndex: z.number().int().nonnegative().max(16),
-    score: z.number().int(),
+    score: z.number().int().min(MIN_PG_INT).max(MAX_PG_INT),
     players: z.array(matchPlayerSchema).max(32),
   })
   .strict();
@@ -152,6 +160,35 @@ export const matchLogSchema = z
         code: "custom",
         path: ["endedAt"],
         message: "endedAt must be greater than or equal to startedAt",
+      });
+    }
+
+    const seenTeamIndices = new Set<number>();
+    for (const team of data.teams) {
+      if (seenTeamIndices.has(team.teamIndex)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["teams"],
+          message: "teams must have distinct teamIndex values",
+        });
+        break;
+      }
+      seenTeamIndices.add(team.teamIndex);
+    }
+
+    if (data.forfeit && data.forfeitWinnerTeam !== null) {
+      if (!seenTeamIndices.has(data.forfeitWinnerTeam)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["forfeitWinnerTeam"],
+          message: "forfeitWinnerTeam must match a teamIndex present in teams",
+        });
+      }
+    } else if (!data.forfeit && data.forfeitWinnerTeam !== null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["forfeitWinnerTeam"],
+        message: "forfeitWinnerTeam must be null when forfeit is false",
       });
     }
   });

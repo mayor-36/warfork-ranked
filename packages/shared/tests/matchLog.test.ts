@@ -359,4 +359,47 @@ describe("matchLogSchema", () => {
     invertedTimes.endedAt = "2026-08-27T17:10:00Z";
     expect(matchLogSchema.safeParse(invertedTimes).success).toBe(false);
   });
+
+  it("rejects numeric fields overflowing PostgreSQL int4 bounds (M4)", () => {
+    const hugeDamage = createValidDuelPayload();
+    hugeDamage.teams[0]!.players[0]!.damageGiven = 2_147_483_648;
+    expect(matchLogSchema.safeParse(hugeDamage).success).toBe(false);
+
+    const hugeScore = createValidDuelPayload();
+    hugeScore.teams[0]!.score = 2_147_483_648;
+    expect(matchLogSchema.safeParse(hugeScore).success).toBe(false);
+
+    const underflowScore = createValidDuelPayload();
+    underflowScore.teams[0]!.players[0]!.score = -2_147_483_649;
+    expect(matchLogSchema.safeParse(underflowScore).success).toBe(false);
+
+    const hugeWeaponShots = createValidDuelPayload();
+    hugeWeaponShots.teams[0]!.players[0]!.weapons.rl = {
+      shots: 2_147_483_648,
+      hits: 1,
+      damage: 100,
+    };
+    expect(matchLogSchema.safeParse(hugeWeaponShots).success).toBe(false);
+  });
+
+  it("rejects duplicate teamIndex values and invalid forfeitWinnerTeam combinations (M7)", () => {
+    const duplicateTeamIdx = createValidDuelPayload();
+    duplicateTeamIdx.teams[1]!.teamIndex = 0;
+    expect(matchLogSchema.safeParse(duplicateTeamIdx).success).toBe(false);
+
+    const bogusForfeitWinner = createValidDuelPayload();
+    bogusForfeitWinner.forfeit = true;
+    bogusForfeitWinner.forfeitWinnerTeam = 5;
+    expect(matchLogSchema.safeParse(bogusForfeitWinner).success).toBe(false);
+
+    const nonForfeitWithWinner = createValidDuelPayload();
+    nonForfeitWithWinner.forfeit = false;
+    nonForfeitWithWinner.forfeitWinnerTeam = 0;
+    expect(matchLogSchema.safeParse(nonForfeitWithWinner).success).toBe(false);
+
+    const validForfeit = createValidDuelPayload();
+    validForfeit.forfeit = true;
+    validForfeit.forfeitWinnerTeam = 1;
+    expect(matchLogSchema.safeParse(validForfeit).success).toBe(true);
+  });
 });

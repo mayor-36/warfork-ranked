@@ -24,6 +24,11 @@ COPY gametypes/warfork_ranked ./gametypes/warfork_ranked
 COPY sidecar ./sidecar
 COPY scripts/package-community-kit.mjs ./scripts/package-community-kit.mjs
 
+ARG PUBLIC_SITE_DOMAIN=warforkranked.com
+ARG PUBLIC_SITE_URL=https://warforkranked.com
+ENV PUBLIC_SITE_DOMAIN=$PUBLIC_SITE_DOMAIN
+ENV PUBLIC_SITE_URL=$PUBLIC_SITE_URL
+
 RUN pnpm --filter @warfork-ranked/shared build \
   && pnpm --filter @warfork-ranked/db build \
   && pnpm --filter @warfork-ranked/web build \

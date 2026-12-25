@@ -18,6 +18,7 @@ import {
   formatUtcTimestamp,
   MAX_PAGE,
   MAX_SEARCH_QUERY_LENGTH,
+  MIN_SEARCH_QUERY_LENGTH,
   parseBooleanParam,
   parseIntParam,
   sanitizeSearchQuery,
@@ -114,6 +115,7 @@ const [matchResult, availableMaps] = await Promise.all([
           id="filter-player"
           name="player"
           type="search"
+          minlength={MIN_SEARCH_QUERY_LENGTH}
           maxlength={MAX_SEARCH_QUERY_LENGTH}
           value={playerFilter}
           placeholder="Player name or SteamID64..."
@@ -160,7 +162,9 @@ const [matchResult, availableMaps] = await Promise.all([
       {
         matchResult.items.length === 0 ? (
           <div class="text-muted px-4 py-6 text-center text-sm">
-            No matches found for the selected filters.
+            {playerFilter.length > 0 && playerFilter.length < MIN_SEARCH_QUERY_LENGTH
+              ? `Enter at least ${MIN_SEARCH_QUERY_LENGTH} characters to search by player.`
+              : "No matches found for the selected filters."}
           </div>
         ) : (
           <div class="overflow-x-auto">

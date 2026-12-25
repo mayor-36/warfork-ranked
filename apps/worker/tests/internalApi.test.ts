@@ -373,7 +373,10 @@ describe("Worker internal HTTP API", () => {
     expect(validJson.players).toHaveLength(1);
     expect(ingestSpy).toHaveBeenCalledWith(
       expect.objectContaining({ serverSlug: "eu-duel-1" }),
-      { expectedServerSlug: "eu-duel-1", includeRankDeltas: true },
+      expect.objectContaining({
+        expectedServerSlug: "eu-duel-1",
+        includeRankDeltas: true,
+      }),
     );
 
     nextIngestResult = {

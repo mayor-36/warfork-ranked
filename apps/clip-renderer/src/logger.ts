@@ -7,21 +7,44 @@ export interface Logger {
   error(event: string, fields?: Record<string, unknown>): void;
 }
 
+export const MAX_SERIALIZED_ERROR_MESSAGE_LENGTH = 512;
+
+export function sanitizeErrorMessage(
+  rawMessage: string,
+  maxLength = MAX_SERIALIZED_ERROR_MESSAGE_LENGTH,
+): string {
+  const paramsMatch = /\r?\nparams:/i.exec(rawMessage);
+  let cleaned =
+    paramsMatch !== null
+      ? `${rawMessage.slice(0, paramsMatch.index)} [params redacted]`
+      : rawMessage;
+
+  if (cleaned.length > maxLength) {
+    cleaned = `${cleaned.slice(0, maxLength)}...[truncated]`;
+  }
+  return cleaned;
+}
+
 export function serializeError(err: unknown): {
   name: string;
   message: string;
   stack?: string;
 } {
   if (err instanceof Error) {
+    const sanitizedStack = err.stack
+      ? sanitizeErrorMessage(err.stack, 2_048)
+      : undefined;
     return {
       name: err.name,
-      message: err.message,
-      ...(err.stack ? { stack: err.stack } : {}),
+      message: sanitizeErrorMessage(err.message),
+      ...(sanitizedStack ? { stack: sanitizedStack } : {}),
     };
   }
   return {
     name: "Error",
-    message: typeof err === "string" ? err : JSON.stringify(err),
+    message: sanitizeErrorMessage(
+      typeof err === "string" ? err : JSON.stringify(err),
+    ),
   };
 }
 

@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
   createInitialPlayerRating,
@@ -20,6 +20,7 @@ import {
 
 export const DEFAULT_SEASON_ID = "all-time";
 export const RATING_REPLAY_ADVISORY_LOCK_KEY = 74291042;
+export const RATING_REGION_ADVISORY_LOCK_NAMESPACE = 74291043;
 
 export type DbTransaction = Parameters<
   Parameters<Database["transaction"]>[0]
@@ -131,7 +132,9 @@ export async function applyDuelMatchRating(
           params.team1SteamId,
         ]),
       ),
-    );
+    )
+    .orderBy(asc(playerRatings.steamId))
+    .for("update");
 
   const existingBySteamId = new Map<string, PlayerRating>();
   for (const row of existingRows) {

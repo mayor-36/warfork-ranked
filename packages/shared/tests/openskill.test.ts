@@ -422,4 +422,23 @@ describe("evaluateDuelEligibility", () => {
       unrankedReason: "invalid_team_size",
     });
   });
+
+  it("rejects non-{0,1} team indices and forfeits with missing winner team (M7)", () => {
+    const badTeamIndices = createDuelMatch();
+    badTeamIndices.teams[0]!.teamIndex = 2;
+    badTeamIndices.teams[1]!.teamIndex = 3;
+    expect(evaluateDuelEligibility(badTeamIndices)).toEqual({
+      isRanked: false,
+      unrankedReason: "invalid_team_index",
+    });
+
+    const forfeitWithoutWinner = createDuelMatch({
+      forfeit: true,
+      forfeitWinnerTeam: null,
+    });
+    expect(evaluateDuelEligibility(forfeitWithoutWinner)).toEqual({
+      isRanked: false,
+      unrankedReason: "invalid_forfeit",
+    });
+  });
 });

@@ -35,7 +35,11 @@ import {
   resolvePublicDemoMetadata,
   type DemoPrivacyParticipant,
 } from "../demoPrivacy.js";
-import { escapeLikePattern, sanitizeSearchQuery } from "../format.js";
+import {
+  escapeLikePattern,
+  MIN_SEARCH_QUERY_LENGTH,
+  sanitizeSearchQuery,
+} from "../format.js";
 import {
   getMatchAchievements,
   type MatchAchievementItem,
@@ -168,6 +172,8 @@ export interface AvailableMapOption {
   displayName: string;
 }
 
+export const MAX_PLAYER_SEARCH_CANDIDATES = 500;
+
 export function notBotMatchCondition(): SQL {
   return sql`(${matches.unrankedReason} IS DISTINCT FROM 'bot_present' AND NOT EXISTS (SELECT 1 FROM match_participants bot_mp WHERE bot_mp.match_id = ${matches.id} AND bot_mp.is_bot = true))`;
 }
@@ -206,6 +212,20 @@ export async function getMatches(
   }
 
   if (playerFilter.length > 0) {
+    if (playerFilter.length < MIN_SEARCH_QUERY_LENGTH) {
+      return {
+        items: [],
+        total: 0,
+        gametype,
+        region: regionFilter,
+        map: mapFilter,
+        player: playerFilter,
+        rankedOnly,
+        limit,
+        offset,
+      };
+    }
+
     const searchModCtx = await loadPublicModerationContext(db, []);
     if (searchModCtx.isTextSlur(playerFilter)) {
       return {
@@ -224,6 +244,8 @@ export async function getMatches(
     const pattern = `%${escapeLikePattern(playerFilter)}%`;
     // Pre-filter candidate preferred/latest/alias/match-time names against active slur rules
     // at read time so slur-redacted names can never be matched even via a non-slur substring.
+    // Queries are backed by pg_trgm GIN indexes and strictly capped so bound IN (...) lists
+    // never approach PostgreSQL's 65,535 parameter limit.
     const [
       candidateProfiles,
       candidatePlayers,
@@ -237,7 +259,8 @@ export async function getMatches(
           preferredNameClean: playerProfiles.preferredNameClean,
         })
         .from(playerProfiles)
-        .where(ilike(playerProfiles.preferredNameClean, pattern)),
+        .where(ilike(playerProfiles.preferredNameClean, pattern))
+        .limit(MAX_PLAYER_SEARCH_CANDIDATES),
       db
         .select({
           steamId: players.steamId,
@@ -245,7 +268,8 @@ export async function getMatches(
           latestNameRaw: players.latestNameRaw,
         })
         .from(players)
-        .where(ilike(players.latestName, pattern)),
+        .where(ilike(players.latestName, pattern))
+        .limit(MAX_PLAYER_SEARCH_CANDIDATES),
       db
         .select({
           steamId: playerAliases.steamId,
@@ -253,14 +277,16 @@ export async function getMatches(
           nameRaw: playerAliases.nameRaw,
         })
         .from(playerAliases)
-        .where(ilike(playerAliases.name, pattern)),
+        .where(ilike(playerAliases.name, pattern))
+        .limit(MAX_PLAYER_SEARCH_CANDIDATES),
       db
         .selectDistinct({
           nameRaw: matchParticipants.nameRaw,
           nameClean: matchParticipants.nameClean,
         })
         .from(matchParticipants)
-        .where(ilike(matchParticipants.nameClean, pattern)),
+        .where(ilike(matchParticipants.nameClean, pattern))
+        .limit(MAX_PLAYER_SEARCH_CANDIDATES),
     ]);
 
     const validIdentitySteamIds = new Set<string>();
@@ -301,8 +327,11 @@ export async function getMatches(
           )
           .map((row) => row.nameClean),
       ),
+    ).slice(0, MAX_PLAYER_SEARCH_CANDIDATES);
+    const validSteamIdList = Array.from(validIdentitySteamIds).slice(
+      0,
+      MAX_PLAYER_SEARCH_CANDIDATES,
     );
-    const validSteamIdList = Array.from(validIdentitySteamIds);
 
     // Exclude hidden-profile banned players and obscured original names/aliases from public match search.
     const notObscuredSql = sql`NOT EXISTS (

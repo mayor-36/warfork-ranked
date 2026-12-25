@@ -115,6 +115,31 @@ describe("CLI helpers", () => {
       ],
     });
     expect(winner).toBe(1);
+
+    // Malformed forfeit with missing winner team must return null (not score winner)
+    expect(
+      determineWinnerTeam({
+        schemaVersion: 1,
+        matchUuid: "forfeit_missing_winner",
+        serverSlug: "eu-duel-1",
+        gametype: "duel",
+        gametypeVariant: "duel_ranked",
+        map: "wfdm10",
+        startedAt: "2026-08-27T18:22:00Z",
+        endedAt: "2026-08-27T18:24:30Z",
+        durationSeconds: 150,
+        timeLimitSeconds: 600,
+        overtimeSeconds: 0,
+        forfeit: true,
+        forfeitWinnerTeam: null,
+        demoFilename: null,
+        clips: [],
+        teams: [
+          { teamIndex: 0, score: 8, players: [] },
+          { teamIndex: 1, score: 2, players: [] },
+        ],
+      }),
+    ).toBeNull();
   });
 });
 
@@ -168,15 +193,15 @@ describe("Ingestion idempotency & deterministic OpenSkill replay parity", () => 
   }, 30_000);
 
   it("ingests all 13 multi-region fixtures idempotently, isolates regional pools, and matches recalculateRatings bit-for-bit", async () => {
-    // Run 1: fresh ingest of all 13 fixtures (9 non-bot EU-West + 1 bot EU-West skipped + 3 NA-East)
+    // Run 1: fresh ingest of all 13 fixtures (9 non-bot EU-West + 1 bot EU-West stored as unranked + 3 NA-East)
     const firstRun = await ingestLocalFixtures(db);
     expect(firstRun.totalFiles).toBe(13);
-    expect(firstRun.ingested).toBe(12);
+    expect(firstRun.ingested).toBe(13);
     expect(firstRun.skippedDuplicates).toBe(0);
-    expect(firstRun.skippedBots).toBe(1);
+    expect(firstRun.skippedBots).toBe(0);
     expect(firstRun.ranked).toBe(10);
-    expect(firstRun.unranked).toBe(2);
-    expect(firstRun.demosMatched).toBe(11);
+    expect(firstRun.unranked).toBe(3);
+    expect(firstRun.demosMatched).toBe(12);
 
     const snapshotAfterFirst = await captureRatingSnapshot(db);
     const historyAfterFirst = await db
@@ -193,20 +218,21 @@ describe("Ingestion idempotency & deterministic OpenSkill replay parity", () => 
       await db.select().from(matchParticipants)
     ).length;
 
-    expect(allMatchesAfterFirst.length).toBe(12);
-    expect(participantCountAfterFirst).toBe(24);
-    expect(
-      allMatchesAfterFirst.some(
-        (m) => m.matchUuid === "1787858280_duel_wfdm5_3de416",
-      ),
-    ).toBe(false);
+    expect(allMatchesAfterFirst.length).toBe(13);
+    expect(participantCountAfterFirst).toBe(26);
+    const botMatchRow = allMatchesAfterFirst.find(
+      (m) => m.matchUuid === "1787858280_duel_wfdm5_3de416",
+    );
+    expect(botMatchRow).toBeDefined();
+    expect(botMatchRow?.isRanked).toBe(false);
+    expect(botMatchRow?.unrankedReason).toBe("bot_present");
     // 10 ranked matches on seeded maps * 2 scopes ("all" + map) * 2 players = 40
     expect(historyAfterFirst.length).toBe(40);
 
     // Verify match regions were populated from server regions
     const euMatches = allMatchesAfterFirst.filter((m) => m.region === "eu-west");
     const naMatches = allMatchesAfterFirst.filter((m) => m.region === "na-east");
-    expect(euMatches.length).toBe(9);
+    expect(euMatches.length).toBe(10);
     expect(naMatches.length).toBe(3);
 
     // Verify both overall ("all") and per-map pools exist independently in player_ratings
@@ -262,8 +288,8 @@ describe("Ingestion idempotency & deterministic OpenSkill replay parity", () => 
     const secondRun = await ingestLocalFixtures(db);
     expect(secondRun.totalFiles).toBe(13);
     expect(secondRun.ingested).toBe(0);
-    expect(secondRun.skippedDuplicates).toBe(12);
-    expect(secondRun.skippedBots).toBe(1);
+    expect(secondRun.skippedDuplicates).toBe(13);
+    expect(secondRun.skippedBots).toBe(0);
 
     const snapshotAfterSecond = await captureRatingSnapshot(db);
     const historyAfterSecond = await db

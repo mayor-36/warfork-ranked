@@ -82,6 +82,10 @@ export function formatUnrankedReason(reason: string | null): string {
       return "Duplicate SteamID";
     case "invalid_team_size":
       return "Non-1v1";
+    case "invalid_team_index":
+      return "Invalid teams";
+    case "invalid_forfeit":
+      return "Invalid forfeit";
     case "unsupported_gametype":
       return "Unranked gametype";
     case "admin_voided":
@@ -91,6 +95,7 @@ export function formatUnrankedReason(reason: string | null): string {
   }
 }
 
+export const MIN_SEARCH_QUERY_LENGTH = 2;
 export const MAX_SEARCH_QUERY_LENGTH = 64;
 export const MAX_API_OFFSET = 10_000;
 export const MAX_PAGE = 200;

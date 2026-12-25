@@ -2,7 +2,6 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  hasBotParticipant,
   matchLogSchema,
   type MatchLog,
 } from "@warfork-ranked/shared";
@@ -136,10 +135,7 @@ export async function ingestLocalFixtures(
   const results: IngestLocalSummary["results"] = [];
 
   for (const fixture of fixtures) {
-    const isBotMatch = hasBotParticipant(fixture.match);
-    const matchedDemo = isBotMatch
-      ? null
-      : matchDemoFile(fixture.match, demoCandidates);
+    const matchedDemo = matchDemoFile(fixture.match, demoCandidates);
     if (matchedDemo) {
       demosMatched += 1;
     }

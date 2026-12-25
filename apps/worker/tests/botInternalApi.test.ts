@@ -641,9 +641,9 @@ describe("ingestMatch transactional pg_notify", () => {
             limit: async () => {
               selectCall += 1;
               if (selectCall === 1) {
-                return []; // no duplicate
+                return [{ id: 1, region: "eu-west" }]; // server lookup
               }
-              return [{ id: 1, region: "eu-west" }]; // server lookup
+              return []; // no duplicate
             },
           }),
         }),
@@ -651,6 +651,9 @@ describe("ingestMatch transactional pg_notify", () => {
       insert: () => ({
         values: () => ({
           onConflictDoUpdate: async () => [],
+          onConflictDoNothing: () => ({
+            returning: async () => [{ id: 777 }],
+          }),
           returning: async () => [{ id: 777 }],
         }),
       }),
@@ -740,10 +743,10 @@ describe("ingestMatch transactional pg_notify", () => {
 
     const res = await ingestMatch(fakeDb, unrankedMatch);
     expect(res.status).toBe("ingested");
-    expect(executeSpy).toHaveBeenCalledTimes(2);
+    expect(executeSpy).toHaveBeenCalledTimes(3);
 
-    // 1st call acquires shared advisory lock; 2nd call emits pg_notify
-    const sqlArg = executeSpy.mock.calls[1]?.[0] as {
+    // 1st call acquires shared global lock, 2nd acquires exclusive per-region lock, 3rd emits pg_notify
+    const sqlArg = executeSpy.mock.calls[2]?.[0] as {
       queryChunks?: unknown[];
     };
     expect(sqlArg.queryChunks).toBeDefined();

@@ -21,6 +21,7 @@ import {
   formatUtcDate,
   MAX_PAGE,
   MAX_SEARCH_QUERY_LENGTH,
+  MIN_SEARCH_QUERY_LENGTH,
   parseIntParam,
   sanitizeSearchQuery,
 } from "../../lib/format.js";
@@ -204,6 +205,7 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
           id="leaderboard-q"
           name="q"
           type="search"
+          minlength={MIN_SEARCH_QUERY_LENGTH}
           maxlength={MAX_SEARCH_QUERY_LENGTH}
           value={q}
           placeholder={`Search ${scopeLabel} players by name, alias, or SteamID64...`}
@@ -235,7 +237,12 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
       {
         leaderboard.items.length === 0 ? (
           <div class="text-muted space-y-1.5 px-4 py-8 text-center text-sm">
-            {q ? (
+            {q.length > 0 && q.length < MIN_SEARCH_QUERY_LENGTH ? (
+              <p>
+                Enter at least {MIN_SEARCH_QUERY_LENGTH} characters to search
+                players.
+              </p>
+            ) : q ? (
               <p>
                 No players in <span class="text-ink font-medium">{scopeLabel}</span>{" "}
                 match <code class="tabular-mono text-fork">{q}</code>.

@@ -11,6 +11,7 @@ import {
   ALLOWED_GAMETYPES,
   isAllowedGametype,
   MAX_API_OFFSET,
+  MIN_SEARCH_QUERY_LENGTH,
   parseIntParam,
   sanitizeSearchQuery,
 } from "../../../lib/format.js";
@@ -55,6 +56,13 @@ export const GET: APIRoute = async ({ url }) => {
     const map = rawMap.length > 0 ? rawMap : ALL_MAPS_SCOPE;
 
     const q = sanitizeSearchQuery(params.get("q"));
+    if (q.length > 0 && q.length < MIN_SEARCH_QUERY_LENGTH) {
+      return errorResponse(
+        "BAD_REQUEST",
+        `Search query must be at least ${MIN_SEARCH_QUERY_LENGTH} characters.`,
+        400,
+      );
+    }
     const limit = parseIntParam(params.get("limit"), 50, 1, 200);
     const offset = parseIntParam(params.get("offset"), 0, 0, MAX_API_OFFSET);
 

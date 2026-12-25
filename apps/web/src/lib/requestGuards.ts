@@ -33,6 +33,11 @@ export function isSameOriginMutation(
 const PLAYER_CLIP_ACTION_REGEX = /^\/clips\/\d{1,10}\/(actions|export)\/?$/;
 const PLAYER_MATCH_FLAG_REGEX = /^\/matches\/\d{1,10}\/flag\/?$/;
 const PLAYER_MATCH_FLAG_STATUS_REGEX = /^\/profile\/match-flag-status\/?$/;
+const MATCH_DEMO_DOWNLOAD_REGEX = /^\/matches\/\d{1,10}\/demo\/?$/;
+
+export function isMatchDemoDownloadPath(pathname: string): boolean {
+  return MATCH_DEMO_DOWNLOAD_REGEX.test(pathname);
+}
 
 export function isPlayerClipActionPath(pathname: string): boolean {
   return PLAYER_CLIP_ACTION_REGEX.test(pathname);
@@ -59,6 +64,7 @@ export function isPlayerActionPath(pathname: string): boolean {
 }
 
 export type RateLimiterBucket =
+  | "demoDownload"
   | "matchFlag"
   | "profileAction"
   | "profileRead"
@@ -72,6 +78,9 @@ export function selectRateLimiterBucket(
   pathname: string,
   method: string,
 ): RateLimiterBucket {
+  if (isMatchDemoDownloadPath(pathname)) {
+    return "demoDownload";
+  }
   if (isPlayerMatchFlagPath(pathname)) {
     return "matchFlag";
   }

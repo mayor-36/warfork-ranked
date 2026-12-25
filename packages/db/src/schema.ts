@@ -120,7 +120,7 @@ export const matches = pgTable(
   "matches",
   {
     id: serial("id").primaryKey(),
-    matchUuid: text("match_uuid").notNull().unique(),
+    matchUuid: text("match_uuid").notNull(),
     serverId: integer("server_id")
       .notNull()
       .references(() => servers.id),
@@ -152,6 +152,11 @@ export const matches = pgTable(
       .defaultNow(),
   },
   (table) => [
+    uniqueIndex("matches_server_id_match_uuid_uidx").on(
+      table.serverId,
+      table.matchUuid,
+    ),
+    index("matches_match_uuid_idx").on(table.matchUuid),
     index("matches_server_id_idx").on(table.serverId),
     index("matches_region_idx").on(table.region),
     index("matches_gametype_idx").on(table.gametype),
