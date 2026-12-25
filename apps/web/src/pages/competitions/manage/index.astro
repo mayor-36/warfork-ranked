@@ -1,0 +1,678 @@
+---
+import {
+  COMPETITION_SUPER_REGIONS,
+  CUP_BEST_OF_VALUES,
+  SUPER_REGION_LABELS,
+  SUPER_REGION_MEMBERS,
+  getRegionLabel,
+} from "@warfork-ranked/shared";
+import BaseLayout from "../../../layouts/BaseLayout.astro";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import { formBoolean, formString, getAdminClientIp } from "../../../lib/admin/pageHelpers.js";
+import {
+  createCupCompetitionOp,
+  parseBestOfRulesFromForm,
+  parseUtcDateTimeInput,
+} from "../../../lib/competitions/cupManageOps.js";
+import {
+  authorizeHostConsole,
+  redirectManage,
+  resolveManageError,
+  resolveManageNotice,
+  runAsCompetitionManager,
+  verifyManageFormCsrf,
+} from "../../../lib/competitions/manageAuth.js";
+import {
+  listManagedCompetitions,
+  loadCreateCupFormChoices,
+} from "../../../lib/competitions/manageQueries.js";
+import {
+  getCompetitionStatusLabel,
+  getCupFormatLabel,
+} from "../../../lib/competitions/messages.js";
+import { formatUtcTimestamp } from "../../../lib/format.js";
+
+Astro.response.headers.set("Cache-Control", "no-store, private");
+
+const auth = await authorizeHostConsole(Astro);
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+if (Astro.request.method === "POST") {
+  if (!auth.ok) {
+    return new Response(auth.reason, {
+      status: auth.status,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store, private",
+      },
+    });
+  }
+
+  let formData: FormData;
+  try {
+    formData = await Astro.request.formData();
+  } catch {
+    return redirectManage("/competitions/manage", { error: "invalid_input" });
+  }
+
+  if (!verifyManageFormCsrf(auth.access, formData)) {
+    return new Response("Invalid or missing CSRF token.", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store, private",
+      },
+    });
+  }
+
+  const action = formString(formData, "action");
+  if (action !== "create_cup") {
+    return redirectManage("/competitions/manage", { error: "invalid_input" });
+  }
+
+  const regions = formData
+    .getAll("regions")
+    .map((v) => String(v).trim().toLowerCase())
+    .filter(Boolean);
+  const mappoolSlugs = formData
+    .getAll("mappoolSlugs")
+    .map((v) => String(v).trim().toLowerCase())
+    .filter(Boolean);
+  const startsAtIso = parseUtcDateTimeInput(formString(formData, "startsAt"));
+  const minPlayers = Number.parseInt(formString(formData, "minPlayers"), 10);
+  const maxPlayers = Number.parseInt(formString(formData, "maxPlayers"), 10);
+  const checkInMinutes = Number.parseInt(formString(formData, "checkInMinutes"), 10);
+
+  if (!startsAtIso) {
+    return redirectManage("/competitions/manage", {
+      error: "invalid_input",
+      detail: "Provide a valid UTC start date and time.",
+    });
+  }
+
+  const rawInput = {
+    slug: formString(formData, "slug"),
+    title: formString(formData, "title"),
+    description: formString(formData, "description") || null,
+    format: formString(formData, "format"),
+    superRegion: formString(formData, "superRegion"),
+    regions,
+    mappoolSlugs,
+    startsAt: startsAtIso,
+    checkInMinutes: Number.isFinite(checkInMinutes) ? checkInMinutes : 30,
+    minPlayers: Number.isFinite(minPlayers) ? minPlayers : 4,
+    maxPlayers: Number.isFinite(maxPlayers) ? maxPlayers : 32,
+    seedingMode: formString(formData, "seedingMode") || "auto_ordinal",
+    allowAnyMapAutoPull: formBoolean(formData, "allowAnyMapAutoPull"),
+    hasThirdPlaceMatch: formBoolean(formData, "hasThirdPlaceMatch"),
+    grandFinalReset: formBoolean(formData, "grandFinalReset"),
+    bestOfRules: parseBestOfRulesFromForm(formData),
+    autoProvisionServers: formBoolean(formData, "autoProvisionServers"),
+  };
+
+  try {
+    const result = await runAsCompetitionManager(auth.access, async (tx) =>
+      createCupCompetitionOp(tx, {
+        actorSteamId: auth.access.actorSteamId,
+        isStaff: auth.access.mode === "staff",
+        hostPermission: auth.hostPermission,
+        rawInput,
+      }),
+    );
+
+    if (!result.ok) {
+      return redirectManage("/competitions/manage", {
+        error: result.code,
+        detail: result.detail,
+      });
+    }
+
+    if (auth.access.mode === "staff") {
+      await writeAuditLog(auth.access.db, {
+        actorSteamId: auth.access.actorSteamId,
+        actorRole: auth.access.adminSession.role,
+        action: "competition.create",
+        targetType: "competition",
+        targetId: result.data.slug,
+        payload: { id: result.data.id, format: rawInput.format, regions: rawInput.regions },
+        ipAddress: getAdminClientIp(Astro, auth.access.env),
+      });
+    }
+
+    return redirectManage(`/competitions/${encodeURIComponent(result.data.slug)}/manage`, {
+      notice: "cup_created",
+    });
+  } catch (err) {
+    console.error("[competitions/manage] create_cup failed:", err);
+    return redirectManage("/competitions/manage", { error: "server_error" });
+  }
+}
+
+const noticeMsg = resolveManageNotice(Astro.url.searchParams.get("notice"));
+const errorMsg = resolveManageError(Astro.url.searchParams.get("error"));
+const errorDetail = Astro.url.searchParams.get("detail")?.trim().slice(0, 240) || null;
+
+const [managedList, formChoices] = auth.ok
+  ? await Promise.all([
+      listManagedCompetitions(auth.access),
+      loadCreateCupFormChoices(auth.access),
+    ])
+  : [{ items: [], activeOwnedCount: 0 }, { maps: [], pickupPools: [] }];
+
+const defaultStartDate = new Date(Date.now() + 2 * 60 * 60 * 1000);
+defaultStartDate.setUTCMinutes(0, 0, 0);
+const defaultStartInput = defaultStartDate.toISOString().slice(0, 16);
+
+const stageRuleFields = [
+  { name: "bo_quarterFinals", label: "Quarter-Finals" },
+  { name: "bo_semiFinals", label: "Semi-Finals (SE)" },
+  { name: "bo_thirdPlace", label: "3rd Place (SE)" },
+  { name: "bo_winnersSemiFinals", label: "Winners Semis (DE)" },
+  { name: "bo_winnersFinal", label: "Winners Final (DE)" },
+  { name: "bo_losersEarly", label: "Losers Early (DE)" },
+  { name: "bo_losersSemiFinal", label: "Losers Semis (DE)" },
+  { name: "bo_losersFinal", label: "Losers Final (DE)" },
+  { name: "bo_grandFinal", label: "Grand Final / Final" },
+  { name: "bo_grandFinalReset", label: "GF Reset (DE)" },
+];
+---
+
+<BaseLayout title="Organizer Console">
+  <div class="space-y-6">
+    <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
+      <div>
+        <div class="text-dim tabular-mono flex items-center gap-2 text-xs">
+          <a href="/competitions" class="text-muted hover:text-fork">competitions</a>
+          <span>/</span>
+          <span class="text-ink">manage</span>
+        </div>
+        <h1 class="text-ink mt-1 text-xl font-semibold">Organizer Console</h1>
+      </div>
+      {auth.ok && auth.access.mode === "staff" && (
+        <a
+          href="/admin/competitions"
+          class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 border px-3 py-1.5 text-xs font-semibold no-underline hover:no-underline"
+        >
+          Staff Admin Panel &rarr;
+        </a>
+      )}
+    </div>
+
+    {noticeMsg && (
+      <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+        {noticeMsg}
+      </div>
+    )}
+    {errorMsg && (
+      <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+        {errorMsg}{errorDetail ? ` (${errorDetail})` : ""}
+      </div>
+    )}
+
+    {!auth.ok ? (
+      <section class="border-border bg-surface mx-auto max-w-lg border p-6">
+        <h2 class="text-ink text-lg font-semibold">
+          {auth.status === 401 ? "Sign In Required" : "Organizer Permission Required"}
+        </h2>
+        <p class="text-muted mt-2 text-sm">{auth.reason}</p>
+        <div class="mt-5 flex flex-wrap gap-3">
+          {auth.status === 401 && (
+            <a
+              href="/auth/steam/login?next=/competitions/manage"
+              class="border-fork bg-fork/15 text-fork hover:bg-fork/25 border px-4 py-2 text-sm font-semibold no-underline hover:no-underline"
+            >
+              Sign in with Steam
+            </a>
+          )}
+          <a
+            href="/competitions"
+            class="border-border text-muted hover:text-ink border px-4 py-2 text-sm no-underline hover:no-underline"
+          >
+            &larr; Competitions
+          </a>
+        </div>
+      </section>
+    ) : (
+      <>
+        {auth.hostPermission && (
+          <div class="border-border bg-surface flex flex-wrap items-center gap-4 border px-4 py-2.5 text-xs">
+            <span class="text-muted">
+              Allowed types:{" "}
+              <span class="text-ink tabular-mono font-semibold">
+                {auth.hostPermission.allowedTypes.join(", ")}
+              </span>
+            </span>
+            <span class="text-muted">
+              Active owned cups:{" "}
+              <span class="text-ink tabular-mono font-semibold">
+                {managedList.activeOwnedCount} / {auth.hostPermission.maxActiveCompetitions}
+              </span>
+            </span>
+          </div>
+        )}
+
+        <section class="border-border bg-surface border">
+          <div class="border-border border-b px-4 py-3">
+            <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+              {auth.access.mode === "staff"
+                ? `All Competitions (${managedList.items.length})`
+                : `Your Competitions (${managedList.items.length})`}
+            </h2>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="wf-table text-left text-xs">
+              <thead>
+                <tr>
+                  <th>Competition</th>
+                  <th>Status</th>
+                  <th>Format / Region</th>
+                  <th>Start (UTC / Local)</th>
+                  <th>Players</th>
+                  <th>Role</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {managedList.items.length === 0 ? (
+                  <tr>
+                    <td colspan="7" class="text-dim py-6 text-center">
+                      No competitions yet. Create a draft cup below.
+                    </td>
+                  </tr>
+                ) : (
+                  managedList.items.map((comp) => (
+                    <tr>
+                      <td>
+                        <div class="text-ink font-semibold">{comp.title}</div>
+                        <div class="text-dim tabular-mono text-[11px]">{comp.slug}</div>
+                      </td>
+                      <td>
+                        <span
+                          class:list={[
+                            "tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
+                            `wf-comp-status-${comp.status}`,
+                          ]}
+                        >
+                          {getCompetitionStatusLabel(comp.status)}
+                        </span>
+                      </td>
+                      <td class="tabular-mono">
+                        <div>{comp.format ? getCupFormatLabel(comp.format) : comp.type}</div>
+                        <div class="text-dim text-[11px]">
+                          {comp.superRegion.toUpperCase()} ({comp.regions.join(", ")})
+                        </div>
+                      </td>
+                      <td class="tabular-mono text-dim">
+                        <time datetime={comp.startsAt.toISOString()} data-local-time>
+                          {formatUtcTimestamp(comp.startsAt)}
+                        </time>
+                      </td>
+                      <td class="tabular-mono">
+                        {comp.mainCount}/{comp.maxPlayers ?? "—"}
+                        {comp.checkedInCount > 0 ? ` (${comp.checkedInCount} in)` : ""}
+                      </td>
+                      <td class="tabular-mono text-muted uppercase text-[11px]">
+                        {comp.roleLabel.replace("_", "-")}
+                      </td>
+                      <td>
+                        <div class="flex flex-wrap gap-2">
+                          <a
+                            href={`/competitions/${comp.slug}/manage`}
+                            class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 border px-2 py-0.5 text-[11px] font-semibold no-underline hover:no-underline"
+                          >
+                            Manage
+                          </a>
+                          {comp.status !== "draft" && (
+                            <a
+                              href={`/competitions/${comp.slug}`}
+                              class="border-border text-muted hover:text-ink border px-2 py-0.5 text-[11px] no-underline hover:no-underline"
+                            >
+                              Public Page
+                            </a>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {auth.canCreateCup && (
+          <section class="border-border bg-surface border p-5" data-create-cup-section>
+            <h2 id="create-cup-heading" class="text-ink mb-4 text-base font-semibold">
+              Create Cup (1v1 Duel)
+            </h2>
+            <form
+              method="post"
+              aria-labelledby="create-cup-heading"
+              class="space-y-5"
+              data-cup-settings-form
+            >
+              <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+              <input type="hidden" name="action" value="create_cup" />
+
+              <div class="grid gap-4 md:grid-cols-2">
+                <div>
+                  <label for="cup-title" class="text-muted block text-xs font-medium">
+                    Title <span aria-hidden="true">*</span>
+                  </label>
+                  <input
+                    id="cup-title"
+                    name="title"
+                    type="text"
+                    required
+                    minlength="3"
+                    maxlength="100"
+                    placeholder="Winter EU Duel Cup #1"
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label for="cup-slug" class="text-muted block text-xs font-medium">
+                    URL Slug <span aria-hidden="true">*</span>
+                  </label>
+                  <input
+                    id="cup-slug"
+                    name="slug"
+                    type="text"
+                    required
+                    pattern="[a-z0-9][a-z0-9-]{2,47}"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    aria-describedby="cup-slug-help"
+                    placeholder="winter-eu-cup-1"
+                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-3 py-2 text-sm"
+                  />
+                  <span id="cup-slug-help" class="wf-comp-field-help">
+                    3–48 lowercase letters, numbers, or hyphens.
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label for="cup-description" class="text-muted block text-xs font-medium">
+                  Description / Rules Notes
+                </label>
+                <textarea
+                  id="cup-description"
+                  name="description"
+                  rows="3"
+                  maxlength="4000"
+                  placeholder="Optional rules, Discord invite, schedule notes..."
+                  class="border-border bg-canvas text-ink mt-1 w-full border px-3 py-2 text-sm"
+                ></textarea>
+              </div>
+
+              <div class="grid gap-4 md:grid-cols-2">
+                <fieldset class="border-border border p-3">
+                  <legend class="text-muted px-1 text-xs font-semibold uppercase tracking-wider">
+                    Bracket Format
+                  </legend>
+                  <div class="mt-1 flex flex-wrap gap-4 text-sm">
+                    <label class="flex cursor-pointer items-center gap-2">
+                      <input type="radio" name="format" value="double_elim" checked data-cup-format-radio />
+                      <span>Double Elimination</span>
+                    </label>
+                    <label class="flex cursor-pointer items-center gap-2">
+                      <input type="radio" name="format" value="single_elim" data-cup-format-radio />
+                      <span>Single Elimination</span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <fieldset class="border-border border p-3">
+                  <legend class="text-muted px-1 text-xs font-semibold uppercase tracking-wider">
+                    Seeding Mode
+                  </legend>
+                  <div class="mt-1 flex flex-wrap gap-4 text-sm">
+                    <label class="flex cursor-pointer items-center gap-2">
+                      <input type="radio" name="seedingMode" value="auto_ordinal" checked />
+                      <span>Auto (OpenSkill ordinal)</span>
+                    </label>
+                    <label class="flex cursor-pointer items-center gap-2">
+                      <input type="radio" name="seedingMode" value="manual" />
+                      <span>Manual</span>
+                    </label>
+                  </div>
+                </fieldset>
+              </div>
+
+              <fieldset class="border-border border p-3">
+                <legend class="text-muted px-1 text-xs font-semibold uppercase tracking-wider">
+                  Super-Region &amp; Sub-Regions <span aria-hidden="true">*</span>
+                </legend>
+                <p class="wf-comp-field-help mb-2">
+                  Auto-seeding uses ratings strictly from selected regions (never mix EU and NA).
+                  Result auto-pulling still accepts decisive duels played on any server region.
+                </p>
+                <div class="flex flex-wrap gap-5 text-sm">
+                  {COMPETITION_SUPER_REGIONS.map((sr, idx) => (
+                    <label class="flex cursor-pointer items-center gap-2 font-semibold">
+                      <input
+                        type="radio"
+                        name="superRegion"
+                        value={sr}
+                        checked={idx === 0}
+                        data-super-region-radio
+                      />
+                      <span>{SUPER_REGION_LABELS[sr]}</span>
+                    </label>
+                  ))}
+                </div>
+                <div class="mt-3 flex flex-wrap gap-4 text-sm">
+                  {COMPETITION_SUPER_REGIONS.map((sr) => (
+                    <div
+                      class="flex flex-wrap gap-3"
+                      data-subregion-group={sr}
+                    >
+                      {SUPER_REGION_MEMBERS[sr].map((region) => (
+                        <label class="flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            name="regions"
+                            value={region}
+                            checked={sr === "eu"}
+                            data-subregion-checkbox={sr}
+                          />
+                          <span class="tabular-mono text-xs">{getRegionLabel(region)}</span>
+                        </label>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              </fieldset>
+
+              <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label for="cup-starts-at" class="text-muted block text-xs font-medium">
+                    Start Time (UTC) <span aria-hidden="true">*</span>
+                  </label>
+                  <input
+                    id="cup-starts-at"
+                    name="startsAt"
+                    type="datetime-local"
+                    required
+                    value={defaultStartInput}
+                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label for="cup-checkin-mins" class="text-muted block text-xs font-medium">
+                    Check-In Window (min)
+                  </label>
+                  <input
+                    id="cup-checkin-mins"
+                    name="checkInMinutes"
+                    type="number"
+                    min="5"
+                    max="240"
+                    value="30"
+                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label for="cup-min-players" class="text-muted block text-xs font-medium">
+                    Min Players
+                  </label>
+                  <input
+                    id="cup-min-players"
+                    name="minPlayers"
+                    type="number"
+                    min="2"
+                    max="128"
+                    value="4"
+                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label for="cup-max-players" class="text-muted block text-xs font-medium">
+                    Max Players
+                  </label>
+                  <input
+                    id="cup-max-players"
+                    name="maxPlayers"
+                    type="number"
+                    min="2"
+                    max="128"
+                    value="32"
+                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+              </div>
+
+              <fieldset class="border-border border p-3">
+                <legend class="text-muted px-1 text-xs font-semibold uppercase tracking-wider">
+                  Mappool (1–32 active Duel maps) <span aria-hidden="true">*</span>
+                </legend>
+                {formChoices.pickupPools.length > 0 && (
+                  <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                    <label for="clone-pool-select" class="text-muted">
+                      Clone from pickup mappool:
+                    </label>
+                    <select
+                      id="clone-pool-select"
+                      data-clone-pool-select
+                      class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                    >
+                      <option value="">Choose preset…</option>
+                      {formChoices.pickupPools.map((pool) => (
+                        <option
+                          value={pool.slug}
+                          data-pool-maps={JSON.stringify(pool.mapSlugs)}
+                        >
+                          {pool.displayName} ({pool.mapSlugs.length} maps)
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      data-clone-pool-btn
+                      class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2.5 py-1 text-xs"
+                    >
+                      Apply Pool
+                    </button>
+                    <span data-clone-pool-status role="status" aria-live="polite" class="text-positive tabular-mono"></span>
+                  </div>
+                )}
+                {formChoices.maps.length === 0 ? (
+                  <p class="text-negative text-xs">No active Duel maps found in the database.</p>
+                ) : (
+                  <div class="grid gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                    {formChoices.maps.map((m, i) => (
+                      <label class="border-border bg-canvas hover:border-border-strong flex cursor-pointer items-center gap-2 border px-2.5 py-1.5 text-xs">
+                        <input
+                          type="checkbox"
+                          name="mappoolSlugs"
+                          value={m.slug}
+                          checked={i < 5}
+                          data-map-checkbox
+                        />
+                        <span class="tabular-mono truncate">{m.slug}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </fieldset>
+
+              <fieldset class="border-border border p-3">
+                <legend class="text-muted px-1 text-xs font-semibold uppercase tracking-wider">
+                  Best-Of Rules (Stage from Finals)
+                </legend>
+                <div class="grid gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                  <div>
+                    <label for="bo-default" class="text-muted block text-xs">Default</label>
+                    <select
+                      id="bo-default"
+                      name="defaultBestOf"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    >
+                      {CUP_BEST_OF_VALUES.map((v) => (
+                        <option value={v} selected={v === 3}>Bo{v}</option>
+                      ))}
+                    </select>
+                  </div>
+                  {stageRuleFields.map((field) => (
+                    <div>
+                      <label for={field.name} class="text-muted block text-xs">{field.label}</label>
+                      <select
+                        id={field.name}
+                        name={field.name}
+                        class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                      >
+                        <option value="default">Default</option>
+                        {CUP_BEST_OF_VALUES.map((v) => (
+                          <option value={v}>Bo{v}</option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+              </fieldset>
+
+              <fieldset class="border-border border p-3">
+                <legend class="text-muted px-1 text-xs font-semibold uppercase tracking-wider">
+                  Options
+                </legend>
+                <div class="grid gap-2 text-sm sm:grid-cols-2">
+                  <label class="flex cursor-pointer items-center gap-2" data-option-gf-reset>
+                    <input type="checkbox" name="grandFinalReset" value="true" checked />
+                    <span>Grand Finals bracket reset (Double Elim)</span>
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-2" data-option-third-place>
+                    <input type="checkbox" name="hasThirdPlaceMatch" value="true" />
+                    <span>3rd-place decider match (Single Elim)</span>
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" name="autoProvisionServers" value="true" checked />
+                    <span>Auto-provision servers via Discord bot</span>
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" name="allowAnyMapAutoPull" value="true" />
+                    <span>Allow auto-pull from any map (ignore mappool filter)</span>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div class="flex items-center justify-end gap-3">
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-5 py-2 text-sm font-semibold"
+                >
+                  Create Draft Cup
+                </button>
+              </div>
+            </form>
+          </section>
+        )}
+      </>
+    )}
+  </div>
+  <script src="/js/competition-time.js" defer></script>
+  <script src="/js/competition-manage.js" defer></script>
+</BaseLayout>

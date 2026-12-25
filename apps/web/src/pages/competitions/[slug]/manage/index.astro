@@ -1,0 +1,2123 @@
+---
+import {
+  COMPETITION_SUPER_REGIONS,
+  CUP_BEST_OF_VALUES,
+  SUPER_REGION_LABELS,
+  SUPER_REGION_MEMBERS,
+  getRegionLabel,
+  type AffectedDownstreamMatch,
+} from "@warfork-ranked/shared";
+import BaseLayout from "../../../../layouts/BaseLayout.astro";
+import { writeAuditLog } from "../../../../lib/admin/audit.js";
+import { formBoolean, formString, getAdminClientIp } from "../../../../lib/admin/pageHelpers.js";
+import {
+  applyAutoSeedsOp,
+  applyCupMatchResultOp,
+  applyManualSeedsOp,
+  cancelCupVodRenderOp,
+  computeAutoSeedPreviewOp,
+  enqueueCupVodRenderOp,
+  formatDateTimeLocalUtc,
+  manageCoAdminOp,
+  manageRosterOp,
+  parseBestOfRulesFromForm,
+  parseUtcDateTimeInput,
+  requestMatchServerProvisionOp,
+  transitionCupLifecycleOp,
+  unbindDiscordChannelOp,
+  updateCupSettingsOp,
+  updateMatchBestOfOp,
+  updateMatchExternalVodUrlOp,
+  type LifecycleAction,
+} from "../../../../lib/competitions/cupManageOps.js";
+import {
+  authorizeCompetitionManage,
+  redirectManage,
+  resolveManageError,
+  resolveManageNotice,
+  runAsCompetitionManager,
+  verifyManageFormCsrf,
+} from "../../../../lib/competitions/manageAuth.js";
+import { loadManagedCupDetail } from "../../../../lib/competitions/manageQueries.js";
+import {
+  formatExpiryCountdown,
+  getCompetitionStatusLabel,
+  getCupFormatLabel,
+  getGameSourceLabel,
+  getMatchStatusLabel,
+  getRegistrationStatusLabel,
+  getSafeExternalVodHref,
+  getVodStatusLabel,
+} from "../../../../lib/competitions/messages.js";
+import { buildR2PublicUrl } from "../../../../lib/env.js";
+import { formatBytes, formatUtcTimestamp } from "../../../../lib/format.js";
+
+Astro.response.headers.set("Cache-Control", "no-store, private");
+
+const auth = await authorizeCompetitionManage(Astro);
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+const rawTab = (Astro.url.searchParams.get("tab") ?? "lifecycle").toLowerCase();
+let activeTab =
+  rawTab === "roster" || rawTab === "matches" || rawTab === "vods"
+    ? rawTab
+    : "lifecycle";
+
+const managePath = auth.ok
+  ? `/competitions/${encodeURIComponent(auth.competition.slug)}/manage`
+  : "/competitions/manage";
+
+interface CascadePromptState {
+  action: string;
+  cupMatchId: number;
+  matchKey: string;
+  hiddenFields: Array<{ name: string; value: string }>;
+  affected: AffectedDownstreamMatch[];
+}
+
+interface UnderMinPromptState {
+  checkedInCount: number;
+  minPlayers: number;
+}
+
+interface AutoSeedPreviewItem {
+  seed: number;
+  steamId: string;
+  nameClean: string;
+  ordinal: number | null;
+  rating: number | null;
+  region: string | null;
+  matchesPlayed: number;
+}
+
+let inlineNotice: string | null = resolveManageNotice(Astro.url.searchParams.get("notice"));
+let inlineError: string | null = resolveManageError(Astro.url.searchParams.get("error"));
+let inlineDetail: string | null =
+  Astro.url.searchParams.get("detail")?.trim().slice(0, 240) || null;
+let cascadePrompt: CascadePromptState | null = null;
+let underMinPrompt: UnderMinPromptState | null = null;
+let autoSeedPreview: AutoSeedPreviewItem[] | null = null;
+
+async function auditIfStaff(
+  action: string,
+  payload: Record<string, unknown>,
+  targetType: "competition" | "cup_vod" = "competition",
+  targetId?: string,
+): Promise<void> {
+  if (!auth.ok || auth.access.mode !== "staff") return;
+  await writeAuditLog(auth.access.db, {
+    actorSteamId: auth.access.actorSteamId,
+    actorRole: auth.access.adminSession.role,
+    action,
+    targetType,
+    targetId: targetId ?? auth.competition.slug,
+    payload,
+    ipAddress: getAdminClientIp(Astro, auth.access.env),
+  });
+}
+
+function parseManualScoreRows(formData: FormData) {
+  const games: Array<{
+    gameNumber: number;
+    mapName: string | null;
+    player1Score: number | null;
+    player2Score: number | null;
+    winnerSlot: 1 | 2;
+    forfeit: boolean;
+  }> = [];
+  for (let i = 1; i <= 5; i++) {
+    const winnerRaw = formString(formData, `g${i}_winner`);
+    if (winnerRaw !== "1" && winnerRaw !== "2") continue;
+    const mapName = formString(formData, `g${i}_map`).toLowerCase() || null;
+    const p1Raw = formString(formData, `g${i}_p1`);
+    const p2Raw = formString(formData, `g${i}_p2`);
+    const p1Score = p1Raw !== "" ? Number.parseInt(p1Raw, 10) : null;
+    const p2Score = p2Raw !== "" ? Number.parseInt(p2Raw, 10) : null;
+    games.push({
+      gameNumber: games.length + 1,
+      mapName,
+      player1Score: p1Score !== null && Number.isFinite(p1Score) ? p1Score : null,
+      player2Score: p2Score !== null && Number.isFinite(p2Score) ? p2Score : null,
+      winnerSlot: winnerRaw === "2" ? 2 : 1,
+      forfeit: formBoolean(formData, `g${i}_forfeit`),
+    });
+  }
+  return games;
+}
+
+if (Astro.request.method === "POST") {
+  if (!auth.ok) {
+    return new Response(auth.reason, {
+      status: auth.status,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store, private",
+      },
+    });
+  }
+
+  let formData: FormData;
+  try {
+    formData = await Astro.request.formData();
+  } catch {
+    return redirectManage(managePath, { tab: activeTab, error: "invalid_input" });
+  }
+
+  if (!verifyManageFormCsrf(auth.access, formData)) {
+    return new Response("Invalid or missing CSRF token.", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store, private",
+      },
+    });
+  }
+
+  const action = formString(formData, "action");
+  const comp = auth.competition;
+
+  const currentDetail = await loadManagedCupDetail(auth.access, comp.id);
+  if (!currentDetail) {
+    return redirectManage(managePath, { error: "not_found" });
+  }
+  const settings = currentDetail.settings;
+
+  try {
+    if (action === "update_settings") {
+      activeTab = "lifecycle";
+      const startsAtRaw = formString(formData, "startsAt");
+      const startsAtIso = startsAtRaw ? parseUtcDateTimeInput(startsAtRaw) : undefined;
+      const checkInMinsRaw = formString(formData, "checkInMinutes");
+      const minRaw = formString(formData, "minPlayers");
+      const maxRaw = formString(formData, "maxPlayers");
+      const locked = settings.bracketGeneratedAt !== null;
+
+      const regions = formData
+        .getAll("regions")
+        .map((v) => String(v).trim().toLowerCase())
+        .filter(Boolean);
+      const mappoolSlugs = formData
+        .getAll("mappoolSlugs")
+        .map((v) => String(v).trim().toLowerCase())
+        .filter(Boolean);
+
+      const rawInput: Record<string, unknown> = {
+        title: formString(formData, "title"),
+        description: formString(formData, "description") || null,
+        mappoolSlugs,
+        allowAnyMapAutoPull: formBoolean(formData, "allowAnyMapAutoPull"),
+        autoProvisionServers: formBoolean(formData, "autoProvisionServers"),
+        bestOfRules: parseBestOfRulesFromForm(formData),
+      };
+      if (startsAtIso) rawInput.startsAt = startsAtIso;
+      if (checkInMinsRaw) rawInput.checkInMinutes = Number.parseInt(checkInMinsRaw, 10);
+      if (!locked) {
+        const format = formString(formData, "format");
+        if (format) rawInput.format = format;
+        const superRegion = formString(formData, "superRegion");
+        if (superRegion && regions.length > 0) {
+          rawInput.superRegion = superRegion;
+          rawInput.regions = regions;
+        }
+        if (minRaw) rawInput.minPlayers = Number.parseInt(minRaw, 10);
+        if (maxRaw) rawInput.maxPlayers = Number.parseInt(maxRaw, 10);
+        const seedingMode = formString(formData, "seedingMode");
+        if (seedingMode) rawInput.seedingMode = seedingMode;
+        rawInput.hasThirdPlaceMatch = formBoolean(formData, "hasThirdPlaceMatch");
+        rawInput.grandFinalReset = formBoolean(formData, "grandFinalReset");
+      }
+
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        updateCupSettingsOp(tx, comp, settings, rawInput),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "lifecycle",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("competition.update_settings", { slug: comp.slug });
+      return redirectManage(managePath, { tab: "lifecycle", notice: "settings_saved" });
+    }
+
+    if (
+      action === "publish_registration" ||
+      action === "open_check_in" ||
+      action === "close_check_in" ||
+      action === "reopen_registration" ||
+      action === "reopen_check_in" ||
+      action === "delay_start" ||
+      action === "generate_bracket" ||
+      action === "cancel"
+    ) {
+      activeTab = "lifecycle";
+      const confirmUnderMin = formBoolean(formData, "confirmUnderMin");
+      const newStartsAt = formString(formData, "newStartsAt") || null;
+      const checkInMinsRaw = formString(formData, "checkInMinutes");
+      const checkInMinutes = checkInMinsRaw ? Number.parseInt(checkInMinsRaw, 10) : null;
+
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        transitionCupLifecycleOp(tx, comp, settings, action as LifecycleAction, {
+          confirmUnderMin,
+          newStartsAt,
+          checkInMinutes: Number.isFinite(checkInMinutes) ? checkInMinutes : null,
+        }),
+      );
+      if (!res.ok) {
+        if (
+          action === "generate_bracket" &&
+          res.code === "below_min_players" &&
+          typeof res.checkedInCount === "number" &&
+          typeof res.minPlayers === "number" &&
+          res.checkedInCount >= 2
+        ) {
+          Astro.response.status = 409;
+          underMinPrompt = {
+            checkedInCount: res.checkedInCount,
+            minPlayers: res.minPlayers,
+          };
+          inlineError = resolveManageError("below_min_players");
+        } else {
+          return redirectManage(managePath, {
+            tab: "lifecycle",
+            error: res.code,
+            detail: res.detail,
+          });
+        }
+      } else {
+        await auditIfStaff(`competition.lifecycle.${action}`, {
+          slug: comp.slug,
+          confirmUnderMin,
+        });
+        const noticeMap = {
+          publish_registration: "published",
+          open_check_in: "check_in_opened",
+          close_check_in: "check_in_closed",
+          reopen_registration: "registration_reopened",
+          reopen_check_in: "check_in_opened",
+          delay_start: "start_delayed",
+          generate_bracket: "bracket_generated",
+          cancel: "cancelled",
+        } as const;
+        return redirectManage(managePath, {
+          tab: action === "generate_bracket" ? "matches" : "lifecycle",
+          notice: noticeMap[action],
+        });
+      }
+    } else if (action === "unbind_channel") {
+      activeTab = "lifecycle";
+      const channelId = formString(formData, "channelId");
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        unbindDiscordChannelOp(tx, comp.id, channelId),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, { tab: "lifecycle", error: res.code });
+      }
+      await auditIfStaff("competition.unbind_channel", { channelId });
+      return redirectManage(managePath, { tab: "lifecycle", notice: "channel_unbound" });
+    } else if (action === "add_admin" || action === "remove_admin") {
+      activeTab = "roster";
+      const targetSteamId = formString(formData, "steamId");
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        manageCoAdminOp(
+          tx,
+          comp,
+          {
+            steamId: auth.access.actorSteamId,
+            isStaff: auth.isStaff,
+            isCreator: auth.isCreator,
+          },
+          action,
+          targetSteamId,
+        ),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, { tab: "roster", error: res.code });
+      }
+      await auditIfStaff(`competition.${action}`, { targetSteamId });
+      return redirectManage(managePath, {
+        tab: "roster",
+        notice: action === "add_admin" ? "admin_added" : "admin_removed",
+      });
+    } else if (
+      action === "add_player" ||
+      action === "check_in_player" ||
+      action === "uncheck_in_player" ||
+      action === "remove_player" ||
+      action === "dq_player" ||
+      action === "reinstate_player"
+    ) {
+      activeTab = "roster";
+      const targetSteamId = formString(formData, "steamId");
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        manageRosterOp(tx, comp, settings, action, targetSteamId),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "roster",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff(`competition.${action}`, { targetSteamId });
+      const rosterNoticeMap = {
+        add_player: "player_added",
+        check_in_player: "player_checked_in",
+        uncheck_in_player: "player_unchecked_in",
+        remove_player: "player_removed",
+        dq_player: "player_dq",
+        reinstate_player: "player_reinstated",
+      } as const;
+      return redirectManage(managePath, { tab: "roster", notice: rosterNoticeMap[action] });
+    } else if (action === "preview_auto_seed") {
+      activeTab = "roster";
+      const preview = await runAsCompetitionManager(auth.access, (tx) =>
+        computeAutoSeedPreviewOp(tx, comp, settings),
+      );
+      autoSeedPreview = preview.participants.map((p) => ({
+        seed: p.seed,
+        steamId: p.steamId,
+        nameClean: preview.namesBySteam.get(p.steamId) ?? p.steamId,
+        ordinal: p.seedOrdinalSnapshot,
+        rating: p.seedRatingSnapshot,
+        region: p.seedRegionSnapshot,
+        matchesPlayed: p.matchesPlayedSnapshot,
+      }));
+      inlineNotice = "Preview computed below. Click Save Seed Order to apply it.";
+    } else if (action === "apply_auto_seed") {
+      activeTab = "roster";
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        applyAutoSeedsOp(tx, comp, settings),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, { tab: "roster", error: res.code });
+      }
+      await auditIfStaff("competition.apply_auto_seed", { count: res.data.count });
+      return redirectManage(managePath, { tab: "roster", notice: "seeds_computed" });
+    } else if (action === "save_manual_seeds") {
+      activeTab = "roster";
+      const rawCsv = formString(formData, "orderedSteamIds");
+      const ordered = rawCsv
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        applyManualSeedsOp(tx, comp.id, settings.bracketGeneratedAt, ordered),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "roster",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("competition.save_manual_seeds", { count: res.data.count });
+      return redirectManage(managePath, { tab: "roster", notice: "seeds_saved" });
+    } else if (
+      action === "manual_score" ||
+      action === "link_match" ||
+      action === "unlink_game" ||
+      action === "walkover"
+    ) {
+      activeTab = "matches";
+      const cupMatchId = Number.parseInt(formString(formData, "cupMatchId"), 10);
+      const confirmCascadeReset = formBoolean(formData, "confirmCascadeReset");
+      const adminNote = formString(formData, "adminNote") || null;
+
+      let payload: Record<string, unknown>;
+      const replayHidden: Array<{ name: string; value: string }> = [
+        { name: "action", value: action },
+        { name: "cupMatchId", value: String(cupMatchId) },
+      ];
+      if (adminNote) {
+        replayHidden.push({ name: "adminNote", value: adminNote });
+      }
+
+      if (action === "manual_score") {
+        const games = parseManualScoreRows(formData);
+        if (games.length === 0) {
+          return redirectManage(managePath, {
+            tab: "matches",
+            error: "invalid_input",
+            detail: "Select a winner for at least one map game.",
+          });
+        }
+        payload = { mode: "manual_score", cupMatchId, games, adminNote, confirmCascadeReset };
+        games.forEach((g, idx) => {
+          const i = idx + 1;
+          replayHidden.push({ name: `g${i}_winner`, value: String(g.winnerSlot) });
+          if (g.mapName) replayHidden.push({ name: `g${i}_map`, value: g.mapName });
+          if (g.player1Score !== null) replayHidden.push({ name: `g${i}_p1`, value: String(g.player1Score) });
+          if (g.player2Score !== null) replayHidden.push({ name: `g${i}_p2`, value: String(g.player2Score) });
+          if (g.forfeit) replayHidden.push({ name: `g${i}_forfeit`, value: "true" });
+        });
+      } else if (action === "link_match") {
+        const matchId = Number.parseInt(formString(formData, "matchId"), 10);
+        payload = { mode: "link_match", cupMatchId, matchId, adminNote, confirmCascadeReset };
+        replayHidden.push({ name: "matchId", value: String(matchId) });
+      } else if (action === "unlink_game") {
+        const cupMatchGameId = Number.parseInt(formString(formData, "cupMatchGameId"), 10);
+        payload = {
+          mode: "unlink_game",
+          cupMatchId,
+          cupMatchGameId,
+          adminNote,
+          confirmCascadeReset,
+        };
+        replayHidden.push({ name: "cupMatchGameId", value: String(cupMatchGameId) });
+      } else {
+        const winnerSlot = Number.parseInt(formString(formData, "winnerSlot"), 10) === 2 ? 2 : 1;
+        payload = { mode: "walkover", cupMatchId, winnerSlot, adminNote, confirmCascadeReset };
+        replayHidden.push({ name: "winnerSlot", value: String(winnerSlot) });
+      }
+
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        applyCupMatchResultOp(tx, comp, settings, auth.access.actorSteamId, payload),
+      );
+      if (!res.ok) {
+        if (res.code === "cascade_confirm_required" && res.affected && res.affected.length > 0) {
+          Astro.response.status = 409;
+          const m = currentDetail.matches.find((row) => row.id === cupMatchId);
+          cascadePrompt = {
+            action,
+            cupMatchId,
+            matchKey: m?.matchKey ?? `#${cupMatchId}`,
+            hiddenFields: replayHidden,
+            affected: res.affected,
+          };
+          inlineError = resolveManageError("cascade_confirm_required");
+        } else {
+          return redirectManage(managePath, {
+            tab: "matches",
+            error: res.code,
+            detail: res.detail,
+          });
+        }
+      } else {
+        await auditIfStaff(`competition.match.${action}`, {
+          cupMatchId,
+          affectedCount: res.data.affectedCount,
+          confirmCascadeReset,
+        });
+        return redirectManage(managePath, {
+          tab: "matches",
+          notice:
+            action === "unlink_game"
+              ? "game_unlinked"
+              : action === "walkover"
+                ? "walkover_saved"
+                : "result_saved",
+        });
+      }
+    } else if (action === "update_match_best_of" || action === "update_round_best_of") {
+      activeTab = "matches";
+      const bestOf = Number.parseInt(formString(formData, "bestOf"), 10);
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        action === "update_match_best_of"
+          ? updateMatchBestOfOp(tx, comp.id, {
+              scope: "match",
+              cupMatchId: Number.parseInt(formString(formData, "cupMatchId"), 10),
+              bestOf,
+            })
+          : updateMatchBestOfOp(tx, comp.id, {
+              scope: "round",
+              bracketSection: formString(formData, "bracketSection"),
+              roundNumber: Number.parseInt(formString(formData, "roundNumber"), 10),
+              bestOf,
+            }),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, { tab: "matches", error: res.code });
+      }
+      await auditIfStaff(`competition.${action}`, { bestOf });
+      return redirectManage(managePath, { tab: "matches", notice: "best_of_updated" });
+    } else if (action === "save_external_vod") {
+      activeTab = formString(formData, "returnTab") === "vods" ? "vods" : "matches";
+      const cupMatchId = Number.parseInt(formString(formData, "cupMatchId"), 10);
+      const externalVodUrl = formString(formData, "externalVodUrl");
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        updateMatchExternalVodUrlOp(tx, comp.id, cupMatchId, externalVodUrl),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: activeTab,
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("competition.external_vod", { cupMatchId, externalVodUrl: externalVodUrl || null });
+      return redirectManage(managePath, { tab: activeTab, notice: "external_vod_saved" });
+    } else if (action === "provision_match") {
+      activeTab = "matches";
+      const cupMatchId = Number.parseInt(formString(formData, "cupMatchId"), 10);
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        requestMatchServerProvisionOp(tx, comp.id, cupMatchId),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, { tab: "matches", error: res.code });
+      }
+      await auditIfStaff("competition.provision_match", { cupMatchId });
+      return redirectManage(managePath, { tab: "matches", notice: "provision_requested" });
+    } else if (action === "enqueue_vod") {
+      activeTab = "vods";
+      const cupMatchId = Number.parseInt(formString(formData, "cupMatchId"), 10);
+      const presetRaw = formString(formData, "presetId");
+      const tier = formString(formData, "tier") === "1080p60" ? "1080p60" : "720p60";
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        enqueueCupVodRenderOp(tx, comp.id, auth.access.actorSteamId, {
+          cupMatchId,
+          povMode: formString(formData, "povMode") || "auto_chase",
+          tier,
+          codec: tier === "1080p60" ? "hevc" : "h264",
+          presetId: presetRaw ? Number.parseInt(presetRaw, 10) : null,
+          includeTitleCards: formBoolean(formData, "includeTitleCards"),
+        }),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, {
+          tab: "vods",
+          error: res.code,
+          detail: res.detail,
+        });
+      }
+      await auditIfStaff("cup_vod.enqueue", { cupMatchId, tier }, "cup_vod", String(res.data.vodId));
+      return redirectManage(managePath, { tab: "vods", notice: "vod_queued" });
+    } else if (action === "cancel_vod") {
+      activeTab = "vods";
+      const vodId = Number.parseInt(formString(formData, "vodId"), 10);
+      const res = await runAsCompetitionManager(auth.access, (tx) =>
+        cancelCupVodRenderOp(tx, comp.id, vodId),
+      );
+      if (!res.ok) {
+        return redirectManage(managePath, { tab: "vods", error: res.code });
+      }
+      await auditIfStaff("cup_vod.cancel", { vodId }, "cup_vod", String(vodId));
+      return redirectManage(managePath, { tab: "vods", notice: "vod_cancelled" });
+    } else {
+      return redirectManage(managePath, { tab: activeTab, error: "invalid_input" });
+    }
+  } catch (err) {
+    console.error("[competitions/manage] POST failed:", err);
+    return redirectManage(managePath, { tab: activeTab, error: "server_error" });
+  }
+}
+
+const detail = auth.ok ? await loadManagedCupDetail(auth.access, auth.competition.id) : null;
+const comp = auth.ok ? auth.competition : null;
+const settings = detail?.settings ?? null;
+const locked = settings?.bracketGeneratedAt !== null && settings?.bracketGeneratedAt !== undefined;
+const canManageAdmins = auth.ok && (auth.isCreator || auth.isStaff);
+
+const checkedInCount =
+  detail?.registrations.filter((r) => r.status === "checked_in").length ?? 0;
+const mainCount =
+  detail?.registrations.filter(
+    (r) => !r.wasWaitlisted && (r.status === "registered" || r.status === "checked_in"),
+  ).length ?? 0;
+const waitlistCount =
+  detail?.registrations.filter(
+    (r) => r.status === "waitlisted" || (r.wasWaitlisted && r.status === "checked_in"),
+  ).length ?? 0;
+
+const seedableRegistrations = detail
+  ? [...detail.registrations]
+      .filter(
+        (r) =>
+          r.status === "checked_in" ||
+          r.status === "registered" ||
+          r.status === "waitlisted",
+      )
+      .sort((a, b) => {
+        if (a.status === "checked_in" && b.status !== "checked_in") return -1;
+        if (b.status === "checked_in" && a.status !== "checked_in") return 1;
+        if (a.seed !== null && b.seed !== null) return a.seed - b.seed;
+        if (a.seed !== null) return -1;
+        if (b.seed !== null) return 1;
+        return a.registeredAt.getTime() - b.registeredAt.getTime();
+      })
+  : [];
+
+const roundsMap = new Map<string, { bracketSection: string; roundNumber: number; stageLabel: string; bestOf: number }>();
+if (detail) {
+  for (const m of detail.matches) {
+    if (m.status === "bye") continue;
+    const key = `${m.bracketSection}:${m.roundNumber}`;
+    if (!roundsMap.has(key)) {
+      roundsMap.set(key, {
+        bracketSection: m.bracketSection,
+        roundNumber: m.roundNumber,
+        stageLabel: m.stageLabel,
+        bestOf: m.bestOf,
+      });
+    }
+  }
+}
+const roundGroups = [...roundsMap.values()];
+
+const vodEligibleMatches = detail
+  ? detail.matches.filter((m) => m.games.some((g) => g.matchId !== null))
+  : [];
+
+const hasActiveVod = detail
+  ? detail.vods.some((v) => v.status === "queued" || v.status === "rendering")
+  : false;
+
+const prevCheckInMins = settings
+  ? Math.max(
+      5,
+      Math.min(
+        240,
+        Math.round(
+          (settings.checkInClosesAt.getTime() - settings.checkInOpensAt.getTime()) /
+            60_000,
+        ) || 30,
+      ),
+    )
+  : 30;
+
+const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof settings>["bestOfRulesJson"]; label: string }> = [
+  { name: "bo_quarterFinals", key: "quarterFinals", label: "Quarter-Finals" },
+  { name: "bo_semiFinals", key: "semiFinals", label: "Semi-Finals (SE)" },
+  { name: "bo_thirdPlace", key: "thirdPlace", label: "3rd Place (SE)" },
+  { name: "bo_winnersSemiFinals", key: "winnersSemiFinals", label: "Winners Semis (DE)" },
+  { name: "bo_winnersFinal", key: "winnersFinal", label: "Winners Final (DE)" },
+  { name: "bo_losersEarly", key: "losersEarly", label: "Losers Early (DE)" },
+  { name: "bo_losersSemiFinal", key: "losersSemiFinal", label: "Losers Semis (DE)" },
+  { name: "bo_losersFinal", key: "losersFinal", label: "Losers Final (DE)" },
+  { name: "bo_grandFinal", key: "grandFinal", label: "Grand Final / Final" },
+  { name: "bo_grandFinalReset", key: "grandFinalReset", label: "GF Reset (DE)" },
+];
+---
+
+<BaseLayout title={comp ? `Manage: ${comp.title}` : "Manage Competition"}>
+  <div
+    class="space-y-6"
+    data-comp-manage-root
+    data-manage-slug={comp?.slug ?? ""}
+    data-has-active-vod={String(hasActiveVod)}
+  >
+    <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
+      <div>
+        <div class="text-dim tabular-mono flex items-center gap-2 text-xs">
+          <a href="/competitions" class="text-muted hover:text-fork">competitions</a>
+          <span>/</span>
+          <a href="/competitions/manage" class="text-muted hover:text-fork">manage</a>
+          {comp && (
+            <>
+              <span>/</span>
+              <span class="text-ink">{comp.slug}</span>
+            </>
+          )}
+        </div>
+        <h1 class="text-ink mt-1 text-xl font-semibold">
+          {comp ? comp.title : "Manage Competition"}
+        </h1>
+      </div>
+      {comp && comp.status !== "draft" && (
+        <a
+          href={`/competitions/${comp.slug}`}
+          class="border-border bg-surface-alt text-fork hover:border-fork border px-3 py-1.5 text-xs font-medium no-underline hover:no-underline"
+        >
+          View Public Page &rarr;
+        </a>
+      )}
+    </div>
+
+    {inlineNotice && (
+      <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+        {inlineNotice}
+      </div>
+    )}
+    {inlineError && (
+      <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+        {inlineError}{inlineDetail ? ` (${inlineDetail})` : ""}
+      </div>
+    )}
+
+    {!auth.ok || !comp || !detail || !settings ? (
+      <section class="border-border bg-surface mx-auto max-w-lg border p-6">
+        <h2 class="text-ink text-lg font-semibold">
+          {!auth.ok && auth.status === 401
+            ? "Sign In Required"
+            : !auth.ok && auth.status === 404
+              ? "Not Found"
+              : "Access Denied"}
+        </h2>
+        <p class="text-muted mt-2 text-sm">
+          {!auth.ok ? auth.reason : "Competition details could not be loaded."}
+        </p>
+        <div class="mt-5 flex flex-wrap gap-3">
+          {!auth.ok && auth.status === 401 && (
+            <a
+              href={`/auth/steam/login?next=${encodeURIComponent(Astro.url.pathname)}`}
+              class="border-fork bg-fork/15 text-fork border px-4 py-2 text-sm font-semibold no-underline"
+            >
+              Sign in with Steam
+            </a>
+          )}
+          <a href="/competitions/manage" class="border-border text-muted border px-4 py-2 text-sm no-underline">
+            &larr; Organizer Console
+          </a>
+        </div>
+      </section>
+    ) : (
+      <>
+        {/* Explicit < min_players warning panel */}
+        {underMinPrompt && (
+          <section class="border-war bg-war/10 space-y-3 border p-4">
+            <h2 class="text-war text-sm font-semibold uppercase tracking-wider">
+              Below Minimum Players ({underMinPrompt.checkedInCount} / {underMinPrompt.minPlayers} checked in)
+            </h2>
+            <p class="text-ink text-sm">
+              Only {underMinPrompt.checkedInCount} checked-in players are ready, which is fewer than the configured minimum of {underMinPrompt.minPlayers}.
+              Choose whether to delay start, start anyway, or cancel the cup.
+            </p>
+            <div class="flex flex-wrap gap-3">
+              <form method="post" action={`${managePath}?tab=lifecycle`}>
+                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                <input type="hidden" name="action" value="generate_bracket" />
+                <input type="hidden" name="confirmUnderMin" value="true" />
+                <button
+                  type="submit"
+                  class="border-war bg-war/20 text-war hover:bg-war/30 cursor-pointer border px-4 py-1.5 text-xs font-semibold"
+                >
+                  Start Anyway ({underMinPrompt.checkedInCount} players)
+                </button>
+              </form>
+              <form method="post" action={`${managePath}?tab=lifecycle`} class="flex flex-wrap items-center gap-2">
+                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                <input type="hidden" name="action" value="delay_start" />
+                <input
+                  type="datetime-local"
+                  name="newStartsAt"
+                  required
+                  value={formatDateTimeLocalUtc(new Date(comp.startsAt.getTime() + 30 * 60_000))}
+                  aria-label="New UTC start time"
+                  class="border-border bg-canvas text-ink tabular-mono border px-2 py-1 text-xs"
+                />
+                <button
+                  type="submit"
+                  class="border-fork text-fork hover:bg-fork/15 cursor-pointer border px-3 py-1.5 text-xs font-semibold"
+                >
+                  Delay Start
+                </button>
+              </form>
+              <form
+                method="post"
+                action={`${managePath}?tab=lifecycle`}
+                data-confirm={`Cancel "${comp.title}"?`}
+              >
+                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                <input type="hidden" name="action" value="cancel" />
+                <button
+                  type="submit"
+                  class="border-negative text-negative hover:bg-negative/15 cursor-pointer border px-3 py-1.5 text-xs font-semibold"
+                >
+                  Cancel Cup
+                </button>
+              </form>
+            </div>
+          </section>
+        )}
+
+        {/* Explicit downstream cascade reset confirmation panel */}
+        {cascadePrompt && (
+          <section
+            class="border-negative bg-negative/10 space-y-3 border p-4"
+            data-cascade-warning
+          >
+            <h2 class="text-negative text-sm font-semibold uppercase tracking-wider">
+              Confirm Downstream Cascade Reset ({cascadePrompt.matchKey})
+            </h2>
+            <p class="text-ink text-sm">
+              Changing the winner of <strong>{cascadePrompt.matchKey}</strong> will reset the following downstream match(es),
+              clearing any recorded scores and reopening the podium if the cup was completed:
+            </p>
+            <ul class="border-border bg-canvas space-y-1 border p-3 text-xs">
+              {cascadePrompt.affected.map((a) => (
+                <li class="tabular-mono">
+                  <span class="text-ink font-semibold">{a.matchKey}</span> ({a.stageLabel}) — status: {a.status}
+                  {a.hasResult ? " [HAS RECORDED RESULT — WILL BE CLEARED]" : ""}
+                </li>
+              ))}
+            </ul>
+            <div class="flex flex-wrap gap-3">
+              <form method="post" action={`${managePath}?tab=matches`}>
+                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                <input type="hidden" name="confirmCascadeReset" value="true" />
+                {cascadePrompt.hiddenFields.map((f) => (
+                  <input type="hidden" name={f.name} value={f.value} />
+                ))}
+                <button
+                  type="submit"
+                  class="border-negative bg-negative/25 text-negative hover:bg-negative/35 cursor-pointer border px-4 py-1.5 text-xs font-semibold"
+                >
+                  Confirm &amp; Reset {cascadePrompt.affected.length} Downstream Match(es)
+                </button>
+              </form>
+              <a
+                href={`${managePath}?tab=matches`}
+                class="border-border bg-surface text-muted hover:text-ink border px-4 py-1.5 text-xs no-underline"
+              >
+                Cancel
+              </a>
+            </div>
+          </section>
+        )}
+
+        {/* Summary strip */}
+        <div class="border-border bg-surface flex flex-wrap items-center gap-x-5 gap-y-2 border px-4 py-3 text-xs">
+          <span
+            class:list={[
+              "tabular-mono border px-2 py-0.5 font-semibold uppercase",
+              `wf-comp-status-${comp.status}`,
+            ]}
+          >
+            {getCompetitionStatusLabel(comp.status)}
+          </span>
+          <span class="tabular-mono text-ink">{getCupFormatLabel(settings.format)}</span>
+          <span class="tabular-mono text-fork font-semibold">
+            {comp.superRegion.toUpperCase()} ({comp.regions.map((r) => getRegionLabel(r)).join(", ")})
+          </span>
+          <span class="tabular-mono text-muted">
+            Main: <strong class="text-ink">{mainCount}</strong>/{settings.maxPlayers} (min {settings.minPlayers})
+            · Checked In: <strong class="text-positive">{checkedInCount}</strong>
+            {waitlistCount > 0 && ` · Waitlist: ${waitlistCount}`}
+          </span>
+          <span class="tabular-mono text-muted ml-auto">
+            Role:{" "}
+            <strong class="text-ink uppercase">
+              {auth.isStaff ? "Staff" : auth.isCreator ? "Creator" : "Co-Admin"}
+            </strong>
+          </span>
+        </div>
+
+        {/* Section Tabs */}
+        <nav aria-label="Manage competition sections" class="border-border flex flex-wrap gap-1 border-b">
+          {[
+            { key: "lifecycle", label: "Lifecycle & Settings" },
+            { key: "roster", label: `Roster, Admins & Seeding (${detail.registrations.length})` },
+            { key: "matches", label: `Matches & Overrides (${detail.matches.length})` },
+            { key: "vods", label: `VOD Manager (${detail.vods.length})` },
+          ].map((tab) => (
+            <a
+              href={`${managePath}?tab=${tab.key}`}
+              class:list={[
+                "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
+                activeTab === tab.key
+                  ? "border-fork text-ink"
+                  : "text-muted hover:text-ink border-transparent",
+              ]}
+            >
+              {tab.label}
+            </a>
+          ))}
+        </nav>
+
+        {/* TAB 1: LIFECYCLE & SETTINGS */}
+        {activeTab === "lifecycle" && (
+          <div class="space-y-6">
+            <section class="border-border bg-surface space-y-4 border p-4">
+              <h2 class="text-ink text-sm font-semibold uppercase tracking-wider">
+                Lifecycle Controls
+              </h2>
+              <div class="flex flex-wrap items-center gap-3">
+                {comp.status === "draft" && (
+                  <form method="post">
+                    <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                    <input type="hidden" name="action" value="publish_registration" />
+                    <button
+                      type="submit"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                    >
+                      Publish &amp; Open Registration
+                    </button>
+                  </form>
+                )}
+
+                {comp.status === "registration" && (
+                  <form method="post">
+                    <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                    <input type="hidden" name="action" value="open_check_in" />
+                    <button
+                      type="submit"
+                      class="border-war bg-war/15 text-war hover:bg-war/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                    >
+                      Open Check-In
+                    </button>
+                  </form>
+                )}
+
+                {comp.status === "check_in" && (
+                  <>
+                    <form method="post">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="close_check_in" />
+                      <button
+                        type="submit"
+                        class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                      >
+                        Close Check-In
+                      </button>
+                    </form>
+                    <form method="post">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="reopen_registration" />
+                      <button
+                        type="submit"
+                        class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
+                      >
+                        Back to Registration
+                      </button>
+                    </form>
+                  </>
+                )}
+
+                {comp.status === "check_in_closed" && !locked && (
+                  <>
+                    <form method="post">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="generate_bracket" />
+                      <button
+                        type="submit"
+                        class="border-positive bg-positive/15 text-positive hover:bg-positive/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                      >
+                        Generate &amp; Lock Bracket ({checkedInCount} checked in)
+                      </button>
+                    </form>
+                    <form method="post">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="reopen_check_in" />
+                      <button
+                        type="submit"
+                        class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
+                      >
+                        Reopen Check-In
+                      </button>
+                    </form>
+                    <form method="post">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="reopen_registration" />
+                      <button
+                        type="submit"
+                        class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
+                      >
+                        Reopen Registration
+                      </button>
+                    </form>
+                  </>
+                )}
+
+                {comp.status !== "completed" && comp.status !== "cancelled" && (
+                  <form
+                    method="post"
+                    data-confirm={`Cancel "${comp.title}"? This releases reserved servers and cannot be undone.`}
+                  >
+                    <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                    <input type="hidden" name="action" value="cancel" />
+                    <button
+                      type="submit"
+                      class="border-negative/60 text-negative hover:bg-negative/15 cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                    >
+                      Cancel Cup
+                    </button>
+                  </form>
+                )}
+              </div>
+
+              {!locked &&
+                (comp.status === "registration" ||
+                  comp.status === "check_in" ||
+                  comp.status === "check_in_closed") && (
+                  <form method="post" class="border-border flex flex-wrap items-end gap-3 border-t pt-3 text-xs">
+                    <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                    <input type="hidden" name="action" value="delay_start" />
+                    <div>
+                      <label for="delay-starts-at" class="text-muted block">Reschedule / Delay Start (UTC)</label>
+                      <input
+                        id="delay-starts-at"
+                        name="newStartsAt"
+                        type="datetime-local"
+                        required
+                        value={formatDateTimeLocalUtc(comp.startsAt)}
+                        class="border-border bg-canvas text-ink tabular-mono mt-1 border px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label for="delay-checkin-mins" class="text-muted block">Check-In Window (min)</label>
+                      <input
+                        id="delay-checkin-mins"
+                        name="checkInMinutes"
+                        type="number"
+                        min="5"
+                        max="240"
+                        value={prevCheckInMins}
+                        class="border-border bg-canvas text-ink tabular-mono mt-1 w-24 border px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs font-medium"
+                    >
+                      Update Start Time
+                    </button>
+                  </form>
+                )}
+            </section>
+
+            {/* Bound Discord Channels */}
+            <section class="border-border bg-surface border p-4">
+              <h2 class="text-ink mb-2 text-sm font-semibold uppercase tracking-wider">
+                Bound Discord Channels ({detail.discordChannels.length})
+              </h2>
+              {detail.discordChannels.length === 0 ? (
+                <p class="text-dim text-xs">
+                  No Discord channels bound yet. Use <code class="tabular-mono">/cup bind {comp.slug}</code> in Discord.
+                </p>
+              ) : (
+                <ul class="space-y-2 text-xs">
+                  {detail.discordChannels.map((ch) => (
+                    <li class="border-border bg-canvas flex flex-wrap items-center justify-between gap-2 border px-3 py-2">
+                      <span class="tabular-mono">
+                        Channel <strong class="text-ink">{ch.channelId}</strong> · Server {ch.discordServerId}
+                      </span>
+                      <form method="post" data-confirm={`Unbind Discord channel ${ch.channelId}?`}>
+                        <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                        <input type="hidden" name="action" value="unbind_channel" />
+                        <input type="hidden" name="channelId" value={ch.channelId} />
+                        <button
+                          type="submit"
+                          class="border-border text-negative hover:border-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                        >
+                          Unbind
+                        </button>
+                      </form>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            {/* Settings Form */}
+            <section class="border-border bg-surface border p-4">
+              <h2 id="cup-edit-settings-heading" class="text-ink mb-3 text-sm font-semibold uppercase tracking-wider">
+                Cup Settings {locked ? "(Structural fields locked after bracket generation)" : ""}
+              </h2>
+              <form
+                method="post"
+                aria-labelledby="cup-edit-settings-heading"
+                class="space-y-4"
+                data-cup-settings-form
+              >
+                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                <input type="hidden" name="action" value="update_settings" />
+
+                <div class="grid gap-4 md:grid-cols-2">
+                  <div>
+                    <label for="edit-title" class="text-muted block text-xs">Title</label>
+                    <input
+                      id="edit-title"
+                      name="title"
+                      required
+                      minlength="3"
+                      maxlength="100"
+                      value={comp.title}
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label for="edit-starts-at" class="text-muted block text-xs">Start Time (UTC)</label>
+                    <input
+                      id="edit-starts-at"
+                      name="startsAt"
+                      type="datetime-local"
+                      value={formatDateTimeLocalUtc(comp.startsAt)}
+                      class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label for="edit-desc" class="text-muted block text-xs">Description</label>
+                  <textarea
+                    id="edit-desc"
+                    name="description"
+                    rows="2"
+                    maxlength="4000"
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  >{comp.description ?? ""}</textarea>
+                </div>
+
+                {!locked && (
+                  <>
+                    <div class="grid gap-4 md:grid-cols-3">
+                      <fieldset class="border-border border p-2.5 text-xs">
+                        <legend class="text-muted px-1 uppercase">Format</legend>
+                        <div class="flex flex-wrap gap-3">
+                          <label class="flex items-center gap-1.5">
+                            <input type="radio" name="format" value="double_elim" checked={settings.format === "double_elim"} data-cup-format-radio />
+                            <span>Double Elim</span>
+                          </label>
+                          <label class="flex items-center gap-1.5">
+                            <input type="radio" name="format" value="single_elim" checked={settings.format === "single_elim"} data-cup-format-radio />
+                            <span>Single Elim</span>
+                          </label>
+                        </div>
+                      </fieldset>
+                      <div>
+                        <label for="edit-min" class="text-muted block text-xs">Min Players</label>
+                        <input id="edit-min" name="minPlayers" type="number" min="2" max="128" value={settings.minPlayers} class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2 py-1 text-sm" />
+                      </div>
+                      <div>
+                        <label for="edit-max" class="text-muted block text-xs">Max Players</label>
+                        <input id="edit-max" name="maxPlayers" type="number" min="2" max="128" value={settings.maxPlayers} class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2 py-1 text-sm" />
+                      </div>
+                    </div>
+
+                    <fieldset class="border-border border p-2.5 text-xs">
+                      <legend class="text-muted px-1 uppercase">Super-Region &amp; Sub-Regions</legend>
+                      <div class="flex flex-wrap gap-4">
+                        {COMPETITION_SUPER_REGIONS.map((sr) => (
+                          <label class="flex items-center gap-1.5 font-semibold">
+                            <input type="radio" name="superRegion" value={sr} checked={comp.superRegion === sr} data-super-region-radio />
+                            <span>{SUPER_REGION_LABELS[sr]}</span>
+                          </label>
+                        ))}
+                      </div>
+                      <div class="mt-2 flex flex-wrap gap-4">
+                        {COMPETITION_SUPER_REGIONS.map((sr) => (
+                          <div class="flex flex-wrap gap-3" data-subregion-group={sr}>
+                            {SUPER_REGION_MEMBERS[sr].map((r) => (
+                              <label class="flex items-center gap-1.5">
+                                <input type="checkbox" name="regions" value={r} checked={comp.regions.includes(r)} data-subregion-checkbox={sr} />
+                                <span class="tabular-mono">{getRegionLabel(r)}</span>
+                              </label>
+                            ))}
+                          </div>
+                        ))}
+                      </div>
+                    </fieldset>
+                  </>
+                )}
+
+                <fieldset class="border-border border p-3">
+                  <legend class="text-muted px-1 text-xs font-semibold uppercase">Mappool</legend>
+                  {detail.pickupPools.length > 0 && (
+                    <div class="mb-2 flex flex-wrap items-center gap-2 text-xs">
+                      <label for="edit-clone-pool" class="text-muted">Clone pickup pool:</label>
+                      <select id="edit-clone-pool" data-clone-pool-select class="border-border bg-canvas text-ink border px-2 py-1 text-xs">
+                        <option value="">Choose preset…</option>
+                        {detail.pickupPools.map((pool) => (
+                          <option value={pool.slug} data-pool-maps={JSON.stringify(pool.mapSlugs)}>
+                            {pool.displayName} ({pool.mapSlugs.length})
+                          </option>
+                        ))}
+                      </select>
+                      <button type="button" data-clone-pool-btn class="border-border bg-surface-alt text-ink cursor-pointer border px-2.5 py-1 text-xs">
+                        Apply Pool
+                      </button>
+                      <span data-clone-pool-status role="status" aria-live="polite" class="text-positive tabular-mono"></span>
+                    </div>
+                  )}
+                  <div class="grid gap-2 sm:grid-cols-3 md:grid-cols-5">
+                    {detail.maps.map((m) => (
+                      <label class="border-border bg-canvas flex cursor-pointer items-center gap-2 border px-2 py-1 text-xs">
+                        <input type="checkbox" name="mappoolSlugs" value={m.slug} checked={comp.mappoolSlugs.includes(m.slug)} data-map-checkbox />
+                        <span class="tabular-mono truncate">{m.slug}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+
+                <fieldset class="border-border border p-3">
+                  <legend class="text-muted px-1 text-xs font-semibold uppercase">Best-Of Rules</legend>
+                  <div class="grid gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                    <div>
+                      <label for="edit-bo-default" class="text-muted block text-xs">Default</label>
+                      <select id="edit-bo-default" name="defaultBestOf" class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs">
+                        {CUP_BEST_OF_VALUES.map((v) => (
+                          <option value={v} selected={settings.bestOfRulesJson.defaultBestOf === v}>Bo{v}</option>
+                        ))}
+                      </select>
+                    </div>
+                    {stageRuleFields.map((field) => (
+                      <div>
+                        <label for={`edit-${field.name}`} class="text-muted block text-xs">{field.label}</label>
+                        <select id={`edit-${field.name}`} name={field.name} class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs">
+                          <option value="default" selected={settings.bestOfRulesJson[field.key] === null}>Default</option>
+                          {CUP_BEST_OF_VALUES.map((v) => (
+                            <option value={v} selected={settings.bestOfRulesJson[field.key] === v}>Bo{v}</option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                </fieldset>
+
+                <div class="flex flex-wrap gap-5 text-xs">
+                  {!locked && (
+                    <>
+                      <label class="flex items-center gap-1.5" data-option-gf-reset>
+                        <input type="checkbox" name="grandFinalReset" value="true" checked={settings.grandFinalReset} />
+                        <span>Grand Final Reset</span>
+                      </label>
+                      <label class="flex items-center gap-1.5" data-option-third-place>
+                        <input type="checkbox" name="hasThirdPlaceMatch" value="true" checked={settings.hasThirdPlaceMatch} />
+                        <span>3rd-Place Match</span>
+                      </label>
+                    </>
+                  )}
+                  <label class="flex items-center gap-1.5">
+                    <input type="checkbox" name="autoProvisionServers" value="true" checked={settings.autoProvisionServers} />
+                    <span>Auto-provision servers</span>
+                  </label>
+                  <label class="flex items-center gap-1.5">
+                    <input type="checkbox" name="allowAnyMapAutoPull" value="true" checked={settings.allowAnyMapAutoPull} />
+                    <span>Allow any-map auto-pull</span>
+                  </label>
+                </div>
+
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                >
+                  Save Settings
+                </button>
+              </form>
+            </section>
+          </div>
+        )}
+
+        {/* TAB 2: ROSTER, CO-ADMINS & SEEDING */}
+        {activeTab === "roster" && (
+          <div class="space-y-6">
+            {/* Co-Admins */}
+            <section class="border-border bg-surface space-y-3 border p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-ink text-sm font-semibold uppercase tracking-wider">
+                  Co-Admins ({detail.admins.length})
+                </h2>
+                {!canManageAdmins && (
+                  <span class="text-dim text-xs">Only the cup creator or site staff can modify co-admins.</span>
+                )}
+              </div>
+              {canManageAdmins && (
+                <form method="post" class="flex flex-wrap items-end gap-2 text-xs">
+                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                  <input type="hidden" name="action" value="add_admin" />
+                  <div>
+                    <label for="add-admin-steamid" class="text-muted block">SteamID64</label>
+                    <input
+                      id="add-admin-steamid"
+                      name="steamId"
+                      required
+                      pattern="7656119[0-9]{10}"
+                      placeholder="76561198000000001"
+                      class="border-border bg-canvas text-ink tabular-mono mt-1 border px-2.5 py-1 text-xs"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    class="border-fork bg-fork/15 text-fork cursor-pointer border px-3 py-1 text-xs font-medium"
+                  >
+                    Add Co-Admin
+                  </button>
+                </form>
+              )}
+              {detail.admins.length === 0 ? (
+                <p class="text-dim text-xs">No co-admins assigned.</p>
+              ) : (
+                <ul class="flex flex-wrap gap-2 text-xs">
+                  {detail.admins.map((a) => (
+                    <li class="border-border bg-canvas flex items-center gap-2 border px-2.5 py-1">
+                      <span>{a.nameClean}</span>
+                      <span class="text-dim tabular-mono">{a.steamId}</span>
+                      {canManageAdmins && (
+                        <form method="post">
+                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                          <input type="hidden" name="action" value="remove_admin" />
+                          <input type="hidden" name="steamId" value={a.steamId} />
+                          <button type="submit" class="text-negative cursor-pointer text-[11px] hover:underline">
+                            Remove
+                          </button>
+                        </form>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            {/* Auto-Seed Preview & Manual Drag/Reorder */}
+            {!locked && (
+              <section class="border-border bg-surface space-y-4 border p-4">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 class="text-ink text-sm font-semibold uppercase tracking-wider">
+                      Seeding (OpenSkill Ordinal &amp; Manual Order)
+                    </h2>
+                    <p class="text-muted mt-0.5 text-xs">
+                      Current mode: <strong class="text-ink uppercase">{settings.seedingMode}</strong>.
+                      Auto-seed ranks players by highest conservative ordinal (mu - 3*sigma) across {comp.regions.join(", ")}.
+                    </p>
+                  </div>
+                  <div class="flex flex-wrap gap-2">
+                    <form method="post">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="preview_auto_seed" />
+                      <button
+                        type="submit"
+                        class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                      >
+                        Preview Auto-Seed
+                      </button>
+                    </form>
+                    <form method="post">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="apply_auto_seed" />
+                      <button
+                        type="submit"
+                        class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3 py-1.5 text-xs font-semibold"
+                      >
+                        Apply Auto-Seed
+                      </button>
+                    </form>
+                  </div>
+                </div>
+
+                {autoSeedPreview && (
+                  <div class="border-fork/40 bg-canvas space-y-2 border p-3 text-xs">
+                    <div class="text-fork font-semibold uppercase tracking-wider">
+                      Auto-Seed Preview ({autoSeedPreview.length} players)
+                    </div>
+                    <div class="overflow-x-auto">
+                      <table class="wf-table text-left text-xs">
+                        <thead>
+                          <tr>
+                            <th>Seed</th>
+                            <th>Player</th>
+                            <th>Ordinal</th>
+                            <th>Rating</th>
+                            <th>Region</th>
+                            <th>Matches</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {autoSeedPreview.map((p) => (
+                            <tr>
+                              <td class="tabular-mono font-semibold">#{p.seed}</td>
+                              <td>
+                                {p.nameClean}{" "}
+                                <span class="text-dim tabular-mono text-[11px]">{p.steamId}</span>
+                              </td>
+                              <td class="tabular-mono">{p.ordinal !== null ? p.ordinal.toFixed(2) : "Unrated"}</td>
+                              <td class="tabular-mono">{p.rating ?? "—"}</td>
+                              <td class="tabular-mono">{p.region ?? "—"}</td>
+                              <td class="tabular-mono">{p.matchesPlayed}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {seedableRegistrations.length > 0 && (
+                  <form method="post" data-seed-reorder-form class="space-y-3">
+                    <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                    <input type="hidden" name="action" value="save_manual_seeds" />
+                    <input
+                      type="hidden"
+                      name="orderedSteamIds"
+                      value={seedableRegistrations.map((r) => r.steamId).join(",")}
+                      data-seed-order-input
+                    />
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span class="text-muted">
+                        Drag handles or use Move Up / Move Down buttons (or Space + Arrows + Space) to set manual seed order.
+                      </span>
+                      <span data-seed-live role="status" aria-live="polite" class="text-fork tabular-mono"></span>
+                    </div>
+                    <ol class="wf-seed-list" data-seed-list>
+                      {seedableRegistrations.map((r, idx) => (
+                        <li
+                          class="wf-seed-item"
+                          data-seed-item
+                          data-steam-id={r.steamId}
+                          data-player-name={r.nameClean}
+                        >
+                          <button
+                            type="button"
+                            class="wf-seed-handle"
+                            aria-pressed="false"
+                            aria-label={`Reorder ${r.nameClean}`}
+                            data-seed-handle
+                          >
+                            &#x2630;
+                          </button>
+                          <span class="tabular-mono text-fork text-xs font-bold" data-seed-rank>
+                            #{idx + 1}
+                          </span>
+                          <div class="min-w-0">
+                            <div class="text-ink truncate text-sm font-medium">
+                              {r.nameClean}
+                              <span class="wf-seed-hint ml-2" aria-hidden="true" data-seed-hint>
+                                Space to reorder
+                              </span>
+                            </div>
+                            <div class="text-dim tabular-mono text-[11px]">
+                              {r.steamId} · {getRegistrationStatusLabel(r.status)}
+                              {r.seedRatingSnapshot !== null ? ` · ${r.seedRatingSnapshot} (${r.seedRegionSnapshot ?? ""})` : ""}
+                            </div>
+                          </div>
+                          <div class="flex items-center gap-1">
+                            <button
+                              type="button"
+                              data-seed-move="up"
+                              aria-label={`Move ${r.nameClean} up`}
+                              class="border-border bg-surface text-muted hover:text-ink cursor-pointer border px-2 py-1 text-[11px]"
+                            >
+                              &uarr;
+                            </button>
+                            <button
+                              type="button"
+                              data-seed-move="down"
+                              aria-label={`Move ${r.nameClean} down`}
+                              class="border-border bg-surface text-muted hover:text-ink cursor-pointer border px-2 py-1 text-[11px]"
+                            >
+                              &darr;
+                            </button>
+                          </div>
+                        </li>
+                      ))}
+                    </ol>
+                    <button
+                      type="submit"
+                      class="border-positive bg-positive/15 text-positive hover:bg-positive/25 cursor-pointer border px-4 py-1.5 text-xs font-semibold"
+                    >
+                      Save Manual Seed Order
+                    </button>
+                  </form>
+                )}
+              </section>
+            )}
+
+            {/* Roster Table & Manual Add */}
+            <section class="border-border bg-surface border">
+              <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
+                <h2 class="text-ink text-sm font-semibold uppercase tracking-wider">
+                  Roster ({detail.registrations.length})
+                </h2>
+                {!locked && (
+                  <form method="post" class="flex flex-wrap items-center gap-2 text-xs">
+                    <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                    <input type="hidden" name="action" value="add_player" />
+                    <input
+                      name="steamId"
+                      required
+                      pattern="7656119[0-9]{10}"
+                      placeholder="Add SteamID64"
+                      aria-label="Add player SteamID64"
+                      class="border-border bg-canvas text-ink tabular-mono border px-2.5 py-1 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      class="border-fork bg-fork/15 text-fork cursor-pointer border px-3 py-1 text-xs font-medium"
+                    >
+                      Add Player
+                    </button>
+                  </form>
+                )}
+              </div>
+              <div class="overflow-x-auto">
+                <table class="wf-table text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th>Seed</th>
+                      <th>Player / SteamID64</th>
+                      <th>Status</th>
+                      <th>Ordinal / Rating</th>
+                      <th>Registered</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detail.registrations.length === 0 ? (
+                      <tr>
+                        <td colspan="6" class="text-dim py-6 text-center">No players registered yet.</td>
+                      </tr>
+                    ) : (
+                      detail.registrations.map((r) => (
+                        <tr>
+                          <td class="tabular-mono">{r.seed ? `#${r.seed}` : "—"}</td>
+                          <td>
+                            <div class="text-ink font-medium">{r.nameClean}</div>
+                            <div class="text-dim tabular-mono text-[11px]">{r.steamId}</div>
+                          </td>
+                          <td class="tabular-mono uppercase">
+                            {getRegistrationStatusLabel(r.status)}
+                            {r.wasWaitlisted ? " (WL)" : ""}
+                          </td>
+                          <td class="tabular-mono text-muted">
+                            {r.seedOrdinalSnapshot !== null
+                              ? `${r.seedOrdinalSnapshot.toFixed(1)} / ${r.seedRatingSnapshot ?? "—"} (${r.seedRegionSnapshot ?? ""})`
+                              : "—"}
+                          </td>
+                          <td class="tabular-mono text-dim">
+                            {formatUtcTimestamp(r.registeredAt)}
+                          </td>
+                          <td>
+                            <div class="flex flex-wrap gap-1">
+                              {!locked && r.status !== "checked_in" && r.status !== "disqualified" && (
+                                <form method="post">
+                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                  <input type="hidden" name="action" value="check_in_player" />
+                                  <input type="hidden" name="steamId" value={r.steamId} />
+                                  <button type="submit" class="border-positive/60 text-positive cursor-pointer border px-2 py-0.5 text-[11px]">
+                                    Check In
+                                  </button>
+                                </form>
+                              )}
+                              {!locked && r.status === "checked_in" && (
+                                <form method="post">
+                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                  <input type="hidden" name="action" value="uncheck_in_player" />
+                                  <input type="hidden" name="steamId" value={r.steamId} />
+                                  <button type="submit" class="border-border text-muted cursor-pointer border px-2 py-0.5 text-[11px]">
+                                    Uncheck
+                                  </button>
+                                </form>
+                              )}
+                              {r.status !== "disqualified" ? (
+                                <form method="post" data-confirm={`Disqualify ${r.nameClean}?`}>
+                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                  <input type="hidden" name="action" value="dq_player" />
+                                  <input type="hidden" name="steamId" value={r.steamId} />
+                                  <button type="submit" class="border-negative/60 text-negative cursor-pointer border px-2 py-0.5 text-[11px]">
+                                    DQ
+                                  </button>
+                                </form>
+                              ) : (
+                                <form method="post">
+                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                  <input type="hidden" name="action" value="reinstate_player" />
+                                  <input type="hidden" name="steamId" value={r.steamId} />
+                                  <button type="submit" class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]">
+                                    Reinstate
+                                  </button>
+                                </form>
+                              )}
+                              {!locked && (
+                                <form method="post" data-confirm={`Remove ${r.nameClean} from roster?`}>
+                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                  <input type="hidden" name="action" value="remove_player" />
+                                  <input type="hidden" name="steamId" value={r.steamId} />
+                                  <button type="submit" class="border-border text-dim hover:text-negative cursor-pointer border px-2 py-0.5 text-[11px]">
+                                    Remove
+                                  </button>
+                                </form>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* TAB 3: MATCHES & OVERRIDES */}
+        {activeTab === "matches" && (
+          <div class="space-y-6">
+            {roundGroups.length > 0 && (
+              <section class="border-border bg-surface border p-4">
+                <h2 class="text-ink mb-3 text-sm font-semibold uppercase tracking-wider">
+                  Per-Round Best-Of Overrides
+                </h2>
+                <div class="flex flex-wrap gap-3 text-xs">
+                  {roundGroups.map((rg) => (
+                    <form method="post" class="border-border bg-canvas flex items-center gap-2 border px-2.5 py-1.5">
+                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                      <input type="hidden" name="action" value="update_round_best_of" />
+                      <input type="hidden" name="bracketSection" value={rg.bracketSection} />
+                      <input type="hidden" name="roundNumber" value={rg.roundNumber} />
+                      <span class="text-ink font-medium">{rg.stageLabel}</span>
+                      <select name="bestOf" aria-label={`Best-of for ${rg.stageLabel}`} class="border-border bg-surface text-ink border px-1.5 py-0.5 text-xs">
+                        {CUP_BEST_OF_VALUES.map((v) => (
+                          <option value={v} selected={rg.bestOf === v}>Bo{v}</option>
+                        ))}
+                      </select>
+                      <button type="submit" class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]">
+                        Set
+                      </button>
+                    </form>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            <section class="space-y-3">
+              {detail.matches.length === 0 ? (
+                <div class="border-border bg-surface text-muted border p-6 text-center text-sm">
+                  No bracket matches yet. Close check-in and generate the bracket from Lifecycle &amp; Settings.
+                </div>
+              ) : (
+                detail.matches
+                  .filter((m) => m.status !== "bye")
+                  .map((m) => {
+                    const hasBothPlayers = Boolean(m.player1SteamId && m.player2SteamId);
+                    const safeExternalVod = getSafeExternalVodHref(m.externalVodUrl);
+                    return (
+                      <details class="border-border bg-surface border" open={m.status === "ready" || m.status === "in_progress"}>
+                        <summary class="hover:bg-surface-hover flex cursor-pointer flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm">
+                          <div class="flex flex-wrap items-center gap-2">
+                            <span class="tabular-mono text-fork font-bold">{m.matchKey}</span>
+                            <span class="text-muted text-xs">{m.stageLabel}</span>
+                            <span class="border-border bg-canvas text-ink tabular-mono border px-1.5 py-0.5 text-[11px]">
+                              Bo{m.bestOf}
+                            </span>
+                            <span class="border-border bg-canvas tabular-mono border px-1.5 py-0.5 text-[11px] uppercase">
+                              {getMatchStatusLabel(m.status)}
+                            </span>
+                            {m.isWalkover && (
+                              <span class="border-war/50 text-war tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">WO</span>
+                            )}
+                            {m.manualOverride && (
+                              <span class="border-fork/50 text-fork tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">Manual</span>
+                            )}
+                          </div>
+                          <div class="tabular-mono font-semibold">
+                            <span>{m.player1Name}</span>{" "}
+                            <span class="text-fork">{m.player1Wins} - {m.player2Wins}</span>{" "}
+                            <span>{m.player2Name}</span>
+                          </div>
+                        </summary>
+
+                        <div class="border-border space-y-4 border-t p-4 text-xs">
+                          <div class="flex flex-wrap items-center gap-4">
+                            <form method="post" class="flex items-center gap-2">
+                              <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                              <input type="hidden" name="action" value="update_match_best_of" />
+                              <input type="hidden" name="cupMatchId" value={m.id} />
+                              <span class="text-muted">Series:</span>
+                              <select name="bestOf" aria-label={`Best-of for ${m.matchKey}`} class="border-border bg-canvas text-ink border px-2 py-0.5 text-xs">
+                                {CUP_BEST_OF_VALUES.map((v) => (
+                                  <option value={v} selected={m.bestOf === v}>Bo{v}</option>
+                                ))}
+                              </select>
+                              <button type="submit" class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]">
+                                Save
+                              </button>
+                            </form>
+
+                            {hasBothPlayers && (m.status === "ready" || m.status === "in_progress") && (
+                              <form method="post" class="flex items-center gap-2">
+                                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                <input type="hidden" name="action" value="provision_match" />
+                                <input type="hidden" name="cupMatchId" value={m.id} />
+                                {m.serverName && (
+                                  <span class="text-positive tabular-mono">Server: {m.serverName}</span>
+                                )}
+                                <button
+                                  type="submit"
+                                  class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 cursor-pointer border px-2.5 py-0.5 text-[11px] font-medium"
+                                >
+                                  {m.serverName ? "Retry Server Assign" : "Provision Server"}
+                                </button>
+                              </form>
+                            )}
+                          </div>
+
+                          {/* Games list */}
+                          {m.games.length > 0 && (
+                            <div class="overflow-x-auto">
+                              <table class="wf-table text-left text-xs">
+                                <thead>
+                                  <tr>
+                                    <th>Game</th>
+                                    <th>Map</th>
+                                    <th>Score</th>
+                                    <th>Source</th>
+                                    <th>Match</th>
+                                    <th>Action</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {m.games.map((g) => (
+                                    <tr>
+                                      <td class="tabular-mono">#{g.gameNumber}</td>
+                                      <td class="tabular-mono">{g.mapName ?? "—"}</td>
+                                      <td class="tabular-mono">
+                                        {g.player1Score ?? "—"} : {g.player2Score ?? "—"}
+                                        {g.forfeit ? " (FF)" : ""}
+                                      </td>
+                                      <td class="tabular-mono">{getGameSourceLabel(g.source)}</td>
+                                      <td class="tabular-mono">
+                                        {g.matchId ? (
+                                          <a href={`/matches/${g.matchId}`} class="text-fork">#{g.matchId}</a>
+                                        ) : "—"}
+                                      </td>
+                                      <td>
+                                        <form method="post">
+                                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                          <input type="hidden" name="action" value="unlink_game" />
+                                          <input type="hidden" name="cupMatchId" value={m.id} />
+                                          <input type="hidden" name="cupMatchGameId" value={g.id} />
+                                          <button type="submit" class="border-border text-negative cursor-pointer border px-2 py-0.5 text-[11px]">
+                                            Unlink
+                                          </button>
+                                        </form>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+
+                          {hasBothPlayers && (
+                            <div class="grid gap-4 lg:grid-cols-2">
+                              {/* Manual Map Scores */}
+                              <form method="post" class="border-border bg-canvas space-y-2 border p-3">
+                                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                <input type="hidden" name="action" value="manual_score" />
+                                <input type="hidden" name="cupMatchId" value={m.id} />
+                                <div class="text-ink font-semibold">Enter / Replace Map Scores</div>
+                                {[1, 2, 3, 4, 5].slice(0, m.bestOf).map((i) => {
+                                  const existingG = m.games[i - 1];
+                                  return (
+                                    <div class="grid grid-cols-5 items-center gap-1.5">
+                                      <input
+                                        name={`g${i}_map`}
+                                        value={existingG?.mapName ?? ""}
+                                        placeholder={`G${i} map`}
+                                        class="border-border bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
+                                      />
+                                      <input
+                                        name={`g${i}_p1`}
+                                        type="number"
+                                        value={existingG?.player1Score ?? ""}
+                                        placeholder="P1"
+                                        class="border-border bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
+                                      />
+                                      <input
+                                        name={`g${i}_p2`}
+                                        type="number"
+                                        value={existingG?.player2Score ?? ""}
+                                        placeholder="P2"
+                                        class="border-border bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
+                                      />
+                                      <select
+                                        name={`g${i}_winner`}
+                                        aria-label={`Game ${i} winner`}
+                                        class="border-border bg-surface text-ink border px-1 py-1 text-[11px]"
+                                      >
+                                        <option value="">Skip</option>
+                                        <option value="1" selected={existingG?.winnerSteamId === m.player1SteamId}>P1</option>
+                                        <option value="2" selected={existingG?.winnerSteamId === m.player2SteamId}>P2</option>
+                                      </select>
+                                      <label class="flex items-center gap-1 text-[11px]">
+                                        <input type="checkbox" name={`g${i}_forfeit`} value="true" checked={Boolean(existingG?.forfeit)} />
+                                        <span>FF</span>
+                                      </label>
+                                    </div>
+                                  );
+                                })}
+                                <input
+                                  name="adminNote"
+                                  maxlength="500"
+                                  value={m.adminNote ?? ""}
+                                  placeholder="Optional organizer note"
+                                  class="border-border bg-surface text-ink w-full border px-2 py-1 text-[11px]"
+                                />
+                                <button type="submit" class="border-fork bg-fork/15 text-fork cursor-pointer border px-3 py-1 text-[11px] font-semibold">
+                                  Save Map Scores
+                                </button>
+                              </form>
+
+                              <div class="space-y-3">
+                                {/* Link Existing Match */}
+                                <form method="post" class="border-border bg-canvas space-y-2 border p-3">
+                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                  <input type="hidden" name="action" value="link_match" />
+                                  <input type="hidden" name="cupMatchId" value={m.id} />
+                                  <div class="text-ink font-semibold">Link Existing /matches/[id]</div>
+                                  <div class="flex gap-2">
+                                    <input
+                                      name="matchId"
+                                      type="number"
+                                      min="1"
+                                      required
+                                      placeholder="Match ID"
+                                      class="border-border bg-surface text-ink tabular-mono w-32 border px-2 py-1 text-xs"
+                                    />
+                                    <button type="submit" class="border-border bg-surface-alt text-fork cursor-pointer border px-3 py-1 text-xs">
+                                      Link Match
+                                    </button>
+                                  </div>
+                                </form>
+
+                                {/* Walkover / DQ */}
+                                <div class="border-border bg-canvas space-y-2 border p-3">
+                                  <div class="text-ink font-semibold">Award Walkover / DQ</div>
+                                  <div class="flex flex-wrap gap-2">
+                                    <form method="post" data-confirm={`Award walkover in ${m.matchKey} to ${m.player1Name}?`}>
+                                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                      <input type="hidden" name="action" value="walkover" />
+                                      <input type="hidden" name="cupMatchId" value={m.id} />
+                                      <input type="hidden" name="winnerSlot" value="1" />
+                                      <button type="submit" class="border-war/60 text-war cursor-pointer border px-2.5 py-1 text-[11px]">
+                                        WO: {m.player1Name}
+                                      </button>
+                                    </form>
+                                    <form method="post" data-confirm={`Award walkover in ${m.matchKey} to ${m.player2Name}?`}>
+                                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                      <input type="hidden" name="action" value="walkover" />
+                                      <input type="hidden" name="cupMatchId" value={m.id} />
+                                      <input type="hidden" name="winnerSlot" value="2" />
+                                      <button type="submit" class="border-war/60 text-war cursor-pointer border px-2.5 py-1 text-[11px]">
+                                        WO: {m.player2Name}
+                                      </button>
+                                    </form>
+                                  </div>
+                                </div>
+
+                                {/* External VOD URL */}
+                                <form method="post" class="border-border bg-canvas space-y-2 border p-3">
+                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                  <input type="hidden" name="action" value="save_external_vod" />
+                                  <input type="hidden" name="cupMatchId" value={m.id} />
+                                  <input type="hidden" name="returnTab" value="matches" />
+                                  <div class="text-ink font-semibold">Permanent External VOD URL (YouTube / Twitch / Vimeo)</div>
+                                  <div class="flex gap-2">
+                                    <input
+                                      name="externalVodUrl"
+                                      type="url"
+                                      value={m.externalVodUrl ?? ""}
+                                      placeholder="https://youtu.be/..."
+                                      class="border-border bg-surface text-ink min-w-0 flex-1 border px-2 py-1 text-xs"
+                                    />
+                                    <button type="submit" class="border-border text-ink cursor-pointer border px-3 py-1 text-xs">
+                                      Save
+                                    </button>
+                                  </div>
+                                  {safeExternalVod && (
+                                    <a href={safeExternalVod} target="_blank" rel="noopener noreferrer" class="text-fork inline-block text-[11px]">
+                                      Open saved VOD &rarr;
+                                    </a>
+                                  )}
+                                </form>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </details>
+                    );
+                  })
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* TAB 4: VOD MANAGER */}
+        {activeTab === "vods" && (
+          <div class="space-y-6">
+            <section class="border-border bg-surface space-y-4 border p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 id="vod-enqueue-heading" class="text-ink text-sm font-semibold uppercase tracking-wider">
+                    Enqueue Stitched Series VOD
+                  </h2>
+                  <p class="text-muted text-xs">
+                    Rendered in 120s chunks strictly behind highlight clips. Stored on R2 for 7 days.
+                  </p>
+                </div>
+                <span class="tabular-mono text-xs text-muted">
+                  Active: <strong class="text-ink">{detail.activeCompVodCount}/1</strong> this cup ·{" "}
+                  <strong class="text-ink">{detail.activeGlobalVodCount}/2</strong> global
+                </span>
+              </div>
+
+              {vodEligibleMatches.length === 0 ? (
+                <p class="text-dim text-xs">
+                  No matches currently have linked <code>/matches/[id]</code> demos available to render.
+                </p>
+              ) : (
+                <form
+                  method="post"
+                  aria-labelledby="vod-enqueue-heading"
+                  class="grid gap-3 md:grid-cols-2 lg:grid-cols-4"
+                >
+                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                  <input type="hidden" name="action" value="enqueue_vod" />
+                  <div>
+                    <label for="vod-match" class="text-muted block text-xs">Bracket Match</label>
+                    <select id="vod-match" name="cupMatchId" required class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
+                      {vodEligibleMatches.map((m) => (
+                        <option value={m.id}>
+                          {m.matchKey}: {m.player1Name} vs {m.player2Name} ({m.games.filter((g) => g.matchId).length} demos)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label for="vod-pov" class="text-muted block text-xs">Camera / POV</label>
+                    <select id="vod-pov" name="povMode" class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
+                      <option value="auto_chase">Warfork Auto-Chase</option>
+                      <option value="player1">Player 1 POV</option>
+                      <option value="player2">Player 2 POV</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="vod-tier" class="text-muted block text-xs">Quality / Codec</label>
+                    <select id="vod-tier" name="tier" class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
+                      <option value="720p60">720p60 (H.264)</option>
+                      <option value="1080p60">1080p60 (HEVC)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="vod-preset" class="text-muted block text-xs">Render Preset</label>
+                    <select id="vod-preset" name="presetId" class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
+                      <option value="">Default preset</option>
+                      {detail.presets.map((p) => (
+                        <option value={p.id} selected={p.isDefault}>
+                          {p.name} ({p.slug})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div class="flex flex-wrap items-center justify-between gap-3 md:col-span-2 lg:col-span-4">
+                    <label class="flex cursor-pointer items-center gap-2 text-xs">
+                      <input type="checkbox" name="includeTitleCards" value="true" checked />
+                      <span>Include 3-second map transition title cards</span>
+                    </label>
+                    <button
+                      type="submit"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-xs font-semibold"
+                    >
+                      Queue VOD Render
+                    </button>
+                  </div>
+                </form>
+              )}
+            </section>
+
+            <section class="border-border bg-surface border">
+              <div class="border-border border-b px-4 py-2.5">
+                <h2 class="text-ink text-sm font-semibold uppercase tracking-wider">
+                  Rendered &amp; Queued Series VODs ({detail.vods.length})
+                </h2>
+              </div>
+              {detail.vods.length === 0 ? (
+                <p class="text-dim p-6 text-center text-xs">No VODs queued for this cup yet.</p>
+              ) : (
+                <div class="divide-border divide-y">
+                  {detail.vods.map((v) => {
+                    const isExpired = v.expiresAt !== null && v.expiresAt.getTime() <= Date.now();
+                    const effectiveStatus = v.status === "ready" && isExpired ? "expired" : v.status;
+                    const downloadUrl =
+                      effectiveStatus === "ready" ? buildR2PublicUrl(v.r2Key, auth.access.env) : null;
+                    const chapterElId = `manage-vod-chapters-${v.id}`;
+                    return (
+                      <article class="space-y-3 p-4 text-xs" data-manage-vod-row={v.id}>
+                        <div class="flex flex-wrap items-center justify-between gap-3">
+                          <div class="flex flex-wrap items-center gap-2">
+                            <span class="tabular-mono text-ink font-bold">VOD #{v.id}</span>
+                            <span class="tabular-mono text-fork">{v.matchKey}</span>
+                            <span class="text-muted">{v.stageLabel}</span>
+                            <span class="border-border bg-canvas tabular-mono border px-1.5 py-0.5 uppercase">
+                              {v.povMode} · {v.tier} ({v.codec})
+                            </span>
+                            <span
+                              class="border-border bg-canvas tabular-mono border px-1.5 py-0.5 uppercase"
+                              data-manage-vod-status={v.id}
+                            >
+                              {getVodStatusLabel(effectiveStatus)}
+                            </span>
+                          </div>
+                          <div class="flex flex-wrap items-center gap-2">
+                            {downloadUrl && (
+                              <a
+                                href={downloadUrl}
+                                class="border-positive/60 bg-positive/10 text-positive border px-2.5 py-1 text-[11px] font-semibold no-underline hover:no-underline"
+                              >
+                                Download MP4 {v.fileSizeBytes ? `(${formatBytes(v.fileSizeBytes)})` : ""}
+                              </a>
+                            )}
+                            {v.expiresAt && effectiveStatus === "ready" && (
+                              <span class="text-war tabular-mono text-[11px]">
+                                {formatExpiryCountdown(v.expiresAt)}
+                              </span>
+                            )}
+                            {(effectiveStatus === "queued" || effectiveStatus === "rendering") && (
+                              <form method="post" data-confirm={`Cancel VOD #${v.id}?`}>
+                                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                <input type="hidden" name="action" value="cancel_vod" />
+                                <input type="hidden" name="vodId" value={v.id} />
+                                <button type="submit" class="border-border text-negative cursor-pointer border px-2 py-0.5 text-[11px]">
+                                  Cancel
+                                </button>
+                              </form>
+                            )}
+                          </div>
+                        </div>
+
+                        {(effectiveStatus === "queued" || effectiveStatus === "rendering") && (
+                          <div class="space-y-1">
+                            <progress
+                              class="wf-progress"
+                              max="100"
+                              value={v.progressPct}
+                              data-manage-vod-progress={v.id}
+                            />
+                            <div class="text-muted tabular-mono" data-manage-vod-stage={v.id}>
+                              {v.progressPct}%{v.stageText ? ` — ${v.stageText}` : ""}
+                            </div>
+                          </div>
+                        )}
+
+                        {v.errorText && (
+                          <div class="text-negative tabular-mono">{v.errorText}</div>
+                        )}
+
+                        {v.chaptersText && (
+                          <div class="border-border bg-canvas space-y-2 border p-2.5">
+                            <div class="flex items-center justify-between gap-2">
+                              <span class="text-muted font-semibold uppercase tracking-wider text-[11px]">
+                                YouTube Chapters
+                              </span>
+                              <span class="wf-copy">
+                                <button
+                                  type="button"
+                                  class="wf-copy-button border-border bg-surface text-fork hover:border-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                  command="--copy"
+                                  commandfor={chapterElId}
+                                >
+                                  Copy Chapters
+                                </button>
+                                <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+                              </span>
+                            </div>
+                            <pre id={chapterElId} class="wf-chapter-box text-ink">{v.chaptersText}</pre>
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </>
+    )}
+  </div>
+  <script src="/js/competition-time.js" defer></script>
+  <script src="/js/competition-manage.js" defer></script>
+</BaseLayout>

@@ -731,10 +731,112 @@ dialog.wf-dialog::backdrop {
   cursor: pointer;
 }
 
+/* Phase 6 Chunk 6: Organizer console manual seeding reorder list (strict CSP, zero inline styles) */
+.wf-seed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  position: relative;
+}
+
+.wf-seed-item {
+  display: grid;
+  grid-template-columns: auto 2.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-canvas);
+  position: relative;
+  scroll-margin: 1rem;
+  transition: border-color 0.12s ease, background-color 0.12s ease, opacity 0.12s ease;
+}
+
+.wf-seed-item:has(.wf-seed-handle:focus-visible) {
+  outline: 2px solid var(--color-fork);
+  outline-offset: 1px;
+}
+
+.wf-seed-item-grabbed {
+  border-color: var(--color-fork);
+  background-color: var(--color-surface-hover);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  z-index: 10;
+}
+
+.wf-seed-item[data-drop-target="before"]::before,
+.wf-seed-item[data-drop-target="after"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background-color: var(--color-fork);
+  pointer-events: none;
+}
+
+.wf-seed-item[data-drop-target="before"]::before {
+  top: -0.25rem;
+}
+
+.wf-seed-item[data-drop-target="after"]::after {
+  bottom: -0.25rem;
+}
+
+.wf-seed-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-muted);
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.wf-seed-handle:is(:hover, :focus-visible) {
+  background-color: var(--color-surface-hover);
+  color: var(--color-ink);
+  border-color: var(--color-fork);
+}
+
+.wf-seed-handle[aria-pressed="true"] {
+  background-color: rgba(155, 192, 238, 0.2);
+  color: var(--color-fork);
+  border-color: var(--color-fork);
+  cursor: grabbing;
+}
+
+.wf-seed-dragging,
+.wf-seed-dragging * {
+  cursor: grabbing;
+}
+
+.wf-seed-hint {
+  display: none;
+  font-size: 0.7rem;
+  color: var(--color-dim);
+}
+
+.wf-seed-item:has(.wf-seed-handle:focus-visible) .wf-seed-hint,
+.wf-seed-item-grabbed .wf-seed-hint {
+  display: inline;
+}
+
+.wf-comp-field-help {
+  font-size: 0.72rem;
+  color: var(--color-dim);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wf-copy-tip,
   .wf-tab,
-  .wf-bracket-match {
+  .wf-bracket-match,
+  .wf-seed-item {
     transition: none;
   }
 }

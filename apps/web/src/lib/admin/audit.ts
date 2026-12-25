@@ -69,7 +69,10 @@ export type AuditTargetType =
   | "clip_render_preset"
   | "clip_hud_asset"
   | "pickup_mappool"
-  | "pickup_match";
+  | "pickup_match"
+  | "competition"
+  | "competition_host_permission"
+  | "cup_vod";
 
 export async function writeAuditLog(
   db: Pick<Database, "insert">,

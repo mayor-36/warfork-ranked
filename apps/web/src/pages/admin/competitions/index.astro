@@ -1,0 +1,1004 @@
+---
+import { and, count, desc, eq, inArray, or, sql } from "drizzle-orm";
+import {
+  competitionHostPermissions,
+  competitions,
+  cupMatches,
+  cupRegistrations,
+  cupSettings,
+  cupVods,
+  players,
+  r2UsageSnapshots,
+} from "@warfork-ranked/db";
+import {
+  COMPETITION_STATUSES,
+  COMPETITION_TYPES,
+  competitionHostPermissionUpsertSchema,
+} from "@warfork-ranked/shared";
+import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { writeAuditLog } from "../../../lib/admin/audit.js";
+import {
+  assertValidFormCsrf,
+  formBoolean,
+  formString,
+  getAdminClientIp,
+  redirectWithStatus,
+} from "../../../lib/admin/pageHelpers.js";
+import { requireAdminAuth } from "../../../lib/admin/session.js";
+import {
+  formatExpiryCountdown,
+  getCompetitionStatusLabel,
+  getCupFormatLabel,
+  getVodStatusLabel,
+} from "../../../lib/competitions/messages.js";
+import { buildR2PublicUrl } from "../../../lib/env.js";
+import {
+  escapeLikePattern,
+  formatBytes,
+  formatUtcTimestamp,
+} from "../../../lib/format.js";
+
+const R2_SOFT_CAP_BYTES = 9_000_000_000;
+const R2_HARD_LIMIT_BYTES = 10_000_000_000;
+
+const auth = await requireAdminAuth(Astro, "competitions:manage");
+if (!auth.ok) {
+  Astro.response.status = auth.status;
+}
+
+const rawTab = (Astro.url.searchParams.get("tab") ?? "permissions").toLowerCase();
+const activeTab = rawTab === "competitions" || rawTab === "queue" ? "competitions" : "permissions";
+
+if (Astro.request.method === "POST") {
+  const writeAuth = await requireAdminAuth(Astro, "competitions:manage");
+  if (!writeAuth.ok) {
+    return new Response(writeAuth.reason, {
+      status: writeAuth.status,
+      headers: { "Cache-Control": "no-store, private" },
+    });
+  }
+
+  let redirectTab = activeTab;
+  try {
+    const formData = await Astro.request.formData();
+    assertValidFormCsrf(writeAuth.session, formData);
+    const action = formString(formData, "action");
+    const ip = getAdminClientIp(Astro, writeAuth.env);
+    const now = new Date();
+
+    if (action === "upsert_host_permission") {
+      redirectTab = "permissions";
+      const allowedTypes = formData
+        .getAll("allowedTypes")
+        .map((v) => String(v).trim().toLowerCase())
+        .filter(Boolean);
+      const maxRaw = formString(formData, "maxActiveCompetitions");
+      const maxActive = maxRaw ? Number.parseInt(maxRaw, 10) : 3;
+      if (!Number.isFinite(maxActive)) {
+        throw new Error("Max active competitions must be a whole number.");
+      }
+
+      const parsed = competitionHostPermissionUpsertSchema.parse({
+        steamId: formString(formData, "steamId"),
+        allowedTypes: allowedTypes.length > 0 ? allowedTypes : ["cup"],
+        isActive: formBoolean(formData, "isActive"),
+        maxActiveCompetitions: maxActive,
+        note: formString(formData, "note") || null,
+      });
+
+      await writeAuth.db
+        .insert(competitionHostPermissions)
+        .values({
+          steamId: parsed.steamId,
+          allowedTypes: parsed.allowedTypes,
+          isActive: parsed.isActive,
+          maxActiveCompetitions: parsed.maxActiveCompetitions,
+          note: parsed.note,
+          updatedBySteamId: writeAuth.session.steamId,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: competitionHostPermissions.steamId,
+          set: {
+            allowedTypes: parsed.allowedTypes,
+            isActive: parsed.isActive,
+            maxActiveCompetitions: parsed.maxActiveCompetitions,
+            note: parsed.note,
+            updatedBySteamId: writeAuth.session.steamId,
+            updatedAt: now,
+          },
+        });
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "competition_host_permission.upsert",
+        targetType: "competition_host_permission",
+        targetId: parsed.steamId,
+        payload: {
+          allowedTypes: parsed.allowedTypes,
+          isActive: parsed.isActive,
+          maxActiveCompetitions: parsed.maxActiveCompetitions,
+          note: parsed.note,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/competitions?tab=permissions", {
+        notice: `Saved organizer permissions for ${parsed.steamId}.`,
+      });
+    }
+
+    if (action === "revoke_host_permission") {
+      redirectTab = "permissions";
+      const steamId = formString(formData, "steamId");
+      if (!/^7656119\d{10}$/.test(steamId)) {
+        throw new Error("Invalid SteamID64.");
+      }
+      await writeAuth.db
+        .delete(competitionHostPermissions)
+        .where(eq(competitionHostPermissions.steamId, steamId));
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "competition_host_permission.revoke",
+        targetType: "competition_host_permission",
+        targetId: steamId,
+        payload: {},
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/competitions?tab=permissions", {
+        notice: `Revoked organizer permissions for ${steamId}.`,
+      });
+    }
+
+    if (action === "cancel_competition") {
+      redirectTab = "competitions";
+      const compId = Number.parseInt(formString(formData, "competitionId"), 10);
+      if (!Number.isSafeInteger(compId) || compId <= 0) {
+        throw new Error("Invalid competition ID.");
+      }
+      const cancelled = await writeAuth.db.transaction(async (tx) => {
+        const rows = await tx
+          .update(competitions)
+          .set({ status: "cancelled", completedAt: now, updatedAt: now })
+          .where(
+            and(
+              eq(competitions.id, compId),
+              inArray(competitions.status, [
+                "draft",
+                "registration",
+                "check_in",
+                "check_in_closed",
+                "in_progress",
+              ]),
+            ),
+          )
+          .returning({ id: competitions.id, slug: competitions.slug });
+        const row = rows[0];
+        if (!row) return null;
+        await tx
+          .update(cupMatches)
+          .set({ serverId: null, updatedAt: now })
+          .where(
+            and(
+              eq(cupMatches.competitionId, compId),
+              inArray(cupMatches.status, ["ready", "in_progress"]),
+            ),
+          );
+        return row;
+      });
+      if (!cancelled) {
+        throw new Error(`Competition #${compId} cannot be cancelled.`);
+      }
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "competition.cancel",
+        targetType: "competition",
+        targetId: cancelled.slug,
+        payload: { competitionId: compId },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/competitions?tab=competitions", {
+        notice: `Cancelled competition "${cancelled.slug}".`,
+      });
+    }
+
+    if (action === "retry_vod") {
+      redirectTab = "competitions";
+      const vodId = Number.parseInt(formString(formData, "vodId"), 10);
+      if (!Number.isSafeInteger(vodId) || vodId <= 0) {
+        throw new Error("Invalid VOD job ID.");
+      }
+      const rows = await writeAuth.db
+        .update(cupVods)
+        .set({
+          status: "queued",
+          attempts: 0,
+          progressPct: 0,
+          stageText: "requeued_by_admin",
+          errorText: null,
+          workerHeartbeatAt: null,
+          startedAt: null,
+          completedAt: null,
+        })
+        .where(
+          and(
+            eq(cupVods.id, vodId),
+            inArray(cupVods.status, ["failed", "cancelled"]),
+          ),
+        )
+        .returning({ id: cupVods.id, competitionId: cupVods.competitionId });
+
+      if (rows.length === 0) {
+        throw new Error(`VOD #${vodId} is not in a retryable (failed/cancelled) state.`);
+      }
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "cup_vod.retry",
+        targetType: "cup_vod",
+        targetId: String(vodId),
+        payload: { competitionId: rows[0]!.competitionId },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/competitions?tab=competitions", {
+        notice: `Requeued cup VOD #${vodId}.`,
+      });
+    }
+
+    if (action === "cancel_vod") {
+      redirectTab = "competitions";
+      const vodId = Number.parseInt(formString(formData, "vodId"), 10);
+      if (!Number.isSafeInteger(vodId) || vodId <= 0) {
+        throw new Error("Invalid VOD job ID.");
+      }
+      const rows = await writeAuth.db
+        .update(cupVods)
+        .set({
+          status: "cancelled",
+          stageText: "cancelled_by_admin",
+          completedAt: now,
+        })
+        .where(
+          and(
+            eq(cupVods.id, vodId),
+            inArray(cupVods.status, ["queued", "rendering"]),
+          ),
+        )
+        .returning({ id: cupVods.id, competitionId: cupVods.competitionId });
+
+      if (rows.length === 0) {
+        throw new Error(`VOD #${vodId} is not queued or rendering and cannot be cancelled.`);
+      }
+
+      await writeAuditLog(writeAuth.db, {
+        actorSteamId: writeAuth.session.steamId,
+        actorRole: writeAuth.session.role,
+        action: "cup_vod.cancel",
+        targetType: "cup_vod",
+        targetId: String(vodId),
+        payload: { competitionId: rows[0]!.competitionId },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/competitions?tab=competitions", {
+        notice: `Cancelled cup VOD #${vodId}.`,
+      });
+    }
+
+    throw new Error(`Unknown action "${action}".`);
+  } catch (err: unknown) {
+    return redirectWithStatus(`/admin/competitions?tab=${redirectTab}`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+const searchQuery = (Astro.url.searchParams.get("q") ?? "").trim().slice(0, 64);
+const statusFilter = (Astro.url.searchParams.get("status") ?? "").trim().toLowerCase();
+const validStatusFilter = (COMPETITION_STATUSES as readonly string[]).includes(statusFilter)
+  ? statusFilter
+  : "";
+
+const [
+  permissionRows,
+  r2SnapshotRows,
+  compRows,
+  vodRows,
+] = auth.ok
+  ? await Promise.all([
+      auth.db
+        .select({
+          steamId: competitionHostPermissions.steamId,
+          allowedTypes: competitionHostPermissions.allowedTypes,
+          isActive: competitionHostPermissions.isActive,
+          maxActiveCompetitions: competitionHostPermissions.maxActiveCompetitions,
+          note: competitionHostPermissions.note,
+          updatedBySteamId: competitionHostPermissions.updatedBySteamId,
+          updatedAt: competitionHostPermissions.updatedAt,
+          latestName: players.latestName,
+        })
+        .from(competitionHostPermissions)
+        .leftJoin(players, eq(players.steamId, competitionHostPermissions.steamId))
+        .where(
+          searchQuery
+            ? or(
+                sql`${competitionHostPermissions.steamId} ILIKE ${"%" + escapeLikePattern(searchQuery) + "%"}`,
+                sql`COALESCE(${players.latestName}, '') ILIKE ${"%" + escapeLikePattern(searchQuery) + "%"}`,
+              )
+            : undefined,
+        )
+        .orderBy(desc(competitionHostPermissions.updatedAt))
+        .limit(200),
+      auth.db
+        .select()
+        .from(r2UsageSnapshots)
+        .orderBy(desc(r2UsageSnapshots.measuredAt))
+        .limit(1),
+      auth.db
+        .select({
+          id: competitions.id,
+          slug: competitions.slug,
+          title: competitions.title,
+          type: competitions.type,
+          status: competitions.status,
+          superRegion: competitions.superRegion,
+          regions: competitions.regions,
+          startsAt: competitions.startsAt,
+          createdBySteamId: competitions.createdBySteamId,
+          format: cupSettings.format,
+          maxPlayers: cupSettings.maxPlayers,
+        })
+        .from(competitions)
+        .leftJoin(cupSettings, eq(cupSettings.competitionId, competitions.id))
+        .where(validStatusFilter ? eq(competitions.status, validStatusFilter) : undefined)
+        .orderBy(
+          sql`CASE ${competitions.status}
+            WHEN 'in_progress' THEN 0
+            WHEN 'check_in' THEN 1
+            WHEN 'check_in_closed' THEN 2
+            WHEN 'registration' THEN 3
+            WHEN 'draft' THEN 4
+            ELSE 5
+          END`,
+          desc(competitions.startsAt),
+          desc(competitions.id),
+        )
+        .limit(150),
+      auth.db
+        .select({
+          id: cupVods.id,
+          competitionId: cupVods.competitionId,
+          cupMatchId: cupVods.cupMatchId,
+          compSlug: competitions.slug,
+          compTitle: competitions.title,
+          matchKey: cupMatches.matchKey,
+          povMode: cupVods.povMode,
+          tier: cupVods.tier,
+          codec: cupVods.codec,
+          status: cupVods.status,
+          progressPct: cupVods.progressPct,
+          stageText: cupVods.stageText,
+          attempts: cupVods.attempts,
+          errorText: cupVods.errorText,
+          r2Key: cupVods.r2Key,
+          fileSizeBytes: cupVods.fileSizeBytes,
+          expiresAt: cupVods.expiresAt,
+          createdAt: cupVods.createdAt,
+        })
+        .from(cupVods)
+        .innerJoin(competitions, eq(competitions.id, cupVods.competitionId))
+        .innerJoin(cupMatches, eq(cupMatches.id, cupVods.cupMatchId))
+        .orderBy(
+          sql`CASE ${cupVods.status} WHEN 'rendering' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END`,
+          desc(cupVods.createdAt),
+        )
+        .limit(60),
+    ])
+  : [[], [], [], []];
+
+const compIds = compRows.map((c) => c.id);
+const regCounts =
+  auth.ok && compIds.length > 0
+    ? await auth.db
+        .select({
+          competitionId: cupRegistrations.competitionId,
+          cnt: count(),
+        })
+        .from(cupRegistrations)
+        .where(
+          and(
+            inArray(cupRegistrations.competitionId, compIds),
+            inArray(cupRegistrations.status, ["registered", "checked_in"]),
+          ),
+        )
+        .groupBy(cupRegistrations.competitionId)
+    : [];
+const regCountByComp = new Map(regCounts.map((r) => [r.competitionId, Number(r.cnt) || 0]));
+
+const latestR2 = r2SnapshotRows[0] ?? null;
+const r2Pct = latestR2
+  ? Math.min(100, Math.round((latestR2.totalBytes / R2_HARD_LIMIT_BYTES) * 100))
+  : 0;
+const r2BreakdownEntries = latestR2
+  ? Object.entries(latestR2.breakdownJson ?? {}).sort((a, b) => b[1] - a[1])
+  : [];
+---
+
+<AdminLayout title="Competitions" session={auth.ok ? auth.session : null}>
+  {
+    !auth.ok ? (
+      <AdminAccessGate status={auth.status} reason={auth.reason} />
+    ) : (
+      <div class="space-y-6">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 class="text-ink text-xl font-semibold">Competitions Management</h1>
+            <p class="text-muted text-sm">
+              Grant organizer permissions, manage all competitions, and monitor the stitched cup VOD queue and R2 budget.
+            </p>
+          </div>
+          <div class="flex flex-wrap gap-3 text-sm">
+            <a href="/competitions/manage" class="text-fork">
+              Organizer Console &rarr;
+            </a>
+            <a href="/competitions" class="text-muted hover:text-fork">
+              Public Hub &rarr;
+            </a>
+          </div>
+        </div>
+
+        <nav
+          aria-label="Competitions admin sections"
+          class="border-border flex flex-wrap gap-1 border-b"
+        >
+          <a
+            href="/admin/competitions?tab=permissions"
+            class:list={[
+              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
+              activeTab === "permissions"
+                ? "border-fork text-ink"
+                : "text-muted hover:text-ink border-transparent",
+            ]}
+          >
+            Organizer Permissions ({permissionRows.length})
+          </a>
+          <a
+            href="/admin/competitions?tab=competitions"
+            class:list={[
+              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
+              activeTab === "competitions"
+                ? "border-fork text-ink"
+                : "text-muted hover:text-ink border-transparent",
+            ]}
+          >
+            All Competitions &amp; VOD Queue ({compRows.length})
+          </a>
+        </nav>
+
+        {activeTab === "permissions" && (
+          <div class="space-y-6">
+            <section class="border-border bg-surface border p-4">
+              <h2 id="host-perm-heading" class="text-ink mb-3 text-sm font-semibold tracking-wider uppercase">
+                Grant or Update Organizer Permission
+              </h2>
+
+              <div class="relative mb-4 max-w-md">
+                <label for="host-player-search" class="text-muted block text-xs">
+                  Search player by SteamID64 or alias
+                </label>
+                <input
+                  id="host-player-search"
+                  type="search"
+                  autocomplete="off"
+                  placeholder="Type at least 2 characters…"
+                  data-comp-player-search
+                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                />
+                <div
+                  data-comp-player-results
+                  hidden
+                  class="border-border bg-surface-alt absolute z-20 mt-1 max-h-56 w-full overflow-y-auto border shadow-lg"
+                ></div>
+              </div>
+
+              <form
+                method="post"
+                aria-labelledby="host-perm-heading"
+                class="grid gap-3 md:grid-cols-2"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="upsert_host_permission" />
+                <div>
+                  <label for="host-steam-id" class="text-muted block text-xs">
+                    SteamID64 <span aria-hidden="true">*</span>
+                  </label>
+                  <input
+                    id="host-steam-id"
+                    name="steamId"
+                    required
+                    pattern="7656119[0-9]{10}"
+                    placeholder="76561198000000001"
+                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label for="host-max-active" class="text-muted block text-xs">
+                    Max Active Competitions (1–50)
+                  </label>
+                  <input
+                    id="host-max-active"
+                    name="maxActiveCompetitions"
+                    type="number"
+                    min="1"
+                    max="50"
+                    value="3"
+                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+                <div class="flex flex-wrap items-center gap-5 text-xs md:col-span-2">
+                  <label class="flex cursor-pointer items-center gap-1.5">
+                    <input
+                      id="host-is-active"
+                      type="checkbox"
+                      name="isActive"
+                      value="true"
+                      checked
+                    />
+                    <span>Active organizer permission</span>
+                  </label>
+                  <fieldset class="flex flex-wrap items-center gap-3">
+                    <legend class="sr-only">Allowed competition types</legend>
+                    <span class="text-muted">Allowed types:</span>
+                    {COMPETITION_TYPES.map((t) => (
+                      <label class="flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          name="allowedTypes"
+                          value={t}
+                          checked
+                        />
+                        <span class="tabular-mono uppercase">{t}</span>
+                      </label>
+                    ))}
+                  </fieldset>
+                </div>
+                <div class="md:col-span-2">
+                  <label for="host-note" class="text-muted block text-xs">
+                    Staff Note (optional)
+                  </label>
+                  <input
+                    id="host-note"
+                    name="note"
+                    maxlength="500"
+                    placeholder="Community tournament organizer context"
+                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+                <div class="md:col-span-2">
+                  <button
+                    type="submit"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                  >
+                    Save Organizer Permission
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section class="border-border bg-surface border">
+              <div class="border-border flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Configured Organizers ({permissionRows.length})
+                </h2>
+                <search>
+                  <form method="get" class="flex items-center gap-2">
+                    <input type="hidden" name="tab" value="permissions" />
+                    <input
+                      name="q"
+                      type="search"
+                      value={searchQuery}
+                      placeholder="Filter SteamID or alias"
+                      aria-label="Filter organizers"
+                      class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      class="border-border bg-surface-alt text-muted hover:text-ink cursor-pointer border px-2 py-1 text-xs"
+                    >
+                      Filter
+                    </button>
+                  </form>
+                </search>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="wf-table text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th>Player / SteamID64</th>
+                      <th>Status</th>
+                      <th>Allowed Types</th>
+                      <th>Max Active</th>
+                      <th>Note</th>
+                      <th>Updated</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {permissionRows.length === 0 ? (
+                      <tr>
+                        <td colspan="7" class="text-dim py-6 text-center">
+                          No organizer permissions configured yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      permissionRows.map((row) => (
+                        <tr>
+                          <td class="tabular-mono">
+                            <a href={`/players/${row.steamId}`} class="text-fork">
+                              {row.latestName || row.steamId}
+                            </a>
+                            <div class="text-dim text-[11px]">{row.steamId}</div>
+                          </td>
+                          <td>
+                            {row.isActive ? (
+                              <span class="text-positive font-semibold uppercase">Active</span>
+                            ) : (
+                              <span class="text-dim uppercase">Disabled</span>
+                            )}
+                          </td>
+                          <td class="tabular-mono uppercase">
+                            {row.allowedTypes.join(", ")}
+                          </td>
+                          <td class="tabular-mono">{row.maxActiveCompetitions}</td>
+                          <td class="text-muted max-w-52 truncate">{row.note ?? "—"}</td>
+                          <td class="tabular-mono text-dim">
+                            {formatUtcTimestamp(row.updatedAt)}
+                          </td>
+                          <td>
+                            <div class="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                data-prefill-host-steamid={row.steamId}
+                                data-prefill-host-max={String(row.maxActiveCompetitions)}
+                                data-prefill-host-active={String(row.isActive)}
+                                data-prefill-host-note={row.note ?? ""}
+                                class="border-border text-fork hover:border-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                              >
+                                Edit
+                              </button>
+                              <form
+                                method="post"
+                                data-confirm={`Revoke organizer permissions for ${row.steamId}?`}
+                              >
+                                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                <input type="hidden" name="action" value="revoke_host_permission" />
+                                <input type="hidden" name="steamId" value={row.steamId} />
+                                <button
+                                  type="submit"
+                                  class="border-border text-negative hover:border-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                                >
+                                  Revoke
+                                </button>
+                              </form>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {activeTab === "competitions" && (
+          <div class="space-y-6">
+            <section class="border-border bg-surface border p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Cloudflare R2 Storage Budget
+                </h2>
+                <span class="text-dim tabular-mono text-xs">
+                  {latestR2
+                    ? `Measured ${formatUtcTimestamp(latestR2.measuredAt)} (${latestR2.objectCount.toLocaleString("en-US")} objects)`
+                    : "No snapshot recorded yet"}
+                </span>
+              </div>
+              {latestR2 ? (
+                <div class="mt-3 space-y-2">
+                  <div class="flex items-baseline justify-between text-xs">
+                    <span class="tabular-mono text-ink font-semibold">
+                      {formatBytes(latestR2.totalBytes)} / {formatBytes(R2_HARD_LIMIT_BYTES)} ({r2Pct}%)
+                    </span>
+                    <span
+                      class:list={[
+                        "tabular-mono",
+                        latestR2.totalBytes >= R2_SOFT_CAP_BYTES
+                          ? "text-war font-semibold"
+                          : "text-muted",
+                      ]}
+                    >
+                      Soft cap: {formatBytes(R2_SOFT_CAP_BYTES)}
+                    </span>
+                  </div>
+                  <progress
+                    class="wf-progress"
+                    value={Math.min(latestR2.totalBytes, R2_HARD_LIMIT_BYTES)}
+                    max={R2_HARD_LIMIT_BYTES}
+                  />
+                  {r2BreakdownEntries.length > 0 && (
+                    <div class="flex flex-wrap gap-3 pt-1 text-xs">
+                      {r2BreakdownEntries.map(([prefix, bytes]) => (
+                        <span class="border-border bg-canvas tabular-mono border px-2 py-0.5">
+                          <span class="text-muted">{prefix}:</span>{" "}
+                          <span class="text-ink">{formatBytes(bytes)}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p class="text-muted mt-2 text-xs">
+                  The worker records R2 usage snapshots every 15 minutes during retention sweeps.
+                </p>
+              )}
+            </section>
+
+            <section class="border-border bg-surface border">
+              <div class="border-border flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  All Competitions ({compRows.length})
+                </h2>
+                <search>
+                  <form method="get" class="flex items-center gap-2 text-xs">
+                    <input type="hidden" name="tab" value="competitions" />
+                    <label for="admin-comp-status" class="text-muted">Status</label>
+                    <select
+                      id="admin-comp-status"
+                      name="status"
+                      class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                    >
+                      <option value="">All</option>
+                      {COMPETITION_STATUSES.map((s) => (
+                        <option value={s} selected={validStatusFilter === s}>
+                          {getCompetitionStatusLabel(s)}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="submit"
+                      class="border-border bg-surface-alt text-muted hover:text-ink cursor-pointer border px-2 py-1 text-xs"
+                    >
+                      Apply
+                    </button>
+                  </form>
+                </search>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="wf-table text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th>Competition</th>
+                      <th>Status</th>
+                      <th>Format / Region</th>
+                      <th>Players</th>
+                      <th>Creator</th>
+                      <th>Start (UTC)</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {compRows.length === 0 ? (
+                      <tr>
+                        <td colspan="7" class="text-dim py-6 text-center">
+                          No competitions found.
+                        </td>
+                      </tr>
+                    ) : (
+                      compRows.map((c) => (
+                        <tr>
+                          <td>
+                            <div class="text-ink font-semibold">{c.title}</div>
+                            <div class="text-dim tabular-mono text-[11px]">{c.slug}</div>
+                          </td>
+                          <td>
+                            <span
+                              class:list={[
+                                "tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
+                                `wf-comp-status-${c.status}`,
+                              ]}
+                            >
+                              {getCompetitionStatusLabel(c.status)}
+                            </span>
+                          </td>
+                          <td class="tabular-mono">
+                            <div>{c.format ? getCupFormatLabel(c.format) : c.type}</div>
+                            <div class="text-dim text-[11px]">
+                              {c.superRegion.toUpperCase()} ({c.regions.join(", ")})
+                            </div>
+                          </td>
+                          <td class="tabular-mono">
+                            {regCountByComp.get(c.id) ?? 0}/{c.maxPlayers ?? "—"}
+                          </td>
+                          <td class="tabular-mono text-dim text-[11px]">
+                            <a href={`/players/${c.createdBySteamId}`} class="text-fork">
+                              {c.createdBySteamId}
+                            </a>
+                          </td>
+                          <td class="tabular-mono text-dim">
+                            {formatUtcTimestamp(c.startsAt)}
+                          </td>
+                          <td>
+                            <div class="flex flex-wrap gap-1.5">
+                              <a
+                                href={`/competitions/${c.slug}/manage`}
+                                class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 border px-2 py-0.5 text-[11px] font-semibold no-underline hover:no-underline"
+                              >
+                                Manage
+                              </a>
+                              {c.status !== "draft" && (
+                                <a
+                                  href={`/competitions/${c.slug}`}
+                                  class="border-border text-muted hover:text-ink border px-2 py-0.5 text-[11px] no-underline hover:no-underline"
+                                >
+                                  Public
+                                </a>
+                              )}
+                              {c.status !== "completed" && c.status !== "cancelled" && (
+                                <form
+                                  method="post"
+                                  data-confirm={`Cancel competition "${c.slug}"?`}
+                                >
+                                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                  <input type="hidden" name="action" value="cancel_competition" />
+                                  <input type="hidden" name="competitionId" value={c.id} />
+                                  <button
+                                    type="submit"
+                                    class="border-border text-negative hover:border-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                                  >
+                                    Cancel
+                                  </button>
+                                </form>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="border-border bg-surface border">
+              <div class="border-border border-b px-4 py-2.5">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Stitched Cup VOD Queue ({vodRows.length})
+                </h2>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="wf-table text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th>VOD</th>
+                      <th>Competition / Match</th>
+                      <th>Spec</th>
+                      <th>Status</th>
+                      <th>Progress</th>
+                      <th>Size / TTL</th>
+                      <th>Attempts</th>
+                      <th>Error</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {vodRows.length === 0 ? (
+                      <tr>
+                        <td colspan="9" class="text-dim py-6 text-center">
+                          No cup VOD jobs yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      vodRows.map((v) => {
+                        const downloadUrl =
+                          v.status === "ready"
+                            ? buildR2PublicUrl(v.r2Key, auth.env)
+                            : null;
+                        return (
+                          <tr>
+                            <td class="tabular-mono">#{v.id}</td>
+                            <td>
+                              <a
+                                href={`/competitions/${v.compSlug}/manage?tab=vods`}
+                                class="text-fork font-medium"
+                              >
+                                {v.compSlug}
+                              </a>
+                              <div class="text-dim tabular-mono text-[11px]">{v.matchKey}</div>
+                            </td>
+                            <td class="tabular-mono">
+                              {v.povMode} · {v.tier} ({v.codec})
+                            </td>
+                            <td class="tabular-mono uppercase">
+                              {getVodStatusLabel(v.status)}
+                            </td>
+                            <td class="tabular-mono">
+                              {v.progressPct}%
+                              {v.stageText ? ` (${v.stageText})` : ""}
+                            </td>
+                            <td class="tabular-mono text-dim">
+                              <div>{v.fileSizeBytes ? formatBytes(v.fileSizeBytes) : "—"}</div>
+                              {v.expiresAt && v.status === "ready" && (
+                                <div class="text-[11px]">{formatExpiryCountdown(v.expiresAt)}</div>
+                              )}
+                            </td>
+                            <td class="tabular-mono">{v.attempts}</td>
+                            <td class="text-negative max-w-44 truncate">{v.errorText ?? "—"}</td>
+                            <td>
+                              <div class="flex flex-wrap gap-1.5">
+                                {downloadUrl && (
+                                  <a
+                                    href={downloadUrl}
+                                    class="border-positive/60 text-positive border px-2 py-0.5 text-[11px] no-underline hover:no-underline"
+                                  >
+                                    Download
+                                  </a>
+                                )}
+                                {(v.status === "failed" || v.status === "cancelled") && (
+                                  <form method="post">
+                                    <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                    <input type="hidden" name="action" value="retry_vod" />
+                                    <input type="hidden" name="vodId" value={v.id} />
+                                    <button
+                                      type="submit"
+                                      class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                    >
+                                      Retry
+                                    </button>
+                                  </form>
+                                )}
+                                {(v.status === "queued" || v.status === "rendering") && (
+                                  <form
+                                    method="post"
+                                    data-confirm={`Cancel cup VOD job #${v.id}?`}
+                                  >
+                                    <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                    <input type="hidden" name="action" value="cancel_vod" />
+                                    <input type="hidden" name="vodId" value={v.id} />
+                                    <button
+                                      type="submit"
+                                      class="border-border text-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </form>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        )}
+      </div>
+    )
+  }
+  <script src="/js/competition-manage.js" defer></script>
+</AdminLayout>
