@@ -325,6 +325,11 @@ String WF_Ranked_RandomHex12()
     return jsonOut;
 }
 
+String WF_Ranked_RandomHex6()
+{
+    return WF_Ranked_RandomHex12().substr( 0, 6 );
+}
+
 String WF_Ranked_GetServerSlug()
 {
     Cvar slugCvar( "wf_ranked_server_slug", "eu-duel-1", 0 );
