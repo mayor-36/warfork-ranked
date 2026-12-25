@@ -1,6 +1,7 @@
 export const DEFAULT_RATINGS_CACHE_TTL_MS = 15_000;
 export const DEFAULT_MODERATION_CACHE_TTL_MS = 10_000;
 export const DEFAULT_CLIP_PERMISSIONS_CACHE_TTL_MS = 10_000;
+export const DEFAULT_MAPPOOLS_CACHE_TTL_MS = 10_000;
 
 export interface CachedSnapshotEntry {
   version: string;
@@ -24,6 +25,7 @@ let ratingsGlobalEpoch = 0;
 const ratingsRegionEpochs = new Map<string, number>();
 let moderationEpoch = 0;
 let clipPermissionsEpoch = 0;
+let mappoolsEpoch = 0;
 
 function normalizeRegionKey(region: string): string {
   return region.trim().toLowerCase();
@@ -61,16 +63,22 @@ export function invalidateClipPermissionsSnapshotCache(): void {
   clipPermissionsEpoch += 1;
 }
 
+export function invalidateMappoolsSnapshotCache(): void {
+  mappoolsEpoch += 1;
+}
+
 export function invalidateAllSnapshotCaches(): void {
   ratingsGlobalEpoch += 1;
   moderationEpoch += 1;
   clipPermissionsEpoch += 1;
+  mappoolsEpoch += 1;
 }
 
 export interface InternalSnapshotCacheOptions {
   ratingsTtlMs?: number;
   moderationTtlMs?: number;
   clipPermissionsTtlMs?: number;
+  mappoolsTtlMs?: number;
   now?: () => number;
 }
 
@@ -83,6 +91,9 @@ export interface InternalSnapshotCache {
     loader: () => Promise<{ version: string }>,
   ): Promise<CachedSnapshotEntry>;
   getClipPermissions(
+    loader: () => Promise<{ version: string }>,
+  ): Promise<CachedSnapshotEntry>;
+  getMappools(
     loader: () => Promise<{ version: string }>,
   ): Promise<CachedSnapshotEntry>;
   invalidateRatings(region?: string): void;
@@ -100,6 +111,7 @@ export function createInternalSnapshotCache(
     options.moderationTtlMs ?? DEFAULT_MODERATION_CACHE_TTL_MS;
   const clipPermissionsTtlMs =
     options.clipPermissionsTtlMs ?? DEFAULT_CLIP_PERMISSIONS_CACHE_TTL_MS;
+  const mappoolsTtlMs = options.mappoolsTtlMs ?? DEFAULT_MAPPOOLS_CACHE_TTL_MS;
   const nowFn = options.now ?? Date.now;
 
   const entries = new Map<string, StoredSnapshotEntry>();
@@ -208,6 +220,15 @@ export function createInternalSnapshotCache(
         "clip_permissions",
         clipPermissionsTtlMs,
         () => ({ globalEpoch: 0, scopeEpoch: clipPermissionsEpoch }),
+        loader,
+      );
+    },
+
+    getMappools(loader) {
+      return getOrLoad(
+        "mappools",
+        mappoolsTtlMs,
+        () => ({ globalEpoch: 0, scopeEpoch: mappoolsEpoch }),
         loader,
       );
     },

@@ -428,6 +428,47 @@ def format_clip_perms_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
     return version, "\n".join(lines) + "\n"
 
 
+def format_mappools_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
+    """Formats `/api/internal/mappools` JSON into `(version, mappools_dat_text)`."""
+    version = sanitize_token(snapshot.get("version"), "0")
+    lines: list[str] = [f"VERSION {version}"]
+
+    raw_pools = snapshot.get("pools") or []
+    if isinstance(raw_pools, list):
+        seen_slugs: set[str] = set()
+        for pool in raw_pools:
+            if not isinstance(pool, dict):
+                continue
+            slug = sanitize_token(pool.get("slug"), "").lower()
+            if not slug or slug in seen_slugs:
+                continue
+            seen_slugs.add(slug)
+
+            display_name = sanitize_quoted_name(
+                pool.get("displayName"), slug, max_len=64
+            )
+            raw_maps = pool.get("maps") or []
+            cleaned_maps: list[str] = []
+            seen_maps: set[str] = set()
+            if isinstance(raw_maps, list):
+                for raw_map in raw_maps:
+                    if not isinstance(raw_map, str):
+                        continue
+                    map_slug = sanitize_token(raw_map, "").lower()
+                    if map_slug and map_slug not in seen_maps:
+                        seen_maps.add(map_slug)
+                        cleaned_maps.append(map_slug)
+
+            if cleaned_maps:
+                lines.append(
+                    f'POOL {slug} "{display_name}" ' + " ".join(cleaned_maps)
+                )
+            else:
+                lines.append(f'POOL {slug} "{display_name}"')
+
+    return version, "\n".join(lines) + "\n"
+
+
 @dataclass
 class RetryState:
     attempts: int = 0
@@ -461,6 +502,9 @@ class InstanceRuntime:
     clip_perms_etag: str | None = None
     last_clip_perms_sync_ts: float = field(default_factory=lambda: float("-inf"))
     clip_perms_sync_retry: RetryState = field(default_factory=RetryState)
+    mappools_etag: str | None = None
+    last_mappools_sync_ts: float = field(default_factory=lambda: float("-inf"))
+    mappools_sync_retry: RetryState = field(default_factory=RetryState)
     mod_event_retry: RetryState = field(default_factory=RetryState)
     sent_files: list[str] = field(default_factory=list)
     sent_set: set[str] = field(default_factory=set)
@@ -525,6 +569,7 @@ class SidecarConfig:
     instances: list[InstanceConfig]
     sync_moderation_interval_sec: float = 15.0
     sync_clip_perms_interval_sec: float = 15.0
+    sync_mappools_interval_sec: float = 15.0
 
 
 def load_config(path: Path) -> SidecarConfig:
@@ -534,6 +579,7 @@ def load_config(path: Path) -> SidecarConfig:
     sync_sec = max(5.0, float(raw.get("syncRatingsIntervalSec", 30.0)))
     sync_mod_sec = max(5.0, float(raw.get("syncModerationIntervalSec", 15.0)))
     sync_clip_sec = max(5.0, float(raw.get("syncClipPermsIntervalSec", 15.0)))
+    sync_mappools_sec = max(5.0, float(raw.get("syncMappoolsIntervalSec", 15.0)))
     timeout_sec = max(1.0, float(raw.get("requestTimeoutSec", 5.0)))
 
     instances: list[InstanceConfig] = []
@@ -555,6 +601,7 @@ def load_config(path: Path) -> SidecarConfig:
         sync_ratings_interval_sec=sync_sec,
         sync_moderation_interval_sec=sync_mod_sec,
         sync_clip_perms_interval_sec=sync_clip_sec,
+        sync_mappools_interval_sec=sync_mappools_sec,
         request_timeout_sec=timeout_sec,
         instances=instances,
     )
@@ -808,6 +855,71 @@ class SidecarRunner:
                 self.sync_clip_perms(rt, force=force, now_mono=mono_val)
             except Exception as exc:
                 log.exception("[%s] Unexpected error syncing clip permissions: %s", rt.config.slug, exc)
+
+    def sync_mappools(self, rt: InstanceRuntime, force: bool = False, now_mono: float | None = None) -> bool:
+        now_val = time.monotonic() if now_mono is None else now_mono
+        headers: dict[str, str] = {}
+        dat_path = rt.ranked_dir / "mappools.dat"
+        ver_path = rt.ranked_dir / "mappools.ver"
+        files_present = _has_valid_snapshot_files(dat_path, ver_path)
+        if not force and files_present:
+            if not rt.mappools_etag:
+                rt.mappools_etag = _read_existing_etag(dat_path, ver_path)
+            if rt.mappools_etag:
+                headers["If-None-Match"] = f'"{rt.mappools_etag}"'
+
+        try:
+            status, _, raw_body = self._http_request(
+                "GET",
+                "/api/internal/mappools",
+                rt.config.api_token,
+                extra_headers=headers,
+            )
+        except Exception as exc:
+            delay = _advance_backoff(rt.mappools_sync_retry, now_val)
+            log.warning("[%s] Mappools sync failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
+            return False
+
+        if status == 304:
+            rt.last_mappools_sync_ts = now_val
+            rt.mappools_sync_retry = RetryState()
+            return True
+
+        if status != 200:
+            delay = _advance_backoff(rt.mappools_sync_retry, now_val)
+            log.warning("[%s] Mappools sync returned HTTP %d; retry in %.1fs", rt.config.slug, status, delay)
+            return False
+
+        try:
+            snapshot = json.loads(raw_body.decode("utf-8"))
+            version, mappools_dat = format_mappools_dat(snapshot)
+        except Exception as exc:
+            delay = _advance_backoff(rt.mappools_sync_retry, now_val)
+            log.error("[%s] Failed to parse mappools snapshot (%s); retry in %.1fs", rt.config.slug, exc, delay)
+            return False
+
+        # Write mappools.dat BEFORE mappools.ver so AngelScript never reads stale data.
+        try:
+            atomic_write_text(dat_path, mappools_dat)
+            atomic_write_text(ver_path, f"{version}\n")
+        except OSError as exc:
+            delay = _advance_backoff(rt.mappools_sync_retry, now_val)
+            log.error("[%s] Failed to write mappools files (%s); retry in %.1fs", rt.config.slug, exc, delay)
+            return False
+
+        rt.mappools_etag = version
+        rt.last_mappools_sync_ts = now_val
+        rt.mappools_sync_retry = RetryState()
+        log.info("[%s] Synced mappools snapshot version=%s", rt.config.slug, rt.mappools_etag)
+        return True
+
+    def sync_all_mappools(self, force: bool = False, now_mono: float | None = None) -> None:
+        mono_val = time.monotonic() if now_mono is None else now_mono
+        for rt in self.runtimes:
+            try:
+                self.sync_mappools(rt, force=force, now_mono=mono_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error syncing mappools: %s", rt.config.slug, exc)
 
     def flush_moderation_events(
         self,
@@ -1209,6 +1321,13 @@ class SidecarRunner:
                 rt.clip_perms_sync_retry,
             ):
                 self.sync_clip_perms(rt, force=False, now_mono=mono_val)
+            if self._is_sync_due(
+                mono_val,
+                rt.last_mappools_sync_ts,
+                self.config.sync_mappools_interval_sec,
+                rt.mappools_sync_retry,
+            ):
+                self.sync_mappools(rt, force=False, now_mono=mono_val)
 
     def run_forever(self) -> None:
         stop_requested = False
@@ -1224,6 +1343,7 @@ class SidecarRunner:
         self.sync_all_ratings(force=False)
         self.sync_all_moderation(force=False)
         self.sync_all_clip_perms(force=False)
+        self.sync_all_mappools(force=False)
         interval_sec = self.config.poll_match_interval_ms / 1000.0
 
         while not stop_requested:
@@ -1260,6 +1380,7 @@ def main(argv: list[str] | None = None) -> int:
         runner.sync_all_ratings(force=False)
         runner.sync_all_moderation(force=False)
         runner.sync_all_clip_perms(force=False)
+        runner.sync_all_mappools(force=False)
         runner.tick()
         return 0
 

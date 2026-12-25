@@ -19,6 +19,10 @@ import {
   type ClipPermissionsSnapshot,
 } from "../clips/permissions.js";
 import {
+  getMappoolsSnapshot,
+  type InternalMappoolsSnapshot,
+} from "../competitions/mappools.js";
+import {
   getModerationSnapshot,
   recordModerationEvents,
   redactMatchIngestNames,
@@ -93,6 +97,7 @@ export interface InternalApiDependencies {
   ) => Promise<IngestMatchResult>;
   getModerationSnapshotFn?: () => Promise<ModerationSnapshot>;
   getClipPermissionsSnapshotFn?: () => Promise<ClipPermissionsSnapshot>;
+  getMappoolsSnapshotFn?: () => Promise<InternalMappoolsSnapshot>;
   recordModerationEventsFn?: (
     serverId: number,
     events: readonly InternalModerationEvent[],
@@ -117,6 +122,7 @@ export interface InternalApiDependencies {
   ratingsCacheTtlMs?: number;
   moderationCacheTtlMs?: number;
   clipPermissionsCacheTtlMs?: number;
+  mappoolsCacheTtlMs?: number;
   headersTimeoutMs?: number;
   requestTimeoutMs?: number;
 }
@@ -264,6 +270,7 @@ export function createInternalApiServer(
     ratingsTtlMs: deps.ratingsCacheTtlMs,
     moderationTtlMs: deps.moderationCacheTtlMs,
     clipPermissionsTtlMs: deps.clipPermissionsCacheTtlMs,
+    mappoolsTtlMs: deps.mappoolsCacheTtlMs,
     now: nowFn,
   });
 
@@ -310,6 +317,15 @@ export function createInternalApiServer(
         throw new Error("Database connection is required for clip permissions snapshot.");
       }
       return getClipPermissionsSnapshot(deps.db);
+    });
+
+  const getMappoolsSnap =
+    deps.getMappoolsSnapshotFn ??
+    (() => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for mappools snapshot.");
+      }
+      return getMappoolsSnapshot(deps.db);
     });
 
   const saveModEvents =
@@ -498,6 +514,28 @@ export function createInternalApiServer(
 
           const cached = await snapshotCache.getClipPermissions(() =>
             getClipPermsSnapshot(),
+          );
+          sendCachedSnapshot(req, res, cached);
+          return;
+        }
+
+        if (pathname === "/api/internal/mappools") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
+            return;
+          }
+
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
+            return;
+          }
+
+          const cached = await snapshotCache.getMappools(() =>
+            getMappoolsSnap(),
           );
           sendCachedSnapshot(req, res, cached);
           return;

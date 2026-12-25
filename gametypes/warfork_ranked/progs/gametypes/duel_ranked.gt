@@ -13,6 +13,8 @@ ranked/ranked_logger.as;
 ranked/ranked_ratings.as;
 ranked/ranked_moderation.as;
 ranked/ranked_clips.as;
+ranked/ranked_series.as;
+ranked/ranked_mappools.as;
 duel_ranked.as;
 
 legacy/quake1.as;

@@ -35,6 +35,8 @@ const REQUIRED_ENTRIES = [
   "progs/gametypes/ranked/ranked_ratings.as",
   "progs/gametypes/ranked/ranked_moderation.as",
   "progs/gametypes/ranked/ranked_clips.as",
+  "progs/gametypes/ranked/ranked_series.as",
+  "progs/gametypes/ranked/ranked_mappools.as",
 ];
 
 function main() {

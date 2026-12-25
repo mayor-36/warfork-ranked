@@ -177,6 +177,34 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
         WF_Ranked_Clips_OnCommand( @client );
         return true;
     }
+    else if ( cmdString == "series" )
+    {
+        WF_Ranked_Series_OnCommand( @client );
+        return true;
+    }
+    else if ( cmdString == "mappools" )
+    {
+        WF_Ranked_Mappools_OnCommand( @client );
+        return true;
+    }
+    else if ( cmdString == "callvotevalidate" )
+    {
+        String votename = argsString.getToken( 0 ).tolower();
+        if ( votename == "series" )
+            return WF_Ranked_Series_OnVoteValidate( @client, argsString );
+        if ( votename == "mappool" )
+            return WF_Ranked_Mappools_OnVoteValidate( @client, argsString );
+        return false;
+    }
+    else if ( cmdString == "callvotepassed" )
+    {
+        String votename = argsString.getToken( 0 ).tolower();
+        if ( votename == "series" )
+            return WF_Ranked_Series_OnVotePassed( @client, argsString );
+        if ( votename == "mappool" )
+            return WF_Ranked_Mappools_OnVotePassed( @client, argsString );
+        return false;
+    }
     // --- WARFORK RANKED HOOK END ---
 
     return false;
@@ -274,6 +302,11 @@ void GT_ScoreEvent( Client @client, const String &score_event, const String &arg
 // being moved to ghost state, be placed in respawn queue, being spawned from spawn queue, etc
 void GT_PlayerRespawn( Entity @ent, int old_team, int new_team )
 {
+    // --- WARFORK RANKED HOOK START ---
+    if ( !WF_Ranked_Series_CheckTeamJoin( @ent, old_team, new_team ) )
+        return;
+    // --- WARFORK RANKED HOOK END ---
+
     // rename the team to the player name
     if ( old_team != new_team )
     {
@@ -358,6 +391,8 @@ void GT_ThinkRules()
     WF_Ranked_Moderation_OnThink();
     WF_Ranked_Ratings_OnThink();
     WF_Ranked_Clips_OnThink();
+    WF_Ranked_Series_OnThink();
+    WF_Ranked_Mappools_OnThink();
     // --- WARFORK RANKED HOOK END ---
 
     if ( match.getState() >= MATCH_STATE_POSTMATCH )
@@ -457,6 +492,7 @@ void GT_MatchStateStarted()
         DUEL_SetUpMatch();
         // --- WARFORK RANKED HOOK START ---
         WF_Ranked_OnMatchStart();
+        WF_Ranked_Series_OnMatchStart();
         // --- WARFORK RANKED HOOK END ---
         break;
 
@@ -466,6 +502,7 @@ void GT_MatchStateStarted()
         GENERIC_SetUpEndMatch();
         // --- WARFORK RANKED HOOK START ---
         WF_Ranked_OnMatchEnd();
+        WF_Ranked_Series_OnMatchEnd();
         // --- WARFORK RANKED HOOK END ---
         break;
 
@@ -488,6 +525,8 @@ void GT_SpawnGametype()
 {
     // --- WARFORK RANKED HOOK START ---
     WF_Ranked_OnSpawnGametype();
+    WF_Ranked_Series_OnSpawnGametype();
+    WF_Ranked_Mappools_OnSpawnGametype();
     // --- WARFORK RANKED HOOK END ---
 }
 
@@ -592,5 +631,7 @@ void GT_InitGametype()
     WF_Ranked_Ratings_Init();
     WF_Ranked_Moderation_Init();
     WF_Ranked_Clips_Init();
+    WF_Ranked_Series_Init();
+    WF_Ranked_Mappools_Init();
     // --- WARFORK RANKED HOOK END ---
 }

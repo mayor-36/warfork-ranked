@@ -15,6 +15,7 @@ from sidecar.warfork_ranked_sidecar import (
     SidecarRunner,
     atomic_write_text,
     format_clip_perms_dat,
+    format_mappools_dat,
     format_match_result_dat,
     format_moderation_dat,
     format_ratings_dat,
@@ -256,14 +257,80 @@ class SidecarFormattingTests(unittest.TestCase):
         self.assertEqual(lines[2], "ALLOW 76561198000000002")
         self.assertEqual(len(lines), 3)
 
+    def test_format_mappools_dat_and_comment_sanitization(self) -> None:
+        snapshot = {
+            "version": "mpver1//drop",
+            "pools": [
+                {
+                    "slug": "default",
+                    "displayName": 'Default "Ranked" Duel',
+                    "source": "default",
+                    "maps": ["wfdm2", "wfdm5", "wfdm2", "#q3dm6", "wfdm12//x"],
+                },
+                {
+                    "slug": "winter-cup-1",
+                    "displayName": "Winter Cup #1",
+                    "source": "competition",
+                    "maps": ["wfdm2", "wfdm5", "wfdm12"],
+                },
+                {
+                    "slug": "winter-cup-1",
+                    "displayName": "Duplicate Ignored",
+                    "source": "pickup",
+                    "maps": ["wfdm6"],
+                },
+                {
+                    "slug": "classic",
+                    "displayName": "Classic",
+                    "source": "pickup",
+                    "maps": [],
+                },
+            ],
+        }
+        ver, text = format_mappools_dat(snapshot)
+        self.assertEqual(ver, "mpver1drop")
+        self.assertNotIn("//", text)
+        self.assertNotIn("/*", text)
+        lines = text.strip().splitlines()
+        self.assertEqual(lines[0], "VERSION mpver1drop")
+        self.assertEqual(
+            lines[1],
+            'POOL default "Default \'Ranked\' Duel" wfdm2 wfdm5 #q3dm6 wfdm12x',
+        )
+        self.assertEqual(
+            lines[2],
+            'POOL winter-cup-1 "Winter Cup #1" wfdm2 wfdm5 wfdm12',
+        )
+        self.assertEqual(lines[3], 'POOL classic "Classic"')
+        self.assertEqual(len(lines), 4)
+
 
 class MockHubState:
     def __init__(self) -> None:
         self.ratings_requests: list[str | None] = []
         self.moderation_requests: list[str | None] = []
         self.clip_perms_requests: list[str | None] = []
+        self.mappools_requests: list[str | None] = []
         self.moderation_events: list[dict] = []
         self.ingest_requests: list[dict] = []
+        self.mappools_snapshot = {
+            "version": "mpver1",
+            "generatedAt": "2026-12-25T17:00:00Z",
+            "pools": [
+                {
+                    "slug": "default",
+                    "displayName": "Default Ranked Duel",
+                    "source": "default",
+                    "maps": ["wfdm2", "wfdm5", "wfdm12"],
+                },
+                {
+                    "slug": "winter-cup-1",
+                    "displayName": "Winter Cup #1",
+                    "source": "competition",
+                    "maps": ["wfdm2", "wfdm12"],
+                },
+            ],
+        }
         self.clip_perms_snapshot = {
             "version": "clipver1",
             "generatedAt": "2026-12-22T01:00:00Z",
@@ -305,6 +372,7 @@ class MockHubState:
         self.next_ratings_status = 200
         self.next_mod_status = 200
         self.next_clip_perms_status = 200
+        self.next_mappools_status = 200
         self.redirect_status: int | None = None
         self.redirect_location: str | None = None
 
@@ -329,6 +397,7 @@ def make_handler(state: MockHubState):
                 "/api/internal/ratings",
                 "/api/internal/moderation",
                 "/api/internal/clips/permissions",
+                "/api/internal/mappools",
             ):
                 self.send_response(404)
                 self.end_headers()
@@ -377,6 +446,23 @@ def make_handler(state: MockHubState):
                     self.end_headers()
                     return
                 body = json.dumps(state.clip_perms_snapshot).encode("utf-8")
+            elif self.path == "/api/internal/mappools":
+                state.mappools_requests.append(inm)
+                if state.next_mappools_status != 200:
+                    err_body = json.dumps({"error": "mappools unavailable"}).encode("utf-8")
+                    self.send_response(state.next_mappools_status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
+                etag = f'"{state.mappools_snapshot["version"]}"'
+                if inm == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                body = json.dumps(state.mappools_snapshot).encode("utf-8")
             else:
                 state.ratings_requests.append(inm)
                 if state.next_ratings_status != 200:
@@ -1053,6 +1139,111 @@ class SidecarIntegrationTests(unittest.TestCase):
             server.server_close()
             spy_server.shutdown()
             spy_server.server_close()
+
+    def test_sync_mappools_etag_atomic_write_and_self_heal(self) -> None:
+        hub_state = MockHubState()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub_state))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                basewf = Path(tmpdir) / "basewf"
+                (basewf / "matchlogs").mkdir(parents=True)
+                cfg = SidecarConfig(
+                    hub_url=f"http://127.0.0.1:{port}",
+                    poll_match_interval_ms=250,
+                    sync_ratings_interval_sec=30.0,
+                    sync_mappools_interval_sec=15.0,
+                    request_timeout_sec=5.0,
+                    instances=[
+                        InstanceConfig(
+                            slug="eu-duel-1",
+                            basewf_path=basewf,
+                            api_token="wfr_test_token",
+                        )
+                    ],
+                )
+                runner = SidecarRunner(cfg)
+                rt = runner.runtimes[0]
+
+                # 1. Initial sync writes mappools.dat strictly BEFORE mappools.ver.
+                write_order: list[str] = []
+                orig_atomic_write = sidecar_mod.atomic_write_text
+
+                def spy_atomic_write(target: Path, content: str) -> None:
+                    if target.name in ("mappools.dat", "mappools.ver"):
+                        write_order.append(target.name)
+                    orig_atomic_write(target, content)
+
+                with mock.patch.object(sidecar_mod, "atomic_write_text", side_effect=spy_atomic_write):
+                    self.assertTrue(runner.sync_mappools(rt, force=True, now_mono=0.0))
+
+                self.assertEqual(write_order, ["mappools.dat", "mappools.ver"])
+                self.assertEqual((rt.ranked_dir / "mappools.ver").read_text().strip(), "mpver1")
+                dat_text = (rt.ranked_dir / "mappools.dat").read_text()
+                self.assertIn("VERSION mpver1", dat_text)
+                self.assertIn('POOL winter-cup-1 "Winter Cup #1" wfdm2 wfdm12', dat_text)
+
+                # 2. Non-forced sync within 15s is skipped by tick(), and at 15s sends If-None-Match -> 304 without rewriting files.
+                write_order.clear()
+                req_before_304 = len(hub_state.mappools_requests)
+                with mock.patch.object(sidecar_mod, "atomic_write_text", side_effect=spy_atomic_write):
+                    runner.tick(now_mono=10.0, now_unix=1010)
+                    self.assertEqual(len(hub_state.mappools_requests), req_before_304)
+                    runner.tick(now_mono=15.0, now_unix=1015)
+
+                self.assertEqual(hub_state.mappools_requests[-1], '"mpver1"')
+                self.assertEqual(write_order, [])
+
+                # 3. Version update triggers atomic rewrite with mappools.dat before mappools.ver.
+                hub_state.mappools_snapshot = {
+                    "version": "mpver2",
+                    "generatedAt": "2026-12-25T17:05:00Z",
+                    "pools": [
+                        {
+                            "slug": "default",
+                            "displayName": "Default Ranked Duel",
+                            "source": "default",
+                            "maps": ["wfdm2", "wfdm5", "wfdm12"],
+                        },
+                        {
+                            "slug": "retro",
+                            "displayName": "Retro Duel",
+                            "source": "pickup",
+                            "maps": ["acidwdm2", "36dm22"],
+                        },
+                    ],
+                }
+                write_order.clear()
+                with mock.patch.object(sidecar_mod, "atomic_write_text", side_effect=spy_atomic_write):
+                    self.assertTrue(runner.sync_mappools(rt, force=False, now_mono=30.0))
+
+                self.assertEqual(write_order, ["mappools.dat", "mappools.ver"])
+                self.assertEqual((rt.ranked_dir / "mappools.ver").read_text().strip(), "mpver2")
+                self.assertIn('POOL retro "Retro Duel" acidwdm2 36dm22', (rt.ranked_dir / "mappools.dat").read_text())
+
+                # 4. External deletion of mappools.dat self-heals (omits If-None-Match).
+                (rt.ranked_dir / "mappools.dat").unlink()
+                self.assertTrue(runner.sync_mappools(rt, force=False, now_mono=45.0))
+                self.assertIsNone(hub_state.mappools_requests[-1])
+                self.assertTrue((rt.ranked_dir / "mappools.dat").exists())
+
+                # 5. HTTP 502 triggers 1.0s backoff and recovers on retry.
+                hub_state.next_mappools_status = 502
+                self.assertFalse(runner.sync_mappools(rt, force=False, now_mono=60.0))
+                self.assertEqual(rt.mappools_sync_retry.attempts, 1)
+                self.assertAlmostEqual(rt.mappools_sync_retry.next_retry_ts, 61.0)
+
+                hub_state.next_mappools_status = 200
+                hub_state.mappools_snapshot["version"] = "mpver3"
+                runner.tick(now_mono=61.0, now_unix=1061)
+                self.assertEqual((rt.ranked_dir / "mappools.ver").read_text().strip(), "mpver3")
+                self.assertEqual(rt.mappools_sync_retry.attempts, 0)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
