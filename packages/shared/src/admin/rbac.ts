@@ -1,4 +1,4 @@
-import { STEAM_ID_64_REGEX } from "../schemas/matchLog.js";
+import { isValidSteamId64 } from "../schemas/matchLog.js";
 
 export const ADMIN_ROLES = ["moderator", "operator", "owner"] as const;
 export type AdminRole = (typeof ADMIN_ROLES)[number];
@@ -76,7 +76,7 @@ export function parseOwnerSteamIds(raw: string | undefined): Set<string> {
   }
   for (const part of raw.split(/[\s,;]+/)) {
     const trimmed = part.trim();
-    if (STEAM_ID_64_REGEX.test(trimmed)) {
+    if (isValidSteamId64(trimmed)) {
       result.add(trimmed);
     }
   }
@@ -97,7 +97,7 @@ export function resolveEffectiveRole(
   dbUser: DbAdminUserRecord | null | undefined,
   ownerSteamIds: ReadonlySet<string>,
 ): AdminRole | null {
-  if (!STEAM_ID_64_REGEX.test(steamId)) {
+  if (!isValidSteamId64(steamId)) {
     return null;
   }
   if (ownerSteamIds.has(steamId)) {

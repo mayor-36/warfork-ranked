@@ -189,6 +189,9 @@ Generate a dedicated Ed25519 keypair for the worker (with empty passphrase for u
 ssh-keygen -t ed25519 -N "" -C "warfork-ranked-worker" -f /opt/warfork-ranked/secrets/sftp_id_ed25519
 chmod 600 /opt/warfork-ranked/secrets/sftp_id_ed25519
 chmod 644 /opt/warfork-ranked/secrets/sftp_id_ed25519.pub
+# Pre-create the optional SSH restart key file so Docker Compose never creates a directory at this mount path
+touch /opt/warfork-ranked/secrets/restart_id_ed25519
+chmod 600 /opt/warfork-ranked/secrets/restart_id_ed25519
 ```
 
 ---

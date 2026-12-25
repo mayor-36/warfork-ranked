@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
-import { parseOwnerSteamIds, STEAM_ID_64_REGEX } from "@warfork-ranked/shared";
+import { parseOwnerSteamIds, isValidSteamId64 } from "@warfork-ranked/shared";
 
 export interface WebEnv {
   publicSiteUrl: string;
@@ -146,7 +146,7 @@ export function getWebEnv(
     source.ADMIN_UPLOAD_DIR?.trim() || "./.tmp/admin-uploads",
   );
   const rawDevSteamId = source.ADMIN_DEV_STEAM_ID?.trim() || "";
-  const adminDevSteamId = STEAM_ID_64_REGEX.test(rawDevSteamId)
+  const adminDevSteamId = isValidSteamId64(rawDevSteamId)
     ? rawDevSteamId
     : null;
   const hubPublicIp = isPlaceholderOrEmpty(source.HUB_PUBLIC_IP)

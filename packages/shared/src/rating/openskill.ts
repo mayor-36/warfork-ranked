@@ -1,5 +1,5 @@
 import { ordinal, rate, rating, type Rating } from "openskill";
-import { STEAM_ID_64_REGEX, type MatchLog } from "../schemas/matchLog.js";
+import { isValidSteamId64, type MatchLog } from "../schemas/matchLog.js";
 
 export const ALL_MAPS_SCOPE = "all" as const;
 export const PROVISIONAL_MATCH_THRESHOLD = 5;
@@ -199,8 +199,8 @@ export function evaluateDuelEligibility(match: MatchLog): DuelEligibilityResult 
   if (
     player0.steamId === null ||
     player1.steamId === null ||
-    !STEAM_ID_64_REGEX.test(player0.steamId) ||
-    !STEAM_ID_64_REGEX.test(player1.steamId)
+    !isValidSteamId64(player0.steamId) ||
+    !isValidSteamId64(player1.steamId)
   ) {
     return { isRanked: false, unrankedReason: "missing_steam_id" };
   }

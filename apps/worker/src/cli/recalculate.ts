@@ -1,9 +1,15 @@
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
+  createInitialPlayerRating,
+  getProvisionalMatchThreshold,
   getRegionLabel,
   normalizeMapSlug,
+  rateDuelMatch,
   REGIONS,
+  toDisplayRating,
+  type PlayerRatingInput,
+  type PlayerRatingUpdate,
 } from "@warfork-ranked/shared";
 import {
   createDb,
@@ -15,15 +21,19 @@ import {
   ratingHistory,
   type Database,
   type MatchParticipant,
+  type NewPlayerRating,
+  type NewRatingHistory,
 } from "@warfork-ranked/db";
 import { isMainModule, loadWorkspaceEnv } from "../env.js";
 import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
 import {
-  applyDuelMatchRatingsForScopes,
   DEFAULT_SEASON_ID,
   RATING_REPLAY_ADVISORY_LOCK_KEY,
+  resolveDuelOutcome,
 } from "../ingest/applyDuelRating.js";
 import { recalculateAchievementsTx } from "../ingest/achievements.js";
+
+const REPLAY_INSERT_CHUNK_SIZE = 500;
 
 export interface RecalculateOptions {
   gametype?: string;
@@ -149,42 +159,40 @@ export async function recalculateRatings(
       );
 
     // 2. Fetch active registered maps for this gametype and all ranked matches ordered by ended_at ASC, id ASC
-    const [registeredMapRows, rankedMatches] = await Promise.all([
-      tx
-        .select({ slug: maps.slug })
-        .from(maps)
-        .where(
-          and(
-            eq(maps.isActive, true),
-            sql`${gametype} = ANY(${maps.gametypes})`,
-          ),
+    const registeredMapRows = await tx
+      .select({ slug: maps.slug })
+      .from(maps)
+      .where(
+        and(
+          eq(maps.isActive, true),
+          sql`${gametype} = ANY(${maps.gametypes})`,
         ),
-      tx
-        .select({
-          id: matches.id,
-          matchUuid: matches.matchUuid,
-          region: matches.region,
-          gametype: matches.gametype,
-          mapName: matches.mapName,
-          endedAt: matches.endedAt,
-          winnerTeam: matches.winnerTeam,
-        })
-        .from(matches)
-        .where(
-          and(
-            eq(matches.isRanked, true),
-            eq(matches.isHidden, false),
-            eq(matches.gametype, gametype),
-          ),
-        )
-        .orderBy(asc(matches.endedAt), asc(matches.id)),
-    ]);
+      );
+
+    const rankedMatchesWhere = and(
+      eq(matches.isRanked, true),
+      eq(matches.isHidden, false),
+      eq(matches.gametype, gametype),
+    );
+
+    const rankedMatches = await tx
+      .select({
+        id: matches.id,
+        matchUuid: matches.matchUuid,
+        region: matches.region,
+        gametype: matches.gametype,
+        mapName: matches.mapName,
+        endedAt: matches.endedAt,
+        winnerTeam: matches.winnerTeam,
+      })
+      .from(matches)
+      .where(rankedMatchesWhere)
+      .orderBy(asc(matches.endedAt), asc(matches.id));
 
     const registeredMaps = new Set(
       registeredMapRows.map((m) => normalizeMapSlug(m.slug)),
     );
 
-    const matchIds = rankedMatches.map((m) => m.id);
     const participantsByMatch = new Map<number, MatchParticipant[]>();
     const matchCountByRegion = new Map<string, number>();
 
@@ -195,11 +203,16 @@ export async function recalculateRatings(
       );
     }
 
-    if (matchIds.length > 0) {
+    if (rankedMatches.length > 0) {
+      const rankedMatchIdsSubquery = tx
+        .select({ id: matches.id })
+        .from(matches)
+        .where(rankedMatchesWhere);
+
       const allParticipants = await tx
         .select()
         .from(matchParticipants)
-        .where(inArray(matchParticipants.matchId, matchIds))
+        .where(inArray(matchParticipants.matchId, rankedMatchIdsSubquery))
         .orderBy(asc(matchParticipants.teamIndex), asc(matchParticipants.id));
 
       for (const participant of allParticipants) {
@@ -212,8 +225,161 @@ export async function recalculateRatings(
       }
     }
 
-    // 3. Replay chronologically using the exact same rating helper as processor.ts
-    let ratingHistoryRows = 0;
+    // 3. Replay chronologically in memory and batch-insert into PostgreSQL
+    interface ScopedReplayState {
+      steamId: string;
+      region: string;
+      mapName: string;
+      mu: number;
+      sigma: number;
+      ordinal: number;
+      displayRating: number;
+      peakDisplayRating: number;
+      matchesPlayed: number;
+      wins: number;
+      losses: number;
+      draws: number;
+      isProvisional: boolean;
+      lastMatchAt: Date;
+    }
+
+    const stateByRegionAndScope = new Map<
+      string,
+      Map<string, ScopedReplayState>
+    >();
+    const historyToInsert: NewRatingHistory[] = [];
+
+    const getScopeMap = (
+      region: string,
+      mapScope: string,
+    ): Map<string, ScopedReplayState> => {
+      const key = `${region}:${mapScope}`;
+      let map = stateByRegionAndScope.get(key);
+      if (!map) {
+        map = new Map<string, ScopedReplayState>();
+        stateByRegionAndScope.set(key, map);
+      }
+      return map;
+    };
+
+    const applyScope = (
+      matchId: number,
+      matchGametype: string,
+      matchRegion: string,
+      mapScope: string,
+      endedAt: Date,
+      winnerTeam: number | null,
+      team0SteamId: string,
+      team1SteamId: string,
+      team0Index: number,
+      team1Index: number,
+    ): void => {
+      const scopeMap = getScopeMap(matchRegion, mapScope);
+      const provisionalThreshold = getProvisionalMatchThreshold(mapScope);
+      const existingA = scopeMap.get(team0SteamId);
+      const existingB = scopeMap.get(team1SteamId);
+
+      const toBefore = (existing: ScopedReplayState | undefined) => {
+        if (existing) {
+          return {
+            input: {
+              mu: existing.mu,
+              sigma: existing.sigma,
+              matchesPlayed: existing.matchesPlayed,
+              lastMatchAt: existing.lastMatchAt,
+            } satisfies PlayerRatingInput,
+            displayBefore: existing.displayRating,
+            wins: existing.wins,
+            losses: existing.losses,
+            draws: existing.draws,
+          };
+        }
+        const initial = createInitialPlayerRating();
+        return {
+          input: initial,
+          displayBefore: toDisplayRating(initial.mu, initial.sigma),
+          wins: 0,
+          losses: 0,
+          draws: 0,
+        };
+      };
+
+      const stateA = toBefore(existingA);
+      const stateB = toBefore(existingB);
+      const outcome = resolveDuelOutcome(winnerTeam, team0Index, team1Index);
+      const rated = rateDuelMatch(stateA.input, stateB.input, outcome, {
+        provisionalThreshold,
+        matchEndedAt: endedAt,
+      });
+
+      const recordUpdate = (
+        steamId: string,
+        existing: ScopedReplayState | undefined,
+        before: PlayerRatingInput,
+        displayBefore: number,
+        after: PlayerRatingUpdate,
+        wins: number,
+        losses: number,
+        draws: number,
+      ) => {
+        const peakDisplayRating = existing
+          ? Math.max(existing.peakDisplayRating, after.displayRating)
+          : after.displayRating;
+        scopeMap.set(steamId, {
+          steamId,
+          region: matchRegion,
+          mapName: mapScope,
+          mu: after.mu,
+          sigma: after.sigma,
+          ordinal: after.ordinal,
+          displayRating: after.displayRating,
+          peakDisplayRating,
+          matchesPlayed: after.matchesPlayed,
+          wins,
+          losses,
+          draws,
+          isProvisional: after.isProvisional,
+          lastMatchAt: endedAt,
+        });
+        historyToInsert.push({
+          matchId,
+          steamId,
+          gametype: matchGametype,
+          seasonId,
+          region: matchRegion,
+          mapName: mapScope,
+          muBefore: before.mu,
+          sigmaBefore: before.sigma,
+          muAfter: after.mu,
+          sigmaAfter: after.sigma,
+          displayBefore,
+          displayAfter: after.displayRating,
+          displayDelta: after.displayDelta,
+          recordedAt: endedAt,
+        });
+      };
+
+      recordUpdate(
+        team0SteamId,
+        existingA,
+        stateA.input,
+        stateA.displayBefore,
+        rated.playerA,
+        stateA.wins + (outcome === "team0_win" ? 1 : 0),
+        stateA.losses + (outcome === "team1_win" ? 1 : 0),
+        stateA.draws + (outcome === "draw" ? 1 : 0),
+      );
+      recordUpdate(
+        team1SteamId,
+        existingB,
+        stateB.input,
+        stateB.displayBefore,
+        rated.playerB,
+        stateB.wins + (outcome === "team1_win" ? 1 : 0),
+        stateB.losses + (outcome === "team0_win" ? 1 : 0),
+        stateB.draws + (outcome === "draw" ? 1 : 0),
+      );
+    };
 
     for (const match of rankedMatches) {
       const participants = participantsByMatch.get(match.id) ?? [];
@@ -236,25 +402,79 @@ export async function recalculateRatings(
       }
 
       const normalizedMap = normalizeMapSlug(match.mapName);
-      const isMapRegistered = registeredMaps.has(normalizedMap);
+      const isMapRegistered =
+        Boolean(normalizedMap) &&
+        normalizedMap !== ALL_MAPS_SCOPE &&
+        registeredMaps.has(normalizedMap);
 
-      await applyDuelMatchRatingsForScopes(tx, {
-        matchId: match.id,
-        gametype: match.gametype,
-        region: match.region,
-        matchMapName: normalizedMap,
-        isMapRegistered,
-        seasonId,
-        endedAt: match.endedAt,
-        winnerTeam: match.winnerTeam,
-        team0SteamId: player0.steamId,
-        team1SteamId: player1.steamId,
-        team0Index: player0.teamIndex,
-        team1Index: player1.teamIndex,
-      });
+      applyScope(
+        match.id,
+        match.gametype,
+        match.region,
+        ALL_MAPS_SCOPE,
+        match.endedAt,
+        match.winnerTeam,
+        player0.steamId,
+        player1.steamId,
+        player0.teamIndex,
+        player1.teamIndex,
+      );
 
-      ratingHistoryRows += isMapRegistered ? 4 : 2;
+      if (isMapRegistered) {
+        applyScope(
+          match.id,
+          match.gametype,
+          match.region,
+          normalizedMap,
+          match.endedAt,
+          match.winnerTeam,
+          player0.steamId,
+          player1.steamId,
+          player0.teamIndex,
+          player1.teamIndex,
+        );
+      }
     }
+
+    const now = new Date();
+    const ratingsToInsert: NewPlayerRating[] = [];
+    for (const scopeMap of stateByRegionAndScope.values()) {
+      for (const entry of scopeMap.values()) {
+        ratingsToInsert.push({
+          steamId: entry.steamId,
+          gametype,
+          seasonId,
+          region: entry.region,
+          mapName: entry.mapName,
+          mu: entry.mu,
+          sigma: entry.sigma,
+          ordinal: entry.ordinal,
+          displayRating: entry.displayRating,
+          peakDisplayRating: entry.peakDisplayRating,
+          matchesPlayed: entry.matchesPlayed,
+          wins: entry.wins,
+          losses: entry.losses,
+          draws: entry.draws,
+          isProvisional: entry.isProvisional,
+          lastMatchAt: entry.lastMatchAt,
+          updatedAt: now,
+        });
+      }
+    }
+
+    for (let i = 0; i < ratingsToInsert.length; i += REPLAY_INSERT_CHUNK_SIZE) {
+      await tx
+        .insert(playerRatings)
+        .values(ratingsToInsert.slice(i, i + REPLAY_INSERT_CHUNK_SIZE));
+    }
+
+    for (let i = 0; i < historyToInsert.length; i += REPLAY_INSERT_CHUNK_SIZE) {
+      await tx
+        .insert(ratingHistory)
+        .values(historyToInsert.slice(i, i + REPLAY_INSERT_CHUNK_SIZE));
+    }
+
+    const ratingHistoryRows = historyToInsert.length;
 
     // 3b. Rebuild career achievements deterministically inside the same transaction
     await recalculateAchievementsTx(tx, { gametype, seasonId });

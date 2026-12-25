@@ -12,6 +12,7 @@ export interface PublicDemoMetadata {
   demoUrl: string | null;
   hasDemoDownload: boolean;
   isSanitized: boolean;
+  isDownloadSuppressed?: boolean;
 }
 
 function sanitizeSegment(raw: string, fallback: string): string {
@@ -79,10 +80,13 @@ export function synthesizeSanitizedDemoFilename(params: {
 
 /**
  * Resolves public-safe `demoFilename` and `demoUrl` for a match.
- * Whenever any participant is obscured, slur-redacted, or has a hidden profile —
- * or when the raw demo filename/key itself triggers an active slur rule —
- * returns a sanitized filename and routes downloads through the same-origin
- * `/matches/<id>/demo` proxy so raw names never leak in filenames or R2 URLs.
+ * - Whenever any participant has a hidden profile (`hide_profile = true`) or an
+ *   obscured name (`obscure_name = true`), withholds public `.wfdz22` demo
+ *   downloads completely because raw match-time nicknames remain embedded inside
+ *   protocol-22 `CS_PLAYERINFOS` configstrings.
+ * - Whenever a participant is slur-redacted or the raw demo filename/key itself
+ *   triggers an active slur rule, returns a sanitized filename and routes
+ *   downloads through the same-origin `/matches/<id>/demo` proxy.
  */
 export function resolvePublicDemoMetadata(params: {
   matchId: number;
@@ -103,6 +107,20 @@ export function resolvePublicDemoMetadata(params: {
       demoUrl: null,
       hasDemoDownload: false,
       isSanitized: false,
+      isDownloadSuppressed: false,
+    };
+  }
+
+  const downloadSuppressed = params.participants.some(
+    (p) => p.profileHidden || p.isObscured,
+  );
+  if (downloadSuppressed) {
+    return {
+      demoFilename: null,
+      demoUrl: null,
+      hasDemoDownload: false,
+      isSanitized: true,
+      isDownloadSuppressed: true,
     };
   }
 
@@ -111,7 +129,7 @@ export function resolvePublicDemoMetadata(params: {
   const hasDemoDownload = directR2Url !== null;
 
   const participantNeedsSanitization = params.participants.some(
-    (p) => p.isObscured || p.isSlurRedacted || p.profileHidden,
+    (p) => p.isSlurRedacted,
   );
   const filenameHasSlur =
     rawDemoFilename !== null && params.isTextSlur(rawDemoFilename);
@@ -129,6 +147,7 @@ export function resolvePublicDemoMetadata(params: {
       demoUrl: directR2Url,
       hasDemoDownload,
       isSanitized: false,
+      isDownloadSuppressed: false,
     };
   }
 
@@ -145,5 +164,6 @@ export function resolvePublicDemoMetadata(params: {
     demoUrl: hasDemoDownload ? `/matches/${params.matchId}/demo` : null,
     hasDemoDownload,
     isSanitized: true,
+    isDownloadSuppressed: false,
   };
 }

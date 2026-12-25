@@ -163,6 +163,38 @@ export function normalizeNameForDemoMatch(rawName: string): string {
     .replace(/^_+|_+$/g, "");
 }
 
+const EMPTY_DEMO_NAME_PLACEHOLDERS: ReadonlySet<string> = new Set([
+  "",
+  "unnamed",
+  "player",
+]);
+
+function normalizeDemoSegment(segment: string): string {
+  return segment
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function doesPlayerMatchSingleSide(
+  normalizedPlayerName: string,
+  rawSide: string,
+): boolean {
+  const normalizedSide = normalizeDemoSegment(rawSide);
+  if (!normalizedPlayerName) {
+    return EMPTY_DEMO_NAME_PLACEHOLDERS.has(normalizedSide);
+  }
+  if (!normalizedSide) {
+    return false;
+  }
+  return doesPlayerMatchDemoSegment(
+    normalizedPlayerName,
+    normalizedSide,
+    normalizedSide.replace(/_/g, ""),
+    tokenizeNormalized(normalizedSide),
+  );
+}
+
 function tokenizeNormalized(normalized: string): string[] {
   return normalized.split("_").filter((token) => token.length > 0);
 }
@@ -342,14 +374,17 @@ export function matchDemoFile(
   const toleranceMs =
     options.timestampToleranceMs ?? DEFAULT_DEMO_TIMESTAMP_TOLERANCE_MS;
 
-  const normalizedPlayers = match.teams
-    .flatMap((team) => team.players)
-    .map((player) => normalizeNameForDemoMatch(player.rawName))
-    .filter((name) => name.length > 0);
-
-  if (normalizedPlayers.length === 0) {
+  const allPlayers = match.teams.flatMap((team) => team.players);
+  if (allPlayers.length === 0) {
     return null;
   }
+
+  const normalizedPlayers = allPlayers.map((player) =>
+    normalizeNameForDemoMatch(player.rawName),
+  );
+  const hasNonAsciiEmptyPlayer = normalizedPlayers.some(
+    (name) => name.length === 0,
+  );
 
   let bestCandidate: DemoFileCandidate | null = null;
   let bestTimeDiffMs = Number.POSITIVE_INFINITY;
@@ -377,21 +412,39 @@ export function matchDemoFile(
 
     // Strip optional trailing _autoNNNN suffix before comparing player names
     const restWithoutAuto = rest.replace(/_auto\d+$/i, "");
-    const normalizedRest = restWithoutAuto
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "");
-    const compactRest = normalizedRest.replace(/_/g, "");
-    const restTokens = tokenizeNormalized(normalizedRest);
 
-    const allPlayersMatched = normalizedPlayers.every((playerName) =>
-      doesPlayerMatchDemoSegment(
-        playerName,
-        normalizedRest,
-        compactRest,
-        restTokens,
-      ),
-    );
+    let allPlayersMatched = false;
+    if (hasNonAsciiEmptyPlayer) {
+      const vsSplit = restWithoutAuto.split(/_vs_/i);
+      if (normalizedPlayers.length === 2 && vsSplit.length === 2) {
+        const [p0, p1] = normalizedPlayers as [string, string];
+        const [sideA, sideB] = vsSplit as [string, string];
+        allPlayersMatched =
+          (doesPlayerMatchSingleSide(p0, sideA) &&
+            doesPlayerMatchSingleSide(p1, sideB)) ||
+          (doesPlayerMatchSingleSide(p0, sideB) &&
+            doesPlayerMatchSingleSide(p1, sideA));
+      } else if (
+        normalizedPlayers.length === 1 &&
+        normalizedPlayers[0] === "" &&
+        vsSplit.length === 1
+      ) {
+        allPlayersMatched = doesPlayerMatchSingleSide("", restWithoutAuto);
+      }
+    } else {
+      const normalizedRest = normalizeDemoSegment(restWithoutAuto);
+      const compactRest = normalizedRest.replace(/_/g, "");
+      const restTokens = tokenizeNormalized(normalizedRest);
+
+      allPlayersMatched = normalizedPlayers.every((playerName) =>
+        doesPlayerMatchDemoSegment(
+          playerName,
+          normalizedRest,
+          compactRest,
+          restTokens,
+        ),
+      );
+    }
 
     if (!allPlayersMatched) {
       continue;

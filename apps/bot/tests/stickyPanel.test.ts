@@ -13,7 +13,7 @@ function createMockStickyDeps(options: { editDelayMs?: number } = {}) {
 
   const db = {
     select: () => ({
-      from: (tbl: unknown) => ({
+      from: (_tbl: unknown) => ({
         where: () => ({
           limit: async () => [
             {

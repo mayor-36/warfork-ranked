@@ -40,7 +40,7 @@ describe("Public demo filename & URL privacy", () => {
     ).toBe(false);
   });
 
-  it("preserves direct R2 URL for unmoderated matches and routes moderated matches through /matches/[id]/demo", () => {
+  it("preserves direct R2 URL for unmoderated matches, proxies slur-redacted matches via /matches/[id]/demo, and suppresses downloads for obscured or hidden-profile participants", () => {
     const clean = resolvePublicDemoMetadata({
       matchId: 10,
       matchUuid: "m-10",
@@ -67,6 +67,7 @@ describe("Public demo filename & URL privacy", () => {
       env,
     });
     expect(clean.isSanitized).toBe(false);
+    expect(clean.isDownloadSuppressed).toBe(false);
     expect(clean.demoFilename).toBe(
       "2026-12-20_18-05_duel_wfdm12_Alice_vs_Bob.wfdz22",
     );
@@ -74,18 +75,50 @@ describe("Public demo filename & URL privacy", () => {
       "https://files.warforkranked.com/demos/duel/2026/12/m-10.wfdz22",
     );
 
-    const obscured = resolvePublicDemoMetadata({
+    const slurRedacted = resolvePublicDemoMetadata({
       matchId: 11,
       matchUuid: "m-11",
       startedAt: new Date("2026-12-20T18:05:00Z"),
       gametype: "duel",
       mapName: "wfdm12",
-      rawDemoFilename: "2026-12-20_18-05_duel_wfdm12_RawBadName_vs_Bob.wfdz22",
+      rawDemoFilename: "2026-12-20_18-05_duel_wfdm12_RawSlurName_vs_Bob.wfdz22",
       rawDemoR2Key:
-        "demos/duel/2026/12/2026-12-20_18-05_duel_wfdm12_RawBadName_vs_Bob.wfdz22",
+        "demos/duel/2026/12/2026-12-20_18-05_duel_wfdm12_RawSlurName_vs_Bob.wfdz22",
       participants: [
         {
           nameClean: "[Redacted]",
+          isObscured: false,
+          isSlurRedacted: true,
+          profileHidden: false,
+        },
+        {
+          nameClean: "Bob",
+          isObscured: false,
+          isSlurRedacted: false,
+          profileHidden: false,
+        },
+      ],
+      isTextSlur: () => false,
+      env,
+    });
+    expect(slurRedacted.isSanitized).toBe(true);
+    expect(slurRedacted.isDownloadSuppressed).toBe(false);
+    expect(slurRedacted.demoFilename).toBe(
+      "2026-12-20_18-05_duel_wfdm12_Redacted_vs_Bob.wfdz22",
+    );
+    expect(slurRedacted.demoUrl).toBe("/matches/11/demo");
+
+    const obscured = resolvePublicDemoMetadata({
+      matchId: 12,
+      matchUuid: "m-12",
+      startedAt: new Date("2026-12-20T18:05:00Z"),
+      gametype: "duel",
+      mapName: "wfdm12",
+      rawDemoFilename: "2026-12-20_18-05_duel_wfdm12_SecretAlias_vs_Bob.wfdz22",
+      rawDemoR2Key: "demos/duel/2026/12/m-12.wfdz22",
+      participants: [
+        {
+          nameClean: "Player",
           isObscured: true,
           isSlurRedacted: false,
           profileHidden: false,
@@ -100,10 +133,39 @@ describe("Public demo filename & URL privacy", () => {
       isTextSlur: () => false,
       env,
     });
-    expect(obscured.isSanitized).toBe(true);
-    expect(obscured.demoFilename).toBe(
-      "2026-12-20_18-05_duel_wfdm12_Redacted_vs_Bob.wfdz22",
-    );
-    expect(obscured.demoUrl).toBe("/matches/11/demo");
+    expect(obscured.isDownloadSuppressed).toBe(true);
+    expect(obscured.hasDemoDownload).toBe(false);
+    expect(obscured.demoFilename).toBeNull();
+    expect(obscured.demoUrl).toBeNull();
+
+    const hiddenProfile = resolvePublicDemoMetadata({
+      matchId: 13,
+      matchUuid: "m-13",
+      startedAt: new Date("2026-12-20T18:05:00Z"),
+      gametype: "duel",
+      mapName: "wfdm12",
+      rawDemoFilename: "2026-12-20_18-05_duel_wfdm12_BannedUser_vs_Bob.wfdz22",
+      rawDemoR2Key: "demos/duel/2026/12/m-13.wfdz22",
+      participants: [
+        {
+          nameClean: "[Hidden]",
+          isObscured: false,
+          isSlurRedacted: false,
+          profileHidden: true,
+        },
+        {
+          nameClean: "Bob",
+          isObscured: false,
+          isSlurRedacted: false,
+          profileHidden: false,
+        },
+      ],
+      isTextSlur: () => false,
+      env,
+    });
+    expect(hiddenProfile.isDownloadSuppressed).toBe(true);
+    expect(hiddenProfile.hasDemoDownload).toBe(false);
+    expect(hiddenProfile.demoFilename).toBeNull();
+    expect(hiddenProfile.demoUrl).toBeNull();
   });
 });

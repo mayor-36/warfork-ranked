@@ -386,4 +386,53 @@ describe("RCON response validation & source verification (H4)", () => {
       spoofer.close();
     }
   });
+
+  it("rejects RCON control/quote injection characters, quotes whitespace passphrases, and avoids Object.prototype collisions", async () => {
+    const protoPacket = buildOobPacket(
+      "statusResponse\n\\hasOwnProperty\\1\\sv_hostname\\ProtoSafe\\mapname\\wfdm12\\sv_maxclients\\16\n",
+    );
+    const parsed = parseStatusResponse(protoPacket);
+    expect(parsed.hostnameClean).toBe("ProtoSafe");
+    expect(Object.getPrototypeOf(parsed.info)).toBeNull();
+
+    const newlineCmd = await sendRconCommand(
+      "127.0.0.1",
+      44400,
+      "secret",
+      "status\nquit",
+      200,
+    );
+    expect(newlineCmd.ok).toBe(false);
+
+    const quotePass = await sendRconCommand(
+      "127.0.0.1",
+      44400,
+      'bad"pass',
+      "status",
+      200,
+    );
+    expect(quotePass.ok).toBe(false);
+
+    const server = dgram.createSocket("udp4");
+    await new Promise<void>((resolve) => server.bind(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    let receivedWire = "";
+    try {
+      server.on("message", (msg, rinfo) => {
+        receivedWire = msg.subarray(4).toString("utf8");
+        server.send(buildOobPacket("print\nok\n"), rinfo.port, rinfo.address);
+      });
+      const res = await sendRconCommand(
+        "127.0.0.1",
+        port,
+        "my pass phrase",
+        "status",
+        1000,
+      );
+      expect(res.ok).toBe(true);
+      expect(receivedWire).toBe('rcon "my pass phrase" status\n');
+    } finally {
+      server.close();
+    }
+  });
 });

@@ -17,9 +17,9 @@ import {
   extractYoutubeSlurCheckText,
   getProvisionalMatchThreshold,
   isEnabledRegion,
+  isValidSteamId64,
   normalizeCountryCode,
   normalizeMapSlug,
-  STEAM_ID_64_REGEX,
   WEAPONS_ORDERED,
   type EnabledRegionSlug,
   type WeaponKey,
@@ -182,7 +182,7 @@ export async function getPlayerProfile(
   options: PlayerProfileOptions = {},
 ): Promise<PlayerProfile | null> {
   const trimmedSteamId = steamId.trim();
-  if (!STEAM_ID_64_REGEX.test(trimmedSteamId)) {
+  if (!isValidSteamId64(trimmedSteamId)) {
     return null;
   }
 
@@ -220,7 +220,7 @@ export async function getPlayerProfile(
     weaponSelect[`${k}_damage`] = sql<number>`coalesce(sum(case when (${matchParticipants.weaponsJson}->${k}->>'damage') ~ '^[0-9]+$' then (${matchParticipants.weaponsJson}->${k}->>'damage')::bigint else 0 end), 0)::double precision`;
   }
 
-  const [ratingRows, registeredMaps, aliasRows, mapAggRows, weaponAggRows] =
+  const [ratingRows, registeredMaps, aliasRows, weaponAggRows] =
     await Promise.all([
       db
         .select()
@@ -250,25 +250,6 @@ export async function getPlayerProfile(
         .where(eq(playerAliases.steamId, trimmedSteamId))
         .orderBy(desc(playerAliases.lastUsedAt))
         .limit(50),
-      db
-        .select({
-          mapName: matches.mapName,
-          matchesPlayed: count(),
-          wins: sql<number>`coalesce(sum(case when ${matches.winnerTeam} = ${matchParticipants.teamIndex} then 1 else 0 end), 0)::int`,
-          losses: sql<number>`coalesce(sum(case when ${matches.winnerTeam} is not null and ${matches.winnerTeam} <> ${matchParticipants.teamIndex} then 1 else 0 end), 0)::int`,
-          draws: sql<number>`coalesce(sum(case when ${matches.winnerTeam} is null then 1 else 0 end), 0)::int`,
-        })
-        .from(matchParticipants)
-        .innerJoin(matches, eq(matchParticipants.matchId, matches.id))
-        .where(
-          and(
-            eq(matchParticipants.steamId, trimmedSteamId),
-            eq(matches.gametype, gametype),
-            eq(matches.isHidden, false),
-            notBotMatchCondition(),
-          ),
-        )
-        .groupBy(matches.mapName),
       db
         .select(weaponSelect)
         .from(matchParticipants)
@@ -324,37 +305,65 @@ export async function getPlayerProfile(
       ? and(
           eq(matchParticipants.steamId, trimmedSteamId),
           eq(matches.gametype, gametype),
+          eq(matches.region, activeRegion),
           eq(matches.isHidden, false),
           notBotMatchCondition(),
         )
       : and(
           eq(matchParticipants.steamId, trimmedSteamId),
           eq(matches.gametype, gametype),
-          eq(matches.isHidden, false),
-          notBotMatchCondition(),
           eq(matches.region, activeRegion),
           eq(matches.mapName, activeMap),
+          eq(matches.isHidden, false),
+          notBotMatchCondition(),
         );
 
-  const [mapRatingRows, historyRowsDesc, totalMatchRows, pageParticipations, achievements] =
-    await Promise.all([
-      db
-        .select()
-        .from(playerRatings)
-        .where(
-          and(
-            eq(playerRatings.steamId, trimmedSteamId),
-            eq(playerRatings.gametype, gametype),
-            eq(playerRatings.seasonId, seasonId),
-            eq(playerRatings.region, activeRegion),
-            ne(playerRatings.mapName, ALL_MAPS_SCOPE),
-          ),
-        )
-        .orderBy(
-          desc(playerRatings.matchesPlayed),
-          desc(playerRatings.displayRating),
-          asc(playerRatings.mapName),
+  const [
+    mapRatingRows,
+    mapAggRows,
+    historyRowsDesc,
+    totalMatchRows,
+    pageParticipations,
+    achievements,
+  ] = await Promise.all([
+    db
+      .select()
+      .from(playerRatings)
+      .where(
+        and(
+          eq(playerRatings.steamId, trimmedSteamId),
+          eq(playerRatings.gametype, gametype),
+          eq(playerRatings.seasonId, seasonId),
+          eq(playerRatings.region, activeRegion),
+          ne(playerRatings.mapName, ALL_MAPS_SCOPE),
         ),
+      )
+      .orderBy(
+        desc(playerRatings.matchesPlayed),
+        desc(playerRatings.displayRating),
+        asc(playerRatings.mapName),
+      ),
+    db
+      .select({
+        mapName: matches.mapName,
+        matchesPlayed: count(),
+        wins: sql<number>`coalesce(sum(case when ${matches.winnerTeam} = ${matchParticipants.teamIndex} then 1 else 0 end), 0)::int`,
+        losses: sql<number>`coalesce(sum(case when ${matches.winnerTeam} is not null and ${matches.winnerTeam} <> ${matchParticipants.teamIndex} then 1 else 0 end), 0)::int`,
+        draws: sql<number>`coalesce(sum(case when ${matches.winnerTeam} is null then 1 else 0 end), 0)::int`,
+      })
+      .from(matchParticipants)
+      .innerJoin(matches, eq(matchParticipants.matchId, matches.id))
+      .where(
+        and(
+          eq(matchParticipants.steamId, trimmedSteamId),
+          eq(matches.gametype, gametype),
+          eq(matches.region, activeRegion),
+          eq(matches.isRanked, true),
+          eq(matches.isHidden, false),
+          notBotMatchCondition(),
+        ),
+      )
+      .groupBy(matches.mapName),
       db
         .select({
           id: ratingHistory.id,
@@ -522,12 +531,10 @@ export async function getPlayerProfile(
     eq(ratingHistory.steamId, trimmedSteamId),
     eq(ratingHistory.gametype, gametype),
     eq(ratingHistory.seasonId, seasonId),
+    eq(ratingHistory.region, activeRegion),
     eq(ratingHistory.mapName, activeMap),
     inArray(ratingHistory.matchId, pageMatchIds),
   ];
-  if (activeMap !== ALL_MAPS_SCOPE) {
-    historyConditions.push(eq(ratingHistory.region, activeRegion));
-  }
 
   const [opponentRows, pageHistoryRows] =
     pageMatchIds.length > 0

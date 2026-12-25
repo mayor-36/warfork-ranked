@@ -1,6 +1,10 @@
 import process from "node:process";
 import { URL } from "node:url";
-import { defineConfig, passthroughImageService } from "astro/config";
+import {
+  defineConfig,
+  passthroughImageService,
+  sessionDrivers,
+} from "astro/config";
 import node from "@astrojs/node";
 import tailwindcss from "@tailwindcss/vite";
 
@@ -44,6 +48,11 @@ export default defineConfig({
   adapter: node({
     mode: "standalone",
   }),
+  // Warfork Ranked manages sessions directly in PostgreSQL (`admin_sessions`, `player_sessions`);
+  // use an in-memory Astro session driver so `@astrojs/node` never writes to the read-only container rootfs.
+  session: {
+    driver: sessionDrivers.memory(),
+  },
   image: {
     service: passthroughImageService(),
   },

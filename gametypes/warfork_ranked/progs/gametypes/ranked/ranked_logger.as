@@ -430,13 +430,10 @@ int WF_Ranked_GetTimeLimitSeconds()
 }
 
 // Validates that a candidate SteamID64 is strictly 17 ASCII decimal digits
-// with the individual Steam account universe prefix ("7656119").
+// within the individual public SteamID64 range (76561197960265729..76561202255233023).
 bool WF_Ranked_IsValidSteamId64( const String &in candidate )
 {
     if ( candidate.len() != 17 )
-        return false;
-
-    if ( candidate.substr( 0, 7 ) != "7656119" )
         return false;
 
     for ( uint i = 0; i < 17; i++ )
@@ -446,7 +443,10 @@ bool WF_Ranked_IsValidSteamId64( const String &in candidate )
             return false;
     }
 
-    return true;
+    int64 parsed = WF_Ranked_ParseInt64( candidate );
+    int64 minId = int64( 76561197 ) * int64( 1000000000 ) + int64( 960265729 );
+    int64 maxId = int64( 76561202 ) * int64( 1000000000 ) + int64( 255233023 );
+    return parsed >= minId && parsed <= maxId;
 }
 
 bool WF_Ranked_IsSteamAuthEnabled()
@@ -601,14 +601,37 @@ void WF_Ranked_CaptureSlotFromEntity( WfRankedPlayerSlot @slot, Entity @ent )
         name = "Player" + slot.clientNum;
     slot.rawName = name;
 
-    slot.score = client.stats.score;
-    slot.frags = client.stats.frags;
-    slot.deaths = WF_Ranked_MaxInt( 0, client.stats.deaths );
-    slot.suicides = WF_Ranked_MaxInt( 0, client.stats.suicides );
-    slot.damageGiven = WF_Ranked_MaxInt( 0, client.stats.totalDamageGiven );
-    slot.damageTaken = WF_Ranked_MaxInt( 0, client.stats.totalDamageReceived );
-    slot.healthTaken = WF_Ranked_MaxInt( 0, client.stats.healthTaken );
-    slot.armorTaken = WF_Ranked_MaxInt( 0, client.stats.armorTaken );
+    int nextScore = client.stats.score;
+    int nextFrags = client.stats.frags;
+    int nextDeaths = WF_Ranked_MaxInt( 0, client.stats.deaths );
+    int nextSuicides = WF_Ranked_MaxInt( 0, client.stats.suicides );
+    int nextDamageGiven = WF_Ranked_MaxInt( 0, client.stats.totalDamageGiven );
+    int nextDamageTaken = WF_Ranked_MaxInt( 0, client.stats.totalDamageReceived );
+    int nextHealthTaken = WF_Ranked_MaxInt( 0, client.stats.healthTaken );
+    int nextArmorTaken = WF_Ranked_MaxInt( 0, client.stats.armorTaken );
+
+    bool hadPriorStats = sameClient && (
+        slot.score != 0 || slot.frags != 0 || slot.deaths > 0 || slot.suicides > 0
+        || slot.damageGiven > 0 || slot.damageTaken > 0
+        || slot.healthTaken > 0 || slot.armorTaken > 0
+    );
+    bool incomingAllZero = (
+        nextScore == 0 && nextFrags == 0 && nextDeaths == 0 && nextSuicides == 0
+        && nextDamageGiven == 0 && nextDamageTaken == 0
+        && nextHealthTaken == 0 && nextArmorTaken == 0
+    );
+
+    if ( g_wfRankedMatchActive && hadPriorStats && incomingAllZero )
+        return;
+
+    slot.score = nextScore;
+    slot.frags = nextFrags;
+    slot.deaths = nextDeaths;
+    slot.suicides = nextSuicides;
+    slot.damageGiven = nextDamageGiven;
+    slot.damageTaken = nextDamageTaken;
+    slot.healthTaken = nextHealthTaken;
+    slot.armorTaken = nextArmorTaken;
 
     // In Qfusion/Warfork, Stats::accuracyShots / accuracyHits / accuracyDamage
     // are indexed by ammo tag (AMMO_GUNBLADE..AMMO_TOTAL - 1), NOT weapon tag
@@ -1169,7 +1192,18 @@ void WF_Ranked_OnScoreEvent( Client @client, const String &in score_event, const
 
         Entity @ent = @client.getEnt();
         if ( @ent != null && ( ent.team == TEAM_ALPHA || ent.team == TEAM_BETA ) )
+        {
             WF_Ranked_RecordForfeitByTeam( ent.team, @ent );
+        }
+        else
+        {
+            WfRankedPlayerSlot @slot = @WF_Ranked_GetSlotForClient( @client );
+            if ( @slot != null )
+            {
+                int slotGameTeam = ( slot.teamIndex == 0 ) ? TEAM_ALPHA : TEAM_BETA;
+                WF_Ranked_RecordForfeitByTeam( slotGameTeam, @ent );
+            }
+        }
     }
     else if ( score_event == "dmg" )
     {

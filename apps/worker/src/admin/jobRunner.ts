@@ -168,7 +168,7 @@ export async function reapStaleAdminJobsAndUploads(
 
   let orphanFilesDeleted = 0;
   const baseDir = resolve(options.uploadDir);
-  let entries: string[] = [];
+  let entries: string[];
   try {
     entries = await readdir(baseDir);
   } catch {

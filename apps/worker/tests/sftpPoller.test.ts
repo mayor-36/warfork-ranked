@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import type { MatchLog } from "@warfork-ranked/shared";
 import { startIndependentSftpPoller } from "../src/index.js";
@@ -14,6 +15,7 @@ import {
   buildSsh2ConnectOptions,
   createHostKeyVerifier,
   hasSftpConfig,
+  isDemoBufferComplete,
   pollServerSftp,
   resolveSftpConnectConfig,
   resolveSftpHost,
@@ -2159,5 +2161,126 @@ describe("startIndependentSftpPoller", () => {
       entries.filter((e) => e.event === "sftp_demo_oversized_skipping_upload")
         .length,
     ).toBe(1);
+  });
+
+  it("defers uploading truncated/unclosed gzip .wfdz22 demos during postmatch and uploads once gzclose completes", async () => {
+    const completeGzip = gzipSync(Buffer.from("protocol-22-demo-stream-payload"));
+    const truncatedGzip = completeGzip.subarray(0, completeGzip.byteLength - 6);
+
+    expect(isDemoBufferComplete(Buffer.alloc(0))).toBe(false);
+    expect(isDemoBufferComplete(truncatedGzip)).toBe(false);
+    expect(isDemoBufferComplete(completeGzip)).toBe(true);
+
+    const nowMs = Date.parse("2026-08-27T17:21:00Z");
+    const matchLog = createValidMatchLog();
+    const jsonName = `${matchLog.matchUuid}.json`;
+    const demoName = matchLog.demoFilename!;
+
+    const filesObj: Record<string, Buffer | string> = {
+      [`${BASE_PATH}/matchlogs/${jsonName}`]: JSON.stringify(matchLog),
+      [`${BASE_PATH}/demos/server/${demoName}`]: truncatedGzip,
+    };
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: jsonName,
+            type: "-",
+            size: Buffer.byteLength(JSON.stringify(matchLog)),
+            modifyTime: nowMs - 25_000,
+          },
+        ],
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoName,
+            type: "-",
+            size: truncatedGzip.byteLength,
+            modifyTime: nowMs - 20_000,
+          },
+        ],
+      },
+      files: filesObj,
+    });
+
+    const uploadDemoSpy = vi.fn(async () => `demos/duel/2026/08/${demoName}`);
+    const ingestSpy = vi.fn(
+      async (): Promise<IngestMatchResult> => ({
+        status: "ingested",
+        matchUuid: matchLog.matchUuid,
+        matchId: 101,
+        isRanked: true,
+        unrankedReason: null,
+        winnerTeam: 0,
+        demoFilename: demoName,
+        ratingResult: null,
+      }),
+    );
+    const { logger, entries } = createTestLogger();
+
+    // Poll 1: Demo mtime >= 15s old during postmatch, but gzip stream is not yet closed -> must defer!
+    const poll1 = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: { enabled: true, uploadDemo: uploadDemoSpy },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      ingestMatchFn: ingestSpy,
+      findExistingMatchesFn: async () => new Map(),
+      logger,
+      now: () => nowMs,
+    });
+
+    expect(poll1.deferred).toBe(1);
+    expect(poll1.demosUploaded).toBe(0);
+    expect(uploadDemoSpy).not.toHaveBeenCalled();
+    expect(ingestSpy).not.toHaveBeenCalled();
+    expect(
+      entries.some((e) => e.event === "sftp_demo_incomplete_gzip_deferring"),
+    ).toBe(true);
+
+    // Poll 2: match.stopAutorecord() called gzclose() -> full gzip stream is now on disk
+    const { client: updatedClient } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/matchlogs`]: [
+          {
+            name: jsonName,
+            type: "-",
+            size: Buffer.byteLength(JSON.stringify(matchLog)),
+            modifyTime: nowMs - 25_000,
+          },
+        ],
+        [`${BASE_PATH}/demos/server`]: [
+          {
+            name: demoName,
+            type: "-",
+            size: completeGzip.byteLength,
+            modifyTime: nowMs + 5_000,
+          },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/${jsonName}`]: JSON.stringify(matchLog),
+        [`${BASE_PATH}/demos/server/${demoName}`]: completeGzip,
+      },
+    });
+
+    const poll2 = await pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: { enabled: true, uploadDemo: uploadDemoSpy },
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => updatedClient,
+      ingestMatchFn: ingestSpy,
+      findExistingMatchesFn: async () => new Map(),
+      logger,
+      now: () => nowMs + 25_000,
+    });
+
+    expect(poll2.deferred).toBe(0);
+    expect(poll2.demosUploaded).toBe(1);
+    expect(poll2.ingested).toBe(1);
+    expect(poll2.archived).toBe(1);
+    expect(uploadDemoSpy).toHaveBeenCalledTimes(1);
   });
 });

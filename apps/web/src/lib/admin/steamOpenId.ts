@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { isValidSteamId64 } from "@warfork-ranked/shared";
 
 export const STEAM_OPENID_ENDPOINT = "https://steamcommunity.com/openid/login";
 export const STEAM_OPENID_NS = "http://specs.openid.net/auth/2.0";
@@ -137,7 +138,7 @@ export async function verifySteamCallback(
   }
 
   const match = STEAM_CLAIMED_ID_REGEX.exec(claimedId);
-  if (!match || !match[1]) {
+  if (!match || !match[1] || !isValidSteamId64(match[1])) {
     return {
       ok: false,
       reason: "Invalid Steam claimed_id format.",

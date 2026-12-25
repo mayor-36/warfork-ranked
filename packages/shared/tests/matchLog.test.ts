@@ -211,11 +211,26 @@ describe("matchLogSchema", () => {
     expect(result.success).toBe(false);
   });
 
-  it("rejects malformed SteamID64 values", () => {
+  it("rejects malformed or out-of-range SteamID64 values while accepting full 32-bit accountId range (7656119..7656120)", () => {
+    const validBoundaryIds = [
+      "76561197960265729", // min individual SteamID64 (accountId = 1)
+      "76561200000000000", // newer accountId >= 2,039,734,272 crossing into 7656120*
+      "76561202255233023", // max individual SteamID64 (accountId = 0xFFFFFFFF)
+    ];
+
+    for (const goodId of validBoundaryIds) {
+      const payload = createValidDuelPayload();
+      payload.teams[0]!.players[0]!.steamId = goodId;
+      expect(matchLogSchema.safeParse(payload).success).toBe(true);
+    }
+
     const malformedIds = [
       "7656119800000001", // 16 digits
       "765611980000000001", // 18 digits
       "12345678901234567", // wrong SteamID64 individual prefix
+      "76561197960265728", // below min individual SteamID64 (accountId = 0)
+      "76561190000000000", // invalid low 7656119* ID
+      "76561202255233024", // above max individual SteamID64
       "STEAM_0:1:1234567", // legacy SteamID
       "7656119800000000a", // non-digit
       "",

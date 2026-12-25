@@ -2,8 +2,8 @@
 import {
   getRegionLabel,
   isEnabledRegion,
+  isValidSteamId64,
   normalizeRegionSlug,
-  STEAM_ID_64_REGEX,
 } from "@warfork-ranked/shared";
 import {
   isLiveServerSpectator,
@@ -39,7 +39,7 @@ const steamUrl = isSafeConnectAddress
   : null;
 
 function buildPlayerHref(steamId: string | null): string | null {
-  if (!steamId || !STEAM_ID_64_REGEX.test(steamId)) {
+  if (!steamId || !isValidSteamId64(steamId)) {
     return null;
   }
   return enabledRegion

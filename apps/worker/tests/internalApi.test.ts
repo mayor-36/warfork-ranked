@@ -797,7 +797,7 @@ describe("P1B-05 & P1B-12.1: Internal API rate limiting, query validation, snaps
   });
 
   it("enforces per-IP general rate limit and failed-auth throttling without hitting DB once blocked", async () => {
-    let nowMs = 1_700_000_000_000;
+    const nowMs = 1_700_000_000_000;
     const lookupSpy = vi.fn(async (hash: string) =>
       hash === serverRecord.apiTokenHash ? serverRecord : null,
     );

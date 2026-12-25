@@ -136,19 +136,22 @@ async function queryPlayerCareerStatsAtMatch(
   }
 
   const matchIds = myMatchRows.map((r) => r.matchId);
-  const allParticipants = await tx
-    .select({
-      matchId: matchParticipants.matchId,
-      steamId: matchParticipants.steamId,
-      teamIndex: matchParticipants.teamIndex,
-    })
-    .from(matchParticipants)
-    .where(inArray(matchParticipants.matchId, matchIds));
-
   const oppByMatchId = new Map<number, string | null>();
-  for (const row of allParticipants) {
-    if (row.steamId !== params.steamId) {
-      oppByMatchId.set(row.matchId, row.steamId);
+  for (let i = 0; i < matchIds.length; i += 5_000) {
+    const chunk = matchIds.slice(i, i + 5_000);
+    const chunkParticipants = await tx
+      .select({
+        matchId: matchParticipants.matchId,
+        steamId: matchParticipants.steamId,
+        teamIndex: matchParticipants.teamIndex,
+      })
+      .from(matchParticipants)
+      .where(inArray(matchParticipants.matchId, chunk));
+
+    for (const row of chunkParticipants) {
+      if (row.steamId !== params.steamId) {
+        oppByMatchId.set(row.matchId, row.steamId);
+      }
     }
   }
 
@@ -605,47 +608,50 @@ export async function recalculateAchievementsTx(
   await tx.execute(sql`SELECT pg_advisory_xact_lock(74291043)`);
   await tx.delete(playerAchievements);
 
-  const [registeredMapRows, rankedMatches] = await Promise.all([
-    tx
-      .select({ slug: maps.slug })
-      .from(maps)
-      .where(sql`${gametype} = ANY(${maps.gametypes})`),
-    tx
-      .select({
-        id: matches.id,
-        matchUuid: matches.matchUuid,
-        region: matches.region,
-        gametype: matches.gametype,
-        mapName: matches.mapName,
-        endedAt: matches.endedAt,
-        durationSeconds: matches.durationSeconds,
-        overtimeSeconds: matches.overtimeSeconds,
-        forfeit: matches.forfeit,
-        winnerTeam: matches.winnerTeam,
-      })
-      .from(matches)
-      .where(
-        and(
-          eq(matches.isRanked, true),
-          eq(matches.isHidden, false),
-          eq(matches.gametype, gametype),
-        ),
-      )
-      .orderBy(asc(matches.endedAt), asc(matches.id)),
-  ]);
+  const registeredMapRows = await tx
+    .select({ slug: maps.slug })
+    .from(maps)
+    .where(sql`${gametype} = ANY(${maps.gametypes})`);
+
+  const rankedMatchesWhere = and(
+    eq(matches.isRanked, true),
+    eq(matches.isHidden, false),
+    eq(matches.gametype, gametype),
+  );
+
+  const rankedMatches = await tx
+    .select({
+      id: matches.id,
+      matchUuid: matches.matchUuid,
+      region: matches.region,
+      gametype: matches.gametype,
+      mapName: matches.mapName,
+      endedAt: matches.endedAt,
+      durationSeconds: matches.durationSeconds,
+      overtimeSeconds: matches.overtimeSeconds,
+      forfeit: matches.forfeit,
+      winnerTeam: matches.winnerTeam,
+    })
+    .from(matches)
+    .where(rankedMatchesWhere)
+    .orderBy(asc(matches.endedAt), asc(matches.id));
 
   const registeredMaps = new Set(
     registeredMapRows.map((m) => normalizeMapSlug(m.slug)),
   );
 
-  const matchIds = rankedMatches.map((m) => m.id);
   const participantsByMatch = new Map<number, MatchParticipant[]>();
 
-  if (matchIds.length > 0) {
+  if (rankedMatches.length > 0) {
+    const rankedMatchIdsSubquery = tx
+      .select({ id: matches.id })
+      .from(matches)
+      .where(rankedMatchesWhere);
+
     const allParticipants = await tx
       .select()
       .from(matchParticipants)
-      .where(inArray(matchParticipants.matchId, matchIds))
+      .where(inArray(matchParticipants.matchId, rankedMatchIdsSubquery))
       .orderBy(asc(matchParticipants.teamIndex), asc(matchParticipants.id));
 
     for (const participant of allParticipants) {

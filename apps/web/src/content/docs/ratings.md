@@ -68,7 +68,7 @@ OpenSkill updates are driven strictly by **match outcome** (win, loss, or draw),
 - **All Maps:** Players with fewer than **5 ranked Duel matches** in a given region are marked **Provisional** on that region's overall leaderboard.
 - **Individual Maps:** Players with fewer than **3 ranked Duel matches** on a specific map in a given region are marked **Provisional** on that `(region, map)` leaderboard.
 
-Provisional players still have full profiles and rating history, and can be viewed on any leaderboard by enabling **Show provisional**.
+Provisional players remain visible on leaderboards sorted by their display rating alongside a `[prov]` badge (`—` in the `#rank` column), while numeric leaderboard ranks (`#1, #2, #3…`) are assigned strictly across calibrated players so web, in-game, and Discord ranks match 1:1.
 
 ## Ranked Match Eligibility Rules
 

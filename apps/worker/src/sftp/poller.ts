@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
+import { gunzipSync } from "node:zlib";
 import SftpClient from "ssh2-sftp-client";
 import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { hasBotParticipant, matchLogSchema } from "@warfork-ranked/shared";
@@ -27,6 +28,7 @@ import {
 
 export const MAX_MATCHLOG_BYTES = 256 * 1024;
 export const MAX_DEMO_BYTES = 50 * 1024 * 1024;
+export const MAX_DEMO_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
 export const MAX_FILES_PER_POLL = 100;
 export const MAX_FILE_PROCESSING_RETRIES = 3;
 export const MAX_TRACKED_TERMINAL_DEMO_BACKFILLS = 5_000;
@@ -600,6 +602,34 @@ function toUtf8String(data: Buffer | Uint8Array | string): string {
     return data;
   }
   return Buffer.from(data).toString("utf8");
+}
+
+/**
+ * Verifies that a downloaded `.wfdz22` demo buffer is not empty and, when
+ * gzip-framed (`0x1f 0x8b`, as written by Warfork's `gzopen`/`gzwrite`),
+ * contains a complete, closed gzip stream (valid `Z_FINISH` deflate trailer +
+ * 8-byte CRC32/ISIZE footer within `MAX_DEMO_DECOMPRESSED_BYTES`).
+ * Prevents uploading truncated `.wfdz22` files while `match.stopAutorecord()`
+ * has not yet closed the file at the end of postmatch intermission.
+ */
+export function isDemoBufferComplete(demoBuffer: Buffer): boolean {
+  if (demoBuffer.byteLength === 0) {
+    return false;
+  }
+  if (demoBuffer[0] === 0x1f) {
+    if (demoBuffer.byteLength < 18 || demoBuffer[1] !== 0x8b) {
+      return false;
+    }
+    try {
+      gunzipSync(demoBuffer, {
+        maxOutputLength: MAX_DEMO_DECOMPRESSED_BYTES,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function extractMatchUuidFromFilename(filename: string): string {
@@ -1266,6 +1296,7 @@ export async function pollServerSftp(
       demoBuffer: Buffer | null;
       demoSizeBytes: number | null;
       oversized: boolean;
+      incompleteGzip: boolean;
     }> => {
       const participants = parsedMatch.teams.flatMap((t) =>
         t.players.map((p) => ({ steamId: p.steamId, rawName: p.rawName })),
@@ -1299,6 +1330,7 @@ export async function pollServerSftp(
             demoBuffer: null,
             demoSizeBytes: null,
             oversized: true,
+            incompleteGzip: false,
           };
         }
 
@@ -1321,6 +1353,17 @@ export async function pollServerSftp(
             demoBuffer: null,
             demoSizeBytes: null,
             oversized: true,
+            incompleteGzip: false,
+          };
+        }
+
+        if (!isDemoBufferComplete(demoBuffer)) {
+          return {
+            r2Key: null,
+            demoBuffer: null,
+            demoSizeBytes: null,
+            oversized: false,
+            incompleteGzip: true,
           };
         }
 
@@ -1341,6 +1384,7 @@ export async function pollServerSftp(
           demoBuffer,
           demoSizeBytes: demoBuffer.byteLength,
           oversized: false,
+          incompleteGzip: false,
         };
       }
 
@@ -1358,6 +1402,7 @@ export async function pollServerSftp(
         demoBuffer: null,
         demoSizeBytes: matchedDemo.sizeBytes ?? null,
         oversized: false,
+        incompleteGzip: false,
       };
     };
 
@@ -1654,6 +1699,16 @@ export async function pollServerSftp(
               parsedMatch,
               matchedDemo,
             );
+            if (uploaded.incompleteGzip) {
+              deferred += 1;
+              logger.info("sftp_demo_incomplete_gzip_deferring", {
+                serverSlug: server.slug,
+                filename,
+                matchUuid: parsedMatch.matchUuid,
+                demoFilename: matchedDemo.filename,
+              });
+              continue;
+            }
             demoR2Key = uploaded.r2Key;
             uploadedDemoR2KeyForCleanup = uploaded.r2Key;
             uploadedDemoBuffer = uploaded.demoBuffer;

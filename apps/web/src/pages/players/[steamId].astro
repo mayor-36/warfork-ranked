@@ -5,8 +5,8 @@ import {
   buildYoutubeUrl,
   getRegionLabel,
   isEnabledRegion,
+  isValidSteamId64,
   normalizeMapSlug,
-  STEAM_ID_64_REGEX,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import AchievementBadge from "../../components/AchievementBadge.astro";
@@ -30,7 +30,7 @@ import {
 } from "../../lib/format.js";
 
 const steamId = (Astro.params.steamId ?? "").trim();
-const isValidSteamId = STEAM_ID_64_REGEX.test(steamId);
+const isValidSteamId = isValidSteamId64(steamId);
 const rawRegion = Astro.url.searchParams.get("region")?.trim().toLowerCase() ?? "";
 const requestedRegion = isEnabledRegion(rawRegion) ? rawRegion : undefined;
 const rawMap = normalizeMapSlug(Astro.url.searchParams.get("map"));

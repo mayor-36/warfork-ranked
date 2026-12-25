@@ -248,9 +248,9 @@ describe("P1B-03 Discord /top rank parity", () => {
     const lines = (embed.description ?? "").split("\n");
 
     expect(lines).toHaveLength(5);
-    expect(lines[0]).toMatch(/^`  —` \*\*ProvTop\*\* — \*\*1820 \(P\)\*\*/);
+    expect(lines[0]).toMatch(/^` {2}—` \*\*ProvTop\*\* — \*\*1820 \(P\)\*\*/);
     expect(lines[1]).toMatch(/^`# 1` \*\*Alice\*\* — \*\*1750\*\*/);
-    expect(lines[2]).toMatch(/^`  —` \*\*ProvMid\*\* — \*\*1700 \(P\)\*\*/);
+    expect(lines[2]).toMatch(/^` {2}—` \*\*ProvMid\*\* — \*\*1700 \(P\)\*\*/);
     expect(lines[3]).toMatch(/^`# 2` \*\*Bob\*\* — \*\*1650\*\*/);
     expect(lines[4]).toMatch(/^`#10` \*\*Carol\*\* — \*\*1520\*\*/);
     expect(embed.description).not.toContain("#null");

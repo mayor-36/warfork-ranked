@@ -293,7 +293,7 @@ export async function listServers(
   return db
     .select()
     .from(servers)
-    .where(eq(servers.isActive, true))
+    .where(and(eq(servers.isActive, true), isNull(servers.archivedAt)))
     .orderBy(asc(servers.id));
 }
 

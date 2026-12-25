@@ -3,8 +3,8 @@ import {
   ALL_MAPS_SCOPE,
   ENABLED_REGIONS,
   isEnabledRegion,
+  isValidSteamId64,
   normalizeMapSlug,
-  STEAM_ID_64_REGEX,
 } from "@warfork-ranked/shared";
 import { getDb } from "../../../../lib/db.js";
 import { getWebEnv } from "../../../../lib/env.js";
@@ -15,7 +15,7 @@ import { getPlayerProfile } from "../../../../lib/queries/players.js";
 
 export const GET: APIRoute = async ({ params, url }) => {
   const steamId = params.steamId?.trim() ?? "";
-  if (!STEAM_ID_64_REGEX.test(steamId)) {
+  if (!isValidSteamId64(steamId)) {
     return errorResponse(
       "BAD_REQUEST",
       "Invalid SteamID64 format.",

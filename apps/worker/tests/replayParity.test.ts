@@ -143,10 +143,30 @@ describe("CLI helpers", () => {
   });
 });
 
-describe("Ingestion idempotency & deterministic OpenSkill replay parity", () => {
+async function probePostgresConnection(): Promise<boolean> {
+  loadWorkspaceEnv();
+  const baseUrl = process.env.DATABASE_URL;
+  if (!baseUrl) {
+    return false;
+  }
+  const pool = createPool(baseUrl, { connectionTimeoutMillis: 1_000 });
+  try {
+    await pool.query("SELECT 1");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
+const pgAvailable = await probePostgresConnection();
+
+describe.runIf(pgAvailable)("Ingestion idempotency & deterministic OpenSkill replay parity", () => {
   let adminBaseUrl = "";
   let testDbName = "";
   let testDbUrl = "";
+  let dbCreated = false;
   let db: Database;
   let closeDb: (() => Promise<void>) | null = null;
 
@@ -164,6 +184,7 @@ describe("Ingestion idempotency & deterministic OpenSkill replay parity", () => 
     const adminPool = createPool(adminBaseUrl);
     try {
       await adminPool.query(`CREATE DATABASE "${testDbName}"`);
+      dbCreated = true;
     } finally {
       await adminPool.end();
     }
@@ -182,7 +203,7 @@ describe("Ingestion idempotency & deterministic OpenSkill replay parity", () => 
       closeDb = null;
     }
 
-    if (adminBaseUrl && testDbName) {
+    if (dbCreated && adminBaseUrl && testDbName) {
       const adminPool = createPool(adminBaseUrl);
       try {
         await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}" WITH (FORCE)`);

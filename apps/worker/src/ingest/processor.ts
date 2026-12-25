@@ -395,23 +395,25 @@ export async function ingestMatch(
 
       const includeRankDeltas = options.includeRankDeltas === true;
       const steamIds = [player0.steamId, player1.steamId];
-      const [mapRegistered, newerRegionMatches] = await Promise.all([
-        isMapRegisteredForGametype(tx, normalizedMap, match.gametype),
-        tx
-          .select({ id: matches.id })
-          .from(matches)
-          .where(
-            and(
-              eq(matches.gametype, match.gametype),
-              eq(matches.region, matchRegion),
-              eq(matches.isRanked, true),
-              eq(matches.isHidden, false),
-              ne(matches.id, insertedMatch.id),
-              gt(matches.endedAt, endedAt),
-            ),
-          )
-          .limit(1),
-      ]);
+      const mapRegistered = await isMapRegisteredForGametype(
+        tx,
+        normalizedMap,
+        match.gametype,
+      );
+      const newerRegionMatches = await tx
+        .select({ id: matches.id })
+        .from(matches)
+        .where(
+          and(
+            eq(matches.gametype, match.gametype),
+            eq(matches.region, matchRegion),
+            eq(matches.isRanked, true),
+            eq(matches.isHidden, false),
+            ne(matches.id, insertedMatch.id),
+            gt(matches.endedAt, endedAt),
+          ),
+        )
+        .limit(1);
 
       let dualResult;
       let ranksBeforeOverall: Map<string, number>;
@@ -448,26 +450,25 @@ export async function ingestMatch(
         ranksAfterOverall = replay.targetRanksAfterOverall;
         ranksAfterMap = replay.targetRanksAfterMap;
       } else {
-        [ranksBeforeOverall, ranksBeforeMap] = await Promise.all([
-          includeRankDeltas
-            ? queryLeaderboardRanksForScope(tx, {
-                gametype: match.gametype,
-                seasonId,
-                region: matchRegion,
-                mapName: ALL_MAPS_SCOPE,
-                steamIds,
-              })
-            : Promise.resolve(new Map<string, number>()),
+        ranksBeforeOverall = includeRankDeltas
+          ? await queryLeaderboardRanksForScope(tx, {
+              gametype: match.gametype,
+              seasonId,
+              region: matchRegion,
+              mapName: ALL_MAPS_SCOPE,
+              steamIds,
+            })
+          : new Map<string, number>();
+        ranksBeforeMap =
           includeRankDeltas && mapRegistered
-            ? queryLeaderboardRanksForScope(tx, {
+            ? await queryLeaderboardRanksForScope(tx, {
                 gametype: match.gametype,
                 seasonId,
                 region: matchRegion,
                 mapName: normalizedMap,
                 steamIds,
               })
-            : Promise.resolve(new Map<string, number>()),
-        ]);
+            : new Map<string, number>();
 
         dualResult = await applyDuelMatchRatingsForScopes(tx, {
           matchId: insertedMatch.id,
@@ -484,24 +485,23 @@ export async function ingestMatch(
           team1Index: team1.teamIndex,
         });
 
-        [ranksAfterOverall, ranksAfterMap] = await Promise.all([
-          queryLeaderboardRanksForScope(tx, {
-            gametype: match.gametype,
-            seasonId,
-            region: matchRegion,
-            mapName: ALL_MAPS_SCOPE,
-            steamIds,
-          }),
+        ranksAfterOverall = await queryLeaderboardRanksForScope(tx, {
+          gametype: match.gametype,
+          seasonId,
+          region: matchRegion,
+          mapName: ALL_MAPS_SCOPE,
+          steamIds,
+        });
+        ranksAfterMap =
           dualResult.map !== null
-            ? queryLeaderboardRanksForScope(tx, {
+            ? await queryLeaderboardRanksForScope(tx, {
                 gametype: match.gametype,
                 seasonId,
                 region: matchRegion,
                 mapName: normalizedMap,
                 steamIds,
               })
-            : Promise.resolve(new Map<string, number>()),
-        ]);
+            : new Map<string, number>();
       }
       ratingResult = dualResult.overall;
       mapRatingResult = dualResult.map;

@@ -30,7 +30,17 @@
   });
 
   const steamId = getCookie("wf_player_steam");
-  if (steamId && /^7656119\d{10}$/.test(steamId)) {
+  let validSteamId = false;
+  if (steamId && /^\d{17}$/.test(steamId)) {
+    try {
+      const parsed = BigInt(steamId);
+      validSteamId =
+        parsed >= 76561197960265729n && parsed <= 76561202255233023n;
+    } catch {
+      validSteamId = false;
+    }
+  }
+  if (steamId && validSteamId) {
     document.querySelectorAll("[data-nav-my-stats]").forEach((el) => {
       el.setAttribute("href", `/players/${steamId}`);
       el.removeAttribute("hidden");

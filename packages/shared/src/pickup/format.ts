@@ -1,6 +1,6 @@
 import { stripWarforkColors } from "../warfork/colors.js";
 
-const DISCORD_MARKDOWN_REGEX = /[\\*_~`|>\[\]()<#@]/g;
+const DISCORD_MARKDOWN_REGEX = /[\\*_~`|>[\]()<#@]/g;
 const LEADING_LIST_DASH_REGEX = /(^|\n)-/g;
 const RCON_ANNOUNCEMENT_MAX_NAME_LENGTH = 24;
 

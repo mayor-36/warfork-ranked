@@ -224,10 +224,30 @@ describe("serversConfigSchema & parseServersCliArgs", () => {
   });
 });
 
-describe("Server management PostgreSQL integration", () => {
+async function probePostgresConnection(): Promise<boolean> {
+  loadWorkspaceEnv();
+  const baseUrl = process.env.DATABASE_URL;
+  if (!baseUrl) {
+    return false;
+  }
+  const pool = createPool(baseUrl, { connectionTimeoutMillis: 1_000 });
+  try {
+    await pool.query("SELECT 1");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
+const pgAvailable = await probePostgresConnection();
+
+describe.runIf(pgAvailable)("Server management PostgreSQL integration", () => {
   let adminBaseUrl = "";
   let testDbName = "";
   let testDbUrl = "";
+  let dbCreated = false;
   let db: Database;
   let closeDb: (() => Promise<void>) | null = null;
 
@@ -245,6 +265,7 @@ describe("Server management PostgreSQL integration", () => {
     const adminPool = createPool(adminBaseUrl);
     try {
       await adminPool.query(`CREATE DATABASE "${testDbName}"`);
+      dbCreated = true;
     } finally {
       await adminPool.end();
     }
@@ -263,7 +284,7 @@ describe("Server management PostgreSQL integration", () => {
       closeDb = null;
     }
 
-    if (adminBaseUrl && testDbName) {
+    if (dbCreated && adminBaseUrl && testDbName) {
       const adminPool = createPool(adminBaseUrl);
       try {
         await adminPool.query(

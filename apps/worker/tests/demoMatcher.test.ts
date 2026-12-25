@@ -326,6 +326,61 @@ describe("matchDemoFile", () => {
     expect(matchDemoFile(match, [wrongOpponent])).toBeNull();
     expect(matchDemoFile(match, [])).toBeNull();
   });
+
+  it("pairs non-ASCII / symbol-only player names structurally around _vs_ without cross-match mis-pairing", () => {
+    const base = createSampleMatch({ demoFilename: null });
+
+    // Both players non-ASCII
+    const bothCyrillic = createSampleMatch({
+      demoFilename: null,
+      teams: [
+        {
+          teamIndex: 0,
+          score: 10,
+          players: [{ ...base.teams[0]!.players[0]!, rawName: "Иван" }],
+        },
+        {
+          teamIndex: 1,
+          score: 8,
+          players: [{ ...base.teams[1]!.players[0]!, rawName: "Петр" }],
+        },
+      ],
+    });
+    const emptyVsDemo: DemoFileCandidate = {
+      filename: "2026-08-27_17-10_duel_wfdm12__vs__auto9417.wfdz22",
+    };
+    const otherAsciiDemo: DemoFileCandidate = {
+      filename: "2026-08-27_17-10_duel_wfdm12_vortex_vs_kaze_auto9418.wfdz22",
+    };
+    expect(matchDemoFile(bothCyrillic, [otherAsciiDemo, emptyVsDemo])).toEqual(
+      emptyVsDemo,
+    );
+    expect(matchDemoFile(bothCyrillic, [otherAsciiDemo])).toBeNull();
+
+    // One ASCII player + one non-ASCII player must NOT mis-pair against vortex_vs_kaze
+    const mixedNames = createSampleMatch({
+      demoFilename: null,
+      teams: [
+        {
+          teamIndex: 0,
+          score: 10,
+          players: [{ ...base.teams[0]!.players[0]!, rawName: "vortex" }],
+        },
+        {
+          teamIndex: 1,
+          score: 8,
+          players: [{ ...base.teams[1]!.players[0]!, rawName: "Иван" }],
+        },
+      ],
+    });
+    const mixedDemo: DemoFileCandidate = {
+      filename: "2026-08-27_17-10_duel_wfdm12_vortex_vs__auto9419.wfdz22",
+    };
+    expect(matchDemoFile(mixedNames, [otherAsciiDemo])).toBeNull();
+    expect(matchDemoFile(mixedNames, [otherAsciiDemo, mixedDemo])).toEqual(
+      mixedDemo,
+    );
+  });
 });
 
 describe("isDemoFileStable", () => {

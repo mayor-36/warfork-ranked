@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { createDb, servers } from "@warfork-ranked/db";
 import {
   isMainModule,
@@ -155,7 +155,13 @@ async function main(): Promise<void> {
         sftpHostKeyFingerprint: servers.sftpHostKeyFingerprint,
       })
       .from(servers)
-      .where(and(eq(servers.isActive, true), eq(servers.sftpEnabled, true)));
+      .where(
+        and(
+          eq(servers.isActive, true),
+          eq(servers.sftpEnabled, true),
+          isNull(servers.archivedAt),
+        ),
+      );
 
     const targets = args.slug
       ? activeSftpServers.filter((s) => s.slug === args.slug)

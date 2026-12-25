@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import {
   DEFAULT_CLIP_RENDER_PRESET_CFG,
   DEFAULT_CLIP_RENDER_PRESET_DESCRIPTION,
@@ -142,12 +142,6 @@ export async function seedDatabase(databaseUrl?: string): Promise<void> {
       .insert(maps)
       .values([...STOCK_DUEL_MAPS])
       .onConflictDoNothing({ target: maps.slug });
-
-    // Ensure all map display names are lowercase
-    await db
-      .update(maps)
-      .set({ displayName: sql`lower(${maps.displayName})` })
-      .where(sql`${maps.displayName} <> lower(${maps.displayName})`);
 
     // Idempotently seed default slur rules & allowlist (never overwriting admin edits)
     const defaultRules = decodeDefaultSlurRules();

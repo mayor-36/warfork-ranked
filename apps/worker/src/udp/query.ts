@@ -101,18 +101,49 @@ function getInfoValue(
   info: Readonly<Record<string, string>>,
   key: string,
 ): string | null {
-  const direct = info[key];
-  if (direct !== undefined && direct.length > 0) {
-    return direct;
+  if (Object.hasOwn(info, key)) {
+    const direct = info[key];
+    if (typeof direct === "string" && direct.length > 0) {
+      return direct;
+    }
   }
 
   const lowerKey = key.toLowerCase();
   for (const [k, v] of Object.entries(info)) {
-    if (k.toLowerCase() === lowerKey && v.length > 0) {
+    if (k.toLowerCase() === lowerKey && typeof v === "string" && v.length > 0) {
       return v;
     }
   }
   return null;
+}
+
+async function resolveUdpTarget(
+  host: string,
+): Promise<{ ip: string; socketType: "udp4" | "udp6" }> {
+  const trimmed = host.trim();
+  const bare =
+    trimmed.startsWith("[") && trimmed.endsWith("]")
+      ? trimmed.slice(1, -1)
+      : trimmed;
+  const ipVersion = net.isIP(bare);
+  if (ipVersion === 4) {
+    return { ip: bare, socketType: "udp4" };
+  }
+  if (ipVersion === 6) {
+    return { ip: bare, socketType: "udp6" };
+  }
+  const resolved = await dns.lookup(bare);
+  return {
+    ip: resolved.address,
+    socketType: resolved.family === 6 ? "udp6" : "udp4",
+  };
+}
+
+function isSameIpAddress(a: string, b: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
 function parseNonNegativeInt(raw: string | null, fallback: number): number {
@@ -166,7 +197,10 @@ export function parseStatusResponse(buffer: Buffer): ParsedServerStatus {
     );
   }
 
-  const info: Record<string, string> = {};
+  const info: Record<string, string> = Object.create(null) as Record<
+    string,
+    string
+  >;
   for (let i = 0; i < infoTokens.length; i += 2) {
     const key = infoTokens[i];
     const value = infoTokens[i + 1];
@@ -262,18 +296,16 @@ export async function queryServerStatus(
   timeoutMs: number = DEFAULT_UDP_TIMEOUT_MS,
 ): Promise<UdpServerQueryResult> {
   let targetIp: string;
-  if (net.isIPv4(host)) {
-    targetIp = host;
-  } else {
-    try {
-      const resolved = await dns.lookup(host, { family: 4 });
-      targetIp = resolved.address;
-    } catch (err: unknown) {
-      return {
-        isOnline: false,
-        error: `UDP DNS lookup failed (${host}:${port}): ${serializeError(err).message}`,
-      };
-    }
+  let socketType: "udp4" | "udp6";
+  try {
+    const resolved = await resolveUdpTarget(host);
+    targetIp = resolved.ip;
+    socketType = resolved.socketType;
+  } catch (err: unknown) {
+    return {
+      isOnline: false,
+      error: `UDP DNS lookup failed (${host}:${port}): ${serializeError(err).message}`,
+    };
   }
 
   const challenge = randomBytes(8).toString("hex");
@@ -283,7 +315,7 @@ export async function queryServerStatus(
   ]);
 
   return new Promise<UdpServerQueryResult>((resolve) => {
-    const socket = dgram.createSocket("udp4");
+    const socket = dgram.createSocket(socketType);
     const startedAt = Date.now();
     let settled = false;
     let lastError: string | null = null;
@@ -319,7 +351,7 @@ export async function queryServerStatus(
     });
 
     socket.on("message", (msg, rinfo) => {
-      if (rinfo.address !== targetIp || rinfo.port !== port) {
+      if (!isSameIpAddress(rinfo.address, targetIp) || rinfo.port !== port) {
         return;
       }
       try {
@@ -419,35 +451,46 @@ export async function sendRconCommand(
       error: "RCON password is empty",
     };
   }
+  if (/[\0\r\n"]/.test(password)) {
+    return {
+      ok: false,
+      error: "RCON password contains unsafe control or quote characters",
+    };
+  }
   if (!command.trim()) {
     return {
       ok: false,
       error: "RCON command is empty",
     };
   }
-
-  let targetIp: string;
-  if (net.isIPv4(host)) {
-    targetIp = host;
-  } else {
-    try {
-      const resolved = await dns.lookup(host, { family: 4 });
-      targetIp = resolved.address;
-    } catch (err: unknown) {
-      return {
-        ok: false,
-        error: `UDP RCON DNS lookup failed (${host}:${port}): ${serializeError(err).message}`,
-      };
-    }
+  if (/[\0\r\n]/.test(command)) {
+    return {
+      ok: false,
+      error: "RCON command contains unsafe newline or NUL characters",
+    };
   }
 
+  let targetIp: string;
+  let socketType: "udp4" | "udp6";
+  try {
+    const resolved = await resolveUdpTarget(host);
+    targetIp = resolved.ip;
+    socketType = resolved.socketType;
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: `UDP RCON DNS lookup failed (${host}:${port}): ${serializeError(err).message}`,
+    };
+  }
+
+  const formattedPassword = /\s/.test(password) ? `"${password}"` : password;
   const packet = Buffer.concat([
     OOB_PREFIX,
-    Buffer.from(`rcon ${password} ${command}\n`, "utf8"),
+    Buffer.from(`rcon ${formattedPassword} ${command}\n`, "utf8"),
   ]);
 
   return new Promise<RconCommandResult>((resolve) => {
-    const socket = dgram.createSocket("udp4");
+    const socket = dgram.createSocket(socketType);
     const startedAt = Date.now();
     let settled = false;
 
@@ -480,7 +523,7 @@ export async function sendRconCommand(
     });
 
     socket.on("message", (msg, rinfo) => {
-      if (rinfo.address !== targetIp || rinfo.port !== port) {
+      if (!isSameIpAddress(rinfo.address, targetIp) || rinfo.port !== port) {
         return;
       }
       const response = parseRconResponse(msg);

@@ -81,7 +81,7 @@ export const servers = pgTable(
     index("servers_archived_at_idx").on(table.archivedAt),
     check(
       "servers_region_chk",
-      sql`${table.region} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
+      sql`${table.region} ~ '^[a-z0-9][a-z0-9-]{1,31}$'`,
     ),
   ],
 );
@@ -101,7 +101,7 @@ export const players = pgTable(
   (table) => [
     check(
       "players_steam_id_chk",
-      sql`${table.steamId} ~ '^7656119[0-9]{10}$'`,
+      sql`${table.steamId} ~ '^[0-9]{17}$' AND (${table.steamId})::bigint >= 76561197960265729 AND (${table.steamId})::bigint <= 76561202255233023`,
     ),
   ],
 );
@@ -183,7 +183,7 @@ export const matches = pgTable(
     ),
     check(
       "matches_region_chk",
-      sql`${table.region} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
+      sql`${table.region} ~ '^[a-z0-9][a-z0-9-]{1,31}$'`,
     ),
   ],
 );
@@ -224,13 +224,9 @@ export const matchParticipants = pgTable(
   (table) => [
     index("match_participants_match_id_idx").on(table.matchId),
     index("match_participants_steam_id_idx").on(table.steamId),
-    uniqueIndex("match_participants_match_team_uidx").on(
-      table.matchId,
-      table.teamIndex,
-    ),
     check(
       "match_participants_steam_id_chk",
-      sql`${table.steamId} IS NULL OR ${table.steamId} ~ '^7656119[0-9]{10}$'`,
+      sql`${table.steamId} IS NULL OR (${table.steamId} ~ '^[0-9]{17}$' AND (${table.steamId})::bigint >= 76561197960265729 AND (${table.steamId})::bigint <= 76561202255233023)`,
     ),
   ],
 );
@@ -282,7 +278,7 @@ export const playerRatings = pgTable(
     ),
     check(
       "player_ratings_region_chk",
-      sql`${table.region} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
+      sql`${table.region} ~ '^[a-z0-9][a-z0-9-]{1,31}$'`,
     ),
   ],
 );
@@ -337,7 +333,7 @@ export const ratingHistory = pgTable(
     ),
     check(
       "rating_history_region_chk",
-      sql`${table.region} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
+      sql`${table.region} ~ '^[a-z0-9][a-z0-9-]{1,31}$'`,
     ),
   ],
 );

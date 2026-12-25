@@ -1,16 +1,31 @@
 import { z } from "zod";
 
-export const STEAM_ID_64_REGEX = /^7656119\d{10}$/;
+export const MIN_STEAM_ID_64 = 76_561_197_960_265_729n;
+export const MAX_STEAM_ID_64 = 76_561_202_255_233_023n;
+export const STEAM_ID_64_DIGITS_REGEX = /^\d{17}$/;
+export const STEAM_ID_64_REGEX = /^76561(?:19[789]\d{9}|20[012]\d{9})$/;
 export const MAX_PG_INT = 2_147_483_647;
 export const MIN_PG_INT = -2_147_483_648;
 export const MAX_DURATION_CLOCK_DRIFT_SECONDS = 60;
 export const MAX_MATCH_WALL_CLOCK_SECONDS = 86_400;
 
+/**
+ * Validates that a string is a 17-digit individual public SteamID64
+ * (`0x0110000100000000 + accountId`, spanning `76561197960265729..76561202255233023`).
+ */
+export function isValidSteamId64(value: string): boolean {
+  if (!STEAM_ID_64_DIGITS_REGEX.test(value)) {
+    return false;
+  }
+  const parsed = BigInt(value);
+  return parsed >= MIN_STEAM_ID_64 && parsed <= MAX_STEAM_ID_64;
+}
+
 export const steamId64Schema = z
   .string()
-  .regex(
-    STEAM_ID_64_REGEX,
-    "SteamID64 must be a valid 17-digit individual SteamID64 starting with 7656119",
+  .refine(
+    isValidSteamId64,
+    "SteamID64 must be a valid 17-digit individual SteamID64 (76561197960265729..76561202255233023)",
   );
 
 export const weaponStatsSchema = z

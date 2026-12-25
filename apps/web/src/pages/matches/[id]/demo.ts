@@ -22,13 +22,14 @@ function sanitizeDispositionFilename(filename: string): string {
 export const UPSTREAM_HEADERS_TIMEOUT_MS = 15_000;
 
 export const GET: APIRoute = async ({ params, request }) => {
+  const isHead = request.method.toUpperCase() === "HEAD";
   const rawId = params.id ?? "";
   if (!/^\d+$/.test(rawId)) {
-    return new Response("Not Found", { status: 404 });
+    return new Response(isHead ? null : "Not Found", { status: 404 });
   }
   const matchId = Number.parseInt(rawId, 10);
   if (!Number.isSafeInteger(matchId) || matchId <= 0) {
-    return new Response("Not Found", { status: 404 });
+    return new Response(isHead ? null : "Not Found", { status: 404 });
   }
 
   const db = getDb();
@@ -54,13 +55,13 @@ export const GET: APIRoute = async ({ params, request }) => {
 
   const row = rows[0];
   if (!row || !row.demoR2Key) {
-    return new Response("Not Found", { status: 404 });
+    return new Response(isHead ? null : "Not Found", { status: 404 });
   }
 
   const env = getWebEnv();
   const upstreamUrl = buildR2PublicUrl(row.demoR2Key, env);
   if (!upstreamUrl) {
-    return new Response("Not Found", { status: 404 });
+    return new Response(isHead ? null : "Not Found", { status: 404 });
   }
 
   const participantRows = await db
@@ -103,6 +104,21 @@ export const GET: APIRoute = async ({ params, request }) => {
     env,
   });
 
+  if (demoMeta.isDownloadSuppressed || !demoMeta.hasDemoDownload) {
+    return new Response(isHead ? null : "Not Found", { status: 404 });
+  }
+
+  // Unmoderated matches redirect directly to R2 so Node SSR never proxies normal demo traffic.
+  if (!demoMeta.isSanitized && demoMeta.demoUrl) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: demoMeta.demoUrl,
+        "Cache-Control": "public, max-age=300",
+      },
+    });
+  }
+
   const downloadFilename = sanitizeDispositionFilename(
     demoMeta.demoFilename ?? `match_${row.id}.wfdz22`,
   );
@@ -123,20 +139,28 @@ export const GET: APIRoute = async ({ params, request }) => {
   let upstream: Response;
   try {
     upstream = await fetch(upstreamUrl, {
+      method: isHead ? "HEAD" : "GET",
       signal: upstreamController.signal,
     });
   } catch {
     clearTimeout(headerTimer);
     request.signal.removeEventListener("abort", onClientAbort);
-    return new Response("Upstream demo storage unavailable.", { status: 502 });
+    return new Response(
+      isHead ? null : "Upstream demo storage unavailable.",
+      { status: 502 },
+    );
   }
   // Clear timeout once headers arrive so slow demo body streams are never truncated.
   clearTimeout(headerTimer);
 
-  if (!upstream.ok || !upstream.body) {
+  if (!upstream.ok || (!isHead && !upstream.body)) {
     request.signal.removeEventListener("abort", onClientAbort);
     return new Response(
-      upstream.status === 404 ? "Not Found" : "Upstream demo fetch failed.",
+      isHead
+        ? null
+        : upstream.status === 404
+          ? "Not Found"
+          : "Upstream demo fetch failed.",
       { status: upstream.status === 404 ? 404 : 502 },
     );
   }
@@ -152,8 +176,19 @@ export const GET: APIRoute = async ({ params, request }) => {
     headers.set("Content-Length", contentLength);
   }
 
+  if (isHead) {
+    request.signal.removeEventListener("abort", onClientAbort);
+    await upstream.body?.cancel().catch(() => {});
+    return new Response(null, {
+      status: 200,
+      headers,
+    });
+  }
+
   return new Response(upstream.body, {
     status: 200,
     headers,
   });
 };
+
+export const HEAD: APIRoute = GET;

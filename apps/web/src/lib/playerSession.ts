@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, lt } from "drizzle-orm";
 import {
   isEnabledRegion,
-  STEAM_ID_64_REGEX,
+  isValidSteamId64,
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import { playerSessions, type Database } from "@warfork-ranked/db";
@@ -93,7 +93,7 @@ export function buildPlayerSteamCookieHeader(
   env: EnvUrl,
   maxAgeSeconds = Math.floor(PLAYER_SESSION_ABSOLUTE_TTL_MS / 1000),
 ): string {
-  const value = STEAM_ID_64_REGEX.test(steamId) ? steamId : "";
+  const value = isValidSteamId64(steamId) ? steamId : "";
   const parts = [
     `${PLAYER_STEAM_COOKIE_NAME}=${value}`,
     "Path=/",
