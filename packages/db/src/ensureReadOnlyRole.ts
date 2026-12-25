@@ -120,7 +120,10 @@ export async function ensureReadOnlyWebRole(
           'cup_registrations',
           'cup_matches',
           'cup_match_games',
-          'cup_vods'
+          'cup_vods',
+          'cup_ceremonial_dm',
+          'cup_ceremonial_dm_results',
+          'cup_match_vetoes'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
@@ -148,7 +151,10 @@ export async function ensureReadOnlyWebRole(
           'cup_registrations',
           'cup_matches',
           'cup_match_games',
-          'cup_vods'
+          'cup_vods',
+          'cup_ceremonial_dm',
+          'cup_ceremonial_dm_results',
+          'cup_match_vetoes'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_web_select', tbl);

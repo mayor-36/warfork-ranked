@@ -109,7 +109,8 @@ export async function ensureBotRole(
           'competition_admins',
           'cup_settings',
           'cup_match_games',
-          'cup_vods'
+          'cup_vods',
+          'cup_ceremonial_dm_results'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
@@ -138,7 +139,8 @@ export async function ensureBotRole(
           'discord_feed_deliveries',
           'cup_registrations',
           'competition_discord_channels',
-          'competition_event_deliveries'
+          'competition_event_deliveries',
+          'cup_match_vetoes'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -157,6 +159,18 @@ export async function ensureBotRole(
           );
           EXECUTE format(
             'GRANT UPDATE (server_id, server_provisioned_at, ready_notified_at, result_notified_at, updated_at) ON TABLE public.cup_matches TO %I',
+            v_user
+          );
+        END IF;
+
+        -- Column-scoped UPDATE on cup_ceremonial_dm for server assignment & notification timestamps
+        IF to_regclass('public.cup_ceremonial_dm') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT ON TABLE public.cup_ceremonial_dm TO %I',
+            v_user
+          );
+          EXECUTE format(
+            'GRANT UPDATE (server_id, server_provisioned_at, notified_at, updated_at) ON TABLE public.cup_ceremonial_dm TO %I',
             v_user
           );
         END IF;
@@ -228,7 +242,8 @@ export async function ensureBotRole(
           'discord_link_tokens',
           'cup_registrations',
           'competition_discord_channels',
-          'competition_event_deliveries'
+          'competition_event_deliveries',
+          'cup_match_vetoes'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_bot_all', tbl);
@@ -241,7 +256,7 @@ export async function ensureBotRole(
           END IF;
         END LOOP;
 
-        -- RLS SELECT policies on Phase 6 competition & cup tables
+        -- RLS SELECT policies on Phase 6 / 6B competition & cup tables
         FOREACH tbl IN ARRAY ARRAY[
           'competition_host_permissions',
           'competitions',
@@ -249,7 +264,9 @@ export async function ensureBotRole(
           'cup_settings',
           'cup_matches',
           'cup_match_games',
-          'cup_vods'
+          'cup_vods',
+          'cup_ceremonial_dm',
+          'cup_ceremonial_dm_results'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_bot_select', tbl);
@@ -266,6 +283,14 @@ export async function ensureBotRole(
           EXECUTE 'DROP POLICY IF EXISTS cup_matches_bot_update ON public.cup_matches';
           EXECUTE format(
             'CREATE POLICY cup_matches_bot_update ON public.cup_matches FOR UPDATE TO %I USING (true) WITH CHECK (true)',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.cup_ceremonial_dm') IS NOT NULL THEN
+          EXECUTE 'DROP POLICY IF EXISTS cup_ceremonial_dm_bot_update ON public.cup_ceremonial_dm';
+          EXECUTE format(
+            'CREATE POLICY cup_ceremonial_dm_bot_update ON public.cup_ceremonial_dm FOR UPDATE TO %I USING (true) WITH CHECK (true)',
             v_user
           );
         END IF;

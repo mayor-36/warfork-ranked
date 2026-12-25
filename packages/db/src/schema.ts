@@ -20,6 +20,7 @@ import type {
   ClipMarkerEntry,
   ClipNearbyEvent,
   CupBestOfRules,
+  CupVetoStepRecord,
   CupVodChapter,
   MatchClip,
   MatchLog,
@@ -1359,7 +1360,7 @@ export const competitions = pgTable(
     ),
     check(
       "competitions_status_chk",
-      sql`${table.status} IN ('draft', 'registration', 'check_in', 'check_in_closed', 'in_progress', 'completed', 'cancelled')`,
+      sql`${table.status} IN ('draft', 'registration', 'check_in', 'check_in_closed', 'ceremonial_dm', 'in_progress', 'completed', 'cancelled')`,
     ),
   ],
 );
@@ -1454,7 +1455,21 @@ export const cupSettings = pgTable(
     hasThirdPlaceMatch: boolean("has_third_place_match")
       .notNull()
       .default(false),
-    grandFinalReset: boolean("grand_final_reset").notNull().default(true),
+    grandFinalMode: text("grand_final_mode")
+      .notNull()
+      .default("bracket_reset"),
+    ceremonialDmEnabled: boolean("ceremonial_dm_enabled")
+      .notNull()
+      .default(false),
+    ceremonialDmDeterminesSeeding: boolean("ceremonial_dm_determines_seeding")
+      .notNull()
+      .default(false),
+    ceremonialDmMap: text("ceremonial_dm_map"),
+    ceremonialDmTimeLimitMin: integer("ceremonial_dm_time_limit_min")
+      .notNull()
+      .default(10),
+    vetoMode: text("veto_mode").notNull().default("none"),
+    vetoVenue: text("veto_venue").notNull().default("either"),
     bestOfRulesJson: jsonb("best_of_rules_json")
       .$type<CupBestOfRules>()
       .notNull(),
@@ -1488,6 +1503,26 @@ export const cupSettings = pgTable(
     check(
       "cup_settings_seeding_mode_chk",
       sql`${table.seedingMode} IN ('auto_ordinal', 'manual')`,
+    ),
+    check(
+      "cup_settings_grand_final_mode_chk",
+      sql`${table.grandFinalMode} IN ('bracket_reset', 'upper_advantage')`,
+    ),
+    check(
+      "cup_settings_ceremonial_dm_seeding_chk",
+      sql`NOT ${table.ceremonialDmDeterminesSeeding} OR ${table.ceremonialDmEnabled}`,
+    ),
+    check(
+      "cup_settings_ceremonial_dm_timelimit_chk",
+      sql`${table.ceremonialDmTimeLimitMin} >= 3 AND ${table.ceremonialDmTimeLimitMin} <= 30`,
+    ),
+    check(
+      "cup_settings_veto_mode_chk",
+      sql`${table.vetoMode} IN ('none', 'ban_first', 'pick_first')`,
+    ),
+    check(
+      "cup_settings_veto_venue_chk",
+      sql`${table.vetoVenue} IN ('either', 'discord_only', 'ingame_only')`,
     ),
   ],
 );
@@ -1547,6 +1582,7 @@ export const cupMatches = pgTable(
     matchOrder: integer("match_order").notNull(),
     stageLabel: text("stage_label").notNull(),
     bestOf: integer("best_of").notNull().default(3),
+    player1MapAdvantage: integer("player1_map_advantage").notNull().default(0),
     status: text("status").notNull().default("pending"),
     player1SteamId: varchar("player1_steam_id", { length: 20 }),
     player1Seed: integer("player1_seed"),
@@ -1607,7 +1643,11 @@ export const cupMatches = pgTable(
       "cup_matches_bracket_section_chk",
       sql`${table.bracketSection} IN ('winners', 'losers', 'grand_final', 'third_place')`,
     ),
-    check("cup_matches_best_of_chk", sql`${table.bestOf} IN (1, 3, 5)`),
+    check("cup_matches_best_of_chk", sql`${table.bestOf} IN (1, 3, 5, 7)`),
+    check(
+      "cup_matches_player1_map_advantage_chk",
+      sql`${table.player1MapAdvantage} IN (0, 1)`,
+    ),
     check(
       "cup_matches_status_chk",
       sql`${table.status} IN ('pending', 'ready', 'in_progress', 'completed', 'bye')`,
@@ -1734,6 +1774,176 @@ export const cupVods = pgTable(
     check(
       "cup_vods_progress_pct_chk",
       sql`${table.progressPct} >= 0 AND ${table.progressPct} <= 100`,
+    ),
+  ],
+);
+
+// 51. cup_ceremonial_dm (Phase 6B ceremonial FFA Deathmatch stage per cup)
+export const cupCeremonialDm = pgTable(
+  "cup_ceremonial_dm",
+  {
+    competitionId: integer("competition_id")
+      .primaryKey()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    status: text("status").notNull().default("pending"),
+    mapName: text("map_name").notNull(),
+    timeLimitMin: integer("time_limit_min").notNull().default(10),
+    serverId: integer("server_id").references(() => servers.id, {
+      onDelete: "set null",
+    }),
+    matchId: integer("match_id")
+      .unique()
+      .references(() => matches.id, { onDelete: "set null" }),
+    manualOverride: boolean("manual_override").notNull().default(false),
+    adminNote: text("admin_note"),
+    serverProvisionedAt: timestamp("server_provisioned_at", {
+      withTimezone: true,
+    }),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    notifiedAt: timestamp("notified_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("cup_ceremonial_dm_active_server_uidx")
+      .on(table.serverId)
+      .where(
+        sql`${table.status} IN ('provisioned', 'in_progress') AND ${table.serverId} IS NOT NULL`,
+      ),
+    check(
+      "cup_ceremonial_dm_status_chk",
+      sql`${table.status} IN ('pending', 'provisioned', 'in_progress', 'completed', 'skipped')`,
+    ),
+    check(
+      "cup_ceremonial_dm_timelimit_chk",
+      sql`${table.timeLimitMin} >= 3 AND ${table.timeLimitMin} <= 30`,
+    ),
+  ],
+);
+
+// 52. cup_ceremonial_dm_results (Phase 6B per-player standings from Ceremonial DM)
+export const cupCeremonialDmResults = pgTable(
+  "cup_ceremonial_dm_results",
+  {
+    id: serial("id").primaryKey(),
+    competitionId: integer("competition_id")
+      .notNull()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    placement: integer("placement").notNull(),
+    score: integer("score").notNull().default(0),
+    frags: integer("frags").notNull().default(0),
+    deaths: integer("deaths").notNull().default(0),
+    suicides: integer("suicides").notNull().default(0),
+    damageGiven: integer("damage_given").notNull().default(0),
+    source: text("source").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("cup_ceremonial_dm_results_comp_steam_uidx").on(
+      table.competitionId,
+      table.steamId,
+    ),
+    index("cup_ceremonial_dm_results_comp_placement_idx").on(
+      table.competitionId,
+      table.placement,
+    ),
+    check(
+      "cup_ceremonial_dm_results_placement_chk",
+      sql`${table.placement} >= 1`,
+    ),
+    check("cup_ceremonial_dm_results_deaths_chk", sql`${table.deaths} >= 0`),
+    check(
+      "cup_ceremonial_dm_results_suicides_chk",
+      sql`${table.suicides} >= 0`,
+    ),
+    check(
+      "cup_ceremonial_dm_results_damage_given_chk",
+      sql`${table.damageGiven} >= 0`,
+    ),
+    check(
+      "cup_ceremonial_dm_results_source_chk",
+      sql`${table.source} IN ('auto_pulled', 'manual_linked', 'manual_score')`,
+    ),
+  ],
+);
+
+// 53. cup_match_vetoes (Phase 6B dual-venue coin-toss map veto state per cup series)
+export const cupMatchVetoes = pgTable(
+  "cup_match_vetoes",
+  {
+    cupMatchId: integer("cup_match_id")
+      .primaryKey()
+      .references(() => cupMatches.id, { onDelete: "cascade" }),
+    competitionId: integer("competition_id")
+      .notNull()
+      .references(() => competitions.id, { onDelete: "cascade" }),
+    mode: text("mode").notNull(),
+    venue: text("venue"),
+    status: text("status").notNull().default("pending"),
+    poolMaps: text("pool_maps").array().notNull(),
+    maxMaps: integer("max_maps").notNull(),
+    coinTossWinnerSteamId: varchar("coin_toss_winner_steam_id", {
+      length: 20,
+    }),
+    firstActorSteamId: varchar("first_actor_steam_id", { length: 20 }),
+    secondActorSteamId: varchar("second_actor_steam_id", { length: 20 }),
+    currentStepIndex: integer("current_step_index").notNull().default(0),
+    stepsJson: jsonb("steps_json")
+      .$type<CupVetoStepRecord[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    pickedMaps: text("picked_maps")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    bannedMaps: text("banned_maps")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    discordChannelId: varchar("discord_channel_id", { length: 32 }),
+    discordThreadId: varchar("discord_thread_id", { length: 32 }),
+    discordMessageId: varchar("discord_message_id", { length: 32 }),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("cup_match_vetoes_comp_status_idx").on(
+      table.competitionId,
+      table.status,
+    ),
+    check(
+      "cup_match_vetoes_mode_chk",
+      sql`${table.mode} IN ('ban_first', 'pick_first')`,
+    ),
+    check(
+      "cup_match_vetoes_venue_chk",
+      sql`${table.venue} IS NULL OR ${table.venue} IN ('discord', 'ingame', 'manual')`,
+    ),
+    check(
+      "cup_match_vetoes_status_chk",
+      sql`${table.status} IN ('pending', 'in_progress', 'completed')`,
+    ),
+    check(
+      "cup_match_vetoes_max_maps_chk",
+      sql`${table.maxMaps} >= 1 AND ${table.maxMaps} <= 7`,
+    ),
+    check(
+      "cup_match_vetoes_current_step_chk",
+      sql`${table.currentStepIndex} >= 0`,
     ),
   ],
 );
@@ -1956,6 +2166,12 @@ export const competitionsRelations = relations(
     matches: many(cupMatches),
     matchGames: many(cupMatchGames),
     vods: many(cupVods),
+    ceremonialDm: one(cupCeremonialDm, {
+      fields: [competitions.id],
+      references: [cupCeremonialDm.competitionId],
+    }),
+    ceremonialDmResults: many(cupCeremonialDmResults),
+    matchVetoes: many(cupMatchVetoes),
   }),
 );
 
@@ -2017,6 +2233,10 @@ export const cupMatchesRelations = relations(cupMatches, ({ one, many }) => ({
   }),
   games: many(cupMatchGames),
   vods: many(cupVods),
+  veto: one(cupMatchVetoes, {
+    fields: [cupMatches.id],
+    references: [cupMatchVetoes.cupMatchId],
+  }),
 }));
 
 export const cupMatchGamesRelations = relations(cupMatchGames, ({ one }) => ({
@@ -2046,6 +2266,45 @@ export const cupVodsRelations = relations(cupVods, ({ one }) => ({
   preset: one(clipRenderPresets, {
     fields: [cupVods.presetId],
     references: [clipRenderPresets.id],
+  }),
+}));
+
+export const cupCeremonialDmRelations = relations(
+  cupCeremonialDm,
+  ({ one }) => ({
+    competition: one(competitions, {
+      fields: [cupCeremonialDm.competitionId],
+      references: [competitions.id],
+    }),
+    server: one(servers, {
+      fields: [cupCeremonialDm.serverId],
+      references: [servers.id],
+    }),
+    match: one(matches, {
+      fields: [cupCeremonialDm.matchId],
+      references: [matches.id],
+    }),
+  }),
+);
+
+export const cupCeremonialDmResultsRelations = relations(
+  cupCeremonialDmResults,
+  ({ one }) => ({
+    competition: one(competitions, {
+      fields: [cupCeremonialDmResults.competitionId],
+      references: [competitions.id],
+    }),
+  }),
+);
+
+export const cupMatchVetoesRelations = relations(cupMatchVetoes, ({ one }) => ({
+  cupMatch: one(cupMatches, {
+    fields: [cupMatchVetoes.cupMatchId],
+    references: [cupMatches.id],
+  }),
+  competition: one(competitions, {
+    fields: [cupMatchVetoes.competitionId],
+    references: [competitions.id],
   }),
 }));
 
@@ -2204,3 +2463,13 @@ export type NewCupMatchGame = typeof cupMatchGames.$inferInsert;
 
 export type CupVod = typeof cupVods.$inferSelect;
 export type NewCupVod = typeof cupVods.$inferInsert;
+
+export type CupCeremonialDm = typeof cupCeremonialDm.$inferSelect;
+export type NewCupCeremonialDm = typeof cupCeremonialDm.$inferInsert;
+
+export type CupCeremonialDmResult = typeof cupCeremonialDmResults.$inferSelect;
+export type NewCupCeremonialDmResult =
+  typeof cupCeremonialDmResults.$inferInsert;
+
+export type CupMatchVeto = typeof cupMatchVetoes.$inferSelect;
+export type NewCupMatchVeto = typeof cupMatchVetoes.$inferInsert;

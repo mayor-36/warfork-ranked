@@ -531,6 +531,55 @@ export async function ensurePlayerWebRole(
           END IF;
         END LOOP;
 
+        -- Phase 6B: Ceremonial DM & Map Veto tables (draft-guarded SELECT; creator/co-admin writes)
+        FOREACH tbl IN ARRAY ARRAY[
+          'cup_ceremonial_dm',
+          'cup_ceremonial_dm_results',
+          'cup_match_vetoes'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format(
+              'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I',
+              tbl,
+              v_user
+            );
+            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_select', tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_insert', tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_update', tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_delete', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR SELECT TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.status <> ''draft'' OR c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+              tbl || '_player_select',
+              tbl,
+              v_user,
+              tbl
+            );
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR INSERT TO %I WITH CHECK (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+              tbl || '_player_insert',
+              tbl,
+              v_user,
+              tbl
+            );
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR UPDATE TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))))) WITH CHECK (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+              tbl || '_player_update',
+              tbl,
+              v_user,
+              tbl,
+              tbl
+            );
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR DELETE TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+              tbl || '_player_delete',
+              tbl,
+              v_user,
+              tbl
+            );
+          END IF;
+        END LOOP;
+
         IF to_regclass('public.competition_discord_channels') IS NOT NULL THEN
           EXECUTE format(
             'GRANT SELECT, DELETE ON TABLE public.competition_discord_channels TO %I',
@@ -572,7 +621,8 @@ export async function ensurePlayerWebRole(
           'cup_registrations_id_seq',
           'cup_matches_id_seq',
           'cup_match_games_id_seq',
-          'cup_vods_id_seq'
+          'cup_vods_id_seq',
+          'cup_ceremonial_dm_results_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(
