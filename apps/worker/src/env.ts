@@ -7,6 +7,8 @@ import { parseOwnerSteamIds } from "@warfork-ranked/shared";
 export const DEFAULT_SFTP_PORT = 22;
 export const DEFAULT_SFTP_BASE_PATH = "/home/warfork/.local/share/warfork-2.1/basewf";
 export const DEFAULT_SFTP_POLL_INTERVAL_MS = 45_000;
+export const DEFAULT_SFTP_POLL_TIMEOUT_MS = 120_000;
+export const DEFAULT_SFTP_OPERATION_TIMEOUT_MS = 30_000;
 export const DEFAULT_UDP_POLL_INTERVAL_MS = 20_000;
 export const DEFAULT_ADMIN_JOB_POLL_INTERVAL_MS = 2_000;
 export const DEFAULT_INTERNAL_API_HOST = "0.0.0.0";
@@ -33,6 +35,8 @@ export interface WorkerEnv {
   sftpAllowPasswordAuth: boolean;
   sftpBasePath: string;
   sftpPollIntervalMs: number;
+  sftpPollTimeoutMs: number;
+  sftpOperationTimeoutMs: number;
   sftpArchiveProcessed: boolean;
 
   // UDP / RCON
@@ -202,6 +206,16 @@ export function parseWorkerEnv(
       source,
       "SFTP_POLL_INTERVAL_MS",
       DEFAULT_SFTP_POLL_INTERVAL_MS,
+    ),
+    sftpPollTimeoutMs: readPositiveInt(
+      source,
+      "SFTP_POLL_TIMEOUT_MS",
+      DEFAULT_SFTP_POLL_TIMEOUT_MS,
+    ),
+    sftpOperationTimeoutMs: readPositiveInt(
+      source,
+      "SFTP_OPERATION_TIMEOUT_MS",
+      DEFAULT_SFTP_OPERATION_TIMEOUT_MS,
     ),
     sftpArchiveProcessed: readBoolean(source, "SFTP_ARCHIVE_PROCESSED", true),
 

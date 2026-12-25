@@ -8,9 +8,10 @@ import { maps, type Database, type Server } from "@warfork-ranked/db";
 import { DEFAULT_SFTP_BASE_PATH } from "../env.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import {
+  buildSsh2ConnectOptions,
   createHostKeyVerifier,
   resolveSftpConnectConfig,
-  SFTP_READY_TIMEOUT_MS,
+  SFTP_CLOSE_TIMEOUT_MS,
   type SftpAuthConfig,
   type SftpConnectConfig,
 } from "../sftp/poller.js";
@@ -32,10 +33,13 @@ export interface SftpDeployClientLike {
 }
 
 export function createDeploySftpClient(): SftpDeployClientLike {
-  const client = new SftpClient("warfork-ranked-deploy");
+  const client = new SftpClient("warfork-ranked-deploy", {
+    error: () => {},
+    end: () => {},
+    close: () => {},
+  });
   return {
-    connect: (config) =>
-      client.connect({ readyTimeout: SFTP_READY_TIMEOUT_MS, ...config }),
+    connect: (config) => client.connect(buildSsh2ConnectOptions(config)),
     mkdir: (remoteDirPath, recursive = true) =>
       client.mkdir(remoteDirPath, recursive),
     put: (input, remotePath) => client.put(input, remotePath),
@@ -46,7 +50,31 @@ export function createDeploySftpClient(): SftpDeployClientLike {
     rename: (fromPath, toPath) => client.rename(fromPath, toPath),
     delete: (remotePath, notFoundOK = true) =>
       client.delete(remotePath, notFoundOK),
-    end: () => client.end(),
+    end: async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const endPromise = client.end();
+      endPromise.catch(() => {});
+      try {
+        await Promise.race([
+          endPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              try {
+                client.client.destroy();
+              } catch {
+                // ignore destroy errors
+              }
+              resolve();
+            }, SFTP_CLOSE_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    },
   };
 }
 

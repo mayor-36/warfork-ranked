@@ -135,6 +135,8 @@ async function main(): Promise<void> {
       archiveProcessed: false,
       r2Uploader,
       sftpConfig,
+      pollTimeoutMs: env.sftpPollTimeoutMs,
+      operationTimeoutMs: env.sftpOperationTimeoutMs,
     });
     printSummary(summary);
     return;
@@ -177,6 +179,8 @@ async function main(): Promise<void> {
         archiveProcessed: false,
         r2Uploader,
         sftpConfig,
+        pollTimeoutMs: env.sftpPollTimeoutMs,
+        operationTimeoutMs: env.sftpOperationTimeoutMs,
       });
       printSummary(summary);
     }

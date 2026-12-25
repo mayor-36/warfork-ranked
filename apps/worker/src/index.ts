@@ -15,6 +15,7 @@ import {
   hasSftpConfig,
   pollServerSftp,
   sftpAuthFromEnv,
+  type SftpServerTarget,
 } from "./sftp/poller.js";
 import { createR2Uploader } from "./storage/r2.js";
 import { pollActiveServersUdp } from "./udp/query.js";
@@ -45,8 +46,155 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerCliArgs {
   return { dryRun };
 }
 
+export const DEFAULT_SFTP_SHUTDOWN_TIMEOUT_MS = 5_000;
+export const DEFAULT_WORKER_SHUTDOWN_TIMEOUT_MS = 8_000;
+
 interface NonOverlappingLoopHandle {
   stop: () => Promise<void>;
+}
+
+export interface IndependentSftpPollerHandle {
+  stop: () => Promise<void>;
+}
+
+export interface IndependentSftpPollerOptions<
+  TServer extends SftpServerTarget,
+> {
+  intervalMs: number;
+  fetchServers: () => Promise<TServer[]>;
+  pollServer: (server: TServer, signal: AbortSignal) => Promise<void>;
+  logger: Logger;
+  shutdownTimeoutMs?: number;
+}
+
+export function startIndependentSftpPoller<TServer extends SftpServerTarget>(
+  options: IndependentSftpPollerOptions<TServer>,
+): IndependentSftpPollerHandle {
+  const shutdownTimeoutMs =
+    options.shutdownTimeoutMs ?? DEFAULT_SFTP_SHUTDOWN_TIMEOUT_MS;
+  let stopped = false;
+  let discoveryInFlight: Promise<void> | null = null;
+  const inFlightByServer = new Map<
+    number,
+    { serverSlug: string; promise: Promise<void>; controller: AbortController }
+  >();
+
+  const trigger = (): void => {
+    if (stopped) {
+      return;
+    }
+    if (discoveryInFlight !== null) {
+      options.logger.warn("worker_loop_tick_skipped", {
+        loop: "sftp_poller_discovery",
+        reason: "previous_discovery_still_running",
+      });
+      return;
+    }
+
+    discoveryInFlight = (async () => {
+      try {
+        const sftpServers = await options.fetchServers();
+        if (stopped) {
+          return;
+        }
+        if (sftpServers.length === 0) {
+          options.logger.info("sftp_no_active_servers");
+          return;
+        }
+
+        for (const server of sftpServers) {
+          if (stopped) {
+            break;
+          }
+          if (inFlightByServer.has(server.id)) {
+            options.logger.warn("sftp_server_poll_skipped", {
+              serverId: server.id,
+              serverSlug: server.slug,
+              reason: "previous_poll_still_running",
+            });
+            continue;
+          }
+
+          const controller = new AbortController();
+          const pollPromise = (async () => {
+            try {
+              await options.pollServer(server, controller.signal);
+            } catch (err: unknown) {
+              options.logger.error("sftp_server_poll_error", {
+                serverSlug: server.slug,
+                host: server.host,
+                error: serializeError(err),
+              });
+            } finally {
+              inFlightByServer.delete(server.id);
+            }
+          })();
+
+          inFlightByServer.set(server.id, {
+            serverSlug: server.slug,
+            promise: pollPromise,
+            controller,
+          });
+        }
+      } catch (err: unknown) {
+        options.logger.error("worker_loop_tick_failed", {
+          loop: "sftp_poller",
+          error: serializeError(err),
+        });
+      } finally {
+        discoveryInFlight = null;
+      }
+    })();
+  };
+
+  const timer = setInterval(trigger, options.intervalMs);
+  trigger();
+
+  return {
+    stop: async () => {
+      stopped = true;
+      clearInterval(timer);
+
+      for (const entry of inFlightByServer.values()) {
+        entry.controller.abort();
+      }
+
+      const pending: Promise<unknown>[] = [];
+      if (discoveryInFlight !== null) {
+        pending.push(discoveryInFlight);
+      }
+      for (const entry of inFlightByServer.values()) {
+        pending.push(entry.promise);
+      }
+
+      if (pending.length === 0) {
+        return;
+      }
+
+      let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolve) => {
+            shutdownTimer = setTimeout(() => {
+              options.logger.warn("sftp_poller_shutdown_timeout", {
+                pendingServers: [...inFlightByServer.values()].map(
+                  (entry) => entry.serverSlug,
+                ),
+                timeoutMs: shutdownTimeoutMs,
+              });
+              resolve();
+            }, shutdownTimeoutMs);
+            shutdownTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (shutdownTimer !== undefined) {
+          clearTimeout(shutdownTimer);
+        }
+      }
+    },
+  };
 }
 
 function startNonOverlappingLoop(
@@ -113,6 +261,8 @@ export async function startWorkerDaemon(
     dryRun: cliArgs.dryRun,
     udpPollIntervalMs: env.udpPollIntervalMs,
     sftpPollIntervalMs: env.sftpPollIntervalMs,
+    sftpPollTimeoutMs: env.sftpPollTimeoutMs,
+    sftpOperationTimeoutMs: env.sftpOperationTimeoutMs,
     sftpArchiveProcessed: env.sftpArchiveProcessed,
     r2Enabled: r2Uploader.enabled,
     internalApiEnabled: !cliArgs.dryRun && env.internalApiEnabled,
@@ -154,102 +304,89 @@ export async function startWorkerDaemon(
     logger,
   );
 
-  const sftpLoop = startNonOverlappingLoop(
-    "sftp_poller",
-    env.sftpPollIntervalMs,
-    async () => {
-          const sftpServers = await db
-            .select({
-              id: servers.id,
-              slug: servers.slug,
-              host: servers.host,
-              sftpPort: servers.sftpPort,
-              sftpUsername: servers.sftpUsername,
-              sftpBasePath: servers.sftpBasePath,
-              sftpHostKeyFingerprint: servers.sftpHostKeyFingerprint,
-            })
-            .from(servers)
-            .where(
-              and(
-                eq(servers.isActive, true),
-                eq(servers.sftpEnabled, true),
-                isNull(servers.archivedAt),
-              ),
-            );
-
-      if (sftpServers.length === 0) {
-        logger.info("sftp_no_active_servers");
+  const sftpLoop = startIndependentSftpPoller({
+    intervalMs: env.sftpPollIntervalMs,
+    fetchServers: async () =>
+      db
+        .select({
+          id: servers.id,
+          slug: servers.slug,
+          host: servers.host,
+          sftpPort: servers.sftpPort,
+          sftpUsername: servers.sftpUsername,
+          sftpBasePath: servers.sftpBasePath,
+          sftpHostKeyFingerprint: servers.sftpHostKeyFingerprint,
+        })
+        .from(servers)
+        .where(
+          and(
+            eq(servers.isActive, true),
+            eq(servers.sftpEnabled, true),
+            isNull(servers.archivedAt),
+          ),
+        ),
+    pollServer: async (server, signal) => {
+      const hasPinnedHostKey =
+        Boolean(server.sftpHostKeyFingerprint?.trim()) ||
+        Boolean(
+          env.sftpHost &&
+            env.sftpHostKeyFingerprint &&
+            server.host.trim().toLowerCase() ===
+              env.sftpHost.trim().toLowerCase(),
+        );
+      if (!hasPinnedHostKey) {
+        logger.warn("sftp_unpinned_host_key_skipping_poll", {
+          serverSlug: server.slug,
+          host: server.host,
+        });
+        return;
+      }
+      if (!hasSftpConfig(sftpAuth, server)) {
+        logger.warn("sftp_unconfigured_skipping_poll", {
+          serverSlug: server.slug,
+          host: server.host,
+        });
         return;
       }
 
-      for (const server of sftpServers) {
-        const hasPinnedHostKey =
-          Boolean(server.sftpHostKeyFingerprint?.trim()) ||
-          Boolean(
-            env.sftpHost &&
-              env.sftpHostKeyFingerprint &&
-              server.host.trim().toLowerCase() ===
-                env.sftpHost.trim().toLowerCase(),
-          );
-        if (!hasPinnedHostKey) {
-          logger.warn("sftp_unpinned_host_key_skipping_poll", {
-            serverSlug: server.slug,
-            host: server.host,
-          });
-          continue;
-        }
-        if (!hasSftpConfig(sftpAuth, server)) {
-          logger.warn("sftp_unconfigured_skipping_poll", {
-            serverSlug: server.slug,
-            host: server.host,
-          });
-          continue;
-        }
+      const summary = await pollServerSftp(db, server, {
+        dryRun: cliArgs.dryRun,
+        archiveProcessed: env.sftpArchiveProcessed,
+        r2Uploader,
+        sftpConfig: sftpAuth,
+        pollTimeoutMs: env.sftpPollTimeoutMs,
+        operationTimeoutMs: env.sftpOperationTimeoutMs,
+        signal,
+        onDemoAttachedFn: cliArgs.dryRun
+          ? undefined
+          : async ({ matchId, demoBuffer }) => {
+              await ingestClipsForMatchById(db, matchId, {
+                r2Uploader,
+                demoBuffer,
+                logger,
+              });
+            },
+        logger,
+      });
 
-        try {
-          const summary = await pollServerSftp(db, server, {
-            dryRun: cliArgs.dryRun,
-            archiveProcessed: env.sftpArchiveProcessed,
-            r2Uploader,
-            sftpConfig: sftpAuth,
-            onDemoAttachedFn: cliArgs.dryRun
-              ? undefined
-              : async ({ matchId, demoBuffer }) => {
-                  await ingestClipsForMatchById(db, matchId, {
-                    r2Uploader,
-                    demoBuffer,
-                    logger,
-                  });
-                },
-            logger,
-          });
-
-          logger.info("sftp_server_poll_complete", {
-            serverSlug: summary.serverSlug,
-            dryRun: summary.dryRun,
-            demosFound: summary.demosFound,
-            matchlogsDirExists: summary.matchlogsDirExists,
-            totalJsonFiles: summary.totalJsonFiles,
-            ingested: summary.ingested,
-            skippedDuplicates: summary.skippedDuplicates,
-            skippedBots: summary.skippedBots,
-            invalid: summary.invalid,
-            deferred: summary.deferred,
-            archived: summary.archived,
-            demosUploaded: summary.demosUploaded,
-            errors: summary.errors,
-          });
-        } catch (err: unknown) {
-          logger.error("sftp_server_poll_error", {
-            serverSlug: server.slug,
-            host: server.host,
-            error: serializeError(err),
-          });
-        }
-      }
+      logger.info("sftp_server_poll_complete", {
+        serverSlug: summary.serverSlug,
+        dryRun: summary.dryRun,
+        demosFound: summary.demosFound,
+        matchlogsDirExists: summary.matchlogsDirExists,
+        totalJsonFiles: summary.totalJsonFiles,
+        ingested: summary.ingested,
+        skippedDuplicates: summary.skippedDuplicates,
+        skippedBots: summary.skippedBots,
+        invalid: summary.invalid,
+        deferred: summary.deferred,
+        archived: summary.archived,
+        demosUploaded: summary.demosUploaded,
+        errors: summary.errors,
+      });
     },
     logger,
-  );
+  });
 
   const adminJobsLoop = !cliArgs.dryRun
     ? startNonOverlappingLoop(
@@ -351,21 +488,40 @@ export async function startWorkerDaemon(
     shuttingDown = true;
 
     logger.info("worker_stopping", { signal });
-    await Promise.all([
-      udpLoop.stop(),
-      sftpLoop.stop(),
-      adminJobsLoop ? adminJobsLoop.stop() : Promise.resolve(),
-      adminJobReaperLoop ? adminJobReaperLoop.stop() : Promise.resolve(),
-      demoPrivacySyncLoop ? demoPrivacySyncLoop.stop() : Promise.resolve(),
-      clipIngestLoop ? clipIngestLoop.stop() : Promise.resolve(),
-      clipRetentionLoop ? clipRetentionLoop.stop() : Promise.resolve(),
-      discordTokenCleanupLoop
-        ? discordTokenCleanupLoop.stop()
-        : Promise.resolve(),
-      internalApiServer
-        ? stopInternalApiServer(internalApiServer)
-        : Promise.resolve(),
-    ]);
+    let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([
+          udpLoop.stop(),
+          sftpLoop.stop(),
+          adminJobsLoop ? adminJobsLoop.stop() : Promise.resolve(),
+          adminJobReaperLoop ? adminJobReaperLoop.stop() : Promise.resolve(),
+          demoPrivacySyncLoop ? demoPrivacySyncLoop.stop() : Promise.resolve(),
+          clipIngestLoop ? clipIngestLoop.stop() : Promise.resolve(),
+          clipRetentionLoop ? clipRetentionLoop.stop() : Promise.resolve(),
+          discordTokenCleanupLoop
+            ? discordTokenCleanupLoop.stop()
+            : Promise.resolve(),
+          internalApiServer
+            ? stopInternalApiServer(internalApiServer)
+            : Promise.resolve(),
+        ]),
+        new Promise<void>((resolve) => {
+          shutdownTimer = setTimeout(() => {
+            logger.warn("worker_shutdown_timeout", {
+              signal,
+              timeoutMs: DEFAULT_WORKER_SHUTDOWN_TIMEOUT_MS,
+            });
+            resolve();
+          }, DEFAULT_WORKER_SHUTDOWN_TIMEOUT_MS);
+          shutdownTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (shutdownTimer !== undefined) {
+        clearTimeout(shutdownTimer);
+      }
+    }
     await close();
     logger.info("worker_stopped", { signal });
     process.exit(0);

@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { MatchLog } from "@warfork-ranked/shared";
+import { startIndependentSftpPoller } from "../src/index.js";
 import type { IngestMatchResult } from "../src/ingest/processor.js";
 import type { Logger } from "../src/logger.js";
 import {
   MAX_DEMO_BYTES,
   MAX_MATCHLOG_BYTES,
+  SFTP_KEEPALIVE_COUNT_MAX,
+  SFTP_KEEPALIVE_INTERVAL_MS,
+  SFTP_READY_TIMEOUT_MS,
+  SftpTimeoutError,
+  buildSsh2ConnectOptions,
   createHostKeyVerifier,
   hasSftpConfig,
   pollServerSftp,
@@ -1292,5 +1298,250 @@ describe("pollServerSftp", () => {
     expect(
       files.has(`${BASE_PATH}/matchlogs/processed/1787850600_duel_wfdm12_a4f9c2.json`),
     ).toBe(true);
+  });
+
+  it("buildSsh2ConnectOptions applies keepalive and readyTimeout defaults while honoring explicit overrides", () => {
+    const defaults = buildSsh2ConnectOptions({
+      host: "198.51.100.10",
+      port: 22,
+      username: "warfork",
+      password: "pw",
+    });
+    expect(defaults.readyTimeout).toBe(SFTP_READY_TIMEOUT_MS);
+    expect(defaults.keepaliveInterval).toBe(SFTP_KEEPALIVE_INTERVAL_MS);
+    expect(defaults.keepaliveCountMax).toBe(SFTP_KEEPALIVE_COUNT_MAX);
+
+    const overridden = buildSsh2ConnectOptions({
+      host: "198.51.100.10",
+      port: 22,
+      username: "warfork",
+      password: "pw",
+      readyTimeout: 5_000,
+      keepaliveInterval: 2_500,
+      keepaliveCountMax: 2,
+    });
+    expect(overridden.readyTimeout).toBe(5_000);
+    expect(overridden.keepaliveInterval).toBe(2_500);
+    expect(overridden.keepaliveCountMax).toBe(2);
+  });
+
+  it("enforces pollTimeoutMs deadline on a hung SFTP operation, calling destroy before end", async () => {
+    const { logger, entries } = createTestLogger();
+    const callOrder: string[] = [];
+
+    const client: SftpClientLike = {
+      connect: vi.fn(async () => undefined),
+      exists: vi.fn(async () => "d" as const),
+      list: vi.fn(() => new Promise<SftpFileEntry[]>(() => {})), // hangs forever
+      get: vi.fn(async () => Buffer.alloc(0)),
+      mkdir: vi.fn(async () => undefined),
+      rename: vi.fn(async () => undefined),
+      destroy: vi.fn(() => {
+        callOrder.push("destroy");
+      }),
+      end: vi.fn(async () => {
+        callOrder.push("end");
+        return true;
+      }),
+    };
+
+    await expect(
+      pollServerSftp(null, SAMPLE_SERVER, {
+        dryRun: false,
+        archiveProcessed: true,
+        r2Uploader: createR2Uploader({}, { logger }),
+        sftpConfig: TEST_SFTP_CONFIG,
+        createClient: () => client,
+        pollTimeoutMs: 40,
+        operationTimeoutMs: 5_000,
+        logger,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof SftpTimeoutError && err.code === "SFTP_TIMEOUT",
+    );
+
+    expect(callOrder).toEqual(["destroy", "end"]);
+    expect(
+      entries.some((e) => e.event === "sftp_server_poll_timeout"),
+    ).toBe(true);
+  });
+
+  it("enforces operationTimeoutMs on a hung get() and aborts remaining files without continuing", async () => {
+    const { logger, entries } = createTestLogger();
+    const nowMs = 1_787_851_200_000;
+    const callOrder: string[] = [];
+
+    const { client } = createMockSftpClient({
+      dirs: {
+        [`${BASE_PATH}/demos/server`]: [],
+        [`${BASE_PATH}/matchlogs`]: [
+          { name: "1787850100_first.json", type: "-", size: 100, modifyTime: nowMs - 60_000 },
+          { name: "1787850200_second.json", type: "-", size: 100, modifyTime: nowMs - 60_000 },
+        ],
+      },
+      files: {
+        [`${BASE_PATH}/matchlogs/1787850200_second.json`]: JSON.stringify(
+          createValidMatchLog({ matchUuid: "1787850200_second", demoFilename: null }),
+        ),
+      },
+    });
+
+    const getSpy = vi.fn((remotePath: string) => {
+      if (remotePath.endsWith("1787850100_first.json")) {
+        return new Promise<Buffer>(() => {}); // hangs forever
+      }
+      return client.get(remotePath);
+    });
+    const destroySpy = vi.fn(() => {
+      callOrder.push("destroy");
+    });
+    const endSpy = vi.fn(async () => {
+      callOrder.push("end");
+      return true;
+    });
+    const ingestMatchSpy = vi.fn();
+
+    const wrappedClient: SftpClientLike = {
+      ...client,
+      get: getSpy,
+      destroy: destroySpy,
+      end: endSpy,
+    };
+
+    await expect(
+      pollServerSftp(null, SAMPLE_SERVER, {
+        dryRun: false,
+        archiveProcessed: true,
+        r2Uploader: createR2Uploader({}, { logger }),
+        sftpConfig: TEST_SFTP_CONFIG,
+        createClient: () => wrappedClient,
+        ingestMatchFn: ingestMatchSpy,
+        findExistingMatchUuidsFn: async () => new Set(),
+        pollTimeoutMs: 5_000,
+        operationTimeoutMs: 40,
+        logger,
+        now: () => nowMs,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof SftpTimeoutError && err.code === "SFTP_TIMEOUT",
+    );
+
+    expect(callOrder).toEqual(["destroy", "end"]);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(ingestMatchSpy).not.toHaveBeenCalled();
+    expect(
+      entries.some((e) => e.event === "sftp_operation_timeout"),
+    ).toBe(true);
+  });
+
+  it("aborts promptly when AbortSignal fires (SIGTERM), destroying and ending the SFTP client", async () => {
+    const { logger } = createTestLogger();
+    const abortController = new AbortController();
+    const callOrder: string[] = [];
+
+    const client: SftpClientLike = {
+      connect: vi.fn(async () => undefined),
+      exists: vi.fn(() => new Promise<false | string>(() => {})),
+      list: vi.fn(async () => []),
+      get: vi.fn(async () => Buffer.alloc(0)),
+      mkdir: vi.fn(async () => undefined),
+      rename: vi.fn(async () => undefined),
+      destroy: vi.fn(() => {
+        callOrder.push("destroy");
+      }),
+      end: vi.fn(async () => {
+        callOrder.push("end");
+        return true;
+      }),
+    };
+
+    const pollPromise = pollServerSftp(null, SAMPLE_SERVER, {
+      dryRun: false,
+      archiveProcessed: true,
+      r2Uploader: createR2Uploader({}, { logger }),
+      sftpConfig: TEST_SFTP_CONFIG,
+      createClient: () => client,
+      pollTimeoutMs: 10_000,
+      operationTimeoutMs: 10_000,
+      signal: abortController.signal,
+      logger,
+    });
+
+    setTimeout(() => abortController.abort(), 20);
+
+    await expect(pollPromise).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof SftpTimeoutError && err.code === "SFTP_ABORTED",
+    );
+
+    expect(callOrder).toEqual(["destroy", "end"]);
+  });
+});
+
+describe("startIndependentSftpPoller", () => {
+  it("polls servers independently so one hung server never blocks others, and stop() aborts promptly", async () => {
+    const { logger, entries } = createTestLogger();
+    const serverA: SftpServerTarget = {
+      id: 1,
+      slug: "eu-duel-1",
+      host: "198.51.100.1",
+      sftpBasePath: BASE_PATH,
+    };
+    const serverB: SftpServerTarget = {
+      id: 2,
+      slug: "na-east-duel-1",
+      host: "198.51.100.2",
+      sftpBasePath: BASE_PATH,
+    };
+
+    let serverAPolls = 0;
+    let serverBPolls = 0;
+    let serverAAborted = false;
+
+    const poller = startIndependentSftpPoller({
+      intervalMs: 40,
+      fetchServers: async () => [serverA, serverB],
+      pollServer: async (server, signal) => {
+        if (server.id === serverA.id) {
+          serverAPolls += 1;
+          await new Promise<void>((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                serverAAborted = true;
+                reject(new SftpTimeoutError("aborted", "SFTP_ABORTED"));
+              },
+              { once: true },
+            );
+          });
+          return;
+        }
+        serverBPolls += 1;
+      },
+      logger,
+      shutdownTimeoutMs: 500,
+    });
+
+    // Wait long enough for tick 1 and tick 2 to execute
+    await new Promise((resolve) => setTimeout(resolve, 110));
+
+    expect(serverAPolls).toBe(1);
+    expect(serverBPolls).toBeGreaterThanOrEqual(2);
+    expect(
+      entries.some(
+        (e) =>
+          e.event === "sftp_server_poll_skipped" &&
+          e.fields?.serverSlug === "eu-duel-1",
+      ),
+    ).toBe(true);
+
+    const stopStart = Date.now();
+    await poller.stop();
+    const stopElapsedMs = Date.now() - stopStart;
+
+    expect(serverAAborted).toBe(true);
+    expect(stopElapsedMs).toBeLessThan(300);
   });
 });

@@ -7,6 +7,8 @@ import { hasBotParticipant, matchLogSchema } from "@warfork-ranked/shared";
 import { matches, type Database, type Server } from "@warfork-ranked/db";
 import {
   DEFAULT_SFTP_BASE_PATH,
+  DEFAULT_SFTP_OPERATION_TIMEOUT_MS,
+  DEFAULT_SFTP_POLL_TIMEOUT_MS,
   DEFAULT_SFTP_PORT,
   isPlaceholderOrEmpty,
   type WorkerEnv,
@@ -27,6 +29,25 @@ export const MAX_DEMO_BYTES = 50 * 1024 * 1024;
 export const MAX_FILES_PER_POLL = 100;
 export const MAX_FUTURE_SKEW_MS = 10 * 60 * 1000;
 export const SFTP_READY_TIMEOUT_MS = 15_000;
+export const SFTP_KEEPALIVE_INTERVAL_MS = 10_000;
+export const SFTP_KEEPALIVE_COUNT_MAX = 3;
+export const SFTP_OPERATION_TIMEOUT_MS = DEFAULT_SFTP_OPERATION_TIMEOUT_MS;
+export const SFTP_GET_TIMEOUT_MS = 60_000;
+export const SFTP_CLOSE_TIMEOUT_MS = 5_000;
+export const DEFAULT_SFTP_SERVER_POLL_TIMEOUT_MS = DEFAULT_SFTP_POLL_TIMEOUT_MS;
+
+export class SftpTimeoutError extends Error {
+  readonly code: "SFTP_TIMEOUT" | "SFTP_ABORTED";
+
+  constructor(
+    message: string,
+    code: "SFTP_TIMEOUT" | "SFTP_ABORTED" = "SFTP_TIMEOUT",
+  ) {
+    super(message);
+    this.name = "SftpTimeoutError";
+    this.code = code;
+  }
+}
 
 export interface SftpConnectConfig {
   host: string;
@@ -36,6 +57,9 @@ export interface SftpConnectConfig {
   password?: string;
   hostHash?: "sha256";
   hostVerifier?: (hashedKey: string) => boolean;
+  readyTimeout?: number;
+  keepaliveInterval?: number;
+  keepaliveCountMax?: number;
 }
 
 export interface SftpAuthConfig {
@@ -70,6 +94,7 @@ export interface SftpClientLike {
   mkdir(remoteDirPath: string, recursive?: boolean): Promise<unknown>;
   rename(fromPath: string, toPath: string): Promise<unknown>;
   end(): Promise<unknown>;
+  destroy?(): void;
 }
 
 export type SftpServerTarget = Pick<
@@ -134,6 +159,10 @@ export interface PollServerSftpOptions {
   now?: () => number;
   minDemoStableAgeMs?: number;
   missingDemoGraceMs?: number;
+  pollTimeoutMs?: number;
+  operationTimeoutMs?: number;
+  getTimeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface PollServerSftpSummary {
@@ -434,15 +463,33 @@ export async function resolveSftpConnectConfig(
   );
 }
 
+export function buildSsh2ConnectOptions(
+  config: SftpConnectConfig,
+): SftpConnectConfig & {
+  readyTimeout: number;
+  keepaliveInterval: number;
+  keepaliveCountMax: number;
+} {
+  return {
+    readyTimeout: SFTP_READY_TIMEOUT_MS,
+    keepaliveInterval: SFTP_KEEPALIVE_INTERVAL_MS,
+    keepaliveCountMax: SFTP_KEEPALIVE_COUNT_MAX,
+    ...config,
+  };
+}
+
 /**
  * Default adapter backed by `ssh2-sftp-client`.
  */
 export function createSsh2SftpClient(): SftpClientLike {
-  const client = new SftpClient("warfork-ranked-worker");
+  const client = new SftpClient("warfork-ranked-worker", {
+    error: () => {},
+    end: () => {},
+    close: () => {},
+  });
 
   return {
-    connect: (config) =>
-      client.connect({ readyTimeout: SFTP_READY_TIMEOUT_MS, ...config }),
+    connect: (config) => client.connect(buildSsh2ConnectOptions(config)),
     list: async (remoteDirPath) => {
       const entries = await client.list(remoteDirPath);
       return entries.map((entry) => ({
@@ -457,7 +504,38 @@ export function createSsh2SftpClient(): SftpClientLike {
     mkdir: (remoteDirPath, recursive = true) =>
       client.mkdir(remoteDirPath, recursive),
     rename: (fromPath, toPath) => client.rename(fromPath, toPath),
-    end: () => client.end(),
+    end: async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const endPromise = client.end();
+      endPromise.catch(() => {});
+      try {
+        await Promise.race([
+          endPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              try {
+                client.client.destroy();
+              } catch {
+                // ignore destroy errors
+              }
+              resolve();
+            }, SFTP_CLOSE_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    },
+    destroy: () => {
+      try {
+        client.client.destroy();
+      } catch {
+        // ignore destroy errors
+      }
+    },
   };
 }
 
@@ -571,8 +649,24 @@ export async function pollServerSftp(
     options.minDemoStableAgeMs ?? DEFAULT_DEMO_MIN_STABLE_AGE_MS;
   const missingDemoGraceMs =
     options.missingDemoGraceMs ?? DEFAULT_MISSING_DEMO_GRACE_MS;
+  const pollTimeoutMs =
+    options.pollTimeoutMs ?? DEFAULT_SFTP_SERVER_POLL_TIMEOUT_MS;
+  const operationTimeoutMs =
+    options.operationTimeoutMs ?? SFTP_OPERATION_TIMEOUT_MS;
+  const getTimeoutMs =
+    options.getTimeoutMs ??
+    (options.operationTimeoutMs !== undefined
+      ? options.operationTimeoutMs
+      : SFTP_GET_TIMEOUT_MS);
   const ingestFn = options.ingestMatchFn ?? ingestMatch;
   const sftpConfig = options.sftpConfig ?? {};
+
+  if (options.signal?.aborted) {
+    throw new SftpTimeoutError(
+      `SFTP poll for "${server.slug}" aborted`,
+      "SFTP_ABORTED",
+    );
+  }
 
   const basePath = normalizeRemoteBasePath(
     server.sftpBasePath?.trim() ||
@@ -592,6 +686,122 @@ export async function pollServerSftp(
 
   const client = (options.createClient ?? createSsh2SftpClient)();
   let connected = false;
+  let forceClosed = false;
+  let abortedReason: Error | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  const controller = new AbortController();
+
+  const forceCloseClient = (): void => {
+    if (forceClosed) {
+      return;
+    }
+    forceClosed = true;
+    try {
+      client.destroy?.();
+    } catch (destroyErr: unknown) {
+      logger.warn("sftp_destroy_error", {
+        serverSlug: server.slug,
+        error: serializeError(destroyErr),
+      });
+    }
+    try {
+      const endResult = client.end();
+      Promise.resolve(endResult).catch((closeErr: unknown) => {
+        logger.warn("sftp_disconnect_error", {
+          serverSlug: server.slug,
+          error: serializeError(closeErr),
+        });
+      });
+    } catch (closeErr: unknown) {
+      logger.warn("sftp_disconnect_error", {
+        serverSlug: server.slug,
+        error: serializeError(closeErr),
+      });
+    }
+  };
+
+  const triggerAbort = (reason: Error): void => {
+    if (abortedReason !== null) {
+      return;
+    }
+    abortedReason = reason;
+    forceCloseClient();
+    controller.abort(reason);
+  };
+
+  const checkNotAborted = (): void => {
+    if (abortedReason !== null) {
+      throw abortedReason;
+    }
+  };
+
+  const onExternalAbort = (): void => {
+    triggerAbort(
+      new SftpTimeoutError(
+        `SFTP poll for "${server.slug}" aborted during shutdown`,
+        "SFTP_ABORTED",
+      ),
+    );
+  };
+  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  const withOpTimeout = async <T>(
+    opName: string,
+    timeoutMs: number,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    checkNotAborted();
+    let opTimer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const opAbortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        reject(
+          abortedReason ??
+            new SftpTimeoutError(
+              `SFTP ${opName} for "${server.slug}" aborted`,
+              "SFTP_ABORTED",
+            ),
+        );
+      };
+      if (controller.signal.aborted) {
+        onAbort();
+        return;
+      }
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        opTimer = setTimeout(() => {
+          logger.error("sftp_operation_timeout", {
+            serverSlug: server.slug,
+            host: connectConfig.host,
+            operation: opName,
+            timeoutMs,
+          });
+          triggerAbort(
+            new SftpTimeoutError(
+              `SFTP ${opName} for "${server.slug}" timed out after ${timeoutMs}ms`,
+              "SFTP_TIMEOUT",
+            ),
+          );
+        }, timeoutMs);
+        opTimer.unref?.();
+      }
+    });
+    opAbortPromise.catch(() => {});
+
+    const opPromise = fn();
+    opPromise.catch(() => {});
+
+    try {
+      return await Promise.race([opPromise, opAbortPromise]);
+    } finally {
+      if (opTimer !== undefined) {
+        clearTimeout(opTimer);
+      }
+      if (onAbort !== undefined) {
+        controller.signal.removeEventListener("abort", onAbort);
+      }
+    }
+  };
 
   const findExistingMatches = async (
     uuids: readonly string[],
@@ -625,18 +835,62 @@ export async function pollServerSftp(
       await attachMatchDemo(db, matchId, demo);
     });
 
-  try {
-    await client.connect(connectConfig);
+  const deadlinePromise = new Promise<never>((_resolve, reject) => {
+    const onDeadlineAbort = (): void => {
+      reject(
+        abortedReason ??
+          new SftpTimeoutError(
+            `SFTP poll for "${server.slug}" aborted`,
+            "SFTP_ABORTED",
+          ),
+      );
+    };
+    if (controller.signal.aborted) {
+      onDeadlineAbort();
+      return;
+    }
+    controller.signal.addEventListener("abort", onDeadlineAbort, { once: true });
+    if (Number.isFinite(pollTimeoutMs) && pollTimeoutMs > 0) {
+      pollTimer = setTimeout(() => {
+        logger.error("sftp_server_poll_timeout", {
+          serverSlug: server.slug,
+          host: connectConfig.host,
+          timeoutMs: pollTimeoutMs,
+        });
+        triggerAbort(
+          new SftpTimeoutError(
+            `SFTP poll for "${server.slug}" timed out after ${pollTimeoutMs}ms`,
+            "SFTP_TIMEOUT",
+          ),
+        );
+      }, pollTimeoutMs);
+      pollTimer.unref?.();
+    }
+  });
+  deadlinePromise.catch(() => {});
+
+  const runPoll = async (): Promise<PollServerSftpSummary> => {
+    await withOpTimeout("connect", operationTimeoutMs, () =>
+      client.connect(connectConfig),
+    );
     connected = true;
 
     // 1. Check matchlogs/ first so the subsequent demos/server/ listing is at least as fresh as any written JSON
-    const matchlogsExists = await client.exists(matchlogsDir);
+    const matchlogsExists = await withOpTimeout(
+      "exists",
+      operationTimeoutMs,
+      () => client.exists(matchlogsDir),
+    );
     const jsonMtimeByName = new Map<string, number>();
     const jsonSizeByName = new Map<string, number>();
     let jsonFiles: string[] = [];
 
     if (matchlogsExists === "d") {
-      const matchlogEntries = await client.list(matchlogsDir);
+      const matchlogEntries = await withOpTimeout(
+        "list",
+        operationTimeoutMs,
+        () => client.list(matchlogsDir),
+      );
       const jsonEntries = matchlogEntries.filter(
         (entry) =>
           entry.type === "-" &&
@@ -666,10 +920,16 @@ export async function pollServerSftp(
 
     // 2. List demos/server/*.wfdz22
     const demoCandidates: DemoFileCandidate[] = [];
-    const demosDirExists = await client.exists(demosDir);
+    const demosDirExists = await withOpTimeout(
+      "exists",
+      operationTimeoutMs,
+      () => client.exists(demosDir),
+    );
 
     if (demosDirExists === "d") {
-      const demoEntries = await client.list(demosDir);
+      const demoEntries = await withOpTimeout("list", operationTimeoutMs, () =>
+        client.list(demosDir),
+      );
       for (const entry of demoEntries) {
         if (
           entry.type === "-" &&
@@ -796,17 +1056,26 @@ export async function pollServerSftp(
     let rejectedDirEnsured = false;
 
     const archiveJsonFile = async (filename: string): Promise<void> => {
+      checkNotAborted();
       if (!processedDirEnsured) {
-        const processedExists = await client.exists(processedDir);
+        const processedExists = await withOpTimeout(
+          "exists",
+          operationTimeoutMs,
+          () => client.exists(processedDir),
+        );
         if (processedExists !== "d") {
-          await client.mkdir(processedDir, true);
+          await withOpTimeout("mkdir", operationTimeoutMs, () =>
+            client.mkdir(processedDir, true),
+          );
         }
         processedDirEnsured = true;
       }
 
       const fromPath = posix.join(matchlogsDir, filename);
       const toPath = posix.join(processedDir, filename);
-      await client.rename(fromPath, toPath);
+      await withOpTimeout("rename", operationTimeoutMs, () =>
+        client.rename(fromPath, toPath),
+      );
       archived += 1;
 
       logger.info("sftp_match_archived", {
@@ -820,20 +1089,29 @@ export async function pollServerSftp(
       filename: string,
       reason: string,
     ): Promise<void> => {
+      checkNotAborted();
       if (!options.archiveProcessed) {
         return;
       }
       if (!rejectedDirEnsured) {
-        const rejectedExists = await client.exists(rejectedDir);
+        const rejectedExists = await withOpTimeout(
+          "exists",
+          operationTimeoutMs,
+          () => client.exists(rejectedDir),
+        );
         if (rejectedExists !== "d") {
-          await client.mkdir(rejectedDir, true);
+          await withOpTimeout("mkdir", operationTimeoutMs, () =>
+            client.mkdir(rejectedDir, true),
+          );
         }
         rejectedDirEnsured = true;
       }
 
       const fromPath = posix.join(matchlogsDir, filename);
       const toPath = posix.join(rejectedDir, filename);
-      await client.rename(fromPath, toPath);
+      await withOpTimeout("rename", operationTimeoutMs, () =>
+        client.rename(fromPath, toPath),
+      );
 
       logger.warn("sftp_match_quarantined", {
         serverSlug: server.slug,
@@ -886,7 +1164,9 @@ export async function pollServerSftp(
         }
 
         const remoteDemoPath = posix.join(demosDir, matchedDemo.filename);
-        const rawDemo = await client.get(remoteDemoPath);
+        const rawDemo = await withOpTimeout("get", getTimeoutMs, () =>
+          client.get(remoteDemoPath),
+        );
         const demoBuffer = toBuffer(rawDemo);
 
         if (demoBuffer.byteLength > MAX_DEMO_BYTES) {
@@ -926,6 +1206,7 @@ export async function pollServerSftp(
     };
 
     for (const filename of jsonFiles) {
+      checkNotAborted();
       try {
         const stemUuid = extractMatchUuidFromFilename(filename);
         let existingRecord = existingMatches.get(stemUuid);
@@ -960,7 +1241,9 @@ export async function pollServerSftp(
         }
 
         const remoteJsonPath = posix.join(matchlogsDir, filename);
-        const rawBytes = await client.get(remoteJsonPath);
+        const rawBytes = await withOpTimeout("get", getTimeoutMs, () =>
+          client.get(remoteJsonPath),
+        );
         const rawBuffer = toBuffer(rawBytes);
         if (rawBuffer.byteLength > MAX_MATCHLOG_BYTES) {
           invalid += 1;
@@ -1122,6 +1405,7 @@ export async function pollServerSftp(
         let demoR2Key: string | null = null;
         let uploadedDemoBuffer: Buffer | null = null;
         if (matchedDemo !== null) {
+          checkNotAborted();
           const uploaded = await uploadMatchedDemo(
             filename,
             parsedMatch,
@@ -1152,6 +1436,7 @@ export async function pollServerSftp(
         };
 
         if (existingRecord && !existingRecord.hasDemo) {
+          checkNotAborted();
           skippedDuplicates += 1;
           if (matchedDemo !== null) {
             await attachDemoFn(existingRecord.matchId, {
@@ -1186,6 +1471,7 @@ export async function pollServerSftp(
           continue;
         }
 
+        checkNotAborted();
         const ingestResult = await ingestFn(db as Database, parsedMatch, {
           demoFilename: matchedDemo?.filename ?? null,
           demoSizeBytes: matchedDemo?.sizeBytes ?? null,
@@ -1260,6 +1546,9 @@ export async function pollServerSftp(
           await archiveJsonFile(filename);
         }
       } catch (err: unknown) {
+        if (abortedReason !== null || err instanceof SftpTimeoutError) {
+          throw abortedReason ?? err;
+        }
         errors += 1;
         logger.error("sftp_match_processing_error", {
           serverSlug: server.slug,
@@ -1288,8 +1577,19 @@ export async function pollServerSftp(
       demosUploaded,
       errors,
     };
+  };
+
+  try {
+    const pollPromise = runPoll();
+    pollPromise.catch(() => {});
+    return await Promise.race([pollPromise, deadlinePromise]);
   } finally {
-    if (connected) {
+    if (pollTimer !== undefined) {
+      clearTimeout(pollTimer);
+    }
+    options.signal?.removeEventListener("abort", onExternalAbort);
+    if (connected && !forceClosed) {
+      forceClosed = true;
       try {
         await client.end();
       } catch (closeErr: unknown) {
