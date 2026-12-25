@@ -23,6 +23,7 @@ import {
   validateCompetitionRegions,
   type BracketMatchState,
   type BracketParticipant,
+  type CupGrandFinalMode,
   type CupRatingSnapshotRow,
   type PlannedMatchUpdate,
 } from "../src/index.js";
@@ -65,7 +66,7 @@ function applyUpdates(
 function simulateTournament(
   initialMatches: BracketMatchState[],
   pickWinner: (match: BracketMatchState) => string,
-  options?: { grandFinalReset?: boolean },
+  options?: { grandFinalMode?: CupGrandFinalMode },
 ): {
   completed: boolean;
   podium: {
@@ -178,7 +179,10 @@ describe("Competition Zod schemas", () => {
       quarterFinals: null,
       grandFinalReset: null,
     });
-    expect(cupBestOfRulesSchema.safeParse({ defaultBestOf: 7 }).success).toBe(
+    expect(cupBestOfRulesSchema.parse({ defaultBestOf: 7 })).toMatchObject({
+      defaultBestOf: 7,
+    });
+    expect(cupBestOfRulesSchema.safeParse({ defaultBestOf: 9 }).success).toBe(
       false,
     );
   });
@@ -196,7 +200,12 @@ describe("Competition Zod schemas", () => {
     expect(valid.mappoolSlugs).toEqual(["wfdm12", "wfdm2"]);
     expect(valid.minPlayers).toBe(4);
     expect(valid.maxPlayers).toBe(32);
-    expect(valid.grandFinalReset).toBe(true);
+    expect(valid.grandFinalMode).toBe("bracket_reset");
+    expect(valid.ceremonialDmEnabled).toBe(false);
+    expect(valid.ceremonialDmDeterminesSeeding).toBe(false);
+    expect(valid.ceremonialDmTimeLimitMin).toBe(10);
+    expect(valid.vetoMode).toBe("none");
+    expect(valid.vetoVenue).toBe("either");
     expect(valid.bestOfRules.defaultBestOf).toBe(3);
 
     expect(
@@ -545,7 +554,7 @@ describe("Bracket engine (Single & Double Elimination)", () => {
       const participants = makeParticipants(count);
       const bracket = generateDoubleElimBracket(participants, {
         bestOfRules: rules,
-        grandFinalReset: true,
+        grandFinalMode: "bracket_reset",
       });
 
       const sim = simulateTournament(bracket, (m) =>
@@ -574,16 +583,16 @@ describe("Bracket engine (Single & Double Elimination)", () => {
     }
   });
 
-  it("activates GF-2 reset when Losers champ wins GF-1, and skips GF-2 when grandFinalReset is false", () => {
+  it("activates GF-2 reset when Losers champ wins GF-1 in bracket_reset mode, and finishes immediately in upper_advantage mode", () => {
     const rules = createDefaultCupBestOfRules(3);
 
     for (const count of PLAYER_COUNTS) {
       const participants = makeParticipants(count);
 
-      // Case A: grandFinalReset = true, Losers champ wins GF-1 and GF-2
+      // Case A: grandFinalMode = "bracket_reset", Losers champ wins GF-1 and GF-2
       const bracketReset = generateDoubleElimBracket(participants, {
         bestOfRules: rules,
-        grandFinalReset: true,
+        grandFinalMode: "bracket_reset",
       });
       const simReset = simulateTournament(bracketReset, (m) => {
         if (m.matchKey === "GF-1" || m.matchKey === "GF-2") {
@@ -601,26 +610,31 @@ describe("Bracket engine (Single & Double Elimination)", () => {
       expect(simReset.lossesBySteam.get(participants[1]!.steamId)).toBe(1);
       expect(simReset.lossesBySteam.get(participants[0]!.steamId)).toBe(2);
 
-      // Case B: grandFinalReset = false, Losers champ wins GF-1 immediately
-      const bracketNoReset = generateDoubleElimBracket(participants, {
+      // Case B: grandFinalMode = "upper_advantage", Losers champ wins GF-1 immediately
+      const bracketUpperAdv = generateDoubleElimBracket(participants, {
         bestOfRules: rules,
-        grandFinalReset: false,
+        grandFinalMode: "upper_advantage",
       });
-      expect(bracketNoReset.some((m) => m.matchKey === "GF-2")).toBe(false);
-      const simNoReset = simulateTournament(
-        bracketNoReset,
+      expect(bracketUpperAdv.some((m) => m.matchKey === "GF-2")).toBe(false);
+      const gf1 = bracketUpperAdv.find((m) => m.matchKey === "GF-1")!;
+      expect(gf1.player1MapAdvantage).toBe(1);
+      expect(gf1.player1Wins).toBe(1);
+      expect(gf1.player2Wins).toBe(0);
+
+      const simUpperAdv = simulateTournament(
+        bracketUpperAdv,
         (m) => {
           if (m.matchKey === "GF-1") return m.player2SteamId!;
           return m.player1Seed! < m.player2Seed!
             ? m.player1SteamId!
             : m.player2SteamId!;
         },
-        { grandFinalReset: false },
+        { grandFinalMode: "upper_advantage" },
       );
-      expect(simNoReset.completed).toBe(true);
-      expect(simNoReset.activatedReset).toBe(false);
-      expect(simNoReset.podium?.winnerSteamId).toBe(participants[1]!.steamId);
-      expect(simNoReset.podium?.runnerUpSteamId).toBe(participants[0]!.steamId);
+      expect(simUpperAdv.completed).toBe(true);
+      expect(simUpperAdv.activatedReset).toBe(false);
+      expect(simUpperAdv.podium?.winnerSteamId).toBe(participants[1]!.steamId);
+      expect(simUpperAdv.podium?.runnerUpSteamId).toBe(participants[0]!.steamId);
     }
   });
 
@@ -649,7 +663,7 @@ describe("Bracket engine (Single & Double Elimination)", () => {
     const participants = makeParticipants(5);
     const bracket: BracketMatchState[] = generateDoubleElimBracket(
       participants,
-      { bestOfRules: createDefaultCupBestOfRules(3), grandFinalReset: true },
+      { bestOfRules: createDefaultCupBestOfRules(3), grandFinalMode: "bracket_reset" },
     );
     const s1 = participants[0]!.steamId;
     const s4 = participants[3]!.steamId;
@@ -693,7 +707,7 @@ describe("Bracket engine (Single & Double Elimination)", () => {
     const participants = makeParticipants(4);
     const bracket: BracketMatchState[] = generateDoubleElimBracket(
       participants,
-      { bestOfRules: createDefaultCupBestOfRules(3), grandFinalReset: true },
+      { bestOfRules: createDefaultCupBestOfRules(3), grandFinalMode: "bracket_reset" },
     );
     const sim = simulateTournament(bracket, (m) =>
       m.player1Seed! < m.player2Seed! ? m.player1SteamId! : m.player2SteamId!,
@@ -703,7 +717,7 @@ describe("Bracket engine (Single & Double Elimination)", () => {
     // Run on a live state where GF-1 is completed and GF-2 is bye
     const live = generateDoubleElimBracket(participants, {
       bestOfRules: createDefaultCupBestOfRules(3),
-      grandFinalReset: true,
+      grandFinalMode: "bracket_reset",
     });
     for (let i = 0; i < 10; i++) {
       const r = live.find((m) => m.status === "ready");

@@ -25,6 +25,7 @@ export const COMPETITION_STATUSES = [
   "registration",
   "check_in",
   "check_in_closed",
+  "ceremonial_dm",
   "in_progress",
   "completed",
   "cancelled",
@@ -95,8 +96,60 @@ export const CUP_VOD_STATUSES = [
 ] as const;
 export type CupVodStatus = (typeof CUP_VOD_STATUSES)[number];
 
-export const CUP_BEST_OF_VALUES = [1, 3, 5] as const;
+export const CUP_BEST_OF_VALUES = [1, 3, 5, 7] as const;
 export type CupBestOf = (typeof CUP_BEST_OF_VALUES)[number];
+
+export const CUP_GRAND_FINAL_MODES = [
+  "bracket_reset",
+  "upper_advantage",
+] as const;
+export type CupGrandFinalMode = (typeof CUP_GRAND_FINAL_MODES)[number];
+
+export const CUP_VETO_MODES = ["none", "ban_first", "pick_first"] as const;
+export type CupVetoMode = (typeof CUP_VETO_MODES)[number];
+
+export const CUP_VETO_VENUES = [
+  "either",
+  "discord_only",
+  "ingame_only",
+] as const;
+export type CupVetoVenue = (typeof CUP_VETO_VENUES)[number];
+
+export const CUP_CEREMONIAL_DM_STATUSES = [
+  "pending",
+  "provisioned",
+  "in_progress",
+  "completed",
+  "skipped",
+] as const;
+export type CupCeremonialDmStatus = (typeof CUP_CEREMONIAL_DM_STATUSES)[number];
+
+export const CUP_CEREMONIAL_DM_RESULT_SOURCES = [
+  "auto_pulled",
+  "manual_linked",
+  "manual_score",
+] as const;
+export type CupCeremonialDmResultSource =
+  (typeof CUP_CEREMONIAL_DM_RESULT_SOURCES)[number];
+
+export const CUP_VETO_STATUSES = [
+  "pending",
+  "in_progress",
+  "completed",
+] as const;
+export type CupVetoStatus = (typeof CUP_VETO_STATUSES)[number];
+
+export const CUP_VETO_RECORDED_VENUES = [
+  "discord",
+  "ingame",
+  "manual",
+] as const;
+export type CupVetoRecordedVenue = (typeof CUP_VETO_RECORDED_VENUES)[number];
+
+export const CUP_CEREMONIAL_DM_MIN_TIME_LIMIT = 3;
+export const CUP_CEREMONIAL_DM_MAX_TIME_LIMIT = 30;
+export const CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT = 10;
+export const CUP_CEREMONIAL_DM_MAX_SINGLE_SERVER_PLAYERS = 16;
 
 export const CUP_MIN_PLAYERS_LIMIT = 2;
 export const CUP_MAX_PLAYERS_LIMIT = 128;

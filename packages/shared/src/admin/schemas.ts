@@ -4,7 +4,11 @@ import {
   steamId64Schema,
   type MatchLog,
 } from "../schemas/matchLog.js";
-import { COMPETITION_POOL_SLUG_REGEX } from "../competitions/constants.js";
+import {
+  COMPETITION_POOL_SLUG_REGEX,
+  CUP_CEREMONIAL_DM_MAX_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MIN_TIME_LIMIT,
+} from "../competitions/constants.js";
 import {
   SLUR_CATEGORIES,
   SLUR_MATCH_MODES,
@@ -336,6 +340,52 @@ export const rconCommandSchema = z.discriminatedUnion("command", [
           COMPETITION_POOL_SLUG_REGEX,
           "Pool slug must be 1-48 lowercase alphanumeric, '_' or '-' characters starting with a-z or 0-9",
         ),
+    })
+    .strict(),
+  z
+    .object({
+      command: z.literal("competition_assign_refresh"),
+      cupMatchId: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      command: z.literal("competition_dm_start"),
+      mapSlug: z
+        .string()
+        .trim()
+        .toLowerCase()
+        .regex(
+          SAFE_MAP_SLUG_REGEX,
+          "Map slug must contain only lowercase letters, numbers, '_' or '-'",
+        ),
+      timeLimitMin: z
+        .number()
+        .int()
+        .min(CUP_CEREMONIAL_DM_MIN_TIME_LIMIT)
+        .max(CUP_CEREMONIAL_DM_MAX_TIME_LIMIT),
+    })
+    .strict(),
+  z
+    .object({
+      command: z.literal("competition_dm_timelimit"),
+      timeLimitMin: z
+        .number()
+        .int()
+        .min(CUP_CEREMONIAL_DM_MIN_TIME_LIMIT)
+        .max(CUP_CEREMONIAL_DM_MAX_TIME_LIMIT),
+    })
+    .strict(),
+  z
+    .object({
+      command: z.literal("competition_dm_return"),
+      gametype: z.enum(["duel_ranked"]).default("duel_ranked"),
+    })
+    .strict(),
+  z
+    .object({
+      command: z.literal("competition_dm_gametype"),
+      gametype: z.enum(["dm_ranked", "duel_ranked"]).default("dm_ranked"),
     })
     .strict(),
   z.object({ command: z.literal("fs_restart") }).strict(),

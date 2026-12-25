@@ -3,10 +3,84 @@ import {
   CUP_MIN_PLAYERS_LIMIT,
   type CupBestOf,
   type CupFormat,
+  type CupGrandFinalMode,
   type CupMatchBracketSection,
   type CupMatchStatus,
 } from "./constants.js";
 import type { CupBestOfRules } from "./schemas.js";
+
+/**
+ * Computes the maximum number of playable maps in a series given `bestOf` and
+ * whether Player 1 starts with a 1-map Upper Bracket advantage.
+ */
+export function getMaxMapsForMatch(
+  bestOf: CupBestOf,
+  player1MapAdvantage: 0 | 1 = 0,
+): number {
+  return Math.max(1, bestOf - player1MapAdvantage);
+}
+
+/**
+ * Computes the minimum number of unique maps required in a cup's mappool when
+ * map veto is enabled, taking into account all configured `bestOfRules` stages
+ * and the Double Elimination Grand Final mode (`upper_advantage` needs at most
+ * `bestOf - 1` playable maps in GF-1).
+ */
+export function maxRequiredMapsForCup(
+  format: CupFormat,
+  grandFinalMode: CupGrandFinalMode,
+  bestOfRules: CupBestOfRules,
+): number {
+  const candidates: number[] = [
+    getMaxMapsForMatch(bestOfRules.defaultBestOf, 0),
+  ];
+
+  if (format === "single_elim") {
+    const stages: Array<CupBestOf | null | undefined> = [
+      bestOfRules.quarterFinals,
+      bestOfRules.semiFinals,
+      bestOfRules.thirdPlace,
+      bestOfRules.winnersSemiFinals,
+      bestOfRules.winnersFinal,
+      bestOfRules.grandFinal,
+    ];
+    for (const bo of stages) {
+      if (bo != null) {
+        candidates.push(getMaxMapsForMatch(bo, 0));
+      }
+    }
+    return Math.max(...candidates);
+  }
+
+  const standardStages: Array<CupBestOf | null | undefined> = [
+    bestOfRules.quarterFinals,
+    bestOfRules.semiFinals,
+    bestOfRules.winnersSemiFinals,
+    bestOfRules.winnersFinal,
+    bestOfRules.losersEarly,
+    bestOfRules.losersSemiFinal,
+    bestOfRules.losersFinal,
+  ];
+  for (const bo of standardStages) {
+    if (bo != null) {
+      candidates.push(getMaxMapsForMatch(bo, 0));
+    }
+  }
+
+  const gfBestOf = bestOfRules.grandFinal ?? bestOfRules.defaultBestOf;
+  const gfAdvantage: 0 | 1 = grandFinalMode === "upper_advantage" ? 1 : 0;
+  candidates.push(getMaxMapsForMatch(gfBestOf, gfAdvantage));
+
+  if (grandFinalMode === "bracket_reset") {
+    const gfResetBestOf =
+      bestOfRules.grandFinalReset ??
+      bestOfRules.grandFinal ??
+      bestOfRules.defaultBestOf;
+    candidates.push(getMaxMapsForMatch(gfResetBestOf, 0));
+  }
+
+  return Math.max(...candidates);
+}
 
 export interface BracketParticipant {
   steamId: string;
@@ -20,6 +94,7 @@ export interface BracketMatchState {
   matchOrder: number;
   stageLabel: string;
   bestOf: CupBestOf;
+  player1MapAdvantage: 0 | 1;
   status: CupMatchStatus;
   player1SteamId: string | null;
   player1Seed: number | null;
@@ -42,6 +117,7 @@ export interface GeneratedCupMatch extends BracketMatchState {
 export interface PlannedMatchUpdate {
   matchKey: string;
   status: CupMatchStatus;
+  player1MapAdvantage: 0 | 1;
   player1SteamId: string | null;
   player1Seed: number | null;
   player2SteamId: string | null;
@@ -112,7 +188,7 @@ export function buildBracketSeedOrder(bracketSize: number): number[] {
 }
 
 /**
- * Resolves the Best-Of format (`1 | 3 | 5`) for a bracket match based on its
+ * Resolves the Best-Of format (`1 | 3 | 5 | 7`) for a bracket match based on its
  * section and distance from the section's final (`roundFromEnd`).
  *
  * - `winners`: `1` = Final, `2` = Semi-Final, `3` = Quarter-Final, `4+` = earlier round.
@@ -278,6 +354,7 @@ function snapshotUpdate(match: BracketMatchState): PlannedMatchUpdate {
   return {
     matchKey: match.matchKey,
     status: match.status,
+    player1MapAdvantage: match.player1MapAdvantage,
     player1SteamId: match.player1SteamId,
     player1Seed: match.player1Seed,
     player2SteamId: match.player2SteamId,
@@ -462,6 +539,7 @@ export function generateSingleElimBracket(
         roundFromEnd,
         stageLabel,
         bestOf,
+        player1MapAdvantage: 0,
         status,
         player1SteamId: p1?.steamId ?? null,
         player1Seed: p1?.seed ?? null,
@@ -493,6 +571,7 @@ export function generateSingleElimBracket(
         options.bestOfRules,
         "single_elim",
       ),
+      player1MapAdvantage: 0,
       status: "pending",
       player1SteamId: null,
       player1Seed: null,
@@ -524,20 +603,34 @@ export function generateSingleElimBracket(
 /**
  * Generates a deterministic Double Elimination bracket for 2..128 participants
  * with top-seed Round 1 BYEs, alternating crossed Losers drop-in mapping to
- * prevent immediate rematches, `GF-1`, and conditional `GF-2` Grand Final Reset.
+ * prevent immediate rematches, and Grand Final configured as either
+ * `bracket_reset` (`GF-1` + conditional `GF-2`) or `upper_advantage`
+ * (`GF-1` only, with Upper Bracket champion starting 1-0).
  */
 export function generateDoubleElimBracket(
   participants: readonly BracketParticipant[],
   options: {
     bestOfRules: CupBestOfRules;
-    grandFinalReset?: boolean;
+    grandFinalMode?: CupGrandFinalMode;
   },
 ): GeneratedCupMatch[] {
   const seeded = normalizeAndValidateParticipants(participants);
   const bracketSize = nextPowerOfTwo(seeded.length);
   const winnersRounds = Math.log2(bracketSize);
   const losersRounds = 2 * (winnersRounds - 1);
-  const grandFinalReset = options.grandFinalReset ?? true;
+  const grandFinalMode: CupGrandFinalMode =
+    options.grandFinalMode ?? "bracket_reset";
+  const gfBestOf = resolveMatchBestOf(
+    "grand_final",
+    1,
+    options.bestOfRules,
+    "double_elim",
+  );
+  if (grandFinalMode === "upper_advantage" && gfBestOf < 3) {
+    throw new Error(
+      `Double Elimination upper_advantage Grand Final requires bestOf >= 3 (got ${gfBestOf})`,
+    );
+  }
   const seedOrder = buildBracketSeedOrder(bracketSize);
   const bySeed = new Map<number, BracketParticipant>();
   for (const p of seeded) {
@@ -619,6 +712,7 @@ export function generateDoubleElimBracket(
         roundFromEnd,
         stageLabel,
         bestOf,
+        player1MapAdvantage: 0,
         status,
         player1SteamId: p1?.steamId ?? null,
         player1Seed: p1?.seed ?? null,
@@ -674,6 +768,7 @@ export function generateDoubleElimBracket(
         roundFromEnd,
         stageLabel,
         bestOf,
+        player1MapAdvantage: 0,
         status: "pending",
         player1SteamId: null,
         player1Seed: null,
@@ -692,6 +787,7 @@ export function generateDoubleElimBracket(
   }
 
   // 3. Grand Final (GF-1) and conditional Reset (GF-2)
+  const isUpperAdvantage = grandFinalMode === "upper_advantage";
   generated.push({
     matchKey: "GF-1",
     bracketSection: "grand_final",
@@ -699,16 +795,12 @@ export function generateDoubleElimBracket(
     matchOrder: 1,
     roundFromEnd: 1,
     stageLabel: "Grand Final",
-    bestOf: resolveMatchBestOf(
-      "grand_final",
-      1,
-      options.bestOfRules,
-      "double_elim",
-    ),
+    bestOf: gfBestOf,
+    player1MapAdvantage: isUpperAdvantage ? 1 : 0,
     status: "pending",
     player1SteamId: null,
     player1Seed: null,
-    player1Wins: 0,
+    player1Wins: isUpperAdvantage ? 1 : 0,
     player2SteamId: null,
     player2Seed: null,
     player2Wins: 0,
@@ -720,7 +812,7 @@ export function generateDoubleElimBracket(
     nextLoserSlot: null,
   });
 
-  if (grandFinalReset) {
+  if (grandFinalMode === "bracket_reset") {
     generated.push({
       matchKey: "GF-2",
       bracketSection: "grand_final",
@@ -734,6 +826,7 @@ export function generateDoubleElimBracket(
         options.bestOfRules,
         "double_elim",
       ),
+      player1MapAdvantage: 0,
       status: "pending",
       player1SteamId: null,
       player1Seed: null,
@@ -801,7 +894,7 @@ export function planMatchAdvancement(
   matches: readonly BracketMatchState[],
   matchKey: string,
   winnerSteamId: string,
-  options?: { grandFinalReset?: boolean },
+  options?: { grandFinalMode?: CupGrandFinalMode },
 ): MatchAdvancementPlan {
   const matchMap = new Map<string, BracketMatchState>();
   for (const m of matches) {
@@ -847,7 +940,10 @@ export function planMatchAdvancement(
 
   if (current.bracketSection === "grand_final" && current.roundNumber === 1) {
     const gf2 = matchMap.get("GF-2") ?? null;
-    const allowReset = gf2 !== null && (options?.grandFinalReset ?? true);
+    const grandFinalMode: CupGrandFinalMode =
+      options?.grandFinalMode ??
+      (current.player1MapAdvantage === 1 ? "upper_advantage" : "bracket_reset");
+    const allowReset = grandFinalMode === "bracket_reset" && gf2 !== null;
     const winnersChampWon = winnerSteamId === current.player1SteamId;
 
     if (winnersChampWon) {

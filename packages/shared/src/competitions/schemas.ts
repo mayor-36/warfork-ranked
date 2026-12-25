@@ -9,10 +9,14 @@ import {
   COMPETITION_STATUSES,
   COMPETITION_SUPER_REGIONS,
   COMPETITION_TYPES,
+  CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MAX_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MIN_TIME_LIMIT,
   CUP_DEFAULT_CHECK_IN_MINUTES,
   CUP_DEFAULT_MAX_PLAYERS,
   CUP_DEFAULT_MIN_PLAYERS,
   CUP_FORMATS,
+  CUP_GRAND_FINAL_MODES,
   CUP_MAX_CHECK_IN_MINUTES,
   CUP_MAX_MAPPOOL_SIZE,
   CUP_MAX_PLAYERS_LIMIT,
@@ -20,6 +24,8 @@ import {
   CUP_MIN_MAPPOOL_SIZE,
   CUP_MIN_PLAYERS_LIMIT,
   CUP_SEEDING_MODES,
+  CUP_VETO_MODES,
+  CUP_VETO_VENUES,
   CUP_VOD_CODECS,
   CUP_VOD_POV_MODES,
   CUP_VOD_TIERS,
@@ -28,6 +34,7 @@ import {
   validateCompetitionRegions,
   type CupBestOf,
 } from "./constants.js";
+import { maxRequiredMapsForCup } from "./bracket.js";
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -73,8 +80,49 @@ export const competitionPoolSlugSchema = z
     "Pool slug must be 1-48 lowercase alphanumeric, '_' or '-' characters starting with a-z or 0-9",
   );
 
-const bestOfValueSchema = z.union([z.literal(1), z.literal(3), z.literal(5)]);
+export const bestOfValueSchema = z.union([
+  z.literal(1),
+  z.literal(3),
+  z.literal(5),
+  z.literal(7),
+]);
 const bestOfNullableSchema = bestOfValueSchema.nullable();
+
+const competitionMapSlugSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(
+    COMPETITION_MAP_SLUG_REGEX,
+    "Map slug must be 1-64 lowercase alphanumeric, underscore, or hyphen characters",
+  );
+
+const mapSlugNullableCreateSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .nullable()
+  .optional()
+  .transform((v) => (!v || v.length === 0 ? null : v))
+  .refine(
+    (v) => v === null || COMPETITION_MAP_SLUG_REGEX.test(v),
+    "Map slug must be 1-64 lowercase alphanumeric, underscore, or hyphen characters",
+  );
+
+const mapSlugNullableUpdateSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .nullable()
+  .optional()
+  .transform((v) => {
+    if (v === undefined) return undefined;
+    return !v || v.length === 0 ? null : v;
+  })
+  .refine(
+    (v) => v === undefined || v === null || COMPETITION_MAP_SLUG_REGEX.test(v),
+    "Map slug must be 1-64 lowercase alphanumeric, underscore, or hyphen characters",
+  );
 
 export const cupBestOfRulesSchema = z
   .object({
@@ -213,11 +261,22 @@ export const createCupCompetitionSchema = z
     seedingMode: z.enum(CUP_SEEDING_MODES).default("auto_ordinal"),
     allowAnyMapAutoPull: z.boolean().default(false),
     hasThirdPlaceMatch: z.boolean().default(false),
-    grandFinalReset: z.boolean().default(true),
+    grandFinalMode: z.enum(CUP_GRAND_FINAL_MODES).default("bracket_reset"),
     bestOfRules: cupBestOfRulesSchema.default(() =>
       createDefaultCupBestOfRules(3),
     ),
     autoProvisionServers: z.boolean().default(true),
+    ceremonialDmEnabled: z.boolean().default(false),
+    ceremonialDmDeterminesSeeding: z.boolean().default(false),
+    ceremonialDmMap: mapSlugNullableCreateSchema,
+    ceremonialDmTimeLimitMin: z
+      .number()
+      .int()
+      .min(CUP_CEREMONIAL_DM_MIN_TIME_LIMIT)
+      .max(CUP_CEREMONIAL_DM_MAX_TIME_LIMIT)
+      .default(CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT),
+    vetoMode: z.enum(CUP_VETO_MODES).default("none"),
+    vetoVenue: z.enum(CUP_VETO_VENUES).default("either"),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -246,6 +305,43 @@ export const createCupCompetitionSchema = z
         message:
           "3rd-place decider match is only available for single elimination cups",
       });
+    }
+    if (
+      data.format === "double_elim" &&
+      data.grandFinalMode === "upper_advantage"
+    ) {
+      const gfBestOf =
+        data.bestOfRules.grandFinal ?? data.bestOfRules.defaultBestOf;
+      if (gfBestOf < 3) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["grandFinalMode"],
+          message:
+            "1-map advantage Grand Final requires Grand Final Best-Of of at least 3 (Bo3, Bo5, or Bo7)",
+        });
+      }
+    }
+    if (data.ceremonialDmDeterminesSeeding && !data.ceremonialDmEnabled) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ceremonialDmDeterminesSeeding"],
+        message:
+          "Ceremonial DM seeding requires Ceremonial DM to be enabled",
+      });
+    }
+    if (data.vetoMode !== "none") {
+      const requiredMaps = maxRequiredMapsForCup(
+        data.format,
+        data.grandFinalMode,
+        data.bestOfRules,
+      );
+      if (data.mappoolSlugs.length < requiredMaps) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["mappoolSlugs"],
+          message: `Map veto requires at least ${requiredMaps} unique maps in the mappool for the configured series lengths`,
+        });
+      }
     }
   });
 
@@ -285,9 +381,20 @@ export const updateCupCompetitionSchema = z
     seedingMode: z.enum(CUP_SEEDING_MODES).optional(),
     allowAnyMapAutoPull: z.boolean().optional(),
     hasThirdPlaceMatch: z.boolean().optional(),
-    grandFinalReset: z.boolean().optional(),
+    grandFinalMode: z.enum(CUP_GRAND_FINAL_MODES).optional(),
     bestOfRules: cupBestOfRulesSchema.optional(),
     autoProvisionServers: z.boolean().optional(),
+    ceremonialDmEnabled: z.boolean().optional(),
+    ceremonialDmDeterminesSeeding: z.boolean().optional(),
+    ceremonialDmMap: mapSlugNullableUpdateSchema,
+    ceremonialDmTimeLimitMin: z
+      .number()
+      .int()
+      .min(CUP_CEREMONIAL_DM_MIN_TIME_LIMIT)
+      .max(CUP_CEREMONIAL_DM_MAX_TIME_LIMIT)
+      .optional(),
+    vetoMode: z.enum(CUP_VETO_MODES).optional(),
+    vetoVenue: z.enum(CUP_VETO_VENUES).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -332,6 +439,53 @@ export const updateCupCompetitionSchema = z
           "3rd-place decider match is only available for single elimination cups",
       });
     }
+    if (
+      data.format === "double_elim" &&
+      data.grandFinalMode === "upper_advantage" &&
+      data.bestOfRules !== undefined
+    ) {
+      const gfBestOf =
+        data.bestOfRules.grandFinal ?? data.bestOfRules.defaultBestOf;
+      if (gfBestOf < 3) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["grandFinalMode"],
+          message:
+            "1-map advantage Grand Final requires Grand Final Best-Of of at least 3 (Bo3, Bo5, or Bo7)",
+        });
+      }
+    }
+    if (
+      data.ceremonialDmDeterminesSeeding === true &&
+      data.ceremonialDmEnabled === false
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ceremonialDmDeterminesSeeding"],
+        message:
+          "Ceremonial DM seeding requires Ceremonial DM to be enabled",
+      });
+    }
+    if (
+      data.vetoMode !== undefined &&
+      data.vetoMode !== "none" &&
+      data.format !== undefined &&
+      data.bestOfRules !== undefined &&
+      data.mappoolSlugs !== undefined
+    ) {
+      const requiredMaps = maxRequiredMapsForCup(
+        data.format,
+        data.grandFinalMode ?? "bracket_reset",
+        data.bestOfRules,
+      );
+      if (data.mappoolSlugs.length < requiredMaps) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["mappoolSlugs"],
+          message: `Map veto requires at least ${requiredMaps} unique maps in the mappool for the configured series lengths`,
+        });
+      }
+    }
   });
 
 export type UpdateCupCompetitionInput = z.input<
@@ -352,7 +506,7 @@ const optionalAdminNoteSchema = z
 
 export const cupManualGameScoreSchema = z
   .object({
-    gameNumber: z.number().int().min(1).max(5).optional(),
+    gameNumber: z.number().int().min(1).max(7).optional(),
     mapName: z
       .string()
       .trim()
@@ -373,7 +527,7 @@ export const cupManualResultSchema = z.discriminatedUnion("mode", [
     .object({
       mode: z.literal("manual_score"),
       cupMatchId: z.number().int().positive(),
-      games: z.array(cupManualGameScoreSchema).min(1).max(5),
+      games: z.array(cupManualGameScoreSchema).min(1).max(7),
       adminNote: optionalAdminNoteSchema,
       confirmCascadeReset: z.boolean().default(false),
     })
@@ -470,6 +624,11 @@ export const botInternalCompetitionProvisionSchema = z
       .array(z.number().int().positive())
       .max(100)
       .default([]),
+    initialMapSlug: mapSlugNullableUpdateSchema,
+    bestOf: bestOfValueSchema.optional(),
+    player1MapAdvantage: z.union([z.literal(0), z.literal(1)]).optional(),
+    vetoMode: z.enum(CUP_VETO_MODES).optional(),
+    vetoVenue: z.enum(CUP_VETO_VENUES).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -493,4 +652,180 @@ export type BotInternalCompetitionProvisionInput = z.input<
 >;
 export type BotInternalCompetitionProvision = z.output<
   typeof botInternalCompetitionProvisionSchema
+>;
+
+export const botInternalCeremonialDmProvisionSchema = z
+  .object({
+    competitionId: z.number().int().positive(),
+    regions: competitionRegionsArraySchema,
+    mapSlug: competitionMapSlugSchema,
+    timeLimitMin: z
+      .number()
+      .int()
+      .min(CUP_CEREMONIAL_DM_MIN_TIME_LIMIT)
+      .max(CUP_CEREMONIAL_DM_MAX_TIME_LIMIT)
+      .default(CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT),
+    competitionTitle: competitionTitleSchema,
+    reservedServerIds: z
+      .array(z.number().int().positive())
+      .max(100)
+      .default([]),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    const first = data.regions[0];
+    if (!first) {
+      return;
+    }
+    const superRegion = getSuperRegionForRegion(first);
+    const check = validateCompetitionRegions(superRegion, data.regions);
+    if (!check.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["regions"],
+        message: check.error,
+      });
+    }
+  });
+
+export type BotInternalCeremonialDmProvisionInput = z.input<
+  typeof botInternalCeremonialDmProvisionSchema
+>;
+export type BotInternalCeremonialDmProvision = z.output<
+  typeof botInternalCeremonialDmProvisionSchema
+>;
+
+export const cupVetoStepRecordSchema = z
+  .object({
+    stepIndex: z.number().int().min(0),
+    action: z.enum(["ban", "pick", "decider"]),
+    actor: z.enum(["A", "B", "auto"]),
+    actorSteamId: steamId64Schema.nullable(),
+    mapSlug: competitionMapSlugSchema,
+    at: z.union([z.string().min(1).max(64), z.number().int().nonnegative()]).optional(),
+  })
+  .strict();
+
+export const internalVetoEventSchema = z
+  .discriminatedUnion("eventType", [
+    z
+      .object({
+        eventType: z.literal("veto_started"),
+        cupMatchId: z.number().int().positive(),
+        coinTossWinnerSteamId: steamId64Schema,
+        firstActorSteamId: steamId64Schema,
+        secondActorSteamId: steamId64Schema,
+        occurredAt: z
+          .union([
+            z.string().datetime({ offset: true }),
+            z.number().int().positive(),
+          ])
+          .optional(),
+      })
+      .strict(),
+    z
+      .object({
+        eventType: z.literal("veto_completed"),
+        cupMatchId: z.number().int().positive(),
+        coinTossWinnerSteamId: steamId64Schema,
+        firstActorSteamId: steamId64Schema,
+        secondActorSteamId: steamId64Schema,
+        steps: z.array(cupVetoStepRecordSchema).min(1).max(CUP_MAX_MAPPOOL_SIZE),
+        pickedMaps: z.array(competitionMapSlugSchema).min(1).max(7),
+        bannedMaps: z
+          .array(competitionMapSlugSchema)
+          .max(CUP_MAX_MAPPOOL_SIZE)
+          .default([]),
+        occurredAt: z
+          .union([
+            z.string().datetime({ offset: true }),
+            z.number().int().positive(),
+          ])
+          .optional(),
+      })
+      .strict(),
+  ])
+  .superRefine((data, ctx) => {
+    if (data.firstActorSteamId === data.secondActorSteamId) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["secondActorSteamId"],
+        message: "firstActorSteamId and secondActorSteamId must be distinct",
+      });
+    }
+    if (
+      data.coinTossWinnerSteamId !== data.firstActorSteamId &&
+      data.coinTossWinnerSteamId !== data.secondActorSteamId
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["coinTossWinnerSteamId"],
+        message:
+          "coinTossWinnerSteamId must match either firstActorSteamId or secondActorSteamId",
+      });
+    }
+  });
+
+export type InternalVetoEventInput = z.input<typeof internalVetoEventSchema>;
+export type InternalVetoEvent = z.output<typeof internalVetoEventSchema>;
+
+export const ceremonialDmManualEntrySchema = z
+  .object({
+    steamId: steamId64Schema,
+    score: z.number().int().min(-1000).max(99999),
+    frags: z.number().int().min(-1000).max(99999).optional(),
+    deaths: z.number().int().min(0).max(99999).default(0),
+    suicides: z.number().int().min(0).max(99999).default(0),
+    damageGiven: z.number().int().min(0).max(9_999_999).default(0),
+  })
+  .strict();
+
+export const ceremonialDmManualResultSchema = z
+  .discriminatedUnion("mode", [
+    z
+      .object({
+        mode: z.literal("manual_score"),
+        entries: z
+          .array(ceremonialDmManualEntrySchema)
+          .min(1)
+          .max(CUP_MAX_PLAYERS_LIMIT),
+        adminNote: optionalAdminNoteSchema,
+      })
+      .strict(),
+    z
+      .object({
+        mode: z.literal("link_match"),
+        matchId: z.number().int().positive(),
+        adminNote: optionalAdminNoteSchema,
+      })
+      .strict(),
+    z
+      .object({
+        mode: z.literal("skip"),
+        adminNote: optionalAdminNoteSchema,
+      })
+      .strict(),
+  ])
+  .superRefine((data, ctx) => {
+    if (data.mode === "manual_score") {
+      const seen = new Set<string>();
+      for (let i = 0; i < data.entries.length; i++) {
+        const sid = data.entries[i]!.steamId;
+        if (seen.has(sid)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["entries", i, "steamId"],
+            message: `Duplicate SteamID64 "${sid}" in Ceremonial DM manual standings`,
+          });
+        }
+        seen.add(sid);
+      }
+    }
+  });
+
+export type CeremonialDmManualResultInput = z.input<
+  typeof ceremonialDmManualResultSchema
+>;
+export type CeremonialDmManualResult = z.output<
+  typeof ceremonialDmManualResultSchema
 >;
