@@ -118,6 +118,11 @@ describe("Admin RBAC & permissions", () => {
       getRequiredPermissionForJob("server.rcon", { command: "map" }),
     ).toBe("servers:rcon_basic");
     expect(
+      getRequiredPermissionForJob("server.rcon", {
+        command: "competition_mappool",
+      }),
+    ).toBe("servers:rcon_basic");
+    expect(
       getRequiredPermissionForJob("server.rcon", { command: "quit" }),
     ).toBe("servers:rcon_restart");
     expect(

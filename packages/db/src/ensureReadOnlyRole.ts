@@ -143,7 +143,6 @@ export async function ensureReadOnlyWebRole(
           'player_profiles',
           'clips',
           'clip_render_jobs',
-          'competitions',
           'competition_admins',
           'cup_settings',
           'cup_registrations',
@@ -161,6 +160,14 @@ export async function ensureReadOnlyWebRole(
             );
           END IF;
         END LOOP;
+
+        IF to_regclass('public.competitions') IS NOT NULL THEN
+          EXECUTE 'DROP POLICY IF EXISTS competitions_web_select ON public.competitions';
+          EXECUTE format(
+            'CREATE POLICY competitions_web_select ON public.competitions FOR SELECT TO %I USING (status <> ''draft'')',
+            v_user
+          );
+        END IF;
 
         -- Column-level SELECT restrictions for tables containing staff-only fields
         IF to_regclass('public.servers') IS NOT NULL THEN

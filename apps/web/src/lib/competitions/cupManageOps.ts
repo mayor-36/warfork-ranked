@@ -182,6 +182,9 @@ export async function createCupCompetitionOp(
     if (!perm || !perm.isActive || !perm.allowedTypes.includes("cup")) {
       return { ok: false, code: "type_not_allowed" };
     }
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_create:${options.actorSteamId}`}))`,
+    );
     const activeRows = await tx
       .select({ total: count() })
       .from(competitions)

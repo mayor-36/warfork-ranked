@@ -366,6 +366,7 @@ export async function ensurePlayerWebRole(
             'REVOKE ALL ON TABLE public.competition_event_deliveries FROM %I',
             v_user
           );
+          EXECUTE 'ALTER TABLE public.competition_event_deliveries ENABLE ROW LEVEL SECURITY';
         END IF;
 
         IF to_regclass('public.competition_host_permissions') IS NOT NULL THEN

@@ -151,6 +151,7 @@ const RCON_BASIC_COMMANDS = new Set([
   "kick",
   "say",
   "fs_restart",
+  "competition_mappool",
 ]);
 
 const RCON_RESTART_COMMANDS = new Set(["quit", "ssh_restart"]);
