@@ -221,6 +221,22 @@ describe("Phase 6B four-tier role scripts SQL coverage", () => {
     );
     expect(src).toContain("cup_ceremonial_dm_bot_update");
   });
+
+  it("grants full CRUD, sequence, and _worker_all RLS on Phase 6B tables in ensureWorkerRole.ts", () => {
+    const src = readFileSync(
+      path.join(DB_PKG_ROOT, "src/ensureWorkerRole.ts"),
+      "utf8",
+    );
+    for (const tbl of [
+      "cup_ceremonial_dm",
+      "cup_ceremonial_dm_results",
+      "cup_match_vetoes",
+    ]) {
+      expect(src).toContain(`'${tbl}'`);
+    }
+    expect(src).toContain("'cup_ceremonial_dm_results_id_seq'");
+    expect(src).toContain("_worker_all");
+  });
 });
 
 describePg("Phase 6B PostgreSQL constraints & four-tier RLS isolation", () => {

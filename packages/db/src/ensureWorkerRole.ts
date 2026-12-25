@@ -116,7 +116,10 @@ export async function ensureWorkerRole(
           'cup_registrations',
           'cup_matches',
           'cup_match_games',
-          'cup_vods'
+          'cup_vods',
+          'cup_ceremonial_dm',
+          'cup_ceremonial_dm_results',
+          'cup_match_vetoes'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -170,7 +173,8 @@ export async function ensureWorkerRole(
           'cup_registrations_id_seq',
           'cup_matches_id_seq',
           'cup_match_games_id_seq',
-          'cup_vods_id_seq'
+          'cup_vods_id_seq',
+          'cup_ceremonial_dm_results_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(
@@ -222,7 +226,10 @@ export async function ensureWorkerRole(
           'cup_registrations',
           'cup_matches',
           'cup_match_games',
-          'cup_vods'
+          'cup_vods',
+          'cup_ceremonial_dm',
+          'cup_ceremonial_dm_results',
+          'cup_match_vetoes'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_worker_all', tbl);
