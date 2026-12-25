@@ -124,6 +124,19 @@ export function buildClipExportR2Key(
   return `clips/exports/${year}/${month}/export_${exportId}_${tier}.mp4`;
 }
 
+/**
+ * `competitions/vods/{YYYY}/{MM}/comp_{competitionId}_match_{cupMatchId}_vod_{vodId}.mp4`
+ */
+export function buildCupVodR2Key(
+  competitionId: number,
+  cupMatchId: number,
+  vodId: number,
+  date: Date = new Date(),
+): string {
+  const { year, month } = formatUtcYearMonth(date);
+  return `competitions/vods/${year}/${month}/comp_${competitionId}_match_${cupMatchId}_vod_${vodId}.mp4`;
+}
+
 export function createClipR2Client(
   env: R2EnvInput,
   options: { logger?: Logger; s3Client?: S3ClientLike } = {},

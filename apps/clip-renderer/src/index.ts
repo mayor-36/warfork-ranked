@@ -9,7 +9,15 @@ import {
 } from "./env.js";
 import { createJsonLogger, serializeError } from "./logger.js";
 import {
-  claimNextRenderJob,
+  claimNextWorkItem,
+  completeCupVodJob,
+  computeCupVodWatchdogTimeoutMs,
+  CUP_VOD_HEARTBEAT_INTERVAL_MS,
+  failCupVodJob,
+  touchCupVodHeartbeat,
+} from "./cupVodQueue.js";
+import { executeCupVodJob } from "./cupVodRenderer.js";
+import {
   completeRenderJob,
   failRenderJob,
   touchJobHeartbeat,
@@ -28,6 +36,7 @@ async function sweepOrphanedScratch(
       for (const entry of entries) {
         if (
           entry.name.startsWith("job_") ||
+          entry.name.startsWith("cup_vod_") ||
           entry.name.startsWith("doctor_live_")
         ) {
           await rm(join(clipScratchDir, entry.name), {
@@ -107,57 +116,121 @@ export async function startClipRendererDaemon(): Promise<void> {
   try {
     while (!shuttingDown) {
       try {
-        const job = await claimNextRenderJob(db);
-        if (!job) {
+        const work = await claimNextWorkItem(db);
+        if (!work) {
           await interruptibleDelay(env.clipPollIntervalMs);
           continue;
         }
 
-        logger.info("clip_render_job_claimed", {
-          jobId: job.id,
-          jobKind: job.jobKind,
-          clipId: job.clipId,
-          exportId: job.exportId,
-          tier: job.tier,
-          codec: job.codec,
-          priority: job.priority,
-          attempts: job.attempts,
+        if (work.kind === "clip") {
+          const { job } = work;
+          logger.info("clip_render_job_claimed", {
+            jobId: job.id,
+            jobKind: job.jobKind,
+            clipId: job.clipId,
+            exportId: job.exportId,
+            tier: job.tier,
+            codec: job.codec,
+            priority: job.priority,
+            attempts: job.attempts,
+          });
+
+          const heartbeatTimer = setInterval(() => {
+            void touchJobHeartbeat(db, job.id).catch((err) => {
+              logger.warn("clip_render_heartbeat_failed", {
+                jobId: job.id,
+                error: serializeError(err),
+              });
+            });
+          }, env.clipHeartbeatIntervalMs);
+          heartbeatTimer.unref?.();
+
+          try {
+            const artifacts = await executeRenderJob(job, {
+              db,
+              r2Client,
+              env,
+              logger,
+            });
+            await completeRenderJob(db, job, artifacts);
+            logger.info("clip_render_job_completed", {
+              jobId: job.id,
+              clipId: job.clipId,
+              exportId: job.exportId,
+              videoR2Key: artifacts.videoR2Key,
+              videoSizeBytes: artifacts.videoSizeBytes,
+            });
+          } catch (err: unknown) {
+            const serialized = serializeError(err);
+            logger.error("clip_render_job_failed", {
+              jobId: job.id,
+              clipId: job.clipId,
+              exportId: job.exportId,
+              error: serialized,
+            });
+            await failRenderJob(db, job, serialized.message);
+          } finally {
+            clearInterval(heartbeatTimer);
+          }
+          continue;
+        }
+
+        const { vod } = work;
+        const watchdogMs = computeCupVodWatchdogTimeoutMs(
+          vod.sourceMatchIds.length,
+        );
+        const deadlineMs = Date.now() + watchdogMs;
+
+        logger.info("cup_vod_job_claimed", {
+          vodId: vod.id,
+          competitionId: vod.competitionId,
+          cupMatchId: vod.cupMatchId,
+          povMode: vod.povMode,
+          tier: vod.tier,
+          codec: vod.codec,
+          sourceMatchCount: vod.sourceMatchIds.length,
+          includeTitleCards: vod.includeTitleCards,
+          watchdogMs,
+          attempts: vod.attempts,
         });
 
         const heartbeatTimer = setInterval(() => {
-          void touchJobHeartbeat(db, job.id).catch((err) => {
-            logger.warn("clip_render_heartbeat_failed", {
-              jobId: job.id,
+          void touchCupVodHeartbeat(db, vod.id).catch((err) => {
+            logger.warn("cup_vod_heartbeat_failed", {
+              vodId: vod.id,
               error: serializeError(err),
             });
           });
-        }, env.clipHeartbeatIntervalMs);
+        }, CUP_VOD_HEARTBEAT_INTERVAL_MS);
         heartbeatTimer.unref?.();
 
         try {
-          const artifacts = await executeRenderJob(job, {
+          const artifacts = await executeCupVodJob(vod, {
             db,
             r2Client,
             env,
+            deadlineMs,
             logger,
           });
-          await completeRenderJob(db, job, artifacts);
-          logger.info("clip_render_job_completed", {
-            jobId: job.id,
-            clipId: job.clipId,
-            exportId: job.exportId,
-            videoR2Key: artifacts.videoR2Key,
-            videoSizeBytes: artifacts.videoSizeBytes,
+          await completeCupVodJob(db, vod.id, artifacts);
+          logger.info("cup_vod_job_completed", {
+            vodId: vod.id,
+            competitionId: vod.competitionId,
+            cupMatchId: vod.cupMatchId,
+            r2Key: artifacts.r2Key,
+            fileSizeBytes: artifacts.fileSizeBytes,
+            durationSec: artifacts.durationSec,
+            chapterCount: artifacts.chapters.length,
           });
         } catch (err: unknown) {
           const serialized = serializeError(err);
-          logger.error("clip_render_job_failed", {
-            jobId: job.id,
-            clipId: job.clipId,
-            exportId: job.exportId,
+          logger.error("cup_vod_job_failed", {
+            vodId: vod.id,
+            competitionId: vod.competitionId,
+            cupMatchId: vod.cupMatchId,
             error: serialized,
           });
-          await failRenderJob(db, job, serialized.message);
+          await failCupVodJob(db, vod.id, serialized.message);
         } finally {
           clearInterval(heartbeatTimer);
         }
