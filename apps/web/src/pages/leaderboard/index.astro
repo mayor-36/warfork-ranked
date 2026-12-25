@@ -17,6 +17,7 @@ import { readPreferredRegionCookie } from "../../lib/playerSession.js";
 import { getLeaderboard } from "../../lib/queries/leaderboard.js";
 import { getRegisteredMapsForGametype } from "../../lib/queries/maps.js";
 import {
+  formatLeaderboardRank,
   formatPercent,
   formatUtcDate,
   MAX_PAGE,
@@ -285,7 +286,9 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
                     : `/players/${entry.steamId}?region=${encodeURIComponent(region)}`;
                   return (
                     <tr>
-                      <td class="tabular-mono text-dim text-sm">#{entry.rank}</td>
+                      <td class="tabular-mono text-dim text-sm">
+                        {formatLeaderboardRank(entry.rank)}
+                      </td>
                       <td>
                         <a
                           href={playerHref}

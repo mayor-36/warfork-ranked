@@ -1,4 +1,4 @@
-import { and, asc, count, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
   buildTwitchUrl,
@@ -95,7 +95,7 @@ export interface LeaderboardQueryOptions {
 }
 
 export interface LeaderboardEntry {
-  rank: number;
+  rank: number | null;
   steamId: string;
   latestName: string;
   latestNameRaw: string;
@@ -131,6 +131,17 @@ export interface LeaderboardResult {
   q: string;
   limit: number;
   offset: number;
+}
+
+export function normalizeLeaderboardRank(
+  rank: number | string | null | undefined,
+  isProvisional: boolean,
+): number | null {
+  if (isProvisional || rank == null) {
+    return null;
+  }
+  const parsed = Number(rank);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 export async function getLeaderboard(
@@ -191,7 +202,7 @@ export async function getLeaderboard(
 
   const rankedSubquery = db
     .select({
-      rank: sql<number>`row_number() over (order by ${playerRatings.displayRating} desc, ${playerRatings.wins} desc, ${playerRatings.steamId} asc)::int`.as(
+      rank: sql<number | null>`case when ${playerRatings.isProvisional} then null else row_number() over (partition by ${playerRatings.isProvisional} order by ${playerRatings.displayRating} desc, ${playerRatings.wins} desc, ${playerRatings.steamId} asc)::int end`.as(
         "rank",
       ),
       steamId: playerRatings.steamId,
@@ -281,7 +292,11 @@ export async function getLeaderboard(
           ),
         ),
       )
-      .orderBy(asc(rankedSubquery.rank))
+      .orderBy(
+        desc(rankedSubquery.displayRating),
+        desc(rankedSubquery.wins),
+        asc(rankedSubquery.steamId),
+      )
       .limit(MAX_LEADERBOARD_SEARCH_CANDIDATES);
 
     const steamIds = candidateRows.map((r) => r.steamId);
@@ -377,7 +392,7 @@ export async function getLeaderboard(
             : null;
 
         filtered.push({
-          rank: Number(row.rank),
+          rank: normalizeLeaderboardRank(row.rank, row.isProvisional),
           steamId: row.steamId,
           latestName: resolved.nameClean,
           latestNameRaw: resolved.nameRaw,
@@ -425,7 +440,11 @@ export async function getLeaderboard(
     db
       .select()
       .from(rankedSubquery)
-      .orderBy(asc(rankedSubquery.rank))
+      .orderBy(
+        desc(rankedSubquery.displayRating),
+        desc(rankedSubquery.wins),
+        asc(rankedSubquery.steamId),
+      )
       .limit(limit)
       .offset(offset),
   ]);
@@ -462,7 +481,7 @@ export async function getLeaderboard(
         : null;
 
     return {
-      rank: Number(row.rank),
+      rank: normalizeLeaderboardRank(row.rank, row.isProvisional),
       steamId: row.steamId,
       latestName: resolved.nameClean,
       latestNameRaw: resolved.nameRaw,

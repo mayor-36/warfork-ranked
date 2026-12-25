@@ -1,5 +1,5 @@
 export interface WebLeaderboardEntry {
-  rank: number;
+  rank: number | null;
   steamId: string;
   latestName: string;
   latestNameRaw: string;

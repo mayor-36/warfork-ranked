@@ -123,6 +123,13 @@ async function resolveDefaultRegionForUser(
 // /top
 // ============================================================================
 
+export function formatTopRankTag(rank: number | null): string {
+  if (rank === null) {
+    return "`  —`";
+  }
+  return `\`#${String(rank).padStart(2, " ")}\``;
+}
+
 export async function executeTopAction(
   ctx: BotRuntimeContext,
   params: {
@@ -193,7 +200,7 @@ export async function executeTopAction(
           );
           const name = escapeDiscordMarkdown(entry.latestName);
           const wr = `${Math.round(entry.winRate * 100)}%`;
-          return `\`#${String(entry.rank).padStart(2, " ")}\` **${name}** — **${badge}** (${entry.wins}W-${entry.losses}L, ${wr})`;
+          return `${formatTopRankTag(entry.rank)} **${name}** — **${badge}** (${entry.wins}W-${entry.losses}L, ${wr})`;
         })
       : ["_No ranked players found on this page._"];
 

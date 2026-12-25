@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { APIEmbed } from "discord.js";
 import { eq } from "drizzle-orm";
 import {
   createDb,
@@ -6,7 +7,12 @@ import {
   runMigrations,
   type Database,
 } from "@warfork-ranked/db";
-import { claimPromoteCooldown } from "../src/handlers/communityCommands.js";
+import {
+  claimPromoteCooldown,
+  executeTopAction,
+  formatTopRankTag,
+} from "../src/handlers/communityCommands.js";
+import type { BotRuntimeContext } from "../src/handlers/context.js";
 import { aggregateHeadToHead } from "../src/services/h2h.js";
 import { createWebApiClient } from "../src/services/webClient.js";
 
@@ -89,6 +95,167 @@ describe("WebApiClient", () => {
       expect(res.status).toBe(0);
       expect(res.error).toContain("ECONNREFUSED");
     }
+  });
+});
+
+describe("P1B-03 Discord /top rank parity", () => {
+  it("formats null ranks as right-aligned em-dash and numeric ranks as #N", () => {
+    expect(formatTopRankTag(null)).toBe("`  —`");
+    expect(formatTopRankTag(1)).toBe("`# 1`");
+    expect(formatTopRankTag(9)).toBe("`# 9`");
+    expect(formatTopRankTag(10)).toBe("`#10`");
+  });
+
+  it("renders interleaved provisional rows with — and gapless calibrated #1, #2, #10 ranks", async () => {
+    const nowIso = "2026-12-25T00:00:00.000Z";
+    const mockCtx = {
+      env: { publicSiteUrl: "https://warforkranked.com" },
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      webClient: {
+        getLeaderboard: vi.fn(async () => ({
+          ok: true as const,
+          data: {
+            items: [
+              {
+                rank: null,
+                steamId: "76561198000000010",
+                latestName: "ProvTop",
+                latestNameRaw: "ProvTop",
+                countryCode: null,
+                region: "eu-west",
+                map: "all",
+                displayRating: 1820,
+                peakDisplayRating: 1820,
+                mu: 33,
+                sigma: 5.5,
+                ordinal: 16.5,
+                matchesPlayed: 2,
+                wins: 2,
+                losses: 0,
+                draws: 0,
+                winRate: 1,
+                isProvisional: true,
+                lastMatchAt: nowIso,
+              },
+              {
+                rank: 1,
+                steamId: "76561198000000001",
+                latestName: "Alice",
+                latestNameRaw: "Alice",
+                countryCode: "DE",
+                region: "eu-west",
+                map: "all",
+                displayRating: 1750,
+                peakDisplayRating: 1780,
+                mu: 31.25,
+                sigma: 2.5,
+                ordinal: 23.75,
+                matchesPlayed: 15,
+                wins: 12,
+                losses: 3,
+                draws: 0,
+                winRate: 0.8,
+                isProvisional: false,
+                lastMatchAt: nowIso,
+              },
+              {
+                rank: null,
+                steamId: "76561198000000011",
+                latestName: "ProvMid",
+                latestNameRaw: "ProvMid",
+                countryCode: null,
+                region: "eu-west",
+                map: "all",
+                displayRating: 1700,
+                peakDisplayRating: 1700,
+                mu: 30,
+                sigma: 6,
+                ordinal: 12,
+                matchesPlayed: 3,
+                wins: 2,
+                losses: 1,
+                draws: 0,
+                winRate: 2 / 3,
+                isProvisional: true,
+                lastMatchAt: nowIso,
+              },
+              {
+                rank: 2,
+                steamId: "76561198000000002",
+                latestName: "Bob",
+                latestNameRaw: "Bob",
+                countryCode: "FR",
+                region: "eu-west",
+                map: "all",
+                displayRating: 1650,
+                peakDisplayRating: 1660,
+                mu: 28.75,
+                sigma: 2.6,
+                ordinal: 20.95,
+                matchesPlayed: 10,
+                wins: 7,
+                losses: 3,
+                draws: 0,
+                winRate: 0.7,
+                isProvisional: false,
+                lastMatchAt: nowIso,
+              },
+              {
+                rank: 10,
+                steamId: "76561198000000012",
+                latestName: "Carol",
+                latestNameRaw: "Carol",
+                countryCode: null,
+                region: "eu-west",
+                map: "all",
+                displayRating: 1520,
+                peakDisplayRating: 1550,
+                mu: 25.5,
+                sigma: 2.5,
+                ordinal: 18,
+                matchesPlayed: 10,
+                wins: 6,
+                losses: 4,
+                draws: 0,
+                winRate: 0.6,
+                isProvisional: false,
+                lastMatchAt: nowIso,
+              },
+            ],
+            total: 5,
+            gametype: "duel",
+            seasonId: "all-time",
+            region: "eu-west",
+            map: "all",
+            provisionalThreshold: 5,
+            q: "",
+            limit: 10,
+            offset: 0,
+          },
+        })),
+      },
+    } as unknown as BotRuntimeContext;
+
+    const payload = await executeTopAction(mockCtx, {
+      discordUserId: "123456789012345678",
+      guildId: null,
+      rawRegion: "eu-west",
+      page: 1,
+    });
+
+    expect(payload.embeds).toHaveLength(1);
+    const embed = payload.embeds![0]!.toJSON() as APIEmbed;
+    const lines = (embed.description ?? "").split("\n");
+
+    expect(lines).toHaveLength(5);
+    expect(lines[0]).toMatch(/^`  —` \*\*ProvTop\*\* — \*\*1820 \(P\)\*\*/);
+    expect(lines[1]).toMatch(/^`# 1` \*\*Alice\*\* — \*\*1750\*\*/);
+    expect(lines[2]).toMatch(/^`  —` \*\*ProvMid\*\* — \*\*1700 \(P\)\*\*/);
+    expect(lines[3]).toMatch(/^`# 2` \*\*Bob\*\* — \*\*1650\*\*/);
+    expect(lines[4]).toMatch(/^`#10` \*\*Carol\*\* — \*\*1520\*\*/);
+    expect(embed.description).not.toContain("#null");
+    expect(embed.description).not.toContain("# 0");
+    expect(embed.description).not.toContain("#0");
   });
 });
 
