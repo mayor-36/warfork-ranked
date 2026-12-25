@@ -458,7 +458,7 @@ void WF_Ranked_ReloadCupAssignmentIfChanged( bool force )
 
             bool modeOk = ( vetoMode == "none" || vetoMode == "ban_first" || vetoMode == "pick_first" );
             bool venueOk = ( vetoVenue == "either" || vetoVenue == "discord_only" || vetoVenue == "ingame_only" );
-            bool statusOk = ( vetoStatus == "pending" || vetoStatus == "in_progress" || vetoStatus == "completed" );
+            bool statusOk = ( vetoStatus == "none" || vetoStatus == "pending" || vetoStatus == "in_progress" || vetoStatus == "completed" );
             bool valid = cupMatchId > 0
                 && competitionId > 0
                 && WF_Series_IsValidBestOf( bestOf )

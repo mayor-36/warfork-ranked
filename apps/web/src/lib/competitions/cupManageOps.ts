@@ -1915,8 +1915,8 @@ export async function applyCupMatchResultOp(
   let desiredWinner: string | null = null;
   let gamesWonByP1 = 0;
   let gamesWonByP2 = 0;
-  let p1Wins = p1Adv;
-  let p2Wins = 0;
+  let p1Wins: number;
+  let p2Wins: number;
 
   if (input.mode === "manual_score") {
     isWalkover = false;

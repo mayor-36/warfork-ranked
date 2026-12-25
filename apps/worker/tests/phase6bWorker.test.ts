@@ -3,7 +3,6 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import type { Server } from "node:http";
 import {
   applyVetoAction,
-  COMPETITION_EVENT_NOTIFY_CHANNEL,
   initializeVetoState,
   type MatchLog,
 } from "@warfork-ranked/shared";
@@ -12,7 +11,6 @@ import {
   cupCeremonialDm,
   cupCeremonialDmResults,
   cupMatches,
-  cupMatchGames,
   cupMatchVetoes,
   type Database,
 } from "@warfork-ranked/db";

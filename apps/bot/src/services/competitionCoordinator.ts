@@ -26,7 +26,6 @@ import {
   type CupCeremonialDmResult,
   type CupMatch,
   type CupMatchGame,
-  type CupMatchVeto,
   type CupSetting,
   type Database,
 } from "@warfork-ranked/db";
