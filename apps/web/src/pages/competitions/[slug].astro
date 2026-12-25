@@ -1,0 +1,84 @@
+---
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import CupDetail from "../../components/competitions/CupDetail.astro";
+import { getDb, getPlayerDb } from "../../lib/db.js";
+import { getWebEnv } from "../../lib/env.js";
+import { getActivePlayerBan } from "../../lib/playerProfileHelpers.js";
+import {
+  appendClearPlayerCookies,
+  hasPlayerSessionCookie,
+  resolvePlayerSession,
+} from "../../lib/playerSession.js";
+import { getPublicCompetitionDetail } from "../../lib/queries/competitions.js";
+
+// Renders user-specific Steam session state, registration controls, and CSRF token.
+Astro.response.headers.set("Cache-Control", "no-store, private");
+
+const env = getWebEnv();
+const rawSlug = (Astro.params.slug ?? "").trim().toLowerCase();
+const detail = await getPublicCompetitionDetail(getDb(), rawSlug, env);
+
+if (!detail) {
+  Astro.response.status = 404;
+}
+
+const hasPlayerCookie = hasPlayerSessionCookie(Astro.request, env);
+let playerSteamId: string | null = null;
+let playerCsrfToken: string | null = null;
+let isPlayerBanned = false;
+
+if (detail && hasPlayerCookie) {
+  const playerDb = getPlayerDb();
+  const session = await resolvePlayerSession(playerDb, Astro.request, env);
+  if (!session) {
+    appendClearPlayerCookies(Astro.response.headers, env);
+  } else {
+    playerSteamId = session.steamId;
+    playerCsrfToken = session.csrfToken;
+    const ban = await getActivePlayerBan(playerDb, session.steamId);
+    isPlayerBanned = ban !== null;
+  }
+}
+
+const noticeCode = Astro.url.searchParams.get("notice");
+const errorCode = Astro.url.searchParams.get("error");
+const pageTitle = detail ? detail.competition.title : "Competition not found";
+const pageDescription = detail?.competition.description ?? undefined;
+---
+
+<BaseLayout title={pageTitle} description={pageDescription}>
+  {!detail ? (
+    <section class="border-border bg-surface mx-auto max-w-lg border p-6">
+      <h1 class="text-ink text-lg font-semibold">Competition not found</h1>
+      <p class="text-muted mt-2 text-sm">
+        This competition does not exist or has not been published yet.
+      </p>
+      <p class="mt-4 text-sm">
+        <a href="/competitions">&larr; All competitions</a>
+      </p>
+    </section>
+  ) : detail.competition.type === "cup" ? (
+    <CupDetail
+      detail={detail}
+      playerSteamId={playerSteamId}
+      playerCsrfToken={playerCsrfToken}
+      isPlayerBanned={isPlayerBanned}
+      noticeCode={noticeCode}
+      errorCode={errorCode}
+    />
+  ) : (
+    <section class="border-border bg-surface mx-auto max-w-lg border p-6">
+      <h1 class="text-ink text-lg font-semibold">{detail.competition.title}</h1>
+      <p class="text-muted mt-2 text-sm">
+        This competition format is not yet supported in the web UI.
+      </p>
+      <p class="mt-4 text-sm">
+        <a href="/competitions">&larr; All competitions</a>
+      </p>
+    </section>
+  )}
+  <script src="/js/competition-time.js" defer></script>
+  {detail && detail.competition.type === "cup" && (
+    <script src="/js/competition-detail.js" defer></script>
+  )}
+</BaseLayout>

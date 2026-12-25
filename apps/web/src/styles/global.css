@@ -414,3 +414,327 @@
 .clip-tl-award { fill: #e8c547; stroke: #0d1015; stroke-width: 1; cursor: pointer; }
 .clip-tl-bookmark { stroke: #5ba4e6; stroke-width: 2.5; }
 .clip-tl-captured:focus, .clip-tl-povkill:focus, .clip-tl-death:focus, .clip-tl-award:focus { outline: 2px solid var(--color-fork); }
+
+/* Phase 6 Competitions: strict-CSP tabs, dialogs, copy feedback & interactive bracket */
+@property --wf-tab-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --wf-tab-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+.wf-tablist {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-snap-type: inline proximity;
+  scroll-padding-inline: 2.5rem;
+  border-bottom: 1px solid var(--color-border);
+  --wf-fade-size: 2.5rem;
+  mask:
+    linear-gradient(black, black) no-clip subtract,
+    linear-gradient(to right, black, transparent) 0 0 / var(--wf-tab-fade-start) 100% no-repeat no-clip,
+    linear-gradient(to right, transparent, black) 100% 0 / var(--wf-tab-fade-end) 100% no-repeat no-clip;
+  animation: wf-tab-fade-start-anim linear both, wf-tab-fade-end-anim linear both;
+  animation-timeline: scroll(self inline);
+  animation-range: 0 var(--wf-fade-size), calc(100% - var(--wf-fade-size)) 100%;
+}
+
+.wf-tablist::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes wf-tab-fade-start-anim {
+  to {
+    --wf-tab-fade-start: var(--wf-fade-size);
+  }
+}
+
+@keyframes wf-tab-fade-end-anim {
+  from {
+    --wf-tab-fade-end: var(--wf-fade-size);
+  }
+}
+
+.wf-tab {
+  position: relative;
+  flex: none;
+  scroll-snap-align: start;
+  padding: 0.65rem 1rem;
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--color-muted);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease;
+}
+
+.wf-tab:hover {
+  color: var(--color-ink);
+}
+
+.wf-tab[aria-selected="true"] {
+  color: var(--color-ink);
+}
+
+.wf-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid var(--color-fork);
+}
+
+/* Native modal dialog (zero inline styles, scroll containment) */
+dialog.wf-dialog {
+  width: min(44rem, calc(100vw - 1.5rem));
+  max-height: calc(100vh - 2rem);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface);
+  color: var(--color-ink);
+  overflow: auto;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+}
+
+dialog.wf-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.wf-dialog::backdrop {
+  background-color: rgba(5, 7, 10, 0.78);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Accessible copy button & status live region */
+.wf-copy {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.wf-copy-button {
+  min-inline-size: 1.5rem;
+  min-block-size: 1.5rem;
+}
+
+.wf-copy-tip {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--color-positive);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  white-space: nowrap;
+}
+
+.wf-copy-button[data-copied] + .wf-copy-tip {
+  opacity: 1;
+}
+
+.wf-copy-button[data-failed] + .wf-copy-tip {
+  color: var(--color-negative);
+  opacity: 1;
+}
+
+/* Interactive bracket viewport (strict-CSP zoom presets + drag-to-pan) */
+.wf-bracket-viewport {
+  position: relative;
+  overflow: auto;
+  max-height: 75vh;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-canvas);
+  cursor: grab;
+  user-select: none;
+}
+
+.wf-bracket-viewport.wf-bracket-dragging {
+  cursor: grabbing;
+}
+
+.wf-bracket-canvas {
+  display: flex;
+  flex-direction: column;
+  gap: 2rem;
+  padding: 1.25rem;
+  width: max-content;
+  min-width: 100%;
+  transform-origin: top left;
+}
+
+.wf-bracket-canvas[data-zoom="50"] { zoom: 0.5; }
+.wf-bracket-canvas[data-zoom="65"] { zoom: 0.65; }
+.wf-bracket-canvas[data-zoom="75"] { zoom: 0.75; }
+.wf-bracket-canvas[data-zoom="85"] { zoom: 0.85; }
+.wf-bracket-canvas[data-zoom="100"] { zoom: 1; }
+.wf-bracket-canvas[data-zoom="115"] { zoom: 1.15; }
+.wf-bracket-canvas[data-zoom="125"] { zoom: 1.25; }
+.wf-bracket-canvas[data-zoom="150"] { zoom: 1.5; }
+
+.wf-bracket-section-title {
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+  margin-bottom: 0.75rem;
+}
+
+.wf-bracket-rounds {
+  display: flex;
+  align-items: stretch;
+  gap: 2rem;
+}
+
+.wf-bracket-round {
+  display: flex;
+  flex-direction: column;
+  width: 15.5rem;
+  flex: none;
+}
+
+.wf-bracket-round-header {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--color-muted);
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 0.35rem;
+  margin-bottom: 0.75rem;
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.wf-bracket-round-matches {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: space-around;
+  gap: 0.85rem;
+}
+
+.wf-bracket-match {
+  position: relative;
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-ink);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.wf-bracket-match:hover,
+.wf-bracket-match:focus-visible {
+  border-color: var(--color-fork);
+  background-color: var(--color-surface-hover);
+}
+
+.wf-bracket-match-live {
+  border-color: var(--color-war);
+}
+
+.wf-bracket-match-ready {
+  border-color: rgba(155, 192, 238, 0.55);
+}
+
+.wf-bracket-match-bye {
+  opacity: 0.65;
+  border-style: dashed;
+}
+
+.wf-bracket-slot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  padding: 0.38rem 0.55rem;
+  font-size: 0.82rem;
+}
+
+.wf-bracket-slot + .wf-bracket-slot {
+  border-top: 1px solid var(--color-border);
+}
+
+.wf-bracket-slot-winner {
+  background-color: rgba(99, 194, 155, 0.1);
+}
+
+.wf-bracket-seed {
+  display: inline-block;
+  min-width: 1.4rem;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--color-dim);
+}
+
+.wf-bracket-score {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 700;
+  min-width: 1.1rem;
+  text-align: right;
+}
+
+.wf-bracket-round-connectors .wf-bracket-match::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: -1rem;
+  width: 1rem;
+  border-top: 1px solid var(--color-border-strong);
+  pointer-events: none;
+}
+
+.wf-bracket-round-next .wf-bracket-match::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: -1rem;
+  width: 1rem;
+  border-top: 1px solid var(--color-border-strong);
+  pointer-events: none;
+}
+
+.wf-comp-status-draft { color: var(--color-dim); border-color: var(--color-border); background-color: var(--color-canvas); }
+.wf-comp-status-registration { color: var(--color-fork); border-color: rgba(155, 192, 238, 0.45); background-color: rgba(155, 192, 238, 0.1); }
+.wf-comp-status-check_in { color: var(--color-war); border-color: rgba(238, 164, 164, 0.55); background-color: rgba(238, 164, 164, 0.12); }
+.wf-comp-status-check_in_closed { color: #e8c547; border-color: rgba(232, 197, 71, 0.45); background-color: rgba(232, 197, 71, 0.1); }
+.wf-comp-status-in_progress { color: var(--color-positive); border-color: rgba(99, 194, 155, 0.5); background-color: rgba(99, 194, 155, 0.12); }
+.wf-comp-status-completed { color: var(--color-muted); border-color: var(--color-border-strong); background-color: var(--color-surface-alt); }
+.wf-comp-status-cancelled { color: var(--color-negative); border-color: rgba(224, 130, 130, 0.45); background-color: rgba(224, 130, 130, 0.1); }
+
+/* Match History & Bracket minor helpers */
+.wf-chapter-box {
+  max-height: 11rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.wf-btn-inline-reset {
+  all: unset;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-copy-tip,
+  .wf-tab,
+  .wf-bracket-match {
+    transition: none;
+  }
+}

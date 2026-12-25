@@ -39,6 +39,11 @@ const navLinks = [
     visible: hasPermission(session?.role, "players:moderate"),
   },
   {
+    href: "/admin/competitions",
+    label: "Competitions",
+    visible: hasPermission(session?.role, "competitions:manage"),
+  },
+  {
     href: "/admin/clips",
     label: "Clips",
     visible: hasPermission(session?.role, "clips:manage"),

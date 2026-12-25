@@ -105,6 +105,18 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		reverse_proxy web:4321
 	}
 
+	@player_competition_actions path_regexp player_competition_actions ^/competitions/(manage(/.*)?|[a-z0-9-]+/(register|checkin|manage)(/.*)?)$
+	handle @player_competition_actions {
+		request_body {
+			max_size 64KB
+		}
+
+		@disallowed_competition_methods not method GET HEAD POST
+		respond @disallowed_competition_methods "Method Not Allowed" 405
+
+		reverse_proxy web:4321
+	}
+
 	@analytics_bare path /analytics
 	redir @analytics_bare /analytics/ 308
 

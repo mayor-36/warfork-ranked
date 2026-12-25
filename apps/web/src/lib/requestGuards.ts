@@ -34,6 +34,8 @@ const PLAYER_CLIP_ACTION_REGEX = /^\/clips\/\d{1,10}\/(actions|export)\/?$/;
 const PLAYER_MATCH_FLAG_REGEX = /^\/matches\/\d{1,10}\/flag\/?$/;
 const PLAYER_MATCH_FLAG_STATUS_REGEX = /^\/profile\/match-flag-status\/?$/;
 const MATCH_DEMO_DOWNLOAD_REGEX = /^\/matches\/\d{1,10}\/demo\/?$/;
+const PLAYER_COMPETITION_ACTION_REGEX =
+  /^\/competitions\/(manage(\/.*)?|[a-z0-9-]+\/(register|checkin|manage)(\/.*)?)$/;
 
 export function isMatchDemoDownloadPath(pathname: string): boolean {
   return MATCH_DEMO_DOWNLOAD_REGEX.test(pathname);
@@ -55,17 +57,23 @@ export function isPlayerMatchFlagPath(pathname: string): boolean {
   return PLAYER_MATCH_FLAG_REGEX.test(pathname);
 }
 
+export function isPlayerCompetitionActionPath(pathname: string): boolean {
+  return PLAYER_COMPETITION_ACTION_REGEX.test(pathname);
+}
+
 export function isPlayerActionPath(pathname: string): boolean {
   return (
     isPlayerClipActionPath(pathname) ||
     isPlayerProfilePath(pathname) ||
-    isPlayerMatchFlagPath(pathname)
+    isPlayerMatchFlagPath(pathname) ||
+    isPlayerCompetitionActionPath(pathname)
   );
 }
 
 export type RateLimiterBucket =
   | "demoDownload"
   | "matchFlag"
+  | "competitionAction"
   | "profileAction"
   | "profileRead"
   | "clipAction"
@@ -83,6 +91,9 @@ export function selectRateLimiterBucket(
   }
   if (isPlayerMatchFlagPath(pathname)) {
     return "matchFlag";
+  }
+  if (isPlayerCompetitionActionPath(pathname)) {
+    return "competitionAction";
   }
   if (isPlayerMatchFlagStatusPath(pathname)) {
     return "profileRead";

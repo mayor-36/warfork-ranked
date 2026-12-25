@@ -1,0 +1,1433 @@
+---
+import { getRegionLabel } from "@warfork-ranked/shared";
+import CountryFlag from "../CountryFlag.astro";
+import WarforkName from "../WarforkName.astro";
+import { formatBytes, formatUtcTimestamp } from "../../lib/format.js";
+import {
+  formatBestOfSummary,
+  formatExpiryCountdown,
+  getCompetitionStatusLabel,
+  getCupFormatLabel,
+  getGameSourceLabel,
+  getMatchStatusLabel,
+  getRegistrationStatusLabel,
+  getVodStatusLabel,
+  resolveCompetitionError,
+  resolveCompetitionNotice,
+} from "../../lib/competitions/messages.js";
+import type {
+  PublicCompetitionDetail,
+  PublicCupMatchItem,
+  PublicCupRegistrationItem,
+  PublicPlayerIdentity,
+} from "../../lib/queries/competitions.js";
+
+interface Props {
+  detail: PublicCompetitionDetail;
+  playerSteamId: string | null;
+  playerCsrfToken: string | null;
+  isPlayerBanned: boolean;
+  noticeCode: string | null;
+  errorCode: string | null;
+}
+
+const {
+  detail,
+  playerSteamId,
+  playerCsrfToken,
+  isPlayerBanned,
+  noticeCode,
+  errorCode,
+} = Astro.props;
+
+const { competition: comp, registrations, matches, matchHistory, mappool, servers } =
+  detail;
+const cup = comp.cup;
+
+const noticeMessage = resolveCompetitionNotice(noticeCode);
+const errorMessage = resolveCompetitionError(errorCode);
+
+const myReg: PublicCupRegistrationItem | null = playerSteamId
+  ? (registrations.find((r) => r.player.steamId === playerSteamId) ?? null)
+  : null;
+
+const canRegisterStatus =
+  comp.status === "registration" || comp.status === "check_in";
+const canWithdrawStatus =
+  comp.status === "registration" ||
+  comp.status === "check_in" ||
+  comp.status === "check_in_closed";
+const bracketLocked = cup?.bracketGeneratedAt !== null && cup?.bracketGeneratedAt !== undefined;
+const willJoinWaitlist = cup ? cup.mainCount >= cup.maxPlayers : false;
+
+const checkInOpenMs = cup ? Date.parse(cup.checkInOpensAt) : NaN;
+const checkInCloseMs = cup ? Date.parse(cup.checkInClosesAt) : NaN;
+const startsAtMs = Date.parse(comp.startsAt);
+const nowMs = Date.now();
+
+let countdownTarget: string | null = null;
+let countdownLabel = "";
+let countdownDone = "";
+if (comp.status === "registration" && Number.isFinite(checkInOpenMs) && checkInOpenMs > nowMs) {
+  countdownTarget = cup!.checkInOpensAt;
+  countdownLabel = "Check-in opens in";
+  countdownDone = "Check-in window reached";
+} else if (comp.status === "check_in" && Number.isFinite(checkInCloseMs) && checkInCloseMs > nowMs) {
+  countdownTarget = cup!.checkInClosesAt;
+  countdownLabel = "Check-in closes in";
+  countdownDone = "Check-in closing";
+} else if (
+  (comp.status === "registration" ||
+    comp.status === "check_in" ||
+    comp.status === "check_in_closed") &&
+  Number.isFinite(startsAtMs) &&
+  startsAtMs > nowMs
+) {
+  countdownTarget = comp.startsAt;
+  countdownLabel = "Starts in";
+  countdownDone = "Starting now";
+}
+
+// Group bracket matches by section -> roundNumber
+interface RoundColumn {
+  roundNumber: number;
+  label: string;
+  bestOf: number;
+  matches: PublicCupMatchItem[];
+}
+
+interface BracketSectionGroup {
+  key: string;
+  title: string;
+  rounds: RoundColumn[];
+}
+
+function buildSectionRounds(
+  sectionMatches: readonly PublicCupMatchItem[],
+): RoundColumn[] {
+  const byRound = new Map<number, PublicCupMatchItem[]>();
+  for (const m of sectionMatches) {
+    const arr = byRound.get(m.roundNumber) ?? [];
+    arr.push(m);
+    byRound.set(m.roundNumber, arr);
+  }
+  const roundNums = [...byRound.keys()].sort((a, b) => a - b);
+  return roundNums.map((num) => {
+    const list = (byRound.get(num) ?? []).sort((a, b) => a.matchOrder - b.matchOrder);
+    const first = list[0]!;
+    return {
+      roundNumber: num,
+      label: first.stageLabel,
+      bestOf: first.bestOf,
+      matches: list,
+    };
+  });
+}
+
+const winnersMatches = matches.filter((m) => m.bracketSection === "winners");
+const losersMatches = matches.filter((m) => m.bracketSection === "losers");
+const grandFinalMatches = matches.filter((m) => m.bracketSection === "grand_final");
+const thirdPlaceMatches = matches.filter((m) => m.bracketSection === "third_place");
+
+const bracketSections: BracketSectionGroup[] = [];
+if (winnersMatches.length > 0) {
+  bracketSections.push({
+    key: "winners",
+    title: cup?.format === "double_elim" ? "Winners Bracket" : "Main Bracket",
+    rounds: buildSectionRounds(winnersMatches),
+  });
+}
+if (losersMatches.length > 0) {
+  bracketSections.push({
+    key: "losers",
+    title: "Losers Bracket",
+    rounds: buildSectionRounds(losersMatches),
+  });
+}
+if (grandFinalMatches.length > 0) {
+  bracketSections.push({
+    key: "grand_final",
+    title: "Grand Finals",
+    rounds: buildSectionRounds(grandFinalMatches),
+  });
+}
+if (thirdPlaceMatches.length > 0) {
+  bracketSections.push({
+    key: "third_place",
+    title: "3rd Place Decider",
+    rounds: buildSectionRounds(thirdPlaceMatches),
+  });
+}
+
+const bracketSig = `${comp.status}|${matches
+  .map((m) => `${m.matchKey}:${m.status}:${m.player1Wins}-${m.player2Wins}:${m.games.length}`)
+  .join(",")}`;
+
+const sortedRegistrations = [...registrations].sort((a, b) => {
+  const rankStatus = (s: string, w: boolean): number => {
+    if (s === "checked_in" && !w) return 0;
+    if (s === "checked_in" && w) return 1;
+    if (s === "registered") return 2;
+    if (s === "waitlisted") return 3;
+    if (s === "no_show") return 4;
+    if (s === "withdrawn") return 5;
+    return 6;
+  };
+  if (a.seed !== null && b.seed !== null) return a.seed - b.seed;
+  if (a.seed !== null) return -1;
+  if (b.seed !== null) return 1;
+  const rs = rankStatus(a.status, a.wasWaitlisted) - rankStatus(b.status, b.wasWaitlisted);
+  if (rs !== 0) return rs;
+  if (a.waitlistPosition !== null && b.waitlistPosition !== null) {
+    return a.waitlistPosition - b.waitlistPosition;
+  }
+  return Date.parse(a.registeredAt) - Date.parse(b.registeredAt);
+});
+
+const historyMaps = [...new Set(matchHistory.map((g) => g.mapName).filter((m): m is string => Boolean(m)))].sort();
+
+function renderRegBadgeClass(status: string): string {
+  switch (status) {
+    case "checked_in":
+      return "border-positive/50 bg-positive/10 text-positive";
+    case "registered":
+      return "border-fork/50 bg-fork/10 text-fork";
+    case "waitlisted":
+      return "border-war/50 bg-war/10 text-war";
+    case "disqualified":
+      return "border-negative/50 bg-negative/10 text-negative";
+    default:
+      return "border-border bg-canvas text-dim";
+  }
+}
+
+function getPlayerLink(p: PublicPlayerIdentity | null): string | null {
+  if (!p || p.profileHidden) return null;
+  return `/players/${encodeURIComponent(p.steamId)}`;
+}
+
+const defaultLeaderboardRegion = comp.regions[0] ?? null;
+
+const focusgroupTablistAttrs = { focusgroup: "tablist nomemory" } as Record<string, string>;
+const focusgroupStartAttrs = { focusgroupstart: "" } as Record<string, string>;
+const hiddenUntilFoundAttrs = { hidden: "until-found" } as Record<string, string>;
+const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
+---
+
+<div
+  class="space-y-6"
+  data-competition-detail-root
+  data-poll-slug={comp.slug}
+  data-comp-status={comp.status}
+  data-has-active-vod={String(detail.hasActiveVodRender)}
+  data-bracket-sig={bracketSig}
+>
+  <div class="text-dim tabular-mono flex items-center gap-2 text-sm">
+    <a href="/competitions" class="text-muted hover:text-fork">competitions</a>
+    <span>/</span>
+    <span class="text-ink">{comp.slug}</span>
+  </div>
+
+  {noticeMessage && (
+    <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+      {noticeMessage}
+    </div>
+  )}
+  {errorMessage && (
+    <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+      {errorMessage}
+    </div>
+  )}
+
+  <div
+    data-live-update-banner
+    hidden
+    class="border-fork/60 bg-fork/10 text-ink flex flex-wrap items-center justify-between gap-3 border px-4 py-2.5 text-sm"
+  >
+    <span>New bracket or VOD updates are available.</span>
+    <button
+      type="button"
+      data-live-refresh-btn
+      class="border-fork text-fork hover:bg-fork/20 cursor-pointer border px-3 py-1 text-xs font-semibold"
+    >
+      Refresh Page
+    </button>
+  </div>
+
+  {/* Header & Registration / Check-In Banner */}
+  <section class="border-border bg-surface border">
+    <div class="wf-accent-rule h-[2px] w-full opacity-80" aria-hidden="true"></div>
+    <div class="space-y-4 p-5">
+      <div class="flex flex-wrap items-center gap-2">
+        <span
+          class:list={[
+            "tabular-mono border px-2 py-0.5 text-xs font-semibold uppercase",
+            `wf-comp-status-${comp.status}`,
+          ]}
+        >
+          {getCompetitionStatusLabel(comp.status)}
+        </span>
+        {cup && (
+          <span class="border-border bg-canvas text-ink tabular-mono border px-2 py-0.5 text-xs">
+            {getCupFormatLabel(cup.format)}
+          </span>
+        )}
+        <span class="border-border bg-canvas text-fork tabular-mono border px-2 py-0.5 text-xs font-semibold">
+          {comp.superRegionLabel}
+        </span>
+        <span class="text-dim tabular-mono text-xs">
+          {comp.regions.map((r) => getRegionLabel(r)).join(", ")}
+        </span>
+        {countdownTarget && (
+          <span
+            class="border-war/50 bg-war/10 text-war tabular-mono ml-auto border px-2 py-0.5 text-xs font-semibold"
+            data-countdown-target={countdownTarget}
+            data-countdown-label={countdownLabel}
+            data-countdown-done={countdownDone}
+          >
+            {countdownLabel} —
+          </span>
+        )}
+      </div>
+
+      <div class="space-y-1.5">
+        <h1 class="text-ink text-2xl font-bold tracking-tight">{comp.title}</h1>
+        {comp.description && (
+          <p class="text-muted max-w-3xl text-sm leading-relaxed">
+            {comp.description}
+          </p>
+        )}
+      </div>
+
+      {cup && (
+        <div class="border-border bg-canvas/60 grid gap-3 border p-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <div class="text-dim uppercase tracking-wider">Starts</div>
+            <time datetime={comp.startsAt} data-local-time class="text-ink tabular-mono mt-0.5 block font-medium">
+              {formatUtcTimestamp(comp.startsAt)}
+            </time>
+          </div>
+          <div>
+            <div class="text-dim uppercase tracking-wider">Check-In Window</div>
+            <div class="text-ink tabular-mono mt-0.5">
+              <time datetime={cup.checkInOpensAt} data-local-time>
+                {formatUtcTimestamp(cup.checkInOpensAt)}
+              </time>
+            </div>
+          </div>
+          <div>
+            <div class="text-dim uppercase tracking-wider">Players</div>
+            <div class="text-ink tabular-mono mt-0.5 font-medium">
+              {cup.mainCount} / {cup.maxPlayers}
+              <span class="text-muted font-normal">
+                {" "}(min {cup.minPlayers})
+              </span>
+              {cup.checkedInCount > 0 && (
+                <span class="text-positive"> · {cup.checkedInCount} in</span>
+              )}
+              {cup.waitlistCount > 0 && (
+                <span class="text-war"> · {cup.waitlistCount} waitlisted</span>
+              )}
+            </div>
+          </div>
+          <div>
+            <div class="text-dim uppercase tracking-wider">Series Format</div>
+            <div class="text-ink tabular-mono mt-0.5">
+              {formatBestOfSummary(cup.format, cup.bestOfRules)}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {comp.status === "completed" && comp.winner && (
+        <div class="border-positive/40 bg-positive/10 grid gap-3 border p-3 text-sm sm:grid-cols-3">
+          <div>
+            <div class="text-positive tabular-mono text-[11px] font-semibold uppercase tracking-wider">Champion</div>
+            <div class="text-ink mt-0.5 font-semibold">
+              {getPlayerLink(comp.winner) ? (
+                <a href={getPlayerLink(comp.winner)!} class="text-ink hover:text-fork no-underline hover:underline">
+                  <WarforkName raw={comp.winner.nameRaw} />
+                </a>
+              ) : (
+                <WarforkName raw={comp.winner.nameRaw} />
+              )}
+            </div>
+          </div>
+          {comp.runnerUp && (
+            <div>
+              <div class="text-muted tabular-mono text-[11px] font-semibold uppercase tracking-wider">Runner-Up</div>
+              <div class="text-ink mt-0.5 font-medium">
+                {getPlayerLink(comp.runnerUp) ? (
+                  <a href={getPlayerLink(comp.runnerUp)!} class="text-ink hover:text-fork no-underline hover:underline">
+                    <WarforkName raw={comp.runnerUp.nameRaw} />
+                  </a>
+                ) : (
+                  <WarforkName raw={comp.runnerUp.nameRaw} />
+                )}
+              </div>
+            </div>
+          )}
+          {comp.thirdPlace && (
+            <div>
+              <div class="text-war tabular-mono text-[11px] font-semibold uppercase tracking-wider">3rd Place</div>
+              <div class="text-ink mt-0.5 font-medium">
+                {getPlayerLink(comp.thirdPlace) ? (
+                  <a href={getPlayerLink(comp.thirdPlace)!} class="text-ink hover:text-fork no-underline hover:underline">
+                    <WarforkName raw={comp.thirdPlace.nameRaw} />
+                  </a>
+                ) : (
+                  <WarforkName raw={comp.thirdPlace.nameRaw} />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Player Registration / Check-In CTA Strip */}
+      {comp.status !== "completed" && comp.status !== "cancelled" && (
+        <div class="border-border bg-surface-alt flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-sm">
+          {!playerSteamId ? (
+            <>
+              <span class="text-muted">
+                Sign in with Steam to register, join the waitlist, or check in for this cup.
+              </span>
+              <a
+                href={`/auth/steam/login?next=${encodeURIComponent(`/competitions/${comp.slug}`)}`}
+                rel="nofollow"
+                class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 border px-4 py-1.5 font-semibold no-underline hover:no-underline"
+              >
+                Sign in with Steam
+              </a>
+            </>
+          ) : isPlayerBanned ? (
+            <div class="text-negative font-medium">
+              Your account is currently banned and cannot register or check in for competitions.
+            </div>
+          ) : myReg?.status === "disqualified" ? (
+            <div class="text-negative font-medium">
+              You have been disqualified from this cup.
+            </div>
+          ) : myReg?.status === "checked_in" ? (
+            <>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="border-positive/50 bg-positive/10 text-positive tabular-mono border px-2 py-0.5 text-xs font-semibold uppercase">
+                  Checked In
+                </span>
+                <span class="text-muted text-xs">
+                  {myReg.wasWaitlisted && myReg.waitlistPosition !== null
+                    ? `Checked in on waitlist (#${myReg.waitlistPosition}) — promoted in signup order if a main spot opens.`
+                    : "Your spot is confirmed for bracket launch."}
+                </span>
+              </div>
+              {!bracketLocked && canWithdrawStatus && playerCsrfToken && (
+                <form method="post" action={`/competitions/${comp.slug}/register`}>
+                  <input type="hidden" name="_csrf" value={playerCsrfToken} />
+                  <input type="hidden" name="action" value="withdraw" />
+                  <button
+                    type="submit"
+                    class="border-border text-muted hover:border-negative hover:text-negative cursor-pointer border px-3 py-1 text-xs font-medium"
+                  >
+                    Withdraw
+                  </button>
+                </form>
+              )}
+            </>
+          ) : myReg?.status === "registered" || myReg?.status === "waitlisted" ? (
+            <>
+              <div class="flex flex-wrap items-center gap-2">
+                <span
+                  class:list={[
+                    "tabular-mono border px-2 py-0.5 text-xs font-semibold uppercase",
+                    renderRegBadgeClass(myReg.status),
+                  ]}
+                >
+                  {myReg.status === "waitlisted" && myReg.waitlistPosition !== null
+                    ? `Waitlist #${myReg.waitlistPosition}`
+                    : "Registered"}
+                </span>
+                <span class="text-muted text-xs">
+                  {comp.status === "check_in"
+                    ? myReg.status === "waitlisted"
+                      ? "Check in now to be eligible for waitlist promotion when check-in closes."
+                      : "Check-in is open! Confirm your spot before check-in closes."
+                    : myReg.status === "waitlisted"
+                      ? "You can still check in during check-in to move up if players miss check-in."
+                      : "Return when check-in opens to confirm your spot."}
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                {comp.status === "check_in" && !bracketLocked && playerCsrfToken && (
+                  <form method="post" action={`/competitions/${comp.slug}/checkin`}>
+                    <input type="hidden" name="_csrf" value={playerCsrfToken} />
+                    <button
+                      type="submit"
+                      class="border-war bg-war/20 text-war hover:bg-war/30 cursor-pointer border px-4 py-1.5 font-semibold"
+                    >
+                      {myReg.status === "waitlisted" && myReg.waitlistPosition !== null
+                        ? `Check In (Waitlist #${myReg.waitlistPosition})`
+                        : "Check In Now"}
+                    </button>
+                  </form>
+                )}
+                {!bracketLocked && canWithdrawStatus && playerCsrfToken && (
+                  <form method="post" action={`/competitions/${comp.slug}/register`}>
+                    <input type="hidden" name="_csrf" value={playerCsrfToken} />
+                    <input type="hidden" name="action" value="withdraw" />
+                    <button
+                      type="submit"
+                      class="border-border text-muted hover:border-negative hover:text-negative cursor-pointer border px-3 py-1 text-xs font-medium"
+                    >
+                      Withdraw
+                    </button>
+                  </form>
+                )}
+              </div>
+            </>
+          ) : canRegisterStatus && !bracketLocked && playerCsrfToken ? (
+            <>
+              <span class="text-muted text-xs">
+                {willJoinWaitlist
+                  ? `Main roster is full (${cup?.mainCount}/${cup?.maxPlayers}). Signing up places you on the ordered waitlist.`
+                  : `${cup ? cup.maxPlayers - cup.mainCount : 0} main roster spot${cup && cup.maxPlayers - cup.mainCount === 1 ? "" : "s"} remaining.`}
+              </span>
+              <form method="post" action={`/competitions/${comp.slug}/register`}>
+                <input type="hidden" name="_csrf" value={playerCsrfToken} />
+                <input type="hidden" name="action" value="register" />
+                <button
+                  type="submit"
+                  class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 font-semibold"
+                >
+                  {willJoinWaitlist ? "Join Waitlist" : "Register for Cup"}
+                </button>
+              </form>
+            </>
+          ) : (
+            <span class="text-muted text-xs">
+              {bracketLocked
+                ? "The bracket is locked and registration is closed."
+                : "Registration is currently closed."}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  </section>
+
+  {/* Tabs: Bracket, Participants & Seeds, Match History */}
+  <div data-comp-tabs class="space-y-4">
+    <div
+      class="wf-tablist"
+      role="tablist"
+      aria-label="Competition sections"
+      {...focusgroupTablistAttrs}
+    >
+      <button
+        type="button"
+        id="tab-bracket"
+        class="wf-tab"
+        role="tab"
+        aria-selected="true"
+        data-tab-key="bracket"
+        {...focusgroupStartAttrs}
+      >
+        Bracket
+      </button>
+      <button
+        type="button"
+        id="tab-participants"
+        class="wf-tab"
+        role="tab"
+        aria-selected="false"
+        tabindex="-1"
+        data-tab-key="participants"
+      >
+        Participants &amp; Seeds ({registrations.filter((r) => r.status !== "withdrawn").length})
+      </button>
+      <button
+        type="button"
+        id="tab-history"
+        class="wf-tab"
+        role="tab"
+        aria-selected="false"
+        tabindex="-1"
+        data-tab-key="history"
+      >
+        Match History ({matchHistory.length})
+      </button>
+    </div>
+
+    {/* Bracket Panel */}
+    <div
+      role="tabpanel"
+      aria-labelledby="tab-bracket"
+      tabindex="0"
+      data-tab-panel="bracket"
+    >
+      {matches.length === 0 ? (
+        <div class="border-border bg-surface text-muted border px-4 py-8 text-center text-sm">
+          <p class="text-ink font-medium">Bracket not generated yet.</p>
+          {cup && (
+            <p class="mt-1 text-xs">
+              Check-in closes at{" "}
+              <time datetime={cup.checkInClosesAt} data-local-time class="text-ink tabular-mono">
+                {formatUtcTimestamp(cup.checkInClosesAt)}
+              </time>
+              . Seeds and matchups appear here once the host launches the bracket.
+            </p>
+          )}
+        </div>
+      ) : (
+        <div class="space-y-3">
+          <div class="border-border bg-surface flex flex-wrap items-center justify-between gap-2 border px-3 py-2 text-xs">
+            <div class="flex flex-wrap items-center gap-1.5">
+              {bracketSections.map((sec) => (
+                <button
+                  type="button"
+                  data-bracket-jump={sec.key}
+                  class="border-border bg-canvas text-muted hover:border-fork hover:text-ink cursor-pointer border px-2 py-1 font-medium"
+                >
+                  {sec.title}
+                </button>
+              ))}
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-bracket-zoom-action="out"
+                aria-label="Zoom out bracket"
+                class="border-border bg-canvas text-ink hover:border-fork cursor-pointer border px-2 py-1 font-mono"
+              >
+                -
+              </button>
+              <span data-bracket-zoom-label class="tabular-mono text-muted min-w-[3rem] text-center">
+                100%
+              </span>
+              <button
+                type="button"
+                data-bracket-zoom-action="in"
+                aria-label="Zoom in bracket"
+                class="border-border bg-canvas text-ink hover:border-fork cursor-pointer border px-2 py-1 font-mono"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                data-bracket-zoom-action="reset"
+                class="border-border bg-canvas text-muted hover:border-fork hover:text-ink cursor-pointer border px-2 py-1"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+
+          <div class="wf-bracket-viewport" data-bracket-viewport>
+            <div class="wf-bracket-canvas" data-bracket-canvas data-zoom="100">
+              {bracketSections.map((section) => (
+                <section data-bracket-section={section.key}>
+                  <h2 class="wf-bracket-section-title">{section.title}</h2>
+                  <div class="wf-bracket-rounds">
+                    {section.rounds.map((round, roundIdx) => (
+                      <div
+                        class:list={[
+                          "wf-bracket-round",
+                          roundIdx < section.rounds.length - 1 ? "wf-bracket-round-connectors" : "",
+                          roundIdx > 0 ? "wf-bracket-round-next" : "",
+                        ]}
+                      >
+                        <div class="wf-bracket-round-header">
+                          <span>{round.label}</span>
+                          <span class="tabular-mono text-dim">Bo{round.bestOf}</span>
+                        </div>
+                        <div class="wf-bracket-round-matches">
+                          {round.matches.map((m) => {
+                            const p1Won = m.winnerSteamId !== null && m.winnerSteamId === m.player1?.steamId;
+                            const p2Won = m.winnerSteamId !== null && m.winnerSteamId === m.player2?.steamId;
+                            const hasReadyVod = m.vods.some((v) => v.status === "ready" && v.downloadUrl);
+                            const hasActiveVod = m.vods.some((v) => v.status === "queued" || v.status === "rendering");
+                            const matchStateClass =
+                              m.status === "in_progress"
+                                ? "wf-bracket-match-live"
+                                : m.status === "ready"
+                                  ? "wf-bracket-match-ready"
+                                  : m.status === "bye"
+                                    ? "wf-bracket-match-bye"
+                                    : "";
+
+                            return (
+                              <button
+                                type="button"
+                                class:list={["wf-bracket-match", matchStateClass]}
+                                data-match-open={m.matchKey}
+                                data-match-stage={m.stageLabel}
+                                aria-label={`Inspect ${m.stageLabel} ${m.matchKey}`}
+                              >
+                                <div class="border-border bg-surface-alt/70 flex items-center justify-between gap-2 border-b px-2 py-1 text-[10px] uppercase tracking-wider">
+                                  <span class="tabular-mono text-dim">
+                                    {m.matchKey} · Bo{m.bestOf}
+                                  </span>
+                                  <span class="flex items-center gap-1.5">
+                                    {m.isWalkover && <span class="text-war font-semibold">WO</span>}
+                                    {hasActiveVod && <span class="text-fork font-semibold">VOD…</span>}
+                                    {!hasActiveVod && (hasReadyVod || m.externalVodUrl) && (
+                                      <span class="text-positive font-semibold">VOD</span>
+                                    )}
+                                    <span
+                                      class:list={[
+                                        "tabular-mono font-semibold",
+                                        m.status === "in_progress"
+                                          ? "text-war"
+                                          : m.status === "ready"
+                                            ? "text-fork"
+                                            : m.status === "completed"
+                                              ? "text-positive"
+                                              : "text-dim",
+                                      ]}
+                                    >
+                                      {m.matchKey === "GF-2" && m.status === "pending"
+                                        ? "If Needed"
+                                        : m.matchKey === "GF-2" && m.status === "bye"
+                                          ? "Not Needed"
+                                          : getMatchStatusLabel(m.status)}
+                                    </span>
+                                  </span>
+                                </div>
+
+                                <div
+                                  class:list={[
+                                    "wf-bracket-slot",
+                                    p1Won ? "wf-bracket-slot-winner" : "",
+                                  ]}
+                                >
+                                  <span class="flex min-w-0 items-center gap-1 truncate">
+                                    <span class="wf-bracket-seed">
+                                      {m.player1Seed !== null ? `#${m.player1Seed}` : "—"}
+                                    </span>
+                                    {m.player1 ? (
+                                      <span class="truncate font-medium">
+                                        <WarforkName raw={m.player1.nameRaw} />
+                                      </span>
+                                    ) : (
+                                      <span class="text-dim italic">
+                                        {m.status === "bye" ? "BYE" : "TBD"}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span
+                                    class:list={[
+                                      "wf-bracket-score",
+                                      p1Won ? "text-positive" : p2Won ? "text-muted" : "text-ink",
+                                    ]}
+                                  >
+                                    {m.player1 ? m.player1Wins : ""}
+                                  </span>
+                                </div>
+
+                                <div
+                                  class:list={[
+                                    "wf-bracket-slot",
+                                    p2Won ? "wf-bracket-slot-winner" : "",
+                                  ]}
+                                >
+                                  <span class="flex min-w-0 items-center gap-1 truncate">
+                                    <span class="wf-bracket-seed">
+                                      {m.player2Seed !== null ? `#${m.player2Seed}` : "—"}
+                                    </span>
+                                    {m.player2 ? (
+                                      <span class="truncate font-medium">
+                                        <WarforkName raw={m.player2.nameRaw} />
+                                      </span>
+                                    ) : (
+                                      <span class="text-dim italic">
+                                        {m.status === "bye" ? "BYE" : "TBD"}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span
+                                    class:list={[
+                                      "wf-bracket-score",
+                                      p2Won ? "text-positive" : p1Won ? "text-muted" : "text-ink",
+                                    ]}
+                                  >
+                                    {m.player2 ? m.player2Wins : ""}
+                                  </span>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              ))}
+            </div>
+          </div>
+
+          <p class="text-dim text-xs">
+            Drag to pan, use +/- (or Ctrl+scroll) to zoom, and click any match for map scores, demos, and VODs.
+          </p>
+        </div>
+      )}
+    </div>
+
+    {/* Participants & Seeds Panel */}
+    <div
+      role="tabpanel"
+      aria-labelledby="tab-participants"
+      data-tab-panel="participants"
+      {...hiddenUntilFoundAttrs}
+    >
+      <div class="border-border bg-surface overflow-hidden border">
+        {sortedRegistrations.length === 0 ? (
+          <div class="text-muted px-4 py-8 text-center text-sm">
+            No players have registered yet.
+          </div>
+        ) : (
+          <div class="overflow-x-auto">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-right">Seed</th>
+                  <th class="text-left">Player</th>
+                  <th class="text-left">Status</th>
+                  <th class="text-right">Rating Snapshot</th>
+                  <th class="text-right">Registered</th>
+                  <th class="text-right">Checked In</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sortedRegistrations.map((reg) => {
+                  const playerLink = getPlayerLink(reg.player);
+                  return (
+                    <tr>
+                      <td class="tabular-mono text-right font-semibold">
+                        {reg.seed !== null ? `#${reg.seed}` : "—"}
+                      </td>
+                      <td>
+                        <div class="inline-flex items-center gap-2">
+                          <CountryFlag code={reg.player.countryCode} />
+                          {playerLink ? (
+                            <a
+                              href={playerLink}
+                              class="text-ink hover:text-fork font-medium no-underline hover:underline"
+                            >
+                              <WarforkName raw={reg.player.nameRaw} />
+                            </a>
+                          ) : (
+                            <span class="font-medium">
+                              <WarforkName raw={reg.player.nameRaw} />
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <span
+                          class:list={[
+                            "tabular-mono inline-block border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
+                            renderRegBadgeClass(reg.status),
+                          ]}
+                        >
+                          {reg.status === "waitlisted" && reg.waitlistPosition !== null
+                            ? `Waitlist #${reg.waitlistPosition}`
+                            : getRegistrationStatusLabel(reg.status)}
+                        </span>
+                        {reg.status === "checked_in" && reg.wasWaitlisted && reg.waitlistPosition !== null && (
+                          <span class="text-dim tabular-mono ml-1 text-[11px]">
+                            (WL #{reg.waitlistPosition})
+                          </span>
+                        )}
+                      </td>
+                      <td class="tabular-mono text-right text-xs">
+                        {reg.seedRatingSnapshot !== null ? (
+                          <span>
+                            <span class="text-ink font-semibold">{reg.seedRatingSnapshot}</span>
+                            {reg.seedRegionSnapshot && (
+                              <span class="text-dim ml-1">
+                                ({getRegionLabel(reg.seedRegionSnapshot)})
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span class="text-dim">Unrated</span>
+                        )}
+                      </td>
+                      <td class="text-muted tabular-mono text-right text-xs">
+                        <time datetime={reg.registeredAt} data-local-time>
+                          {formatUtcTimestamp(reg.registeredAt)}
+                        </time>
+                      </td>
+                      <td class="text-muted tabular-mono text-right text-xs">
+                        {reg.checkedInAt ? (
+                          <time datetime={reg.checkedInAt} data-local-time>
+                            {formatUtcTimestamp(reg.checkedInAt)}
+                          </time>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+
+    {/* Match History Panel */}
+    <div
+      role="tabpanel"
+      aria-labelledby="tab-history"
+      data-tab-panel="history"
+      {...hiddenUntilFoundAttrs}
+    >
+      <div class="space-y-3">
+        <div class="border-border bg-surface flex flex-wrap items-center gap-3 border px-3 py-2.5 text-sm">
+          <input
+            type="search"
+            data-history-search
+            placeholder="Filter player, match key, or map..."
+            aria-label="Filter match history"
+            class="border-border bg-canvas text-ink min-w-[14rem] flex-1 border px-2.5 py-1 text-xs"
+          />
+          <select
+            data-history-map
+            aria-label="Filter by map"
+            class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+          >
+            <option value="">All maps</option>
+            {historyMaps.map((m) => (
+              <option value={m}>{m}</option>
+            ))}
+          </select>
+          <select
+            data-history-source
+            aria-label="Filter by source"
+            class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+          >
+            <option value="">All sources</option>
+            <option value="auto_pulled">Auto-pulled</option>
+            <option value="manual_linked">Manual linked</option>
+            <option value="manual_score">Manual score</option>
+          </select>
+          <span data-history-count class="text-dim tabular-mono ml-auto text-xs">
+            {matchHistory.length} game{matchHistory.length === 1 ? "" : "s"}
+          </span>
+        </div>
+
+        <div class="border-border bg-surface overflow-hidden border">
+          {matchHistory.length === 0 ? (
+            <div class="text-muted px-4 py-8 text-center text-sm">
+              No games recorded for this competition yet.
+            </div>
+          ) : (
+            <div class="overflow-x-auto">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-left">Played</th>
+                    <th class="text-left">Series</th>
+                    <th class="text-left">Map</th>
+                    <th class="text-left">Matchup</th>
+                    <th class="text-center">Score</th>
+                    <th class="text-left">Source</th>
+                    <th class="text-right">Links</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {matchHistory.map((game) => {
+                    const searchText = [
+                      game.cupMatchKey,
+                      game.stageLabel,
+                      game.mapName ?? "",
+                      game.player1?.nameClean ?? "",
+                      game.player2?.nameClean ?? "",
+                      game.winner?.nameClean ?? "",
+                    ].join(" ");
+                    const p1Won = game.winner?.steamId !== undefined && game.winner.steamId === game.player1?.steamId;
+                    const p2Won = game.winner?.steamId !== undefined && game.winner.steamId === game.player2?.steamId;
+
+                    return (
+                      <tr
+                        data-history-row
+                        data-history-text={searchText}
+                        data-history-map-val={game.mapName ?? ""}
+                        data-history-source-val={game.source}
+                      >
+                        <td class="text-muted tabular-mono text-xs whitespace-nowrap">
+                          <time datetime={game.playedAt} data-local-time>
+                            {formatUtcTimestamp(game.playedAt)}
+                          </time>
+                        </td>
+                        <td class="text-xs whitespace-nowrap">
+                          <button
+                            type="button"
+                            class="wf-btn-inline-reset text-fork tabular-mono hover:underline"
+                            data-match-open={game.cupMatchKey}
+                            data-match-stage={game.stageLabel}
+                          >
+                            {game.cupMatchKey} G{game.gameNumber}
+                          </button>
+                          <div class="text-dim text-[11px]">{game.stageLabel}</div>
+                        </td>
+                        <td class="tabular-mono text-xs">
+                          {game.mapName ?? "—"}
+                        </td>
+                        <td class="text-xs">
+                          <span class:list={[p1Won ? "text-positive font-semibold" : "text-ink"]}>
+                            {game.player1 ? <WarforkName raw={game.player1.nameRaw} /> : "TBD"}
+                          </span>
+                          <span class="text-dim mx-1.5">vs</span>
+                          <span class:list={[p2Won ? "text-positive font-semibold" : "text-ink"]}>
+                            {game.player2 ? <WarforkName raw={game.player2.nameRaw} /> : "TBD"}
+                          </span>
+                          {game.forfeit && (
+                            <span class="text-war tabular-mono ml-1.5 text-[10px] font-semibold uppercase">
+                              FF
+                            </span>
+                          )}
+                        </td>
+                        <td class="tabular-mono text-center text-xs whitespace-nowrap">
+                          {game.player1Score !== null && game.player2Score !== null
+                            ? `${game.player1Score} : ${game.player2Score}`
+                            : "—"}
+                        </td>
+                        <td class="text-muted tabular-mono text-xs">
+                          {getGameSourceLabel(game.source)}
+                        </td>
+                        <td class="text-right text-xs whitespace-nowrap">
+                          <span class="inline-flex items-center gap-2">
+                            {game.matchId !== null && (
+                              <a href={`/matches/${game.matchId}`}>Match #{game.matchId}</a>
+                            )}
+                            {game.demoUrl && (
+                              <a href={game.demoUrl} download={game.demoFilename ?? undefined}>
+                                Demo
+                              </a>
+                            )}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+              <div data-history-empty hidden class="text-muted px-4 py-6 text-center text-sm">
+                No games match your current filter.
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  {/* Mappool & Live Open Servers Strip */}
+  <section class="grid gap-6 lg:grid-cols-2">
+    <div class="space-y-2">
+      <h2 class="text-muted text-sm font-semibold uppercase tracking-wider">
+        Mappool ({mappool.length})
+      </h2>
+      <div class="border-border bg-surface grid grid-cols-2 gap-2 border p-3 sm:grid-cols-3">
+        {mappool.map((m) => (
+          <a
+            href={
+              defaultLeaderboardRegion
+                ? `/leaderboard?region=${encodeURIComponent(defaultLeaderboardRegion)}&map=${encodeURIComponent(m.slug)}`
+                : `/maps`
+            }
+            class="border-border bg-canvas hover:border-fork group overflow-hidden border no-underline transition-colors hover:no-underline"
+          >
+            {m.imageUrl ? (
+              <img
+                src={m.imageUrl}
+                alt={m.displayName}
+                loading="lazy"
+                decoding="async"
+                class="aspect-video w-full object-cover"
+              />
+            ) : (
+              <div class="wf-server-card-fallback aspect-video w-full"></div>
+            )}
+            <div class="px-2 py-1.5">
+              <div class="text-ink group-hover:text-fork tabular-mono truncate text-xs font-semibold">
+                {m.slug}
+              </div>
+              {m.displayName.toLowerCase() !== m.slug && (
+                <div class="text-dim truncate text-[11px]">{m.displayName}</div>
+              )}
+            </div>
+          </a>
+        ))}
+      </div>
+    </div>
+
+    <div class="space-y-2">
+      <h2 class="text-muted text-sm font-semibold uppercase tracking-wider">
+        Open Ranked Servers ({servers.length})
+      </h2>
+      <div class="border-border bg-surface divide-border divide-y border">
+        {servers.length === 0 ? (
+          <div class="text-muted px-4 py-6 text-center text-sm">
+            No online ranked servers in this competition's regions right now.
+          </div>
+        ) : (
+          servers.map((srv) => {
+            const addrId = `comp-srv-addr-${srv.id}`;
+            return (
+              <div class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-ink truncate font-medium">
+                      <WarforkName raw={srv.hostnameRaw?.trim() || srv.name} />
+                    </span>
+                    <span class="border-border bg-canvas text-fork tabular-mono border px-1.5 py-0.5 text-[10px] font-semibold">
+                      {getRegionLabel(srv.region)}
+                    </span>
+                  </div>
+                  <div class="text-dim tabular-mono flex flex-wrap items-center gap-x-2 text-xs">
+                    <span>{srv.mapName ?? "—"}</span>
+                    <span>·</span>
+                    <span>
+                      {srv.playerCount}/{srv.maxPlayers} players
+                    </span>
+                  </div>
+                </div>
+                <div class="flex shrink-0 items-center gap-2">
+                  <code
+                    id={addrId}
+                    data-copy-value={`/connect ${srv.connectAddress}`}
+                    class="tabular-mono text-muted hidden text-xs sm:inline"
+                  >
+                    /connect {srv.connectAddress}
+                  </code>
+                  <span class="wf-copy">
+                    <button
+                      type="button"
+                      class="wf-copy-button border-border bg-canvas text-muted hover:border-fork hover:text-ink cursor-pointer border px-2 py-1 text-xs font-medium"
+                      aria-label={`Copy /connect ${srv.connectAddress}`}
+                      {...({ command: "--copy", commandfor: addrId } as Record<string, string>)}
+                    >
+                      Copy
+                    </button>
+                    <span class="wf-copy-tip" role="status"></span>
+                  </span>
+                  {srv.steamUrl && (
+                    <a
+                      href={srv.steamUrl}
+                      class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 border px-2.5 py-1 text-xs font-semibold no-underline hover:no-underline"
+                    >
+                      Join
+                    </a>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  </section>
+
+  {/* Native Match Detail Dialog */}
+  <dialog
+    id="cup-match-dialog"
+    class="wf-dialog"
+    aria-labelledby="cup-match-dialog-title"
+    {...closedByAnyAttrs}
+  >
+    <div class="border-border bg-surface-alt flex items-center justify-between gap-3 border-b px-4 py-3">
+      <h1 id="cup-match-dialog-title" class="text-ink text-base font-semibold">
+        Match Details
+      </h1>
+      <form method="dialog">
+        <button
+          type="submit"
+          aria-label="Close match details"
+          class="border-border bg-canvas text-muted hover:border-fork hover:text-ink cursor-pointer border px-2.5 py-1 text-xs font-medium"
+        >
+          Close
+        </button>
+      </form>
+    </div>
+    <div id="cup-match-dialog-body" class="space-y-4 p-4"></div>
+  </dialog>
+
+  {/* Pre-rendered SSR Match Detail Templates (cloned safely into <dialog>; zero innerHTML / inline scripts) */}
+  {matches.map((m) => {
+    const p1Won = m.winnerSteamId !== null && m.winnerSteamId === m.player1?.steamId;
+    const p2Won = m.winnerSteamId !== null && m.winnerSteamId === m.player2?.steamId;
+    const connectId = `cup-match-connect-${m.matchKey}`;
+    return (
+      <template id={`cup-match-tpl-${m.matchKey}`}>
+        <div class="space-y-4">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="border-border bg-canvas text-ink tabular-mono border px-1.5 py-0.5 font-semibold">
+              Bo{m.bestOf}
+            </span>
+            <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 uppercase">
+              {getMatchStatusLabel(m.status)}
+            </span>
+            {m.isWalkover && (
+              <span class="border-war/50 bg-war/10 text-war tabular-mono border px-1.5 py-0.5 font-semibold uppercase">
+                Walkover
+              </span>
+            )}
+            {m.completedAt && (
+              <time datetime={m.completedAt} data-local-time class="text-dim tabular-mono ml-auto">
+                {formatUtcTimestamp(m.completedAt)}
+              </time>
+            )}
+          </div>
+
+          <div class="border-border bg-canvas grid grid-cols-11 items-center gap-2 border px-4 py-4">
+            <div class="col-span-4 text-right">
+              {m.player1 ? (
+                <div class="inline-flex items-center justify-end gap-1.5 font-semibold">
+                  {getPlayerLink(m.player1) ? (
+                    <a href={getPlayerLink(m.player1)!} class="text-ink hover:text-fork no-underline hover:underline">
+                      <WarforkName raw={m.player1.nameRaw} />
+                    </a>
+                  ) : (
+                    <WarforkName raw={m.player1.nameRaw} />
+                  )}
+                  <CountryFlag code={m.player1.countryCode} />
+                </div>
+              ) : (
+                <span class="text-dim italic">{m.status === "bye" ? "BYE" : "TBD"}</span>
+              )}
+              {m.player1Seed !== null && (
+                <div class="text-dim tabular-mono text-xs">Seed #{m.player1Seed}</div>
+              )}
+            </div>
+
+            <div class="tabular-mono col-span-3 text-center text-2xl font-bold">
+              <span class={p1Won ? "text-positive" : p2Won ? "text-negative" : "text-ink"}>
+                {m.player1 ? m.player1Wins : "—"}
+              </span>
+              <span class="text-dim mx-1">:</span>
+              <span class={p2Won ? "text-positive" : p1Won ? "text-negative" : "text-ink"}>
+                {m.player2 ? m.player2Wins : "—"}
+              </span>
+            </div>
+
+            <div class="col-span-4 text-left">
+              {m.player2 ? (
+                <div class="inline-flex items-center gap-1.5 font-semibold">
+                  <CountryFlag code={m.player2.countryCode} />
+                  {getPlayerLink(m.player2) ? (
+                    <a href={getPlayerLink(m.player2)!} class="text-ink hover:text-fork no-underline hover:underline">
+                      <WarforkName raw={m.player2.nameRaw} />
+                    </a>
+                  ) : (
+                    <WarforkName raw={m.player2.nameRaw} />
+                  )}
+                </div>
+              ) : (
+                <span class="text-dim italic">{m.status === "bye" ? "BYE" : "TBD"}</span>
+              )}
+              {m.player2Seed !== null && (
+                <div class="text-dim tabular-mono text-xs">Seed #{m.player2Seed}</div>
+              )}
+            </div>
+          </div>
+
+          {m.server && (
+            <div class="border-border bg-surface-alt flex flex-wrap items-center justify-between gap-2 border px-3 py-2 text-xs">
+              <div>
+                <span class="text-dim uppercase tracking-wider">Assigned Server</span>
+                <div class="text-ink mt-0.5 font-medium">
+                  {m.server.name}{" "}
+                  <span class="text-fork tabular-mono">({getRegionLabel(m.server.region)})</span>
+                </div>
+              </div>
+              <div class="flex items-center gap-2">
+                <code
+                  id={connectId}
+                  data-copy-value={`/connect ${m.server.connectAddress}`}
+                  class="tabular-mono text-muted"
+                >
+                  /connect {m.server.connectAddress}
+                </code>
+                <span class="wf-copy">
+                  <button
+                    type="button"
+                    class="wf-copy-button border-border bg-canvas text-ink hover:border-fork cursor-pointer border px-2 py-1"
+                    aria-label={`Copy /connect ${m.server.connectAddress}`}
+                    {...({ command: "--copy", commandfor: connectId } as Record<string, string>)}
+                  >
+                    Copy
+                  </button>
+                  <span class="wf-copy-tip" role="status"></span>
+                </span>
+                {m.server.steamUrl && (
+                  <a
+                    href={m.server.steamUrl}
+                    class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 border px-2.5 py-1 font-semibold no-underline"
+                  >
+                    Join
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div class="space-y-2">
+            <h2 class="text-muted text-xs font-semibold uppercase tracking-wider">
+              Games ({m.games.length})
+            </h2>
+            {m.games.length === 0 ? (
+              <div class="border-border bg-canvas text-muted border px-3 py-4 text-center text-xs">
+                No map results recorded yet.
+              </div>
+            ) : (
+              <div class="border-border bg-canvas divide-border divide-y border text-xs">
+                {m.games.map((g) => (
+                  <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                    <div class="flex items-center gap-2">
+                      <span class="text-dim tabular-mono font-semibold">G{g.gameNumber}</span>
+                      <span class="text-ink tabular-mono">{g.mapName ?? "—"}</span>
+                      <span class="tabular-mono text-muted">
+                        {g.player1Score !== null && g.player2Score !== null
+                          ? `${g.player1Score} : ${g.player2Score}`
+                          : ""}
+                      </span>
+                      {g.forfeit && <span class="text-war font-semibold uppercase">FF</span>}
+                      <span class="border-border bg-surface text-dim tabular-mono border px-1 py-0.25 text-[10px] uppercase">
+                        {getGameSourceLabel(g.source)}
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-3">
+                      {g.winner && (
+                        <span class="text-positive font-medium">
+                          {g.winner.nameClean} won
+                        </span>
+                      )}
+                      {g.matchId !== null && (
+                        <a href={`/matches/${g.matchId}`}>Match #{g.matchId}</a>
+                      )}
+                      {g.demoUrl && (
+                        <a href={g.demoUrl} download={g.demoFilename ?? undefined}>
+                          Demo .wfdz22
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {(m.vods.length > 0 || m.externalVodUrl) && (
+            <div class="space-y-3">
+              <h2 class="text-muted text-xs font-semibold uppercase tracking-wider">
+                VODs
+              </h2>
+
+              {m.externalVodUrl && (
+                <div class="border-border bg-surface-alt flex items-center justify-between gap-3 border px-3 py-2 text-xs">
+                  <span class="text-ink font-medium">External VOD</span>
+                  <a
+                    href={m.externalVodUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 border px-3 py-1 font-semibold no-underline"
+                  >
+                    Watch External VOD &nearr;
+                  </a>
+                </div>
+              )}
+
+              {m.vods.map((vod) => {
+                const chapterPreId = `vod-chapters-${m.matchKey}-${vod.id}`;
+                return (
+                  <div class="border-border bg-canvas space-y-2 border p-3 text-xs">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <span class="tabular-mono text-ink font-semibold">
+                        Stitched Series VOD ({vod.tier} {vod.codec.toUpperCase()})
+                      </span>
+                      <span class="border-border bg-surface text-muted tabular-mono border px-1.5 py-0.5 uppercase">
+                        {getVodStatusLabel(vod.status)}
+                      </span>
+                    </div>
+
+                    {(vod.status === "queued" || vod.status === "rendering") && (
+                      <div class="space-y-1">
+                        <progress
+                          class="wf-progress"
+                          max="100"
+                          value={vod.progressPct}
+                          data-vod-progress-id={vod.id}
+                        ></progress>
+                        <div class="text-muted tabular-mono" data-vod-stage-id={vod.id}>
+                          {vod.stageText
+                            ? `${vod.progressPct}% — ${vod.stageText}`
+                            : `${vod.progressPct}% (${vod.status})`}
+                        </div>
+                      </div>
+                    )}
+
+                    {vod.status === "ready" && vod.downloadUrl && (
+                      <div class="space-y-2">
+                        <video
+                          controls
+                          preload="metadata"
+                          playsinline
+                          src={vod.downloadUrl}
+                          class="bg-surface aspect-video w-full"
+                        ></video>
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <span class="text-dim tabular-mono">
+                            {vod.fileSizeBytes ? formatBytes(vod.fileSizeBytes) : ""}
+                            {vod.expiresAt ? ` · ${formatExpiryCountdown(vod.expiresAt)}` : ""}
+                          </span>
+                          <a
+                            href={vod.downloadUrl}
+                            download
+                            class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 border px-3 py-1 font-semibold no-underline"
+                          >
+                            Download MP4
+                          </a>
+                        </div>
+                      </div>
+                    )}
+
+                    {vod.status === "expired" && (
+                      <p class="text-dim">
+                        The 7-day R2 download window for this rendered VOD has expired.
+                      </p>
+                    )}
+
+                    {vod.chaptersText && (
+                      <div class="space-y-1.5 pt-1">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-muted font-medium">YouTube Chapters</span>
+                          <span class="wf-copy">
+                            <button
+                              type="button"
+                              class="wf-copy-button border-border bg-surface text-fork hover:border-fork cursor-pointer border px-2 py-0.5 text-[11px] font-medium"
+                              {...({ command: "--copy", commandfor: chapterPreId } as Record<string, string>)}
+                            >
+                              Copy Chapters
+                            </button>
+                            <span class="wf-copy-tip" role="status"></span>
+                          </span>
+                        </div>
+                        <pre
+                          id={chapterPreId}
+                          class="wf-chapter-box border-border bg-surface text-ink border p-2"
+                        >{vod.chaptersText}</pre>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </template>
+    );
+  })}
+</div>

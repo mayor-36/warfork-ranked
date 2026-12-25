@@ -1,0 +1,312 @@
+---
+import {
+  COMPETITION_SUPER_REGIONS,
+  COMPETITION_TYPES,
+  SUPER_REGION_LABELS,
+  getRegionLabel,
+} from "@warfork-ranked/shared";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import { getDb } from "../../lib/db.js";
+import { MAX_PAGE, formatUtcTimestamp, parseIntParam, sanitizeSearchQuery } from "../../lib/format.js";
+import {
+  getCompetitionStatusLabel,
+  getCompetitionTypeLabel,
+  getCupFormatLabel,
+} from "../../lib/competitions/messages.js";
+import {
+  listPublicCompetitions,
+  type PublicCompetitionSummary,
+} from "../../lib/queries/competitions.js";
+
+const params = Astro.url.searchParams;
+const typeFilter = sanitizeSearchQuery(params.get("type"), 32).toLowerCase();
+const statusFilter = sanitizeSearchQuery(params.get("status"), 32).toLowerCase();
+const regionFilter = sanitizeSearchQuery(params.get("super_region") ?? params.get("region"), 32).toLowerCase();
+const page = parseIntParam(params.get("page"), 1, 1, MAX_PAGE);
+const limit = 20;
+
+const result = await listPublicCompetitions(getDb(), {
+  type: typeFilter || undefined,
+  status: statusFilter || undefined,
+  superRegion: regionFilter || undefined,
+  page,
+  limit,
+});
+
+const totalPages = Math.max(1, Math.ceil(result.total / limit));
+
+function buildFilterHref(overrides: Record<string, string | undefined>): string {
+  const qs = new URLSearchParams();
+  const nextType = "type" in overrides ? overrides.type : typeFilter;
+  const nextStatus = "status" in overrides ? overrides.status : statusFilter;
+  const nextRegion = "super_region" in overrides ? overrides.super_region : regionFilter;
+  const nextPage = "page" in overrides ? overrides.page : undefined;
+  if (nextType) qs.set("type", nextType);
+  if (nextStatus) qs.set("status", nextStatus);
+  if (nextRegion) qs.set("super_region", nextRegion);
+  if (nextPage && nextPage !== "1") qs.set("page", nextPage);
+  const s = qs.toString();
+  return s ? `/competitions?${s}` : "/competitions";
+}
+
+function getCtaLabel(comp: PublicCompetitionSummary): string {
+  switch (comp.status) {
+    case "registration":
+      return "Register";
+    case "check_in":
+      return "Check In";
+    case "in_progress":
+      return "Watch Live";
+    case "completed":
+      return "View Results";
+    case "check_in_closed":
+      return "View Roster";
+    default:
+      return "View Details";
+  }
+}
+
+function formatMappoolSummary(slugs: readonly string[]): string {
+  if (slugs.length === 0) return "—";
+  const shown = slugs.slice(0, 4).join(", ");
+  return slugs.length > 4 ? `${shown} +${slugs.length - 4}` : shown;
+}
+
+const statusChoices = [
+  { key: "", label: "All" },
+  { key: "upcoming", label: "Upcoming / Open" },
+  { key: "live", label: "Live" },
+  { key: "completed", label: "Completed" },
+];
+---
+
+<BaseLayout
+  title="Competitions"
+  description="Warfork Ranked 1v1 Duel cups, tournaments, brackets, and match results."
+>
+  <div class="space-y-5">
+    <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
+      <div class="flex flex-wrap items-baseline gap-3">
+        <h1 class="text-ink text-xl font-semibold tracking-tight">Competitions</h1>
+        <span class="text-dim tabular-mono text-sm">
+          {result.total} event{result.total === 1 ? "" : "s"}
+        </span>
+      </div>
+    </div>
+
+    <div class="border-border bg-surface flex flex-wrap items-center gap-x-6 gap-y-3 border px-4 py-3 text-sm">
+      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by type">
+        <span class="text-dim mr-1 text-xs font-semibold uppercase tracking-wider">Type</span>
+        <a
+          href={buildFilterHref({ type: undefined, page: "1" })}
+          class:list={[
+            "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+            !typeFilter
+              ? "border-fork bg-fork/15 text-fork"
+              : "border-border text-muted hover:border-border-strong hover:text-ink",
+          ]}
+        >
+          All
+        </a>
+        {COMPETITION_TYPES.map((t) => (
+          <a
+            href={buildFilterHref({ type: t, page: "1" })}
+            class:list={[
+              "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+              typeFilter === t
+                ? "border-fork bg-fork/15 text-fork"
+                : "border-border text-muted hover:border-border-strong hover:text-ink",
+            ]}
+          >
+            {getCompetitionTypeLabel(t)}s
+          </a>
+        ))}
+      </div>
+
+      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by status">
+        <span class="text-dim mr-1 text-xs font-semibold uppercase tracking-wider">Status</span>
+        {statusChoices.map((s) => (
+          <a
+            href={buildFilterHref({ status: s.key || undefined, page: "1" })}
+            class:list={[
+              "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+              statusFilter === s.key
+                ? "border-fork bg-fork/15 text-fork"
+                : "border-border text-muted hover:border-border-strong hover:text-ink",
+            ]}
+          >
+            {s.label}
+          </a>
+        ))}
+      </div>
+
+      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by region">
+        <span class="text-dim mr-1 text-xs font-semibold uppercase tracking-wider">Region</span>
+        <a
+          href={buildFilterHref({ super_region: undefined, page: "1" })}
+          class:list={[
+            "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+            !regionFilter
+              ? "border-fork bg-fork/15 text-fork"
+              : "border-border text-muted hover:border-border-strong hover:text-ink",
+          ]}
+        >
+          All
+        </a>
+        {COMPETITION_SUPER_REGIONS.map((sr) => (
+          <a
+            href={buildFilterHref({ super_region: sr, page: "1" })}
+            class:list={[
+              "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+              regionFilter === sr
+                ? "border-fork bg-fork/15 text-fork"
+                : "border-border text-muted hover:border-border-strong hover:text-ink",
+            ]}
+          >
+            {SUPER_REGION_LABELS[sr]}
+          </a>
+        ))}
+      </div>
+    </div>
+
+    {result.items.length === 0 ? (
+      <div class="border-border bg-surface text-muted border px-4 py-8 text-center text-sm">
+        No competitions match these filters yet.
+      </div>
+    ) : (
+      <div class="grid gap-4">
+        {result.items.map((comp) => {
+          const cup = comp.cup;
+          const totalIn = cup ? cup.mainCount : 0;
+          const cta = getCtaLabel(comp);
+          const isHighlightCta =
+            comp.status === "registration" ||
+            comp.status === "check_in" ||
+            comp.status === "in_progress";
+
+          return (
+            <article class="border-border bg-surface hover:border-border-strong border transition-colors">
+              <div class="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div class="min-w-0 flex-1 space-y-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span
+                      class:list={[
+                        "tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
+                        `wf-comp-status-${comp.status}`,
+                      ]}
+                    >
+                      {getCompetitionStatusLabel(comp.status)}
+                    </span>
+                    <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 text-[11px] uppercase">
+                      {getCompetitionTypeLabel(comp.type)}
+                    </span>
+                    {cup && (
+                      <span class="border-border bg-canvas text-ink tabular-mono border px-1.5 py-0.5 text-[11px]">
+                        {getCupFormatLabel(cup.format)}
+                      </span>
+                    )}
+                    <span class="border-border bg-canvas text-fork tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                      {comp.superRegionLabel}
+                    </span>
+                    <span class="text-dim tabular-mono text-xs">
+                      {comp.regions.map((r) => getRegionLabel(r)).join(", ")}
+                    </span>
+                  </div>
+
+                  <div>
+                    <h2 class="text-ink text-lg font-semibold leading-snug">
+                      <a
+                        href={`/competitions/${comp.slug}`}
+                        class="text-ink hover:text-fork no-underline hover:underline"
+                      >
+                        {comp.title}
+                      </a>
+                    </h2>
+                    {comp.description && (
+                      <p class="text-muted mt-1 line-clamp-2 text-sm">
+                        {comp.description}
+                      </p>
+                    )}
+                  </div>
+
+                  <div class="text-muted flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                    <span>
+                      Start:{" "}
+                      <time
+                        datetime={comp.startsAt}
+                        data-local-time
+                        class="text-ink tabular-mono"
+                      >
+                        {formatUtcTimestamp(comp.startsAt)}
+                      </time>
+                    </span>
+                    {cup && (
+                      <span class="tabular-mono">
+                        <span class="text-ink font-semibold">{totalIn}</span> / {cup.maxPlayers} players
+                        {cup.checkedInCount > 0 && ` · ${cup.checkedInCount} checked in`}
+                        {cup.waitlistCount > 0 && (
+                          <span class="text-war"> · {cup.waitlistCount} waitlisted</span>
+                        )}
+                      </span>
+                    )}
+                    <span class="tabular-mono">
+                      Maps ({comp.mappoolSlugs.length}):{" "}
+                      <span class="text-ink/90">{formatMappoolSummary(comp.mappoolSlugs)}</span>
+                    </span>
+                  </div>
+
+                  {comp.status === "completed" && comp.winner && (
+                    <div class="text-positive tabular-mono text-xs font-medium">
+                      Champion: {comp.winner.nameClean}
+                      {comp.runnerUp ? ` · 2nd: ${comp.runnerUp.nameClean}` : ""}
+                      {comp.thirdPlace ? ` · 3rd: ${comp.thirdPlace.nameClean}` : ""}
+                    </div>
+                  )}
+                </div>
+
+                <div class="shrink-0">
+                  <a
+                    href={`/competitions/${comp.slug}`}
+                    class:list={[
+                      "inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline",
+                      isHighlightCta
+                        ? "border-fork/70 bg-fork/15 text-fork hover:bg-fork/25"
+                        : "border-border bg-surface-alt text-ink hover:border-fork hover:text-fork",
+                    ]}
+                  >
+                    {cta} &rarr;
+                  </a>
+                </div>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    )}
+
+    {totalPages > 1 && (
+      <nav aria-label="Pagination" class="flex items-center justify-center gap-2 text-sm">
+        {page > 1 && (
+          <a
+            href={buildFilterHref({ page: String(page - 1) })}
+            class="border-border bg-surface text-ink hover:border-fork border px-3 py-1 no-underline"
+          >
+            &larr; Prev
+          </a>
+        )}
+        <span class="text-muted tabular-mono px-2 text-xs">
+          Page {page} of {totalPages}
+        </span>
+        {page < totalPages && (
+          <a
+            href={buildFilterHref({ page: String(page + 1) })}
+            class="border-border bg-surface text-ink hover:border-fork border px-3 py-1 no-underline"
+          >
+            Next &rarr;
+          </a>
+        )}
+      </nav>
+    )}
+  </div>
+  <script src="/js/competition-time.js" defer></script>
+</BaseLayout>

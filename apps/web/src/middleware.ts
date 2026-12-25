@@ -63,6 +63,12 @@ const matchFlagLimiter = createRateLimiter({
   maxTrackedKeys: 10_000,
 });
 
+const competitionActionLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 30,
+  maxTrackedKeys: 10_000,
+});
+
 const demoDownloadLimiter = createRateLimiter({
   windowMs: 60_000,
   maxRequests: 15,
@@ -72,6 +78,7 @@ const demoDownloadLimiter = createRateLimiter({
 const RATE_LIMITERS: Record<RateLimiterBucket, ReturnType<typeof createRateLimiter>> = {
   demoDownload: demoDownloadLimiter,
   matchFlag: matchFlagLimiter,
+  competitionAction: competitionActionLimiter,
   profileAction: profileActionLimiter,
   profileRead: profileReadLimiter,
   clipAction: clipActionLimiter,
