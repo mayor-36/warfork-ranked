@@ -574,6 +574,29 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
             .setMinLength(2)
             .setMaxLength(16),
         ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("veto-reset")
+        .setDescription("Reset a stuck or incomplete map veto for a cup match back to pending")
+        .addStringOption((opt) =>
+          opt
+            .setName("cup")
+            .setDescription("Cup slug")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(3)
+            .setMaxLength(48),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("match_key")
+            .setDescription("Bracket match key (e.g. W1-1, L2-1, GF-1)")
+            .setRequired(true)
+            .setAutocomplete(true)
+            .setMinLength(2)
+            .setMaxLength(16),
+        ),
     );
 
   return [

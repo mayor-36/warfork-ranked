@@ -9,6 +9,7 @@ import { handleTextMessage } from "./handlers/textRouter.js";
 import { defaultLogger, serializeError } from "./logger.js";
 import {
   CompetitionCoordinator,
+  provisionCeremonialDmAndNotify,
   provisionCupMatchAndNotify,
 } from "./services/competitionCoordinator.js";
 import { MatchIngestListener } from "./services/matchListener.js";
@@ -95,7 +96,7 @@ export async function startBot(): Promise<void> {
     competitionCoordinator: {
       handleEvent: (event) => competitionCoordinator.handleEvent(event),
       sweepPendingEvents: () => competitionCoordinator.sweepPendingEvents(),
-      provisionMatchAndNotify: (competitionId, cupMatchId) =>
+      provisionMatchAndNotify: (competitionId, cupMatchId, options) =>
         provisionCupMatchAndNotify(
           {
             db: dbConn.db,
@@ -106,6 +107,18 @@ export async function startBot(): Promise<void> {
           },
           competitionId,
           cupMatchId,
+          options,
+        ),
+      provisionCeremonialDmAndNotify: (competitionId) =>
+        provisionCeremonialDmAndNotify(
+          {
+            db: dbConn.db,
+            discordClient: client,
+            workerClient,
+            env,
+            logger: defaultLogger,
+          },
+          competitionId,
         ),
     },
     logger: defaultLogger,

@@ -12,24 +12,34 @@ import {
   competitionDiscordChannels,
   competitionEventDeliveries,
   competitions,
+  cupCeremonialDm,
+  cupCeremonialDmResults,
   cupMatches,
   cupMatchGames,
+  cupMatchVetoes,
   cupRegistrations,
   cupSettings,
   discordLinks,
   servers,
   type Competition,
+  type CupCeremonialDm,
+  type CupCeremonialDmResult,
   type CupMatch,
   type CupMatchGame,
+  type CupMatchVeto,
   type CupSetting,
   type Database,
 } from "@warfork-ranked/db";
 import {
   escapeDiscordMarkdown,
+  getMaxMapsForMatch,
   getRegionLabel,
   normalizeRegionSlug,
   SUPER_REGION_LABELS,
   type CompetitionSuperRegion,
+  type CupBestOf,
+  type CupVetoMode,
+  type CupVetoVenue,
   type RegionSlug,
 } from "@warfork-ranked/shared";
 import type { BotEnv } from "../env.js";
@@ -42,6 +52,7 @@ import {
 import type { ProvisionedServerInfo, WorkerBotClient } from "./workerClient.js";
 
 const COLOR_CHECK_IN = 0xf59e0b;
+const COLOR_DM = 0xf97316;
 const COLOR_READY = 0x10b981;
 const COLOR_RESULT = 0x3b82f6;
 const COLOR_PODIUM = 0xeab308;
@@ -54,6 +65,10 @@ const EVENT_KEY_CUP_COMPLETED = "cup_completed";
 
 export const COMPETITION_EVENT_TYPES = [
   "check_in_opened",
+  "ceremonial_dm_started",
+  "ceremonial_dm_completed",
+  "veto_started",
+  "veto_completed",
   "match_ready",
   "match_completed",
   "competition_completed",
@@ -97,7 +112,27 @@ export interface CupManualProvisionResult {
   notActive?: boolean;
 }
 
+export interface CupMatchVetoCardSummary {
+  status: string;
+  venue: string | null;
+  pickedMaps: readonly string[];
+  bannedMaps: readonly string[];
+  discordThreadId?: string | null;
+}
+
 const inFlightCupProvisions = new Set<number>();
+const inFlightDmProvisions = new Set<number>();
+
+export function shouldDelayCupMatchProvisioning(
+  vetoMode: string | null | undefined,
+  vetoVenue: string | null | undefined,
+): boolean {
+  return (
+    Boolean(vetoMode) &&
+    vetoMode !== "none" &&
+    (vetoVenue === "either" || vetoVenue === "discord_only")
+  );
+}
 
 function getDiscordErrorCode(err: unknown): number | null {
   if (!err || typeof err !== "object") {
@@ -275,12 +310,17 @@ export function buildCupMatchReadyMessage(params: {
     Competition,
     "id" | "slug" | "title" | "superRegion" | "regions"
   >;
-  cupMatch: Pick<CupMatch, "id" | "matchKey" | "stageLabel" | "bestOf">;
+  cupMatch: Pick<CupMatch, "id" | "matchKey" | "stageLabel" | "bestOf"> & {
+    player1MapAdvantage?: number;
+  };
   player1: CupPlayerDisplay;
   player2: CupPlayerDisplay;
   server: ProvisionedServerInfo | null;
   mapSlug?: string | null;
   serverWarning?: string | null;
+  vetoMode?: CupVetoMode;
+  vetoVenue?: CupVetoVenue;
+  vetoState?: CupMatchVetoCardSummary | null;
   publicSiteUrl: string;
   includePings?: boolean;
   isServerUpdate?: boolean;
@@ -289,6 +329,14 @@ export function buildCupMatchReadyMessage(params: {
   const safeTitle = escapeDiscordMarkdown(params.competition.title);
   const safeStage = escapeDiscordMarkdown(params.cupMatch.stageLabel);
   const safeMatchKey = sanitizeInlineCode(params.cupMatch.matchKey);
+  const vetoMode = params.vetoMode ?? "none";
+  const vetoVenue = params.vetoVenue ?? "either";
+  const vetoState = params.vetoState ?? null;
+  const hasActiveVeto = vetoMode !== "none";
+  const isDelayedProvisioning =
+    !params.server &&
+    shouldDelayCupMatchProvisioning(vetoMode, vetoVenue) &&
+    vetoState?.status !== "completed";
 
   const formatPlayerLine = (p: CupPlayerDisplay) => {
     const seedTag = p.seed !== null ? `#${p.seed} ` : "";
@@ -308,17 +356,26 @@ export function buildCupMatchReadyMessage(params: {
           ? [`⚠️ ${escapeDiscordMarkdown(params.serverWarning)}`]
           : []),
       ].join("\n")
-    : [
-        "⚠️ **No idle server is currently assigned.**",
-        params.serverWarning
-          ? escapeDiscordMarkdown(params.serverWarning)
-          : "All servers in this cup's regions may be busy or offline.",
-        "Click **Retry Server Assign** once a server frees up, or play on any open Warfork Ranked server — results auto-pull cross-region.",
-      ].join("\n");
+    : isDelayedProvisioning
+      ? vetoVenue === "discord_only"
+        ? "⏳ Complete the map veto in Discord first — a server will be assigned automatically onto **Map 1** once the veto finishes."
+        : "⏳ Complete the map veto in Discord to auto-assign a server onto **Map 1**, or click **Provision Server (Veto In-Game)** to veto on the game server."
+      : [
+          "⚠️ **No idle server is currently assigned.**",
+          params.serverWarning
+            ? escapeDiscordMarkdown(params.serverWarning)
+            : "All servers in this cup's regions may be busy or offline.",
+          "Click **Retry Server Assign** once a server frees up, or play on any open Warfork Ranked server — results auto-pull cross-region.",
+        ].join("\n");
 
   const heading = params.isServerUpdate
     ? `🖥️ Server Assigned — ${safeTitle}`
     : `⚔️ Match Ready — ${safeTitle}`;
+
+  const metaBadges = [`**${safeStage}**`, `**Bo${params.cupMatch.bestOf}**`];
+  if (params.cupMatch.player1MapAdvantage === 1) {
+    metaBadges.push("**1–0 (UB Adv)**");
+  }
 
   const embed = new EmbedBuilder()
     .setColor(COLOR_READY)
@@ -326,13 +383,56 @@ export function buildCupMatchReadyMessage(params: {
     .setURL(cupUrl)
     .setDescription(
       [
-        `**${safeStage}** · **Bo${params.cupMatch.bestOf}**`,
+        metaBadges.join(" · "),
         formatPlayerLine(params.player1),
         formatPlayerLine(params.player2),
       ]
         .join("\n")
         .slice(0, 4096),
-    )
+    );
+
+  if (hasActiveVeto) {
+    if (vetoState?.status === "completed" && vetoState.pickedMaps.length > 0) {
+      const venueLabel =
+        vetoState.venue === "ingame"
+          ? "In-Game"
+          : vetoState.venue === "manual"
+            ? "Manual"
+            : "Discord";
+      const mapOrder = vetoState.pickedMaps
+        .map((m, idx) => {
+          const isDecider =
+            idx === vetoState.pickedMaps.length - 1 &&
+            vetoState.pickedMaps.length > 1;
+          const label = isDecider ? `Map ${idx + 1} (Decider)` : `Map ${idx + 1}`;
+          return `${label}: \`${sanitizeInlineCode(m)}\``;
+        })
+        .join("\n");
+      const bannedLine =
+        vetoState.bannedMaps.length > 0
+          ? `\nBanned: ${vetoState.bannedMaps.map((m) => `\`${sanitizeInlineCode(m)}\``).join(", ")}`
+          : "";
+      embed.addFields({
+        name: `Map Veto — Completed (${venueLabel})`,
+        value: `${mapOrder}${bannedLine}`.slice(0, 1024),
+        inline: false,
+      });
+    } else if (vetoState?.status === "in_progress") {
+      const inProgressText =
+        vetoState.venue === "ingame"
+          ? "🔒 In-game map veto is currently in progress on the game server."
+          : vetoState.discordThreadId
+            ? `🗳️ Discord map veto is in progress in <#${vetoState.discordThreadId}>.`
+            : "🗳️ Discord map veto is currently in progress.";
+      embed.addFields({
+        name: "Map Veto",
+        value: inProgressText,
+        inline: false,
+      });
+    }
+  }
+
+  embed
     .addFields({
       name: "Server",
       value: serverFieldValue.slice(0, 1024),
@@ -344,15 +444,52 @@ export function buildCupMatchReadyMessage(params: {
     .setTimestamp();
 
   const buttons: ButtonBuilder[] = [];
-  if (!params.server) {
+  if (isDelayedProvisioning) {
+    const discordVetoDisabled =
+      vetoState?.status === "in_progress" || vetoState?.status === "completed";
     buttons.push(
       new ButtonBuilder()
-        .setCustomId(
-          `wfr:cup:retry_server:${params.competition.id}:${params.cupMatch.id}`,
-        )
-        .setLabel("Retry Server Assign")
-        .setStyle(ButtonStyle.Primary),
+        .setCustomId(`cup_veto_start:${params.cupMatch.id}`)
+        .setLabel("Start Discord Veto")
+        .setStyle(ButtonStyle.Primary)
+        .setDisabled(discordVetoDisabled),
     );
+    if (vetoVenue === "either") {
+      const ingameDisabled =
+        vetoState?.venue === "discord" && vetoState.status !== "pending";
+      buttons.push(
+        new ButtonBuilder()
+          .setCustomId(`cup_provision_ingame:${params.cupMatch.id}`)
+          .setLabel("Provision Server (Veto In-Game)")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(ingameDisabled),
+      );
+    }
+  } else {
+    if (
+      params.server &&
+      hasActiveVeto &&
+      vetoVenue === "either" &&
+      vetoState?.status !== "completed"
+    ) {
+      buttons.push(
+        new ButtonBuilder()
+          .setCustomId(`cup_veto_start:${params.cupMatch.id}`)
+          .setLabel("Start Discord Veto")
+          .setStyle(ButtonStyle.Primary)
+          .setDisabled(vetoState?.status === "in_progress"),
+      );
+    }
+    if (!params.server) {
+      buttons.push(
+        new ButtonBuilder()
+          .setCustomId(
+            `wfr:cup:retry_server:${params.competition.id}:${params.cupMatch.id}`,
+          )
+          .setLabel("Retry Server Assign")
+          .setStyle(ButtonStyle.Primary),
+      );
+    }
   }
   buttons.push(
     new ButtonBuilder()
@@ -403,7 +540,7 @@ export function buildCupMatchResultMessage(params: {
     | "winnerSteamId"
     | "isWalkover"
     | "completedAt"
-  >;
+  > & { player1MapAdvantage?: number };
   player1EscapedName: string;
   player2EscapedName: string;
   games: readonly Pick<
@@ -433,6 +570,9 @@ export function buildCupMatchResultMessage(params: {
 
   const scoreLine = `${p1Won ? "🏆 " : ""}**${params.player1EscapedName}** ${params.cupMatch.player1Wins} – ${params.cupMatch.player2Wins} **${params.player2EscapedName}**${p2Won ? " 🏆" : ""}`;
   const badges: string[] = [`Bo${params.cupMatch.bestOf}`];
+  if (params.cupMatch.player1MapAdvantage === 1) {
+    badges.push("1–0 (UB Adv)");
+  }
   if (params.cupMatch.isWalkover) {
     badges.push("Walkover");
   }
@@ -556,6 +696,159 @@ export function buildCupPodiumMessage(params: {
   };
 }
 
+export function buildCeremonialDmStartMessage(params: {
+  competition: Pick<
+    Competition,
+    "id" | "slug" | "title" | "superRegion" | "regions"
+  >;
+  dm: Pick<CupCeremonialDm, "mapName" | "timeLimitMin">;
+  determinesSeeding: boolean;
+  server: ProvisionedServerInfo | null;
+  serverWarning?: string | null;
+  publicSiteUrl: string;
+  isDm?: boolean;
+  isServerUpdate?: boolean;
+}): MessageCreateOptions {
+  const cupUrl = buildCupUrl(params.publicSiteUrl, params.competition.slug);
+  const safeTitle = escapeDiscordMarkdown(params.competition.title);
+  const safeMap = sanitizeInlineCode(params.dm.mapName);
+
+  const serverFieldValue = params.server
+    ? [
+        `**${escapeDiscordMarkdown(params.server.name)}**`,
+        `Console: \`/connect ${sanitizeInlineCode(params.server.connectAddress)}\``,
+        `Steam: steam://connect/${sanitizeInlineCode(params.server.connectAddress)}`,
+        ...(params.serverWarning
+          ? [`⚠️ ${escapeDiscordMarkdown(params.serverWarning)}`]
+          : []),
+      ].join("\n")
+    : [
+        "⚠️ **No idle server is currently assigned for the Ceremonial DM.**",
+        params.serverWarning
+          ? escapeDiscordMarkdown(params.serverWarning)
+          : "All servers in this cup's regions may be busy or offline.",
+        "Click **Retry DM Server Assign** once a server frees up.",
+      ].join("\n");
+
+  const heading = params.isServerUpdate
+    ? `🖥️ Ceremonial DM Server Assigned — ${safeTitle}`
+    : `🔥 Ceremonial DM — ${safeTitle}`;
+
+  const embed = new EmbedBuilder()
+    .setColor(COLOR_DM)
+    .setTitle(heading.slice(0, 256))
+    .setURL(cupUrl)
+    .setDescription(
+      [
+        params.isDm
+          ? `The Ceremonial FFA Deathmatch for **${safeTitle}** is starting! Join the server below to warm up${params.determinesSeeding ? " and fight for your bracket seed" : ""}.`
+          : `The Ceremonial FFA Deathmatch for **${safeTitle}** is live!`,
+        "",
+        `• **Map:** \`${safeMap}\``,
+        `• **Time Limit:** ${params.dm.timeLimitMin} min`,
+        `• **Seeding:** ${params.determinesSeeding ? "DM standings determine bracket seeds" : "Warm-up only (OpenSkill seeding)"}`,
+      ]
+        .join("\n")
+        .slice(0, 4096),
+    )
+    .addFields({
+      name: "Server",
+      value: serverFieldValue.slice(0, 1024),
+      inline: false,
+    })
+    .setFooter({ text: `Cup: ${params.competition.slug} · Warfork Ranked` })
+    .setTimestamp();
+
+  const buttons: ButtonBuilder[] = [];
+  if (!params.server) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(`cup_dm_retry:${params.competition.id}`)
+        .setLabel("Retry DM Server Assign")
+        .setStyle(ButtonStyle.Primary),
+    );
+  }
+  buttons.push(
+    new ButtonBuilder()
+      .setLabel("View Cup")
+      .setStyle(ButtonStyle.Link)
+      .setURL(cupUrl),
+  );
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
+
+  return {
+    embeds: [embed],
+    components: [row],
+    allowedMentions: NO_MENTIONS,
+  };
+}
+
+export function buildCeremonialDmCompletedMessage(params: {
+  competition: Pick<Competition, "slug" | "title">;
+  dm: Pick<CupCeremonialDm, "mapName" | "timeLimitMin" | "matchId" | "completedAt">;
+  determinesSeeding: boolean;
+  results: readonly (Pick<
+    CupCeremonialDmResult,
+    "placement" | "steamId" | "score" | "frags" | "deaths" | "damageGiven"
+  > & { escapedDisplayName: string })[];
+  publicSiteUrl: string;
+}): MessageCreateOptions {
+  const cupUrl = buildCupUrl(params.publicSiteUrl, params.competition.slug);
+  const baseUrl = params.publicSiteUrl.replace(/\/+$/, "");
+  const safeTitle = escapeDiscordMarkdown(params.competition.title);
+  const safeMap = sanitizeInlineCode(params.dm.mapName);
+
+  const medal = (place: number) =>
+    place === 1 ? "🥇" : place === 2 ? "🥈" : place === 3 ? "🥉" : `#${place}`;
+
+  const topLines =
+    params.results.length > 0
+      ? params.results.slice(0, 12).map((r) => {
+          return `${medal(r.placement)} **${r.escapedDisplayName}** — **${r.score}** pts (${r.frags}F / ${r.deaths}D · ${r.damageGiven} dmg)`;
+        })
+      : ["_No DM standings recorded._"];
+
+  const embed = new EmbedBuilder()
+    .setColor(COLOR_DM)
+    .setTitle(`🏁 Ceremonial DM Results — ${safeTitle}`.slice(0, 256))
+    .setURL(cupUrl)
+    .setDescription(
+      [
+        `Map: \`${safeMap}\` · ${params.dm.timeLimitMin} min${params.determinesSeeding ? " · **Used for bracket seeding**" : ""}`,
+        "",
+        ...topLines,
+      ]
+        .join("\n")
+        .slice(0, 4096),
+    )
+    .setFooter({ text: `Cup: ${params.competition.slug} · Warfork Ranked` })
+    .setTimestamp(params.dm.completedAt ?? new Date());
+
+  const buttons: ButtonBuilder[] = [
+    new ButtonBuilder()
+      .setLabel("View Cup")
+      .setStyle(ButtonStyle.Link)
+      .setURL(cupUrl),
+  ];
+  if (params.dm.matchId) {
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel("Match Stats")
+        .setStyle(ButtonStyle.Link)
+        .setURL(`${baseUrl}/matches/${params.dm.matchId}`),
+    );
+  }
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
+
+  return {
+    embeds: [embed],
+    components: [row],
+    allowedMentions: NO_MENTIONS,
+  };
+}
+
 export async function claimCompetitionDelivery(
   db: Database,
   competitionId: number,
@@ -659,6 +952,7 @@ async function sendToChannelIdempotent(params: {
   channelId: string;
   payload: MessageCreateOptions;
   logger: Logger;
+  onSentMessage?: (messageId: string) => void;
 }): Promise<boolean> {
   const claimed = await claimCompetitionDelivery(
     params.db,
@@ -673,7 +967,15 @@ async function sendToChannelIdempotent(params: {
   try {
     const channel = await params.discordClient.channels.fetch(params.channelId);
     if (isSendableChannel(channel)) {
-      await channel.send(params.payload);
+      const sent = await channel.send(params.payload);
+      if (
+        params.onSentMessage &&
+        sent &&
+        typeof sent === "object" &&
+        typeof (sent as { id?: unknown }).id === "string"
+      ) {
+        params.onSentMessage((sent as { id: string }).id);
+      }
     }
     return true;
   } catch (err: unknown) {
@@ -765,10 +1067,16 @@ export async function provisionCupMatchServerFromDb(
   },
   params: {
     competition: Pick<Competition, "id" | "slug" | "regions" | "mappoolSlugs">;
-    cupMatch: Pick<CupMatch, "id">;
+    cupMatch: Pick<CupMatch, "id"> & {
+      bestOf?: number;
+      player1MapAdvantage?: number;
+    };
     player1SteamId: string;
     player2SteamId: string;
     playerContexts: ReadonlyMap<string, ResolvedPlayerContext>;
+    initialMapSlug?: string | null;
+    vetoMode?: CupVetoMode;
+    vetoVenue?: CupVetoVenue;
   },
 ): Promise<CupManualProvisionResult> {
   if (inFlightCupProvisions.has(params.cupMatch.id)) {
@@ -796,6 +1104,19 @@ export async function provisionCupMatchServerFromDb(
   const p2Name =
     params.playerContexts.get(params.player2SteamId)?.rconName ?? "Player 2";
 
+  const bestOf =
+    params.cupMatch.bestOf === 1 ||
+    params.cupMatch.bestOf === 3 ||
+    params.cupMatch.bestOf === 5 ||
+    params.cupMatch.bestOf === 7
+      ? (params.cupMatch.bestOf as CupBestOf)
+      : undefined;
+  const player1MapAdvantage =
+    params.cupMatch.player1MapAdvantage === 0 ||
+    params.cupMatch.player1MapAdvantage === 1
+      ? (params.cupMatch.player1MapAdvantage as 0 | 1)
+      : undefined;
+
   inFlightCupProvisions.add(params.cupMatch.id);
   try {
     const res = await deps.workerClient.provisionCupMatchServer({
@@ -806,6 +1127,11 @@ export async function provisionCupMatchServerFromDb(
       mappoolSlugs: [...params.competition.mappoolSlugs],
       playerNames: [p1Name, p2Name],
       reservedServerIds: [],
+      ...(params.initialMapSlug ? { initialMapSlug: params.initialMapSlug } : {}),
+      ...(bestOf !== undefined ? { bestOf } : {}),
+      ...(player1MapAdvantage !== undefined ? { player1MapAdvantage } : {}),
+      ...(params.vetoMode !== undefined ? { vetoMode: params.vetoMode } : {}),
+      ...(params.vetoVenue !== undefined ? { vetoVenue: params.vetoVenue } : {}),
     });
 
     deps.logger.info("cup_match_server_provision_attempt", {
@@ -815,6 +1141,7 @@ export async function provisionCupMatchServerFromDb(
       serverId: res.server?.id ?? null,
       poolSwitched: res.poolSwitched,
       mapSwitched: res.mapSwitched,
+      initialMapSlug: params.initialMapSlug ?? null,
       warning: res.warning,
     });
 
@@ -841,6 +1168,245 @@ export async function provisionCupMatchServerFromDb(
   }
 }
 
+export async function provisionCeremonialDmServerFromDb(
+  deps: {
+    workerClient: WorkerBotClient;
+    logger: Logger;
+  },
+  params: {
+    competition: Pick<Competition, "id" | "title" | "regions">;
+    dm: Pick<CupCeremonialDm, "mapName" | "timeLimitMin">;
+  },
+): Promise<CupManualProvisionResult> {
+  if (inFlightDmProvisions.has(params.competition.id)) {
+    return {
+      ok: false,
+      server: null,
+      mapSlug: null,
+      alreadyInProgress: true,
+      warning: "Ceremonial DM server provisioning is already in progress.",
+    };
+  }
+
+  if (!deps.workerClient.provisionCeremonialDm) {
+    return {
+      ok: false,
+      server: null,
+      mapSlug: null,
+      warning: "Ceremonial DM server provisioning is not configured.",
+    };
+  }
+
+  const regions = normalizeProvisionRegions(params.competition.regions);
+  if (regions.length === 0) {
+    return {
+      ok: false,
+      server: null,
+      mapSlug: null,
+      warning: "Competition regions are not configured for DM provisioning.",
+    };
+  }
+
+  inFlightDmProvisions.add(params.competition.id);
+  try {
+    const res = await deps.workerClient.provisionCeremonialDm({
+      competitionId: params.competition.id,
+      regions,
+      mapSlug: params.dm.mapName,
+      timeLimitMin: params.dm.timeLimitMin,
+      competitionTitle: params.competition.title,
+      reservedServerIds: [],
+    });
+
+    deps.logger.info("cup_ceremonial_dm_server_provision_attempt", {
+      competitionId: params.competition.id,
+      ok: res.ok,
+      serverId: res.server?.id ?? null,
+      mapSwitched: res.mapSwitched,
+      mapSlug: res.mapSlug,
+      warning: res.warning,
+    });
+
+    return {
+      ok: res.ok,
+      server: res.server,
+      mapSlug: res.mapSlug,
+      ...(res.warning ? { warning: res.warning } : {}),
+    };
+  } catch (err: unknown) {
+    deps.logger.error("cup_ceremonial_dm_server_provision_threw", {
+      competitionId: params.competition.id,
+      error: serializeError(err),
+    });
+    return {
+      ok: false,
+      server: null,
+      mapSlug: null,
+      warning: "Ceremonial DM server assignment failed temporarily. Try again shortly.",
+    };
+  } finally {
+    inFlightDmProvisions.delete(params.competition.id);
+  }
+}
+
+export async function provisionCeremonialDmAndNotify(
+  deps: {
+    db: Database;
+    discordClient: DiscordClient;
+    workerClient: WorkerBotClient;
+    env: Pick<BotEnv, "publicSiteUrl">;
+    logger?: Logger;
+  },
+  competitionId: number,
+): Promise<CupManualProvisionResult> {
+  const logger = deps.logger ?? defaultLogger;
+
+  const [compRows, settingsRows, dmRows] = await Promise.all([
+    deps.db
+      .select()
+      .from(competitions)
+      .where(eq(competitions.id, competitionId))
+      .limit(1),
+    deps.db
+      .select()
+      .from(cupSettings)
+      .where(eq(cupSettings.competitionId, competitionId))
+      .limit(1),
+    deps.db
+      .select()
+      .from(cupCeremonialDm)
+      .where(eq(cupCeremonialDm.competitionId, competitionId))
+      .limit(1),
+  ]);
+
+  const comp = compRows[0];
+  const settings = settingsRows[0];
+  const dm = dmRows[0];
+  if (
+    !comp ||
+    comp.type !== "cup" ||
+    comp.status !== "ceremonial_dm" ||
+    !settings ||
+    !dm ||
+    (dm.status !== "pending" && dm.status !== "provisioned")
+  ) {
+    return {
+      ok: false,
+      server: null,
+      mapSlug: null,
+      notActive: true,
+      warning: "Ceremonial DM is not currently active for this cup.",
+    };
+  }
+
+  if (dm.serverId !== null) {
+    const existingServer = await loadServerInfoById(deps.db, dm.serverId);
+    return {
+      ok: existingServer !== null,
+      server: existingServer,
+      mapSlug: dm.mapName,
+      alreadyAssigned: true,
+      warning: existingServer
+        ? undefined
+        : "A server ID is already recorded for this Ceremonial DM.",
+    };
+  }
+
+  const provRes = await provisionCeremonialDmServerFromDb(
+    { workerClient: deps.workerClient, logger },
+    { competition: comp, dm },
+  );
+
+  if (!provRes.server) {
+    return provRes;
+  }
+
+  const eventKey = `ceremonial_dm_server:${comp.id}:${provRes.server.id}`;
+  const [channelIds, checkedInRows] = await Promise.all([
+    loadBoundChannelIds(deps.db, comp.id),
+    deps.db
+      .select({ steamId: cupRegistrations.steamId })
+      .from(cupRegistrations)
+      .where(
+        and(
+          eq(cupRegistrations.competitionId, comp.id),
+          eq(cupRegistrations.status, "checked_in"),
+        ),
+      ),
+  ]);
+
+  const channelPayload = buildCeremonialDmStartMessage({
+    competition: comp,
+    dm,
+    determinesSeeding: settings.ceremonialDmDeterminesSeeding,
+    server: provRes.server,
+    serverWarning: provRes.warning ?? null,
+    publicSiteUrl: deps.env.publicSiteUrl,
+    isDm: false,
+    isServerUpdate: dm.notifiedAt !== null,
+  });
+
+  let allHandled = true;
+  for (const channelId of channelIds) {
+    const ok = await sendToChannelIdempotent({
+      db: deps.db,
+      discordClient: deps.discordClient,
+      competitionId: comp.id,
+      eventKey,
+      channelId,
+      payload: channelPayload,
+      logger,
+    });
+    if (!ok) {
+      allHandled = false;
+    }
+  }
+
+  const discordMap = await loadDiscordUserMapBySteamIds(
+    deps.db,
+    checkedInRows.map((r) => r.steamId),
+  );
+  const dmPayload = buildCeremonialDmStartMessage({
+    competition: comp,
+    dm,
+    determinesSeeding: settings.ceremonialDmDeterminesSeeding,
+    server: provRes.server,
+    serverWarning: provRes.warning ?? null,
+    publicSiteUrl: deps.env.publicSiteUrl,
+    isDm: true,
+    isServerUpdate: dm.notifiedAt !== null,
+  });
+
+  for (const discordUserId of new Set(discordMap.values())) {
+    const ok = await sendDmIdempotent({
+      db: deps.db,
+      discordClient: deps.discordClient,
+      competitionId: comp.id,
+      eventKey,
+      discordUserId,
+      payload: dmPayload,
+      logger,
+    });
+    if (!ok) {
+      allHandled = false;
+    }
+  }
+
+  if (allHandled && dm.notifiedAt === null) {
+    await deps.db
+      .update(cupCeremonialDm)
+      .set({ notifiedAt: new Date(), updatedAt: new Date() })
+      .where(
+        and(
+          eq(cupCeremonialDm.competitionId, comp.id),
+          isNull(cupCeremonialDm.notifiedAt),
+        ),
+      );
+  }
+
+  return provRes;
+}
+
 export async function provisionCupMatchAndNotify(
   deps: {
     db: Database;
@@ -851,15 +1417,39 @@ export async function provisionCupMatchAndNotify(
   },
   competitionId: number,
   cupMatchId: number,
+  options?: { initialMapSlug?: string | null },
 ): Promise<CupManualProvisionResult> {
   const logger = deps.logger ?? defaultLogger;
 
-  const compRows = await deps.db
-    .select()
-    .from(competitions)
-    .where(eq(competitions.id, competitionId))
-    .limit(1);
+  const [compRows, settingsRows, matchRows, vetoRows] = await Promise.all([
+    deps.db
+      .select()
+      .from(competitions)
+      .where(eq(competitions.id, competitionId))
+      .limit(1),
+    deps.db
+      .select()
+      .from(cupSettings)
+      .where(eq(cupSettings.competitionId, competitionId))
+      .limit(1),
+    deps.db
+      .select()
+      .from(cupMatches)
+      .where(
+        and(
+          eq(cupMatches.id, cupMatchId),
+          eq(cupMatches.competitionId, competitionId),
+        ),
+      )
+      .limit(1),
+    deps.db
+      .select()
+      .from(cupMatchVetoes)
+      .where(eq(cupMatchVetoes.cupMatchId, cupMatchId))
+      .limit(1),
+  ]);
   const comp = compRows[0];
+  const settings = settingsRows[0];
   if (!comp || comp.type !== "cup") {
     return {
       ok: false,
@@ -870,16 +1460,6 @@ export async function provisionCupMatchAndNotify(
     };
   }
 
-  const matchRows = await deps.db
-    .select()
-    .from(cupMatches)
-    .where(
-      and(
-        eq(cupMatches.id, cupMatchId),
-        eq(cupMatches.competitionId, competitionId),
-      ),
-    )
-    .limit(1);
   const match = matchRows[0];
   if (
     !match ||
@@ -909,6 +1489,11 @@ export async function provisionCupMatchAndNotify(
     };
   }
 
+  const veto = vetoRows[0] ?? null;
+  const resolvedInitialMap =
+    options?.initialMapSlug ??
+    (veto?.status === "completed" ? (veto.pickedMaps[0] ?? null) : null);
+
   const [playerContexts, discordMap] = await Promise.all([
     resolvePlayerContexts(
       deps.db,
@@ -929,6 +1514,9 @@ export async function provisionCupMatchAndNotify(
       player1SteamId: match.player1SteamId,
       player2SteamId: match.player2SteamId,
       playerContexts,
+      initialMapSlug: resolvedInitialMap,
+      vetoMode: (settings?.vetoMode as CupVetoMode | undefined) ?? undefined,
+      vetoVenue: (settings?.vetoVenue as CupVetoVenue | undefined) ?? undefined,
     },
   );
 
@@ -960,6 +1548,9 @@ export async function provisionCupMatchAndNotify(
     server: provRes.server,
     mapSlug: provRes.mapSlug,
     serverWarning: provRes.warning ?? null,
+    vetoMode: (settings?.vetoMode as CupVetoMode | undefined) ?? "none",
+    vetoVenue: (settings?.vetoVenue as CupVetoVenue | undefined) ?? "either",
+    vetoState: veto,
     publicSiteUrl: deps.env.publicSiteUrl,
     includePings: true,
     isServerUpdate: match.readyNotifiedAt !== null,
@@ -990,6 +1581,9 @@ export async function provisionCupMatchAndNotify(
     server: provRes.server,
     mapSlug: provRes.mapSlug,
     serverWarning: provRes.warning ?? null,
+    vetoMode: (settings?.vetoMode as CupVetoMode | undefined) ?? "none",
+    vetoVenue: (settings?.vetoVenue as CupVetoVenue | undefined) ?? "either",
+    vetoState: veto,
     publicSiteUrl: deps.env.publicSiteUrl,
     includePings: false,
     isServerUpdate: match.readyNotifiedAt !== null,
@@ -1056,6 +1650,36 @@ export class CompetitionCoordinator {
         case "check_in_opened":
           await this.notifyCheckInOpened(event.competitionId);
           return;
+        case "ceremonial_dm_started":
+          if (event.manualProvisionRequest) {
+            await provisionCeremonialDmAndNotify(
+              {
+                db: this.db,
+                discordClient: this.discordClient,
+                workerClient: this.workerClient,
+                env: this.env,
+                logger: this.logger,
+              },
+              event.competitionId,
+            );
+            return;
+          }
+          await this.notifyCeremonialDmStarted(event.competitionId);
+          return;
+        case "ceremonial_dm_completed":
+          await this.notifyCeremonialDmCompleted(event.competitionId);
+          return;
+        case "veto_started":
+        case "veto_completed":
+          if (!event.cupMatchId) {
+            return;
+          }
+          await this.notifyVetoUpdated(
+            event.competitionId,
+            event.cupMatchId,
+            event.eventType,
+          );
+          return;
         case "match_ready":
           if (!event.cupMatchId) {
             return;
@@ -1115,6 +1739,31 @@ export class CompetitionCoordinator {
 
       for (const comp of checkInCups) {
         await this.notifyCheckInOpened(comp.id);
+      }
+
+      // 1b. Ceremonial DM start reminders for cups in `ceremonial_dm`
+      const pendingDmStarts = await this.db
+        .select({ competitionId: cupCeremonialDm.competitionId })
+        .from(cupCeremonialDm)
+        .innerJoin(
+          competitions,
+          eq(cupCeremonialDm.competitionId, competitions.id),
+        )
+        .where(
+          and(
+            eq(competitions.type, "cup"),
+            eq(competitions.status, "ceremonial_dm"),
+            inArray(cupCeremonialDm.status, [
+              "pending",
+              "provisioned",
+              "in_progress",
+            ]),
+            isNull(cupCeremonialDm.notifiedAt),
+          ),
+        );
+
+      for (const row of pendingDmStarts) {
+        await this.notifyCeremonialDmStarted(row.competitionId);
       }
 
       // 2. Match-ready notifications (auto-provision + channel pings + DMs)
@@ -1317,7 +1966,7 @@ export class CompetitionCoordinator {
     competitionId: number,
     cupMatchId: number,
   ): Promise<void> {
-    const [compRows, settingsRows, matchRows] = await Promise.all([
+    const [compRows, settingsRows, matchRows, vetoRows] = await Promise.all([
       this.db
         .select()
         .from(competitions)
@@ -1338,11 +1987,17 @@ export class CompetitionCoordinator {
           ),
         )
         .limit(1),
+      this.db
+        .select()
+        .from(cupMatchVetoes)
+        .where(eq(cupMatchVetoes.cupMatchId, cupMatchId))
+        .limit(1),
     ]);
 
     const comp = compRows[0];
     const settings = settingsRows[0];
     const match = matchRows[0];
+    const veto = vetoRows[0] ?? null;
     if (
       !comp ||
       comp.type !== "cup" ||
@@ -1370,13 +2025,21 @@ export class CompetitionCoordinator {
       loadBoundChannelIds(this.db, comp.id),
     ]);
 
+    const vetoMode = (settings.vetoMode ?? "none") as CupVetoMode;
+    const vetoVenue = (settings.vetoVenue ?? "either") as CupVetoVenue;
+    const delayProvisioning =
+      shouldDelayCupMatchProvisioning(vetoMode, vetoVenue) &&
+      veto?.status !== "completed";
+
     let serverInfo: ProvisionedServerInfo | null = null;
     let mapSlug: string | null = null;
     let serverWarning: string | null = null;
 
     if (match.serverId !== null) {
       serverInfo = await loadServerInfoById(this.db, match.serverId);
-    } else if (settings.autoProvisionServers) {
+    } else if (settings.autoProvisionServers && !delayProvisioning) {
+      const initialMapSlug =
+        veto?.status === "completed" ? (veto.pickedMaps[0] ?? null) : null;
       const provRes = await provisionCupMatchServerFromDb(
         { workerClient: this.workerClient, logger: this.logger },
         {
@@ -1385,6 +2048,9 @@ export class CompetitionCoordinator {
           player1SteamId: match.player1SteamId,
           player2SteamId: match.player2SteamId,
           playerContexts,
+          initialMapSlug,
+          vetoMode,
+          vetoVenue,
         },
       );
       if (provRes.alreadyInProgress) {
@@ -1421,11 +2087,17 @@ export class CompetitionCoordinator {
       server: serverInfo,
       mapSlug,
       serverWarning,
+      vetoMode,
+      vetoVenue,
+      vetoState: veto,
       publicSiteUrl: this.env.publicSiteUrl,
       includePings: true,
     });
 
     let allHandled = true;
+    let firstCardChannelId: string | null = null;
+    let firstCardMessageId: string | null = null;
+
     for (const channelId of channelIds) {
       const ok = await sendToChannelIdempotent({
         db: this.db,
@@ -1435,10 +2107,64 @@ export class CompetitionCoordinator {
         channelId,
         payload: channelPayload,
         logger: this.logger,
+        onSentMessage: (messageId) => {
+          if (!firstCardMessageId) {
+            firstCardChannelId = channelId;
+            firstCardMessageId = messageId;
+          }
+        },
       });
       if (!ok) {
         allHandled = false;
       }
+    }
+
+    // Track the primary Match-Ready card so veto_started / veto_completed events
+    // can update the embed and disable buttons in-place.
+    if (
+      vetoMode !== "none" &&
+      firstCardChannelId &&
+      firstCardMessageId
+    ) {
+      const maxMaps = getMaxMapsForMatch(
+        (match.bestOf === 1 ||
+        match.bestOf === 3 ||
+        match.bestOf === 5 ||
+        match.bestOf === 7
+          ? match.bestOf
+          : 3) as CupBestOf,
+        match.player1MapAdvantage === 1 ? 1 : 0,
+      );
+      const now = new Date();
+      await this.db
+        .insert(cupMatchVetoes)
+        .values({
+          cupMatchId: match.id,
+          competitionId: comp.id,
+          mode: vetoMode,
+          venue: null,
+          status: "pending",
+          poolMaps: [...comp.mappoolSlugs],
+          maxMaps,
+          discordChannelId: firstCardChannelId,
+          discordMessageId: firstCardMessageId,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: cupMatchVetoes.cupMatchId,
+          set: {
+            discordChannelId: firstCardChannelId,
+            discordMessageId: firstCardMessageId,
+            updatedAt: now,
+          },
+        })
+        .catch((err: unknown) => {
+          this.logger.warn("cup_veto_card_ref_persist_failed", {
+            competitionId: comp.id,
+            cupMatchId: match.id,
+            error: serializeError(err),
+          });
+        });
     }
 
     const dmPayload = buildCupMatchReadyMessage({
@@ -1449,6 +2175,9 @@ export class CompetitionCoordinator {
       server: serverInfo,
       mapSlug,
       serverWarning,
+      vetoMode,
+      vetoVenue,
+      vetoState: veto,
       publicSiteUrl: this.env.publicSiteUrl,
       includePings: false,
     });
@@ -1482,6 +2211,351 @@ export class CompetitionCoordinator {
         .where(
           and(eq(cupMatches.id, match.id), isNull(cupMatches.readyNotifiedAt)),
         );
+    }
+  }
+
+  async notifyCeremonialDmStarted(competitionId: number): Promise<void> {
+    const [compRows, settingsRows, dmRows] = await Promise.all([
+      this.db
+        .select()
+        .from(competitions)
+        .where(eq(competitions.id, competitionId))
+        .limit(1),
+      this.db
+        .select()
+        .from(cupSettings)
+        .where(eq(cupSettings.competitionId, competitionId))
+        .limit(1),
+      this.db
+        .select()
+        .from(cupCeremonialDm)
+        .where(eq(cupCeremonialDm.competitionId, competitionId))
+        .limit(1),
+    ]);
+
+    const comp = compRows[0];
+    const settings = settingsRows[0];
+    const dm = dmRows[0];
+    if (
+      !comp ||
+      comp.type !== "cup" ||
+      comp.status !== "ceremonial_dm" ||
+      !settings ||
+      !dm ||
+      dm.status === "completed" ||
+      dm.status === "skipped"
+    ) {
+      return;
+    }
+
+    let serverInfo: ProvisionedServerInfo | null = null;
+    let serverWarning: string | null = null;
+
+    if (dm.serverId !== null) {
+      serverInfo = await loadServerInfoById(this.db, dm.serverId);
+    } else if (settings.autoProvisionServers) {
+      const provRes = await provisionCeremonialDmServerFromDb(
+        { workerClient: this.workerClient, logger: this.logger },
+        { competition: comp, dm },
+      );
+      if (provRes.alreadyInProgress) {
+        return;
+      }
+      serverInfo = provRes.server;
+      serverWarning = provRes.warning ?? null;
+    }
+
+    const [channelIds, checkedInRows] = await Promise.all([
+      loadBoundChannelIds(this.db, comp.id),
+      this.db
+        .select({ steamId: cupRegistrations.steamId })
+        .from(cupRegistrations)
+        .where(
+          and(
+            eq(cupRegistrations.competitionId, comp.id),
+            eq(cupRegistrations.status, "checked_in"),
+          ),
+        ),
+    ]);
+
+    const eventKey = `ceremonial_dm_start:${comp.id}`;
+    const channelPayload = buildCeremonialDmStartMessage({
+      competition: comp,
+      dm,
+      determinesSeeding: settings.ceremonialDmDeterminesSeeding,
+      server: serverInfo,
+      serverWarning,
+      publicSiteUrl: this.env.publicSiteUrl,
+      isDm: false,
+    });
+
+    let allHandled = true;
+    for (const channelId of channelIds) {
+      const ok = await sendToChannelIdempotent({
+        db: this.db,
+        discordClient: this.discordClient,
+        competitionId: comp.id,
+        eventKey,
+        channelId,
+        payload: channelPayload,
+        logger: this.logger,
+      });
+      if (!ok) {
+        allHandled = false;
+      }
+    }
+
+    const discordMap = await loadDiscordUserMapBySteamIds(
+      this.db,
+      checkedInRows.map((r) => r.steamId),
+    );
+    const dmPayload = buildCeremonialDmStartMessage({
+      competition: comp,
+      dm,
+      determinesSeeding: settings.ceremonialDmDeterminesSeeding,
+      server: serverInfo,
+      serverWarning,
+      publicSiteUrl: this.env.publicSiteUrl,
+      isDm: true,
+    });
+
+    for (const discordUserId of new Set(discordMap.values())) {
+      const ok = await sendDmIdempotent({
+        db: this.db,
+        discordClient: this.discordClient,
+        competitionId: comp.id,
+        eventKey,
+        discordUserId,
+        payload: dmPayload,
+        logger: this.logger,
+      });
+      if (!ok) {
+        allHandled = false;
+      }
+    }
+
+    if (allHandled && dm.notifiedAt === null) {
+      await this.db
+        .update(cupCeremonialDm)
+        .set({ notifiedAt: new Date(), updatedAt: new Date() })
+        .where(
+          and(
+            eq(cupCeremonialDm.competitionId, comp.id),
+            isNull(cupCeremonialDm.notifiedAt),
+          ),
+        );
+    }
+  }
+
+  async notifyCeremonialDmCompleted(competitionId: number): Promise<void> {
+    const [compRows, settingsRows, dmRows, resultRows, channelIds] =
+      await Promise.all([
+        this.db
+          .select()
+          .from(competitions)
+          .where(eq(competitions.id, competitionId))
+          .limit(1),
+        this.db
+          .select()
+          .from(cupSettings)
+          .where(eq(cupSettings.competitionId, competitionId))
+          .limit(1),
+        this.db
+          .select()
+          .from(cupCeremonialDm)
+          .where(eq(cupCeremonialDm.competitionId, competitionId))
+          .limit(1),
+        this.db
+          .select()
+          .from(cupCeremonialDmResults)
+          .where(eq(cupCeremonialDmResults.competitionId, competitionId))
+          .orderBy(asc(cupCeremonialDmResults.placement)),
+        loadBoundChannelIds(this.db, competitionId),
+      ]);
+
+    const comp = compRows[0];
+    const settings = settingsRows[0];
+    const dm = dmRows[0];
+    if (!comp || comp.type !== "cup" || !settings || !dm || dm.status !== "completed") {
+      return;
+    }
+
+    const playerContexts = await resolvePlayerContexts(
+      this.db,
+      resultRows.map((r) => r.steamId),
+      { region: comp.regions[0] },
+    );
+
+    const payload = buildCeremonialDmCompletedMessage({
+      competition: comp,
+      dm,
+      determinesSeeding: settings.ceremonialDmDeterminesSeeding,
+      results: resultRows.map((r) => ({
+        ...r,
+        escapedDisplayName:
+          playerContexts.get(r.steamId)?.escapedDisplayName ?? r.steamId,
+      })),
+      publicSiteUrl: this.env.publicSiteUrl,
+    });
+
+    const eventKey = `ceremonial_dm_completed:${comp.id}`;
+    for (const channelId of channelIds) {
+      await sendToChannelIdempotent({
+        db: this.db,
+        discordClient: this.discordClient,
+        competitionId: comp.id,
+        eventKey,
+        channelId,
+        payload,
+        logger: this.logger,
+      });
+    }
+  }
+
+  async notifyVetoUpdated(
+    competitionId: number,
+    cupMatchId: number,
+    eventType: "veto_started" | "veto_completed",
+  ): Promise<void> {
+    const [compRows, settingsRows, matchRows, vetoRows] = await Promise.all([
+      this.db
+        .select()
+        .from(competitions)
+        .where(eq(competitions.id, competitionId))
+        .limit(1),
+      this.db
+        .select()
+        .from(cupSettings)
+        .where(eq(cupSettings.competitionId, competitionId))
+        .limit(1),
+      this.db
+        .select()
+        .from(cupMatches)
+        .where(
+          and(
+            eq(cupMatches.id, cupMatchId),
+            eq(cupMatches.competitionId, competitionId),
+          ),
+        )
+        .limit(1),
+      this.db
+        .select()
+        .from(cupMatchVetoes)
+        .where(eq(cupMatchVetoes.cupMatchId, cupMatchId))
+        .limit(1),
+    ]);
+
+    const comp = compRows[0];
+    const settings = settingsRows[0];
+    const match = matchRows[0];
+    const veto = vetoRows[0];
+    if (
+      !comp ||
+      comp.type !== "cup" ||
+      !settings ||
+      !match ||
+      !veto ||
+      !match.player1SteamId ||
+      !match.player2SteamId
+    ) {
+      return;
+    }
+
+    const [playerContexts, discordMap, serverInfo] = await Promise.all([
+      resolvePlayerContexts(
+        this.db,
+        [match.player1SteamId, match.player2SteamId],
+        { region: comp.regions[0] },
+      ),
+      loadDiscordUserMapBySteamIds(this.db, [
+        match.player1SteamId,
+        match.player2SteamId,
+      ]),
+      loadServerInfoById(this.db, match.serverId),
+    ]);
+
+    const player1: CupPlayerDisplay = {
+      steamId: match.player1SteamId,
+      seed: match.player1Seed,
+      escapedDisplayName:
+        playerContexts.get(match.player1SteamId)?.escapedDisplayName ??
+        "Player 1",
+      discordUserId: discordMap.get(match.player1SteamId) ?? null,
+    };
+    const player2: CupPlayerDisplay = {
+      steamId: match.player2SteamId,
+      seed: match.player2Seed,
+      escapedDisplayName:
+        playerContexts.get(match.player2SteamId)?.escapedDisplayName ??
+        "Player 2",
+      discordUserId: discordMap.get(match.player2SteamId) ?? null,
+    };
+
+    const updatedCard = buildCupMatchReadyMessage({
+      competition: comp,
+      cupMatch: match,
+      player1,
+      player2,
+      server: serverInfo,
+      mapSlug: veto.status === "completed" ? (veto.pickedMaps[0] ?? null) : null,
+      vetoMode: (settings.vetoMode ?? "none") as CupVetoMode,
+      vetoVenue: (settings.vetoVenue ?? "either") as CupVetoVenue,
+      vetoState: veto,
+      publicSiteUrl: this.env.publicSiteUrl,
+      includePings: false,
+    });
+
+    let editedExistingCard = false;
+    if (veto.discordChannelId && veto.discordMessageId) {
+      try {
+        const channel = await this.discordClient.channels.fetch(
+          veto.discordChannelId,
+        );
+        if (
+          channel &&
+          typeof channel === "object" &&
+          "messages" in channel &&
+          channel.messages &&
+          typeof (channel.messages as { fetch?: unknown }).fetch === "function"
+        ) {
+          const msg = await (
+            channel.messages as {
+              fetch: (id: string) => Promise<{
+                edit: (opts: unknown) => Promise<unknown>;
+              }>;
+            }
+          ).fetch(veto.discordMessageId);
+          await msg.edit({
+            embeds: updatedCard.embeds,
+            components: updatedCard.components,
+            allowedMentions: NO_MENTIONS,
+          });
+          editedExistingCard = true;
+        }
+      } catch (err: unknown) {
+        this.logger.warn("cup_veto_card_edit_failed", {
+          competitionId: comp.id,
+          cupMatchId: match.id,
+          eventType,
+          error: serializeError(err),
+        });
+      }
+    }
+
+    if (eventType === "veto_completed" && !editedExistingCard) {
+      const channelIds = await loadBoundChannelIds(this.db, comp.id);
+      const eventKey = `veto_completed:${match.id}`;
+      for (const channelId of channelIds) {
+        await sendToChannelIdempotent({
+          db: this.db,
+          discordClient: this.discordClient,
+          competitionId: comp.id,
+          eventKey,
+          channelId,
+          payload: updatedCard,
+          logger: this.logger,
+        });
+      }
     }
   }
 

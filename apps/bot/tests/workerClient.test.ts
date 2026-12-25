@@ -239,4 +239,103 @@ describe("WorkerBotClient (/api/bot-internal/*)", () => {
       warning: "Server control service is temporarily unavailable.",
     });
   });
+
+  it("forwards Phase 6B initialMapSlug/veto metadata and calls provision-dm for Ceremonial DM", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            server: {
+              id: 8,
+              slug: "eu-duel-3",
+              name: "Warfork EU Duel #3",
+              host: "198.51.100.11",
+              udpPort: 44402,
+              connectAddress: "198.51.100.11:44402",
+            },
+            mapSwitched: true,
+            poolSwitched: true,
+            mapSlug: "wfdm12",
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            server: {
+              id: 9,
+              slug: "eu-duel-4",
+              name: "Warfork EU Duel #4",
+              host: "198.51.100.12",
+              udpPort: 44403,
+              connectAddress: "198.51.100.12:44403",
+            },
+            mapSwitched: true,
+            mapSlug: "wfdm2",
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const client = createWorkerBotClient({
+      baseUrl: "http://worker:4322",
+      token: "cup-bot-token",
+      fetchFn: fetchMock,
+    });
+
+    const matchRes = await client.provisionCupMatchServer({
+      competitionId: 4,
+      cupMatchId: 20,
+      poolSlug: "winter-cup-1",
+      regions: ["eu-west"],
+      mappoolSlugs: ["wfdm2", "wfdm5", "wfdm12"],
+      playerNames: ["Alice", "Bob"],
+      reservedServerIds: [],
+      initialMapSlug: "wfdm12",
+      bestOf: 5,
+      player1MapAdvantage: 1,
+      vetoMode: "ban_first",
+      vetoVenue: "either",
+    });
+
+    expect(matchRes.ok).toBe(true);
+    expect(matchRes.mapSlug).toBe("wfdm12");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
+      initialMapSlug: "wfdm12",
+      bestOf: 5,
+      player1MapAdvantage: 1,
+      vetoMode: "ban_first",
+      vetoVenue: "either",
+    });
+
+    const dmRes = await client.provisionCeremonialDm!({
+      competitionId: 4,
+      regions: ["eu-west"],
+      mapSlug: "wfdm2",
+      timeLimitMin: 10,
+      competitionTitle: "EU Winter Cup",
+      reservedServerIds: [],
+    });
+
+    expect(dmRes).toEqual({
+      ok: true,
+      server: {
+        id: 9,
+        slug: "eu-duel-4",
+        name: "Warfork EU Duel #4",
+        host: "198.51.100.12",
+        udpPort: 44403,
+        connectAddress: "198.51.100.12:44403",
+      },
+      mapSwitched: true,
+      mapSlug: "wfdm2",
+    });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      "http://worker:4322/api/bot-internal/competitions/provision-dm",
+    );
+  });
 });

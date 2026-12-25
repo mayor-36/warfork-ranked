@@ -34,6 +34,7 @@ import {
   authorizeCupProvision,
   handleCupButtonInteraction,
   handleCupCommand,
+  handleCupSelectMenuInteraction,
 } from "./cupCommands.js";
 import {
   handleLinkCommand,
@@ -222,7 +223,7 @@ async function handleAutocomplete(
     const allowedStatuses =
       sub === "checkin"
         ? ["check_in"]
-        : sub === "provision"
+        : sub === "provision" || sub === "veto-reset"
           ? ["in_progress"]
           : sub === "join" || sub === "leave"
             ? ["registration", "check_in", "check_in_closed"]
@@ -230,6 +231,7 @@ async function handleAutocomplete(
                 "registration",
                 "check_in",
                 "check_in_closed",
+                "ceremonial_dm",
                 "in_progress",
                 "completed",
                 "cancelled",
@@ -347,11 +349,25 @@ export async function handleInteraction(
     }
 
     if (interaction.isButton()) {
-      if (interaction.customId.startsWith("wfr:cup:")) {
+      if (
+        interaction.customId.startsWith("wfr:cup:") ||
+        interaction.customId.startsWith("cup_")
+      ) {
         await handleCupButtonInteraction(interaction, ctx);
         return;
       }
       await handlePickupButtonInteraction(interaction, ctx);
+      return;
+    }
+
+    if (
+      typeof interaction.isStringSelectMenu === "function" &&
+      interaction.isStringSelectMenu()
+    ) {
+      if (interaction.customId.startsWith("cup_veto_select:")) {
+        await handleCupSelectMenuInteraction(interaction, ctx);
+        return;
+      }
       return;
     }
 

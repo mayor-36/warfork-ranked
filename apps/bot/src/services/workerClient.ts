@@ -1,5 +1,6 @@
 import type {
-  BotInternalCompetitionProvision,
+  BotInternalCeremonialDmProvisionInput,
+  BotInternalCompetitionProvisionInput,
   BotInternalProvision,
   BotInternalReroll,
 } from "@warfork-ranked/shared";
@@ -26,12 +27,19 @@ export interface BotCupProvisionResponse extends BotProvisionResponse {
   mapSlug: string | null;
 }
 
+export interface BotCeremonialDmProvisionResponse extends BotProvisionResponse {
+  mapSlug: string | null;
+}
+
 export interface WorkerBotClient {
   provisionServer(payload: BotInternalProvision): Promise<BotProvisionResponse>;
   rerollServer(payload: BotInternalReroll): Promise<BotProvisionResponse>;
   provisionCupMatchServer(
-    payload: BotInternalCompetitionProvision,
+    payload: BotInternalCompetitionProvisionInput,
   ): Promise<BotCupProvisionResponse>;
+  provisionCeremonialDm?(
+    payload: BotInternalCeremonialDmProvisionInput,
+  ): Promise<BotCeremonialDmProvisionResponse>;
 }
 
 export interface WorkerBotClientOptions {
@@ -95,6 +103,20 @@ function normalizeCupResponse(raw: unknown): BotCupProvisionResponse {
   return {
     ...base,
     poolSwitched: obj.poolSwitched === true,
+    mapSlug:
+      typeof obj.mapSlug === "string" && obj.mapSlug.trim().length > 0
+        ? obj.mapSlug.trim()
+        : null,
+  };
+}
+
+function normalizeCeremonialDmResponse(
+  raw: unknown,
+): BotCeremonialDmProvisionResponse {
+  const base = normalizeResponse(raw);
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  return {
+    ...base,
     mapSlug:
       typeof obj.mapSlug === "string" && obj.mapSlug.trim().length > 0
         ? obj.mapSlug.trim()
@@ -204,6 +226,22 @@ export function createWorkerBotClient(
         };
       }
       return normalizeCupResponse(res.body);
+    },
+    provisionCeremonialDm: async (payload) => {
+      const res = await postRawJson(
+        "/api/bot-internal/competitions/provision-dm",
+        payload,
+      );
+      if (!res.ok) {
+        return {
+          ok: false,
+          server: null,
+          mapSwitched: false,
+          mapSlug: null,
+          warning: res.warning,
+        };
+      }
+      return normalizeCeremonialDmResponse(res.body);
     },
   };
 }

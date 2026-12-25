@@ -21,8 +21,14 @@ export interface BotRuntimeContext {
     provisionMatchAndNotify?: (
       competitionId: number,
       cupMatchId: number,
+      options?: { initialMapSlug?: string | null },
     ) => ReturnType<
       typeof import("../services/competitionCoordinator.js").provisionCupMatchAndNotify
+    >;
+    provisionCeremonialDmAndNotify?: (
+      competitionId: number,
+    ) => ReturnType<
+      typeof import("../services/competitionCoordinator.js").provisionCeremonialDmAndNotify
     >;
   };
   logger: Logger;

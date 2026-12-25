@@ -9,13 +9,16 @@ import {
   type ButtonInteraction,
   type ChatInputCommandInteraction,
   type PermissionsBitField,
+  type StringSelectMenuInteraction,
 } from "discord.js";
 import {
   adminUsers,
   competitionAdmins,
   competitionDiscordChannels,
   competitions,
+  cupCeremonialDm,
   cupMatches,
+  cupMatchVetoes,
   cupRegistrations,
   cupSettings,
   discordLinks,
@@ -33,8 +36,14 @@ import {
 import {
   buildCupUrl,
   formatCompetitionRegionsLabel,
+  provisionCeremonialDmAndNotify,
   provisionCupMatchAndNotify,
 } from "../services/competitionCoordinator.js";
+import {
+  executeCupVetoReset,
+  handleCupVetoButton,
+  handleCupVetoSelectMenu,
+} from "../services/cupVetoManager.js";
 import { NO_MENTIONS } from "../services/embeds.js";
 import {
   isSteamIdBanned,
@@ -49,6 +58,7 @@ const ACTIVE_CUP_STATUSES = [
   "registration",
   "check_in",
   "check_in_closed",
+  "ceremonial_dm",
   "in_progress",
 ] as const;
 
@@ -57,6 +67,7 @@ const STATUS_LABELS: Readonly<Record<string, string>> = {
   registration: "Registration Open",
   check_in: "Check-In Open",
   check_in_closed: "Check-In Closed",
+  ceremonial_dm: "Ceremonial DM",
   in_progress: "In Progress",
   completed: "Completed",
   cancelled: "Cancelled",
@@ -1221,8 +1232,10 @@ export async function handleCupInfoCommand(
         ...(safeDesc ? [safeDesc, ""] : []),
         `• **Status:** ${STATUS_LABELS[comp.status] ?? comp.status}`,
         `• **Format:** ${FORMAT_LABELS[settings.format] ?? settings.format}${
-          settings.format === "double_elim" && settings.grandFinalReset
-            ? " (GF Reset)"
+          settings.format === "double_elim"
+            ? settings.grandFinalMode === "upper_advantage"
+              ? " (1–0 UB Adv)"
+              : " (GF Reset)"
             : settings.format === "single_elim" && settings.hasThirdPlaceMatch
               ? " (3rd Place)"
               : ""
@@ -1232,6 +1245,22 @@ export async function handleCupInfoCommand(
         `• **Check-In:** <t:${opensUnix}:t> – <t:${closesUnix}:t>`,
         `• **Players:** ${mainCount}/${settings.maxPlayers}${waitlistCount > 0 ? ` (+${waitlistCount} waitlisted)` : ""} · ${checkedInCount} checked in (min ${settings.minPlayers})`,
         `• **Series:** ${formatBestOfRulesShort(settings.bestOfRulesJson)}`,
+        ...(settings.vetoMode !== "none"
+          ? [
+              `• **Map Veto:** ${settings.vetoMode === "ban_first" ? "Ban-First" : "Pick-First"} (${
+                settings.vetoVenue === "discord_only"
+                  ? "Discord Only"
+                  : settings.vetoVenue === "ingame_only"
+                    ? "In-Game Only"
+                    : "Discord or In-Game"
+              })`,
+            ]
+          : []),
+        ...(settings.ceremonialDmEnabled
+          ? [
+              `• **Ceremonial DM:** ${settings.ceremonialDmMap ? `\`${sanitizeInlineCode(settings.ceremonialDmMap)}\`` : "Enabled"} (${settings.ceremonialDmTimeLimitMin}m${settings.ceremonialDmDeterminesSeeding ? " · Determines Seeding" : ""})`,
+            ]
+          : []),
       ]
         .join("\n")
         .slice(0, 4096),
@@ -1406,7 +1435,8 @@ export async function handleCupBracketCommand(
     const activeLines = activeMatches.slice(0, 12).map((m) => {
       const score = `${m.player1Wins}–${m.player2Wins}`;
       const statusBadge = m.status === "in_progress" ? "🟢 Live" : "⏳ Ready";
-      return `• \`${sanitizeInlineCode(m.matchKey)}\` **${escapeDiscordMarkdown(m.stageLabel)}** (Bo${m.bestOf}, ${statusBadge}): **${nameOf(m.player1SteamId)}** ${score} **${nameOf(m.player2SteamId)}**`;
+      const advTag = m.player1MapAdvantage === 1 ? ", 1–0 UB Adv" : "";
+      return `• \`${sanitizeInlineCode(m.matchKey)}\` **${escapeDiscordMarkdown(m.stageLabel)}** (Bo${m.bestOf}${advTag}, ${statusBadge}): **${nameOf(m.player1SteamId)}** ${score} **${nameOf(m.player2SteamId)}**`;
     });
     embed.addFields({
       name: `Current Matchups (${activeMatches.length})`,
@@ -1424,7 +1454,8 @@ export async function handleCupBracketCommand(
   if (completedMatches.length > 0) {
     const doneLines = completedMatches.map((m) => {
       const wo = m.isWalkover ? " (WO)" : "";
-      return `• \`${sanitizeInlineCode(m.matchKey)}\` **${escapeDiscordMarkdown(m.stageLabel)}**: **${nameOf(m.player1SteamId)}** ${m.player1Wins}–${m.player2Wins} **${nameOf(m.player2SteamId)}**${wo}`;
+      const advTag = m.player1MapAdvantage === 1 ? " [1–0 UB Adv]" : "";
+      return `• \`${sanitizeInlineCode(m.matchKey)}\` **${escapeDiscordMarkdown(m.stageLabel)}**: **${nameOf(m.player1SteamId)}** ${m.player1Wins}–${m.player2Wins} **${nameOf(m.player2SteamId)}**${advTag}${wo}`;
     });
     embed.addFields({
       name: "Recent Results",
@@ -1519,6 +1550,15 @@ export async function handleCupCommand(
       });
       break;
     }
+    case "veto-reset": {
+      const matchKey = interaction.options.getString("match_key", true);
+      res = await executeCupVetoReset(ctx, {
+        discordUserId: interaction.user.id,
+        slug,
+        matchKey,
+      });
+      break;
+    }
     default:
       res = { ok: false, replyText: "Unknown `/cup` subcommand." };
   }
@@ -1529,10 +1569,243 @@ export async function handleCupCommand(
   });
 }
 
+export async function handleCupSelectMenuInteraction(
+  interaction: StringSelectMenuInteraction,
+  ctx: BotRuntimeContext,
+): Promise<void> {
+  await handleCupVetoSelectMenu(interaction, ctx);
+}
+
 export async function handleCupButtonInteraction(
   interaction: ButtonInteraction,
   ctx: BotRuntimeContext,
 ): Promise<void> {
+  if (await handleCupVetoButton(interaction, ctx)) {
+    return;
+  }
+
+  if (interaction.customId.startsWith("cup_provision_ingame:")) {
+    const cupMatchId = Number.parseInt(
+      interaction.customId.slice("cup_provision_ingame:".length),
+      10,
+    );
+    if (!Number.isSafeInteger(cupMatchId) || cupMatchId <= 0) {
+      return;
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const matchRows = await ctx.db
+      .select()
+      .from(cupMatches)
+      .where(eq(cupMatches.id, cupMatchId))
+      .limit(1);
+    const match = matchRows[0];
+    if (!match || (match.status !== "ready" && match.status !== "in_progress")) {
+      await interaction.editReply({
+        content: "This match is no longer ready or in progress.",
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    const comp = await findCupByIdentifier(
+      ctx.db,
+      { competitionId: match.competitionId },
+      false,
+    );
+    if (!comp) {
+      await interaction.editReply({
+        content: "Cup not found.",
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    const auth = await authorizeCupRetryServer(ctx.db, {
+      discordUserId: interaction.user.id,
+      competition: comp,
+      player1SteamId: match.player1SteamId,
+      player2SteamId: match.player2SteamId,
+      ownerSteamIds: ctx.env.adminOwnerSteamIds,
+    });
+    if (!auth.ok) {
+      await interaction.editReply({
+        content: auth.error,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    const vetoRows = await ctx.db
+      .select()
+      .from(cupMatchVetoes)
+      .where(eq(cupMatchVetoes.cupMatchId, match.id))
+      .limit(1);
+    const veto = vetoRows[0];
+    if (veto && veto.venue === "discord" && veto.status !== "pending") {
+      await interaction.editReply({
+        content:
+          "🗳️ Discord map veto is already in progress or completed for this match. Finish the Discord veto to auto-provision onto Map 1.",
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    const res = ctx.competitionCoordinator?.provisionMatchAndNotify
+      ? await ctx.competitionCoordinator.provisionMatchAndNotify(
+          comp.id,
+          match.id,
+        )
+      : await provisionCupMatchAndNotify(
+          {
+            db: ctx.db,
+            discordClient: ctx.client,
+            workerClient: ctx.workerClient,
+            env: ctx.env,
+            logger: ctx.logger,
+          },
+          comp.id,
+          match.id,
+        );
+
+    if (res.alreadyInProgress) {
+      await interaction.editReply({
+        content:
+          "⏳ Server assignment is already in progress for this match. Please wait a moment.",
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+    if (res.alreadyAssigned && res.server) {
+      await interaction.editReply({
+        content: `✅ Server already assigned: **${escapeDiscordMarkdown(res.server.name)}** (\`/connect ${sanitizeInlineCode(res.server.connectAddress)}\`).`,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+    if (!res.server) {
+      await interaction.editReply({
+        content: `⚠️ Could not assign a server: ${escapeDiscordMarkdown(res.warning ?? "All servers in this cup's regions are busy or offline.")}`,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    await interaction.editReply({
+      content: `✅ Assigned **${escapeDiscordMarkdown(res.server.name)}** for in-game veto (\`/connect ${sanitizeInlineCode(res.server.connectAddress)}\` · steam://connect/${sanitizeInlineCode(res.server.connectAddress)}).`,
+      allowedMentions: NO_MENTIONS,
+    });
+    return;
+  }
+
+  if (interaction.customId.startsWith("cup_dm_retry:")) {
+    const competitionId = Number.parseInt(
+      interaction.customId.slice("cup_dm_retry:".length),
+      10,
+    );
+    if (!Number.isSafeInteger(competitionId) || competitionId <= 0) {
+      return;
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const comp = await findCupByIdentifier(ctx.db, { competitionId }, false);
+    if (!comp || comp.status !== "ceremonial_dm") {
+      await interaction.editReply({
+        content: "Ceremonial DM is not currently active for this cup.",
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    const dmRows = await ctx.db
+      .select()
+      .from(cupCeremonialDm)
+      .where(eq(cupCeremonialDm.competitionId, comp.id))
+      .limit(1);
+    const dm = dmRows[0];
+    if (!dm || (dm.status !== "pending" && dm.status !== "provisioned")) {
+      await interaction.editReply({
+        content: "Ceremonial DM is not awaiting a server.",
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    const hostAuth = await authorizeLinkedCompetitionHost(ctx.db, {
+      discordUserId: interaction.user.id,
+      competition: comp,
+      ownerSteamIds: ctx.env.adminOwnerSteamIds,
+    });
+    if (!hostAuth.ok) {
+      const steamId = await getLinkedSteamId(ctx.db, interaction.user.id);
+      const isCheckedIn =
+        steamId && !(await isSteamIdBanned(ctx.db, steamId))
+          ? (
+              await ctx.db
+                .select({ id: cupRegistrations.id })
+                .from(cupRegistrations)
+                .where(
+                  and(
+                    eq(cupRegistrations.competitionId, comp.id),
+                    eq(cupRegistrations.steamId, steamId),
+                    eq(cupRegistrations.status, "checked_in"),
+                  ),
+                )
+                .limit(1)
+            ).length > 0
+          : false;
+      if (!isCheckedIn) {
+        await interaction.editReply({
+          content: hostAuth.error,
+          allowedMentions: NO_MENTIONS,
+        });
+        return;
+      }
+    }
+
+    const res = ctx.competitionCoordinator?.provisionCeremonialDmAndNotify
+      ? await ctx.competitionCoordinator.provisionCeremonialDmAndNotify(comp.id)
+      : await provisionCeremonialDmAndNotify(
+          {
+            db: ctx.db,
+            discordClient: ctx.client,
+            workerClient: ctx.workerClient,
+            env: ctx.env,
+            logger: ctx.logger,
+          },
+          comp.id,
+        );
+
+    if (res.alreadyInProgress) {
+      await interaction.editReply({
+        content:
+          "⏳ Ceremonial DM server assignment is already in progress. Please wait a moment.",
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+    if (res.alreadyAssigned && res.server) {
+      await interaction.editReply({
+        content: `✅ Ceremonial DM server already assigned: **${escapeDiscordMarkdown(res.server.name)}** (\`/connect ${sanitizeInlineCode(res.server.connectAddress)}\`).`,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+    if (!res.server) {
+      await interaction.editReply({
+        content: `⚠️ Still unable to assign a Ceremonial DM server: ${escapeDiscordMarkdown(res.warning ?? "All servers in this cup's regions are busy or offline.")}`,
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
+    }
+
+    await interaction.editReply({
+      content: `✅ Assigned **${escapeDiscordMarkdown(res.server.name)}** for Ceremonial DM (\`/connect ${sanitizeInlineCode(res.server.connectAddress)}\` · steam://connect/${sanitizeInlineCode(res.server.connectAddress)}).`,
+      allowedMentions: NO_MENTIONS,
+    });
+    return;
+  }
+
   const parts = interaction.customId.split(":");
   if (parts[0] !== "wfr" || parts[1] !== "cup" || !parts[2] || !parts[3]) {
     return;

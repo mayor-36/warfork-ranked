@@ -78,7 +78,7 @@ interface FakeCupDbState {
     seedingMode: string;
     allowAnyMapAutoPull: boolean;
     hasThirdPlaceMatch: boolean;
-    grandFinalReset: boolean;
+    grandFinalMode: string;
     bestOfRulesJson: { defaultBestOf: number };
     autoProvisionServers: boolean;
     bracketGeneratedAt: Date | null;
@@ -168,7 +168,7 @@ function makeBaseState(overrides: Partial<FakeCupDbState> = {}): FakeCupDbState 
         seedingMode: "auto_ordinal",
         allowAnyMapAutoPull: false,
         hasThirdPlaceMatch: false,
-        grandFinalReset: true,
+        grandFinalMode: "bracket_reset",
         bestOfRulesJson: { defaultBestOf: 3 },
         autoProvisionServers: true,
         bracketGeneratedAt: null,
@@ -438,7 +438,7 @@ function createCtx(
 }
 
 describe("/cup slash command definitions", () => {
-  it("registers /cup with all 9 subcommands and autocomplete enabled", () => {
+  it("registers /cup with all 10 subcommands and autocomplete enabled", () => {
     const defs = buildSlashCommandDefinitions();
     const cupDef = defs.find((d) => d.name === "cup");
     expect(cupDef).toBeDefined();
@@ -454,6 +454,7 @@ describe("/cup slash command definitions", () => {
       "bind",
       "unbind",
       "provision",
+      "veto-reset",
     ]);
 
     const provisionSub = (cupDef?.options ?? []).find(
@@ -464,6 +465,16 @@ describe("/cup slash command definitions", () => {
     ).toBe(true);
     expect(
       provisionSub.options?.find((o) => o.name === "match_key")?.autocomplete,
+    ).toBe(true);
+
+    const vetoResetSub = (cupDef?.options ?? []).find(
+      (o) => o.name === "veto-reset",
+    ) as { options?: Array<{ name: string; autocomplete?: boolean }> };
+    expect(
+      vetoResetSub.options?.find((o) => o.name === "cup")?.autocomplete,
+    ).toBe(true);
+    expect(
+      vetoResetSub.options?.find((o) => o.name === "match_key")?.autocomplete,
     ).toBe(true);
   });
 });
