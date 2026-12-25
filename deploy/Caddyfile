@@ -138,6 +138,17 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		reverse_proxy bearlytics:8000
 	}
 
+	handle /api/v1/* {
+		request_body {
+			max_size 16KB
+		}
+
+		@disallowed_v1_methods not method GET HEAD OPTIONS
+		respond @disallowed_v1_methods "Method Not Allowed" 405
+
+		reverse_proxy web:4321
+	}
+
 	handle {
 		request_body {
 			max_size 64KB
