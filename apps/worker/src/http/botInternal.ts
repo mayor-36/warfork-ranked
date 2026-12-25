@@ -1,12 +1,14 @@
 import net from "node:net";
-import { and, asc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import {
   normalizeMapSlug,
   sanitizeRconAnnouncementName,
+  type BotInternalCompetitionProvision,
   type BotInternalProvision,
   type BotInternalReroll,
 } from "@warfork-ranked/shared";
 import {
+  cupMatches,
   maps,
   pickupMatches,
   servers,
@@ -36,6 +38,12 @@ const GENERIC_RCON_MAP_WARNING =
   "Server assigned, but automatic map switch failed. Switch the map manually in-game or retry.";
 const GENERIC_RCON_SAY_WARNING =
   "Map switched, but the in-game pickup announcement could not be sent.";
+const GENERIC_CUP_RCON_MAPPOOL_WARNING =
+  "Server assigned, but automatic competition mappool switch failed. Use callvote mappool in-game.";
+const GENERIC_CUP_RCON_MAP_WARNING =
+  "Server assigned, but automatic map switch failed. Switch the map manually in-game or retry.";
+const GENERIC_CUP_RCON_SAY_WARNING =
+  "Map switched, but the in-game competition announcement could not be sent.";
 
 export type BotCandidateServer = Pick<
   Server,
@@ -62,6 +70,8 @@ export interface BotProvisionResponse {
   ok: boolean;
   server: ProvisionedServerInfo | null;
   mapSwitched: boolean;
+  poolSwitched?: boolean;
+  mapSlug?: string | null;
   warning?: string;
 }
 
@@ -75,11 +85,17 @@ export type ClaimPickupServerOutcome =
   | "not_active"
   | "server_taken";
 
+export interface ReserveServerExclude {
+  excludePickupId?: number;
+  excludeCupMatchId?: number;
+}
+
 export interface BotInternalDeps {
   db?: Database;
   rconEncKey?: string;
   allowPublicRcon?: boolean;
   logger?: Logger;
+  randomFn?: () => number;
   queryServerStatusFn?: (
     host: string,
     port: number,
@@ -92,9 +108,17 @@ export interface BotInternalDeps {
   loadActiveReservedServerIdsFn?: (
     excludePickupId: number,
   ) => Promise<number[]>;
+  loadActiveCupReservedServerIdsFn?: (
+    excludeCupMatchId: number,
+  ) => Promise<number[]>;
   claimPickupServerFn?: (params: {
     pickupId: number;
     region: string;
+    serverId: number;
+  }) => Promise<ClaimPickupServerOutcome>;
+  claimCupMatchServerFn?: (params: {
+    competitionId: number;
+    cupMatchId: number;
     serverId: number;
   }) => Promise<ClaimPickupServerOutcome>;
   verifyPickupServerOwnershipFn?: (params: {
@@ -106,12 +130,12 @@ export interface BotInternalDeps {
 }
 
 // ============================================================================
-// In-process per-region mutex + per-server lease table (prevents two concurrent
-// /provision calls from selecting and RCON'ing the same idle server)
+// In-process per-region mutex + per-server lease table (prevents concurrent
+// pickup and cup /provision calls from selecting and RCON'ing the same server)
 // ============================================================================
 
 interface ServerLease {
-  pickupId: number;
+  ownerKey: string;
   expiresAtMs: number;
 }
 
@@ -127,13 +151,13 @@ function pruneExpiredLeases(nowMs: number = Date.now()): void {
 }
 
 function getActiveLeasedServerIds(
-  excludePickupId: number,
+  excludeOwnerKey: string,
   nowMs: number = Date.now(),
 ): number[] {
   pruneExpiredLeases(nowMs);
   const out: number[] = [];
   for (const [serverId, lease] of serverLeases.entries()) {
-    if (lease.pickupId !== excludePickupId) {
+    if (lease.ownerKey !== excludeOwnerKey) {
       out.push(serverId);
     }
   }
@@ -142,24 +166,24 @@ function getActiveLeasedServerIds(
 
 function tryAcquireServerLease(
   serverId: number,
-  pickupId: number,
+  ownerKey: string,
   nowMs: number = Date.now(),
 ): boolean {
   pruneExpiredLeases(nowMs);
   const existing = serverLeases.get(serverId);
-  if (existing && existing.pickupId !== pickupId) {
+  if (existing && existing.ownerKey !== ownerKey) {
     return false;
   }
   serverLeases.set(serverId, {
-    pickupId,
+    ownerKey,
     expiresAtMs: nowMs + SERVER_LEASE_TTL_MS,
   });
   return true;
 }
 
-function releaseServerLease(serverId: number, pickupId: number): void {
+function releaseServerLease(serverId: number, ownerKey: string): void {
   const existing = serverLeases.get(serverId);
-  if (existing && existing.pickupId === pickupId) {
+  if (existing && existing.ownerKey === ownerKey) {
     serverLeases.delete(serverId);
   }
 }
@@ -185,6 +209,21 @@ async function withRegionProvisionLock<T>(
       regionLocks.delete(region);
     }
   }
+}
+
+async function withRegionsProvisionLock<T>(
+  regions: readonly string[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  const sorted = [...new Set(regions)].sort((a, b) => a.localeCompare(b));
+  const acquire = (index: number): Promise<T> => {
+    const region = sorted[index];
+    if (!region) {
+      return fn();
+    }
+    return withRegionProvisionLock(region, () => acquire(index + 1));
+  };
+  return acquire(0);
 }
 
 /** Test-only helper to reset in-process server leases between test cases. */
@@ -293,6 +332,20 @@ function buildRerollAnnouncement(
   );
 }
 
+function buildCupProvisionAnnouncement(
+  cupMatchId: number,
+  poolSlug: string,
+  playerNames: readonly [string, string],
+  mapSlug: string,
+): string {
+  const p0 = sanitizeRconAnnouncementName(playerNames[0]);
+  const p1 = sanitizeRconAnnouncementName(playerNames[1]);
+  return `Warfork Ranked Cup #${cupMatchId}: ${p0} vs ${p1} on ${mapSlug} (pool: ${poolSlug})`.slice(
+    0,
+    MAX_RCON_SAY_LENGTH,
+  );
+}
+
 function isPgUniqueViolation(err: unknown): boolean {
   if (!err || typeof err !== "object") {
     return false;
@@ -366,23 +419,62 @@ async function defaultLoadServerById(
   return rows[0] ?? null;
 }
 
-async function defaultLoadActiveReservedServerIds(
+export async function defaultLoadActiveReservedServerIds(
   db: Database,
-  excludePickupId: number,
+  exclude: number | ReserveServerExclude = {},
 ): Promise<number[]> {
-  const rows = await db
-    .select({ serverId: pickupMatches.serverId })
-    .from(pickupMatches)
-    .where(
-      and(
-        eq(pickupMatches.status, "active"),
-        isNotNull(pickupMatches.serverId),
-        ne(pickupMatches.id, excludePickupId),
-      ),
-    );
-  return rows
-    .map((r) => r.serverId)
-    .filter((id): id is number => typeof id === "number");
+  const excludePickupId =
+    typeof exclude === "number" ? exclude : exclude.excludePickupId;
+  const excludeCupMatchId =
+    typeof exclude === "number" ? undefined : exclude.excludeCupMatchId;
+
+  const pickupWhere =
+    excludePickupId !== undefined
+      ? and(
+          eq(pickupMatches.status, "active"),
+          isNotNull(pickupMatches.serverId),
+          ne(pickupMatches.id, excludePickupId),
+        )
+      : and(
+          eq(pickupMatches.status, "active"),
+          isNotNull(pickupMatches.serverId),
+        );
+
+  const cupWhere =
+    excludeCupMatchId !== undefined
+      ? and(
+          inArray(cupMatches.status, ["ready", "in_progress"]),
+          isNotNull(cupMatches.serverId),
+          ne(cupMatches.id, excludeCupMatchId),
+        )
+      : and(
+          inArray(cupMatches.status, ["ready", "in_progress"]),
+          isNotNull(cupMatches.serverId),
+        );
+
+  const [pickupRows, cupRows] = await Promise.all([
+    db
+      .select({ serverId: pickupMatches.serverId })
+      .from(pickupMatches)
+      .where(pickupWhere),
+    db
+      .select({ serverId: cupMatches.serverId })
+      .from(cupMatches)
+      .where(cupWhere),
+  ]);
+
+  const reserved = new Set<number>();
+  for (const row of pickupRows) {
+    if (typeof row.serverId === "number") {
+      reserved.add(row.serverId);
+    }
+  }
+  for (const row of cupRows) {
+    if (typeof row.serverId === "number") {
+      reserved.add(row.serverId);
+    }
+  }
+  return [...reserved];
 }
 
 async function defaultClaimPickupServer(
@@ -390,39 +482,132 @@ async function defaultClaimPickupServer(
   params: { pickupId: number; region: string; serverId: number },
 ): Promise<ClaimPickupServerOutcome> {
   try {
-    const updated = await db
-      .update(pickupMatches)
-      .set({
-        serverId: params.serverId,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(pickupMatches.id, params.pickupId),
-          eq(pickupMatches.status, "active"),
-          eq(pickupMatches.region, params.region),
-          isNull(pickupMatches.serverId),
-        ),
-      )
-      .returning({ id: pickupMatches.id });
+    return await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`warfork_server_claim:${params.serverId}`}))`,
+      );
 
-    if (updated.length > 0) {
-      return "claimed";
+      const cupReservation = await tx
+        .select({ id: cupMatches.id })
+        .from(cupMatches)
+        .where(
+          and(
+            inArray(cupMatches.status, ["ready", "in_progress"]),
+            eq(cupMatches.serverId, params.serverId),
+          ),
+        )
+        .limit(1);
+      if (cupReservation[0]) {
+        return "server_taken";
+      }
+
+      const updated = await tx
+        .update(pickupMatches)
+        .set({
+          serverId: params.serverId,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(pickupMatches.id, params.pickupId),
+            eq(pickupMatches.status, "active"),
+            eq(pickupMatches.region, params.region),
+            isNull(pickupMatches.serverId),
+          ),
+        )
+        .returning({ id: pickupMatches.id });
+
+      if (updated.length > 0) {
+        return "claimed";
+      }
+
+      const current = await tx
+        .select({
+          status: pickupMatches.status,
+          serverId: pickupMatches.serverId,
+        })
+        .from(pickupMatches)
+        .where(eq(pickupMatches.id, params.pickupId))
+        .limit(1);
+
+      if (!current[0] || current[0].status !== "active") {
+        return "not_active";
+      }
+      return "already_assigned";
+    });
+  } catch (err: unknown) {
+    if (isPgUniqueViolation(err)) {
+      return "server_taken";
     }
+    throw err;
+  }
+}
 
-    const current = await db
-      .select({
-        status: pickupMatches.status,
-        serverId: pickupMatches.serverId,
-      })
-      .from(pickupMatches)
-      .where(eq(pickupMatches.id, params.pickupId))
-      .limit(1);
+async function defaultClaimCupMatchServer(
+  db: Database,
+  params: { competitionId: number; cupMatchId: number; serverId: number },
+): Promise<ClaimPickupServerOutcome> {
+  try {
+    return await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`warfork_server_claim:${params.serverId}`}))`,
+      );
 
-    if (!current[0] || current[0].status !== "active") {
-      return "not_active";
-    }
-    return "already_assigned";
+      const pickupReservation = await tx
+        .select({ id: pickupMatches.id })
+        .from(pickupMatches)
+        .where(
+          and(
+            eq(pickupMatches.status, "active"),
+            eq(pickupMatches.serverId, params.serverId),
+          ),
+        )
+        .limit(1);
+      if (pickupReservation[0]) {
+        return "server_taken";
+      }
+
+      const now = new Date();
+      const updated = await tx
+        .update(cupMatches)
+        .set({
+          serverId: params.serverId,
+          serverProvisionedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(cupMatches.id, params.cupMatchId),
+            eq(cupMatches.competitionId, params.competitionId),
+            inArray(cupMatches.status, ["ready", "in_progress"]),
+            isNull(cupMatches.serverId),
+          ),
+        )
+        .returning({ id: cupMatches.id });
+
+      if (updated.length > 0) {
+        return "claimed";
+      }
+
+      const current = await tx
+        .select({
+          competitionId: cupMatches.competitionId,
+          status: cupMatches.status,
+          serverId: cupMatches.serverId,
+        })
+        .from(cupMatches)
+        .where(eq(cupMatches.id, params.cupMatchId))
+        .limit(1);
+
+      if (
+        !current[0] ||
+        current[0].competitionId !== params.competitionId ||
+        (current[0].status !== "ready" && current[0].status !== "in_progress")
+      ) {
+        return "not_active";
+      }
+      return "already_assigned";
+    });
   } catch (err: unknown) {
     if (isPgUniqueViolation(err)) {
       return "server_taken";
@@ -522,9 +707,10 @@ export async function provisionPickupServer(
           defaultClaimPickupServer(deps.db!, p)
       : null);
 
+  const ownerKey = `pickup:${input.pickupId}`;
   const selection = await withRegionProvisionLock(input.region, async () => {
     const dbReserved = await loadReservedIds(input.pickupId);
-    const leasedIds = getActiveLeasedServerIds(input.pickupId);
+    const leasedIds = getActiveLeasedServerIds(ownerKey);
     const reservedSet = new Set<number>([
       ...input.reservedServerIds,
       ...dbReserved,
@@ -601,7 +787,7 @@ export async function provisionPickupServer(
 
     const ordered = [...emptyServers, ...spectatorOnlyServers];
     for (const candidate of ordered) {
-      if (!tryAcquireServerLease(candidate.server.id, input.pickupId)) {
+      if (!tryAcquireServerLease(candidate.server.id, ownerKey)) {
         continue;
       }
       if (claimFn) {
@@ -611,11 +797,11 @@ export async function provisionPickupServer(
           serverId: candidate.server.id,
         });
         if (claimOutcome === "server_taken") {
-          releaseServerLease(candidate.server.id, input.pickupId);
+          releaseServerLease(candidate.server.id, ownerKey);
           continue;
         }
         if (claimOutcome === "not_active" || claimOutcome === "already_assigned") {
-          releaseServerLease(candidate.server.id, input.pickupId);
+          releaseServerLease(candidate.server.id, ownerKey);
           return {
             kind: "aborted" as const,
             warning:
@@ -719,7 +905,7 @@ export async function provisionPickupServer(
     // Keep lease briefly if no DB is backing reservations; if DB claimed server_id,
     // DB now holds the reservation and lease can be released cleanly.
     if (deps.db) {
-      releaseServerLease(chosenServer.id, input.pickupId);
+      releaseServerLease(chosenServer.id, ownerKey);
     }
   }
 }
@@ -872,4 +1058,318 @@ export async function rerollPickupServer(
       ...(sayRes.ok ? {} : { warning: GENERIC_RCON_SAY_WARNING }),
     },
   };
+}
+
+/**
+ * Selects an idle server across `input.regions` via parallel fresh UDP
+ * `getstatus` probes (excluding active pickup AND cup reservations plus shared
+ * in-process leases), atomically claims `cup_matches.server_id`, and runs
+ * hardened RCON: `competition_mappool`, `map`, and `say` announcement.
+ */
+export async function provisionCupMatchServer(
+  input: BotInternalCompetitionProvision,
+  deps: BotInternalDeps,
+): Promise<BotEndpointResult> {
+  const logger = deps.logger ?? defaultLogger;
+
+  const loadMaps =
+    deps.loadActiveDuelMapSlugsFn ??
+    (() => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for map validation.");
+      }
+      return defaultLoadActiveDuelMapSlugs(deps.db);
+    });
+
+  const activeDuelMaps = await loadMaps();
+  const validPoolMaps = input.mappoolSlugs.filter((slug) =>
+    activeDuelMaps.has(slug),
+  );
+  if (validPoolMaps.length === 0) {
+    return {
+      status: 400,
+      body: {
+        error: "No active Duel maps found in competition mappool.",
+      },
+    };
+  }
+
+  const randomVal = (deps.randomFn ?? Math.random)();
+  const clampedIdx = Math.min(
+    validPoolMaps.length - 1,
+    Math.max(0, Math.floor(randomVal * validPoolMaps.length)),
+  );
+  const chosenMap = validPoolMaps[clampedIdx] ?? validPoolMaps[0]!;
+
+  const loadServers =
+    deps.loadRegionalServersFn ??
+    ((region: string) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for server lookup.");
+      }
+      return defaultLoadRegionalServers(deps.db, region);
+    });
+
+  const loadReservedIds =
+    deps.loadActiveCupReservedServerIdsFn ??
+    (deps.loadActiveReservedServerIdsFn
+      ? () => deps.loadActiveReservedServerIdsFn!(0)
+      : deps.db
+        ? (excludeCupMatchId: number) =>
+            defaultLoadActiveReservedServerIds(deps.db!, { excludeCupMatchId })
+        : async () => []);
+
+  const claimFn =
+    deps.claimCupMatchServerFn ??
+    (deps.db
+      ? (p: { competitionId: number; cupMatchId: number; serverId: number }) =>
+          defaultClaimCupMatchServer(deps.db!, p)
+      : null);
+
+  const ownerKey = `cup:${input.cupMatchId}`;
+  const selection = await withRegionsProvisionLock(input.regions, async () => {
+    const dbReserved = await loadReservedIds(input.cupMatchId);
+    const leasedIds = getActiveLeasedServerIds(ownerKey);
+    const reservedSet = new Set<number>([
+      ...input.reservedServerIds,
+      ...dbReserved,
+      ...leasedIds,
+    ]);
+
+    const seenServerIds = new Set<number>();
+    const candidates: BotCandidateServer[] = [];
+    for (const region of input.regions) {
+      const regionServers = await loadServers(region);
+      for (const srv of regionServers) {
+        if (!reservedSet.has(srv.id) && !seenServerIds.has(srv.id)) {
+          seenServerIds.add(srv.id);
+          candidates.push(srv);
+        }
+      }
+    }
+
+    if (candidates.length === 0) {
+      return {
+        kind: "none" as const,
+        warning: `No unreserved active servers available in regions "${input.regions.join(", ")}".`,
+      };
+    }
+
+    const probeFn = deps.queryServerStatusFn ?? queryServerStatus;
+    const probes = await Promise.all(
+      candidates.map(async (server) => ({
+        server,
+        probe: await probeFn(
+          server.host,
+          server.udpPort,
+          BOT_UDP_PROBE_TIMEOUT_MS,
+        ),
+      })),
+    );
+
+    interface RankedCandidate {
+      server: BotCandidateServer;
+      totalPlayers: number;
+      activePlayers: number;
+      latencyMs: number;
+    }
+
+    const emptyServers: RankedCandidate[] = [];
+    const spectatorOnlyServers: RankedCandidate[] = [];
+
+    for (const { server, probe } of probes) {
+      if (!probe.isOnline) {
+        continue;
+      }
+      const totalPlayers = probe.status.players.length;
+      const activePlayers = probe.status.players.filter(
+        (p) => !isSpectatorPlayer(p),
+      ).length;
+
+      if (totalPlayers === 0) {
+        emptyServers.push({
+          server,
+          totalPlayers,
+          activePlayers,
+          latencyMs: probe.latencyMs,
+        });
+      } else if (activePlayers === 0) {
+        spectatorOnlyServers.push({
+          server,
+          totalPlayers,
+          activePlayers,
+          latencyMs: probe.latencyMs,
+        });
+      }
+    }
+
+    emptyServers.sort(
+      (a, b) => a.latencyMs - b.latencyMs || a.server.id - b.server.id,
+    );
+    spectatorOnlyServers.sort(
+      (a, b) =>
+        a.totalPlayers - b.totalPlayers ||
+        a.latencyMs - b.latencyMs ||
+        a.server.id - b.server.id,
+    );
+
+    const ordered = [...emptyServers, ...spectatorOnlyServers];
+    for (const candidate of ordered) {
+      if (!tryAcquireServerLease(candidate.server.id, ownerKey)) {
+        continue;
+      }
+      if (claimFn) {
+        const claimOutcome = await claimFn({
+          competitionId: input.competitionId,
+          cupMatchId: input.cupMatchId,
+          serverId: candidate.server.id,
+        });
+        if (claimOutcome === "server_taken") {
+          releaseServerLease(candidate.server.id, ownerKey);
+          continue;
+        }
+        if (claimOutcome === "not_active" || claimOutcome === "already_assigned") {
+          releaseServerLease(candidate.server.id, ownerKey);
+          return {
+            kind: "aborted" as const,
+            warning:
+              "Cup match is no longer active or already has a server assigned.",
+          };
+        }
+      }
+      return {
+        kind: "chosen" as const,
+        server: candidate.server,
+      };
+    }
+
+    return {
+      kind: "none" as const,
+      warning: `All unreserved servers in regions "${input.regions.join(", ")}" are busy or offline.`,
+    };
+  });
+
+  if (selection.kind !== "chosen") {
+    return {
+      status: 200,
+      body: {
+        ok: false,
+        server: null,
+        mapSwitched: false,
+        poolSwitched: false,
+        mapSlug: null,
+        warning: selection.warning,
+      },
+    };
+  }
+
+  const chosenServer = selection.server;
+  const serverInfo = toProvisionedServerInfo(chosenServer);
+  const rconFn = deps.executeServerRconFn ?? executeServerRcon;
+
+  try {
+    const poolRes = await rconFn(
+      chosenServer,
+      { command: "competition_mappool", poolSlug: input.poolSlug },
+      {
+        rconEncKey: deps.rconEncKey,
+        allowPublicRcon: deps.allowPublicRcon ?? false,
+        timeoutMs: BOT_RCON_TIMEOUT_MS,
+      },
+    );
+
+    if (!poolRes.ok) {
+      logger.warn("bot_internal_cup_rcon_mappool_failed", {
+        competitionId: input.competitionId,
+        cupMatchId: input.cupMatchId,
+        serverId: chosenServer.id,
+        serverSlug: chosenServer.slug,
+        poolSlug: input.poolSlug,
+        error: poolRes.error,
+      });
+    }
+
+    const mapRes = await rconFn(
+      chosenServer,
+      { command: "map", mapSlug: chosenMap },
+      {
+        rconEncKey: deps.rconEncKey,
+        allowPublicRcon: deps.allowPublicRcon ?? false,
+        registeredMapSlugs: activeDuelMaps,
+        timeoutMs: BOT_RCON_TIMEOUT_MS,
+      },
+    );
+
+    if (!mapRes.ok) {
+      logger.warn("bot_internal_cup_rcon_map_failed", {
+        competitionId: input.competitionId,
+        cupMatchId: input.cupMatchId,
+        serverId: chosenServer.id,
+        serverSlug: chosenServer.slug,
+        mapSlug: chosenMap,
+        error: mapRes.error,
+      });
+      return {
+        status: 200,
+        body: {
+          ok: false,
+          server: serverInfo,
+          mapSwitched: false,
+          poolSwitched: poolRes.ok,
+          mapSlug: chosenMap,
+          warning: GENERIC_CUP_RCON_MAP_WARNING,
+        },
+      };
+    }
+
+    const sayMessage = buildCupProvisionAnnouncement(
+      input.cupMatchId,
+      input.poolSlug,
+      input.playerNames,
+      chosenMap,
+    );
+    const sayRes = await rconFn(
+      chosenServer,
+      { command: "say", message: sayMessage },
+      {
+        rconEncKey: deps.rconEncKey,
+        allowPublicRcon: deps.allowPublicRcon ?? false,
+        timeoutMs: BOT_RCON_TIMEOUT_MS,
+      },
+    );
+
+    if (!sayRes.ok) {
+      logger.warn("bot_internal_cup_rcon_say_failed", {
+        competitionId: input.competitionId,
+        cupMatchId: input.cupMatchId,
+        serverId: chosenServer.id,
+        serverSlug: chosenServer.slug,
+        error: sayRes.error,
+      });
+    }
+
+    const warnings: string[] = [];
+    if (!poolRes.ok) {
+      warnings.push(GENERIC_CUP_RCON_MAPPOOL_WARNING);
+    }
+    if (!sayRes.ok) {
+      warnings.push(GENERIC_CUP_RCON_SAY_WARNING);
+    }
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        server: serverInfo,
+        mapSwitched: true,
+        poolSwitched: poolRes.ok,
+        mapSlug: chosenMap,
+        ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
+      },
+    };
+  } finally {
+    if (deps.db) {
+      releaseServerLease(chosenServer.id, ownerKey);
+    }
+  }
 }

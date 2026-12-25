@@ -5,6 +5,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import {
+  botInternalCompetitionProvisionSchema,
   botInternalProvisionSchema,
   botInternalRerollSchema,
   getRegionLabel,
@@ -50,6 +51,7 @@ import {
 } from "./auth.js";
 import {
   isAllowedBotSourceIp,
+  provisionCupMatchServer,
   provisionPickupServer,
   rerollPickupServer,
   verifyBotInternalToken,
@@ -759,7 +761,8 @@ export function createInternalApiServer(
 
       if (
         pathname === "/api/bot-internal/servers/provision" ||
-        pathname === "/api/bot-internal/servers/reroll"
+        pathname === "/api/bot-internal/servers/reroll" ||
+        pathname === "/api/bot-internal/competitions/provision"
       ) {
         if (method !== "POST") {
           sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
@@ -850,6 +853,43 @@ export function createInternalApiServer(
               outcome.status === 200 ? outcome.body.server?.slug ?? null : null,
             mapSwitched:
               outcome.status === 200 ? outcome.body.mapSwitched : false,
+          });
+          sendJson(res, outcome.status, outcome.body);
+          return;
+        }
+
+        if (pathname === "/api/bot-internal/competitions/provision") {
+          const validation =
+            botInternalCompetitionProvisionSchema.safeParse(rawPayload);
+          if (!validation.success) {
+            sendJson(res, 400, {
+              error: "Invalid competition server provision payload.",
+              issues: validation.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+            return;
+          }
+
+          const outcome = await provisionCupMatchServer(
+            validation.data,
+            botDeps,
+          );
+          logger.info("bot_internal_competition_provision", {
+            competitionId: validation.data.competitionId,
+            cupMatchId: validation.data.cupMatchId,
+            poolSlug: validation.data.poolSlug,
+            regions: validation.data.regions,
+            status: outcome.status,
+            serverSlug:
+              outcome.status === 200 ? outcome.body.server?.slug ?? null : null,
+            mapSwitched:
+              outcome.status === 200 ? outcome.body.mapSwitched : false,
+            poolSwitched:
+              outcome.status === 200
+                ? outcome.body.poolSwitched ?? false
+                : false,
           });
           sendJson(res, outcome.status, outcome.body);
           return;

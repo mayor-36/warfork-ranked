@@ -30,6 +30,10 @@ import {
   sweepPendingMatchClips,
 } from "./clips/clipIngestor.js";
 import { runClipRetentionCycle } from "./clips/retention.js";
+import {
+  CUP_MATCH_RECONCILE_INTERVAL_MS,
+  reconcilePendingCupMatches,
+} from "./competitions/cupMatchMatcher.js";
 
 export interface WorkerCliArgs {
   dryRun: boolean;
@@ -519,6 +523,20 @@ export async function startWorkerDaemon(
       )
     : null;
 
+  const cupMatchReconcileLoop = !cliArgs.dryRun
+    ? startNonOverlappingLoop(
+        "cup_match_reconciler",
+        CUP_MATCH_RECONCILE_INTERVAL_MS,
+        async () => {
+          const res = await reconcilePendingCupMatches(db, { logger });
+          if (res.attachedCount > 0 || res.errors > 0) {
+            logger.info("cup_match_reconcile_complete", { ...res });
+          }
+        },
+        logger,
+      )
+    : null;
+
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) {
@@ -540,6 +558,9 @@ export async function startWorkerDaemon(
           clipRetentionLoop ? clipRetentionLoop.stop() : Promise.resolve(),
           discordTokenCleanupLoop
             ? discordTokenCleanupLoop.stop()
+            : Promise.resolve(),
+          cupMatchReconcileLoop
+            ? cupMatchReconcileLoop.stop()
             : Promise.resolve(),
           internalApiServer
             ? stopInternalApiServer(internalApiServer)

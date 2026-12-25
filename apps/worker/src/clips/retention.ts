@@ -3,6 +3,7 @@ import {
   clipExports,
   clipRenderJobs,
   clips,
+  cupVods,
   r2UsageSnapshots,
   type Database,
 } from "@warfork-ranked/db";
@@ -15,6 +16,9 @@ import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import type { R2FullUploader, R2ObjectSummary } from "../storage/r2.js";
 
 export const DEFAULT_MAX_RENDER_JOB_ATTEMPTS = 2;
+export const DEFAULT_MAX_CUP_VOD_ATTEMPTS = 2;
+export const DEFAULT_CUP_VOD_STALE_JOB_TIMEOUT_MS = 10 * 60 * 1000;
+export const COMPETITION_VOD_R2_PREFIX = "competitions/vods/";
 
 export interface ExpireExportsOptions {
   r2Uploader: Pick<R2FullUploader, "enabled" | "deleteObject">;
@@ -65,6 +69,7 @@ export interface ClipRetentionCycleOptions {
   softLimitBytes?: number;
   targetBytes?: number;
   staleTimeoutMs?: number;
+  cupVodStaleTimeoutMs?: number;
   maxAttempts?: number;
   now?: () => Date;
   logger?: Logger;
@@ -72,9 +77,11 @@ export interface ClipRetentionCycleOptions {
 
 export interface ClipRetentionCycleResult {
   exports: ExpireExportsResult;
+  cupVods: ExpireExportsResult;
   budget: PruneR2BudgetResult;
   orphans: SweepOrphansResult;
   staleJobs: RecoverStaleJobsResult;
+  staleCupVods: RecoverStaleJobsResult;
 }
 
 export interface SweepOrphansOptions {
@@ -102,6 +109,7 @@ export function categorizeR2Key(key: string): string {
   if (key.startsWith("clips/public/")) return "public_clips";
   if (key.startsWith("clips/thumbs/")) return "clip_thumbnails";
   if (key.startsWith("clips/exports/")) return "exports";
+  if (key.startsWith(COMPETITION_VOD_R2_PREFIX)) return "competition_vods";
   if (key.startsWith("assets/huds/")) return "huds";
   return "other";
 }
@@ -193,6 +201,91 @@ export async function expireOldClipExports(
 
   if (expiredCount > 0) {
     logger.info("clip_exports_expired", {
+      expiredCount,
+      deletedBytes,
+      errors,
+    });
+  }
+
+  return { expiredCount, deletedBytes, errors };
+}
+
+/**
+ * Deletes expired stitched competition VODs (`status = 'ready' AND expires_at <= NOW()`)
+ * under `competitions/vods/` from Cloudflare R2 and marks their rows `expired`.
+ */
+export async function expireOldCupVods(
+  db: Database,
+  options: ExpireExportsOptions,
+): Promise<ExpireExportsResult> {
+  const logger = options.logger ?? defaultLogger;
+  const now = (options.now ?? (() => new Date()))();
+
+  const expiredRows = await db
+    .select({
+      id: cupVods.id,
+      r2Key: cupVods.r2Key,
+      fileSizeBytes: cupVods.fileSizeBytes,
+    })
+    .from(cupVods)
+    .where(
+      and(
+        eq(cupVods.status, "ready"),
+        isNotNull(cupVods.expiresAt),
+        lte(cupVods.expiresAt, now),
+      ),
+    );
+
+  let expiredCount = 0;
+  let deletedBytes = 0;
+  let errors = 0;
+
+  for (const row of expiredRows) {
+    try {
+      if (row.r2Key) {
+        if (!row.r2Key.startsWith(COMPETITION_VOD_R2_PREFIX)) {
+          errors += 1;
+          logger.error("cup_vod_expiry_unexpected_key_prefix", {
+            vodId: row.id,
+            r2Key: row.r2Key,
+          });
+          continue;
+        }
+        if (!options.r2Uploader.enabled) {
+          continue;
+        }
+        try {
+          await options.r2Uploader.deleteObject(row.r2Key);
+        } catch (err: unknown) {
+          if (!isS3NotFoundError(err)) {
+            throw err;
+          }
+        }
+      }
+
+      await db
+        .update(cupVods)
+        .set({
+          status: "expired",
+          r2Key: null,
+          fileSizeBytes: null,
+        })
+        .where(eq(cupVods.id, row.id));
+
+      expiredCount += 1;
+      deletedBytes += row.fileSizeBytes ?? 0;
+    } catch (err: unknown) {
+      errors += 1;
+      logger.error("cup_vod_expiry_error", {
+        vodId: row.id,
+        r2Key: row.r2Key,
+        error: serializeError(err),
+      });
+    }
+  }
+
+  if (expiredCount > 0) {
+    logger.info("cup_vods_expired", {
       expiredCount,
       deletedBytes,
       errors,
@@ -385,7 +478,12 @@ export async function sweepOrphanClipObjects(
     return result;
   }
 
-  const orphanPrefixes = ["clips/public/", "clips/thumbs/", "clips/exports/"];
+  const orphanPrefixes = [
+    "clips/public/",
+    "clips/thumbs/",
+    "clips/exports/",
+    COMPETITION_VOD_R2_PREFIX,
+  ];
   let listed: R2ObjectSummary[];
   if (options.prelistedObjects) {
     listed = options.prelistedObjects.filter((obj) =>
@@ -417,6 +515,13 @@ export async function sweepOrphanClipObjects(
     .from(clipExports)
     .where(isNotNull(clipExports.r2Key));
   for (const row of exportRows) {
+    if (row.r2Key) referenced.add(row.r2Key);
+  }
+  const vodRows = await db
+    .select({ r2Key: cupVods.r2Key })
+    .from(cupVods)
+    .where(isNotNull(cupVods.r2Key));
+  for (const row of vodRows) {
     if (row.r2Key) referenced.add(row.r2Key);
   }
 
@@ -603,6 +708,103 @@ export async function recoverStaleRenderJobs(
 }
 
 /**
+ * Recovers `cup_vods` stuck in `rendering` whose heartbeat is older than
+ * `staleTimeoutMs` (default 10 minutes): requeues if `attempts < maxAttempts`
+ * (default `2`), otherwise marks `failed`.
+ */
+export async function recoverStaleCupVodJobs(
+  db: Database,
+  options: RecoverStaleJobsOptions = {},
+): Promise<RecoverStaleJobsResult> {
+  const logger = options.logger ?? defaultLogger;
+  const staleTimeoutMs =
+    options.staleTimeoutMs ?? DEFAULT_CUP_VOD_STALE_JOB_TIMEOUT_MS;
+  const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_CUP_VOD_ATTEMPTS;
+  const now = (options.now ?? (() => new Date()))();
+  const cutoff = new Date(now.getTime() - staleTimeoutMs);
+
+  const staleJobs = await db
+    .select({
+      id: cupVods.id,
+      attempts: cupVods.attempts,
+    })
+    .from(cupVods)
+    .where(
+      and(
+        eq(cupVods.status, "rendering"),
+        sql`COALESCE(${cupVods.workerHeartbeatAt}, ${cupVods.startedAt}, ${cupVods.createdAt}) < ${cutoff}`,
+      ),
+    );
+
+  let requeuedCount = 0;
+  let failedCount = 0;
+
+  for (const job of staleJobs) {
+    if (job.attempts < maxAttempts) {
+      const msg = "Worker heartbeat timed out; requeued automatically.";
+      const updated = await db
+        .update(cupVods)
+        .set({
+          status: "queued",
+          workerHeartbeatAt: null,
+          startedAt: null,
+          progressPct: 0,
+          stageText: "requeued_after_stale_heartbeat",
+          errorText: msg,
+        })
+        .where(
+          and(
+            eq(cupVods.id, job.id),
+            eq(cupVods.status, "rendering"),
+            sql`COALESCE(${cupVods.workerHeartbeatAt}, ${cupVods.startedAt}, ${cupVods.createdAt}) < ${cutoff}`,
+          ),
+        )
+        .returning({ id: cupVods.id });
+
+      if (updated.length === 0) {
+        continue;
+      }
+
+      requeuedCount += 1;
+      logger.warn("cup_vod_job_requeued_stale", {
+        vodId: job.id,
+        attempts: job.attempts,
+      });
+    } else {
+      const msg = "VOD render job timed out after maximum retry attempts.";
+      const updated = await db
+        .update(cupVods)
+        .set({
+          status: "failed",
+          completedAt: now,
+          stageText: "failed_stale_timeout",
+          errorText: msg,
+        })
+        .where(
+          and(
+            eq(cupVods.id, job.id),
+            eq(cupVods.status, "rendering"),
+            sql`COALESCE(${cupVods.workerHeartbeatAt}, ${cupVods.startedAt}, ${cupVods.createdAt}) < ${cutoff}`,
+          ),
+        )
+        .returning({ id: cupVods.id });
+
+      if (updated.length === 0) {
+        continue;
+      }
+
+      failedCount += 1;
+      logger.error("cup_vod_job_failed_stale", {
+        vodId: job.id,
+        attempts: job.attempts,
+      });
+    }
+  }
+
+  return { requeuedCount, failedCount };
+}
+
+/**
  * Runs the complete Phase 5 retention and recovery cycle:
  * 1. Expire 7-day-old high-quality HEVC exports from R2 + DB.
  * 2. Prune oldest public `720p60` MP4s if total R2 bucket usage exceeds 9.0 GB.
@@ -629,6 +831,24 @@ export async function runClipRetentionCycle(
   } catch (err: unknown) {
     exportsResult.errors += 1;
     logger.error("clip_export_expiry_cycle_error", {
+      error: serializeError(err),
+    });
+  }
+
+  let cupVodsResult: ExpireExportsResult = {
+    expiredCount: 0,
+    deletedBytes: 0,
+    errors: 0,
+  };
+  try {
+    cupVodsResult = await expireOldCupVods(db, {
+      r2Uploader: options.r2Uploader,
+      now: options.now,
+      logger,
+    });
+  } catch (err: unknown) {
+    cupVodsResult.errors += 1;
+    logger.error("cup_vod_expiry_cycle_error", {
       error: serializeError(err),
     });
   }
@@ -731,5 +951,29 @@ export async function runClipRetentionCycle(
     });
   }
 
-  return { exports: exportsResult, budget, orphans, staleJobs };
+  let staleCupVods: RecoverStaleJobsResult = {
+    requeuedCount: 0,
+    failedCount: 0,
+  };
+  try {
+    staleCupVods = await recoverStaleCupVodJobs(db, {
+      staleTimeoutMs: options.cupVodStaleTimeoutMs,
+      maxAttempts: options.maxAttempts,
+      now: options.now,
+      logger,
+    });
+  } catch (err: unknown) {
+    logger.error("cup_vod_stale_job_recovery_error", {
+      error: serializeError(err),
+    });
+  }
+
+  return {
+    exports: exportsResult,
+    cupVods: cupVodsResult,
+    budget,
+    orphans,
+    staleJobs,
+    staleCupVods,
+  };
 }

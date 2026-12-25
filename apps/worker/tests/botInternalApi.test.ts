@@ -8,7 +8,10 @@ import {
   stopInternalApiServer,
 } from "../src/http/server.js";
 import {
+  defaultLoadActiveReservedServerIds,
   isAllowedBotSourceIp,
+  provisionCupMatchServer,
+  provisionPickupServer,
   resetBotServerLeasesForTests,
   verifyBotInternalToken,
   type BotCandidateServer,
@@ -761,5 +764,271 @@ describe("ingestMatch transactional pg_notify", () => {
       region: "eu-west",
       gametype: "duel",
     });
+  });
+});
+
+describe("Shared pickup/cup server reservations & /api/bot-internal/competitions/provision", () => {
+  const botToken = "bot_internal_cup_test_token_0123456789abcdef";
+
+  beforeEach(() => {
+    resetBotServerLeasesForTests();
+  });
+
+  it("defaultLoadActiveReservedServerIds unions active pickup_matches and ready/in_progress cup_matches", async () => {
+    let selectCall = 0;
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: async () => {
+            selectCall += 1;
+            if (selectCall === 1) {
+              return [{ serverId: 1 }, { serverId: 2 }];
+            }
+            return [{ serverId: 2 }, { serverId: 5 }, { serverId: null }];
+          },
+        }),
+      }),
+    } as unknown as Database;
+
+    const reserved = await defaultLoadActiveReservedServerIds(db, {
+      excludePickupId: 10,
+      excludeCupMatchId: 20,
+    });
+    expect(reserved.sort((a, b) => a - b)).toEqual([1, 2, 5]);
+  });
+
+  it("prevents pickup #1 and cup match #1 from leasing the same server concurrently", async () => {
+    const srv1 = makeCandidate({ id: 1, slug: "eu-duel-1", region: "eu-west" });
+    const srv2 = makeCandidate({ id: 2, slug: "eu-duel-2", region: "eu-east" });
+    const rconCalls: Array<{ serverSlug: string; command: unknown }> = [];
+
+    const commonDeps = {
+      loadActiveDuelMapSlugsFn: async () => new Set(["wfdm2", "wfdm12"]),
+      loadRegionalServersFn: async (region: string) =>
+        [srv1, srv2].filter((s) => s.region === region),
+      queryServerStatusFn: async () => makeOnlineProbe([], 10),
+      executeServerRconFn: async (
+        srv: Pick<BotCandidateServer, "slug" | "host" | "udpPort" | "rconHost" | "rconPasswordEnc">,
+        input: unknown,
+      ): Promise<ServerControlResult> => {
+        rconCalls.push({ serverSlug: srv.slug, command: input });
+        return {
+          ok: true,
+          targetHost: srv.rconHost ?? srv.host,
+          udpPort: srv.udpPort,
+          wireCommand: "ok",
+          response: "ok",
+          latencyMs: 3,
+        };
+      },
+      randomFn: () => 0,
+    };
+
+    // No DB passed so in-process leases remain active between calls
+    const pickupRes = await provisionPickupServer(
+      {
+        pickupId: 1,
+        region: "eu-west",
+        mapSlug: "wfdm12",
+        playerNames: ["Alpha", "Beta"],
+        reservedServerIds: [],
+      },
+      commonDeps,
+    );
+    expect(pickupRes.status).toBe(200);
+    if (pickupRes.status === 200) {
+      expect(pickupRes.body.ok).toBe(true);
+      expect(pickupRes.body.server?.id).toBe(1);
+    }
+
+    // Cup match #1 shares numeric ID 1 with pickup #1, spans eu-west + eu-east -> must skip leased server 1 and claim server 2!
+    const cupRes = await provisionCupMatchServer(
+      {
+        competitionId: 9,
+        cupMatchId: 1,
+        poolSlug: "winter-cup-1",
+        regions: ["eu-west", "eu-east"],
+        mappoolSlugs: ["wfdm2", "wfdm12"],
+        playerNames: ["Gamma", "Delta"],
+        reservedServerIds: [],
+      },
+      commonDeps,
+    );
+    expect(cupRes.status).toBe(200);
+    if (cupRes.status === 200) {
+      expect(cupRes.body.ok).toBe(true);
+      expect(cupRes.body.server?.id).toBe(2);
+      expect(cupRes.body.poolSwitched).toBe(true);
+      expect(cupRes.body.mapSwitched).toBe(true);
+      expect(cupRes.body.mapSlug).toBe("wfdm2");
+    }
+
+    const cupRcon = rconCalls.filter((c) => c.serverSlug === "eu-duel-2");
+    expect(cupRcon).toEqual([
+      {
+        serverSlug: "eu-duel-2",
+        command: { command: "competition_mappool", poolSlug: "winter-cup-1" },
+      },
+      {
+        serverSlug: "eu-duel-2",
+        command: { command: "map", mapSlug: "wfdm2" },
+      },
+      {
+        serverSlug: "eu-duel-2",
+        command: {
+          command: "say",
+          message: expect.stringContaining("Warfork Ranked Cup #1"),
+        },
+      },
+    ]);
+  });
+
+  it("handles POST /api/bot-internal/competitions/provision validation, ranking, claim retries, and RCON warnings", async () => {
+    const srv1 = makeCandidate({ id: 1, slug: "eu-duel-1", region: "eu-west" });
+    const srv2 = makeCandidate({ id: 2, slug: "eu-duel-2", region: "eu-east" });
+    const srv3 = makeCandidate({ id: 3, slug: "eu-duel-3", region: "eu-east" });
+    const claimedIds: number[] = [];
+    let failPoolRcon = false;
+
+    const srv = createInternalApiServer({
+      botInternalApiToken: botToken,
+      getRemoteAddressFn: () => "::ffff:172.18.0.5",
+      botInternalDeps: {
+        loadActiveDuelMapSlugsFn: async () => new Set(["wfdm2", "wfdm5"]),
+        loadRegionalServersFn: async (region) =>
+          [srv1, srv2, srv3].filter((s) => s.region === region),
+        loadActiveCupReservedServerIdsFn: async () => [1], // server 1 reserved
+        queryServerStatusFn: async (host) => {
+          if (host === srv2.host) {
+            return makeOnlineProbe([{ score: -9999, team: 0 }], 8); // spec-only
+          }
+          if (host === srv3.host) {
+            return makeOnlineProbe([], 25); // empty -> preferred over spec-only
+          }
+          return { isOnline: false, error: "offline" };
+        },
+        claimCupMatchServerFn: async ({ serverId }) => {
+          claimedIds.push(serverId);
+          if (serverId === 3) {
+            return "server_taken"; // force fallback to spec-only server 2
+          }
+          return "claimed";
+        },
+        executeServerRconFn: async (target, input): Promise<ServerControlResult> => {
+          if (
+            failPoolRcon &&
+            (input as { command: string }).command === "competition_mappool"
+          ) {
+            return {
+              ok: false,
+              targetHost: target.rconHost ?? target.host,
+              udpPort: target.udpPort,
+              wireCommand: "set wf_ranked_mappool_req winter-cup",
+              error: "timeout",
+            };
+          }
+          return {
+            ok: true,
+            targetHost: target.rconHost ?? target.host,
+            udpPort: target.udpPort,
+            wireCommand: "ok",
+            response: "ok",
+            latencyMs: 5,
+          };
+        },
+      },
+    });
+    const port = await startInternalApiServer(srv, "127.0.0.1", 0);
+    const url = `http://127.0.0.1:${port}/api/bot-internal/competitions/provision`;
+
+    try {
+      // Cross-super-region rejected by Zod
+      const badRegions = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          competitionId: 9,
+          cupMatchId: 42,
+          poolSlug: "winter-cup",
+          regions: ["eu-west", "na-east"],
+          mappoolSlugs: ["wfdm2"],
+          playerNames: ["Alice", "Bob"],
+        }),
+      });
+      expect(badRegions.status).toBe(400);
+
+      // Injection pool slug rejected by Zod
+      const badSlug = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          competitionId: 9,
+          cupMatchId: 42,
+          poolSlug: "winter;quit",
+          regions: ["eu-west"],
+          mappoolSlugs: ["wfdm2"],
+          playerNames: ["Alice", "Bob"],
+        }),
+      });
+      expect(badSlug.status).toBe(400);
+
+      // No active Duel maps in mappool -> 400
+      const noMaps = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          competitionId: 9,
+          cupMatchId: 42,
+          poolSlug: "winter-cup",
+          regions: ["eu-west", "eu-east"],
+          mappoolSlugs: ["unknownmap"],
+          playerNames: ["Alice", "Bob"],
+        }),
+      });
+      expect(noMaps.status).toBe(400);
+
+      // Valid request skips reserved srv1, tries empty srv3 (server_taken), falls back to spec-only srv2, warns on failed mappool RCON
+      failPoolRcon = true;
+      const okRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          competitionId: 9,
+          cupMatchId: 42,
+          poolSlug: "winter-cup",
+          regions: ["eu-west", "eu-east"],
+          mappoolSlugs: ["wfdm2", "wfdm5"],
+          playerNames: ["Alice", "Bob"],
+        }),
+      });
+      expect(okRes.status).toBe(200);
+      const body = (await okRes.json()) as {
+        ok: boolean;
+        server: { id: number } | null;
+        poolSwitched: boolean;
+        mapSwitched: boolean;
+        warning?: string;
+      };
+      expect(claimedIds).toEqual([3, 2]);
+      expect(body.ok).toBe(true);
+      expect(body.server?.id).toBe(2);
+      expect(body.poolSwitched).toBe(false);
+      expect(body.mapSwitched).toBe(true);
+      expect(body.warning).toContain("mappool");
+    } finally {
+      await stopInternalApiServer(srv);
+    }
   });
 });

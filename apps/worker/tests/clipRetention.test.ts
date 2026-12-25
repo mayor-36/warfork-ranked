@@ -3,12 +3,16 @@ import {
   clipExports,
   clipRenderJobs,
   clips,
+  cupVods,
   type Database,
 } from "@warfork-ranked/db";
 import {
   categorizeR2Key,
+  DEFAULT_CUP_VOD_STALE_JOB_TIMEOUT_MS,
   expireOldClipExports,
+  expireOldCupVods,
   prunePublicClipsForR2Budget,
+  recoverStaleCupVodJobs,
   recoverStaleRenderJobs,
   sweepOrphanClipObjects,
 } from "../src/clips/retention.js";
@@ -281,6 +285,9 @@ describe("categorizeR2Key & usage breakdown", () => {
     expect(categorizeR2Key("clips/exports/2026/12/export_1_1080p60.mp4")).toBe(
       "exports",
     );
+    expect(
+      categorizeR2Key("competitions/vods/2026/12/comp_1_match_2_vod_3.mp4"),
+    ).toBe("competition_vods");
     expect(categorizeR2Key("assets/huds/x.pk3")).toBe("huds");
     expect(categorizeR2Key("misc/file.bin")).toBe("other");
   });
@@ -323,9 +330,18 @@ describe("sweepOrphanClipObjects", () => {
               },
             ]);
           }
+          if (call === 2) {
+            return {
+              where: async () => [
+                { r2Key: "clips/exports/2026/12/export_5_1080p60.mp4" },
+              ],
+            };
+          }
           return {
             where: async () => [
-              { r2Key: "clips/exports/2026/12/export_5_1080p60.mp4" },
+              {
+                r2Key: "competitions/vods/2026/12/comp_1_match_2_vod_9.mp4",
+              },
             ],
           };
         },
@@ -365,6 +381,23 @@ describe("sweepOrphanClipObjects", () => {
         },
         { key: "clips/exports/2026/12/nolm.mp4", size: 900 },
       ],
+      "competitions/vods/": [
+        {
+          key: "competitions/vods/2026/12/comp_1_match_2_vod_9.mp4",
+          size: 500,
+          lastModified: old,
+        },
+        {
+          key: "competitions/vods/2026/12/comp_1_match_2_vod_orphan.mp4",
+          size: 250,
+          lastModified: old,
+        },
+        {
+          key: "competitions/vods/2026/12/comp_1_match_2_vod_young.mp4",
+          size: 250,
+          lastModified: young,
+        },
+      ],
     };
 
     const result = await sweepOrphanClipObjects(db, {
@@ -379,7 +412,139 @@ describe("sweepOrphanClipObjects", () => {
       logger: createTestLogger(),
     });
 
-    expect(deleted).toEqual(["clips/public/2026/12/clip_1_v1.mp4"]);
-    expect(result).toMatchObject({ deletedCount: 1, deletedBytes: 100, errors: 0 });
+    expect(deleted).toEqual([
+      "clips/public/2026/12/clip_1_v1.mp4",
+      "competitions/vods/2026/12/comp_1_match_2_vod_orphan.mp4",
+    ]);
+    expect(result).toMatchObject({ deletedCount: 2, deletedBytes: 350, errors: 0 });
+  });
+});
+
+describe("expireOldCupVods", () => {
+  it("deletes expired competition VODs from R2, ignores NoSuchKey, rejects bad prefixes, and marks rows expired", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const deletedKeys: string[] = [];
+
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: async () => [
+            {
+              id: 21,
+              r2Key: "competitions/vods/2026/12/comp_1_match_2_vod_21.mp4",
+              fileSizeBytes: 250_000_000,
+            },
+            {
+              id: 22,
+              r2Key: "competitions/vods/2026/12/comp_1_match_2_vod_22.mp4",
+              fileSizeBytes: 120_000_000,
+            },
+            {
+              id: 23,
+              r2Key: "clips/public/wrong_prefix.mp4",
+              fileSizeBytes: 50_000_000,
+            },
+          ],
+        }),
+      }),
+      update: (table: unknown) => ({
+        set: (values: Record<string, unknown>) => ({
+          where: async () => {
+            updates.push({ table, values });
+            return [{ id: updates.length }];
+          },
+        }),
+      }),
+    } as unknown as Database;
+
+    const r2Uploader = {
+      enabled: true,
+      deleteObject: vi.fn(async (key: string) => {
+        deletedKeys.push(key);
+        if (key.includes("vod_22")) {
+          const err = new Error("Not found") as Error & { name: string };
+          err.name = "NoSuchKey";
+          throw err;
+        }
+      }),
+    };
+
+    const result = await expireOldCupVods(db, {
+      r2Uploader,
+      now: () => new Date("2026-12-25T18:00:00Z"),
+      logger: createTestLogger(),
+    });
+
+    expect(result).toEqual({
+      expiredCount: 2,
+      deletedBytes: 370_000_000,
+      errors: 1,
+    });
+    expect(deletedKeys).toEqual([
+      "competitions/vods/2026/12/comp_1_match_2_vod_21.mp4",
+      "competitions/vods/2026/12/comp_1_match_2_vod_22.mp4",
+    ]);
+    expect(updates).toEqual([
+      {
+        table: cupVods,
+        values: { status: "expired", r2Key: null, fileSizeBytes: null },
+      },
+      {
+        table: cupVods,
+        values: { status: "expired", r2Key: null, fileSizeBytes: null },
+      },
+    ]);
+  });
+});
+
+describe("recoverStaleCupVodJobs", () => {
+  it("uses 10m default timeout, requeues attempts < 2, and marks attempts >= 2 failed", async () => {
+    expect(DEFAULT_CUP_VOD_STALE_JOB_TIMEOUT_MS).toBe(600_000);
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const now = new Date("2026-12-25T18:30:00Z");
+
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: async () => [
+            { id: 101, attempts: 1 },
+            { id: 102, attempts: 2 },
+          ],
+        }),
+      }),
+      update: (table: unknown) => ({
+        set: (values: Record<string, unknown>) => ({
+          where: () => ({
+            returning: async () => {
+              updates.push({ table, values });
+              return [{ id: updates.length }];
+            },
+          }),
+        }),
+      }),
+    } as unknown as Database;
+
+    const res = await recoverStaleCupVodJobs(db, {
+      now: () => now,
+      logger: createTestLogger(),
+    });
+
+    expect(res).toEqual({ requeuedCount: 1, failedCount: 1 });
+    expect(updates).toContainEqual({
+      table: cupVods,
+      values: expect.objectContaining({
+        status: "queued",
+        workerHeartbeatAt: null,
+        startedAt: null,
+        progressPct: 0,
+      }),
+    });
+    expect(updates).toContainEqual({
+      table: cupVods,
+      values: expect.objectContaining({
+        status: "failed",
+        completedAt: now,
+      }),
+    });
   });
 });

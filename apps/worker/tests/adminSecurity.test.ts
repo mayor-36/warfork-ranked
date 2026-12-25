@@ -74,10 +74,63 @@ describe("RCON command allowlist & WireGuard transport guard", () => {
       buildAllowlistedRconCommand({ command: "say", message: "Match starting!" })
         .wireCommand,
     ).toBe("say Match starting!");
+    expect(
+      buildAllowlistedRconCommand({
+        command: "competition_mappool",
+        poolSlug: "  Winter-Cup_1  ",
+      }),
+    ).toEqual({
+      wireCommand: "set wf_ranked_mappool_req winter-cup_1",
+      permission: "servers:rcon_basic",
+    });
     expect(buildAllowlistedRconCommand({ command: "quit" })).toEqual({
       wireCommand: "quit",
       permission: "servers:rcon_restart",
     });
+
+    // Injection / invalid competition pool slugs
+    expect(() =>
+      buildAllowlistedRconCommand({
+        command: "competition_mappool",
+        poolSlug: "cup;quit",
+      }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({
+        command: "competition_mappool",
+        poolSlug: "cup name",
+      }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({
+        command: "competition_mappool",
+        poolSlug: 'cup"evil',
+      }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({
+        command: "competition_mappool",
+        poolSlug: "cup$HOME",
+      }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({
+        command: "competition_mappool",
+        poolSlug: "-bad-start",
+      }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({
+        command: "competition_mappool",
+        poolSlug: "a".repeat(49),
+      }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({
+        command: "competition_mappool",
+        poolSlug: "",
+      }),
+    ).toThrow();
 
     // Injection / invalid arguments
     expect(() =>

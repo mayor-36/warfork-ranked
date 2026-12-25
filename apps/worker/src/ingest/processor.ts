@@ -29,7 +29,8 @@ import {
 } from "./applyDuelRating.js";
 import { recalculateRegionRatingsTx } from "./replayRegion.js";
 import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
-import type { Logger } from "../logger.js";
+import { matchIngestedMatchToCups } from "../competitions/cupMatchMatcher.js";
+import { serializeError, type Logger } from "../logger.js";
 import {
   queryLeaderboardRanksForScope,
   type PlayerMatchRatingDelta,
@@ -49,6 +50,8 @@ export interface IngestMatchOptions {
   seasonId?: string;
   expectedServerSlug?: string;
   includeRankDeltas?: boolean;
+  skipCupAutoPull?: boolean;
+  matchCupFn?: typeof matchIngestedMatchToCups;
   logger?: Logger;
 }
 
@@ -634,6 +637,22 @@ export async function ingestMatch(
 
   if (ingestResult.status === "ingested") {
     invalidateRatingsSnapshotCache(ingestResult.region);
+    if (
+      ingestResult.winnerTeam !== null &&
+      match.gametype === "duel" &&
+      ingestResult.unrankedReason !== "bot_present" &&
+      options.skipCupAutoPull !== true
+    ) {
+      const matchCupFn = options.matchCupFn ?? matchIngestedMatchToCups;
+      try {
+        await matchCupFn(db, ingestResult.matchId, { logger: options.logger });
+      } catch (err: unknown) {
+        options.logger?.error("cup_match_auto_pull_error", {
+          matchId: ingestResult.matchId,
+          error: serializeError(err),
+        });
+      }
+    }
   }
 
   return ingestResult;
