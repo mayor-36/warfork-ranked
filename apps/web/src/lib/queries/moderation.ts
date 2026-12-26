@@ -25,6 +25,7 @@ export interface PublicActiveBanInfo {
 
 export interface PublicPlayerProfileInfo {
   countryCode: CountryCode | null;
+  countryCodeOverridden: boolean;
   preferredNameRaw: string | null;
   preferredNameClean: string | null;
   twitchHandle: string | null;
@@ -196,6 +197,7 @@ export async function loadPublicModerationContext(
           .select({
             steamId: playerProfiles.steamId,
             countryCode: playerProfiles.countryCode,
+            countryCodeOverridden: playerProfiles.countryCodeOverridden,
             preferredNameRaw: playerProfiles.preferredNameRaw,
             preferredNameClean: playerProfiles.preferredNameClean,
             twitchHandle: playerProfiles.twitchHandle,
@@ -240,6 +242,7 @@ export async function loadPublicModerationContext(
   for (const row of profileRows) {
     profileBySteam.set(row.steamId, {
       countryCode: normalizeCountryCode(row.countryCode),
+      countryCodeOverridden: Boolean(row.countryCodeOverridden),
       preferredNameRaw: row.preferredNameRaw,
       preferredNameClean: row.preferredNameClean,
       twitchHandle: row.twitchHandle,

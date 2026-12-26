@@ -11,12 +11,16 @@ import {
 import {
   containsSlur,
   COUNTRIES_BY_NAME,
+  COUNTRY_HIDE_VALUE,
   ENABLED_REGIONS,
   extractYoutubeSlurCheckText,
+  getCountryName,
   getRegionLabel,
   MATCH_REVIEW_REASON_LABELS,
+  normalizeCountryCode,
   normalizeNameForComparison,
   playerProfileUpdateSchema,
+  resolveEffectiveCountryCode,
   type MatchReviewReason,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
@@ -234,6 +238,7 @@ if (Astro.request.method === "POST") {
       .values({
         steamId: session.steamId,
         countryCode: data.countryCode,
+        countryCodeOverridden: data.countryCodeOverridden,
         preferredNameRaw: finalPreferredRaw,
         preferredNameClean: finalPreferredClean,
         twitchHandle: finalTwitchHandle,
@@ -246,6 +251,7 @@ if (Astro.request.method === "POST") {
         target: playerProfiles.steamId,
         set: {
           countryCode: data.countryCode,
+          countryCodeOverridden: data.countryCodeOverridden,
           preferredNameRaw: finalPreferredRaw,
           preferredNameClean: finalPreferredClean,
           twitchHandle: finalTwitchHandle,
@@ -384,7 +390,20 @@ const profileLocked = locks.lockProfile;
 
 const notice = resolveProfileNotice(Astro.url.searchParams.get("notice"));
 const errorMsg = resolveProfileError(Astro.url.searchParams.get("error"));
-const effectiveCountry = profile?.countryCode ?? player?.countryCode ?? null;
+const effectiveCountry = resolveEffectiveCountryCode(
+  profile?.countryCode,
+  profile?.countryCodeOverridden,
+  player?.countryCode,
+);
+const steamDefaultCountry = normalizeCountryCode(player?.countryCode);
+const steamDefaultName = steamDefaultCountry
+  ? getCountryName(steamDefaultCountry)
+  : null;
+const selectedCountryOption = profile?.countryCode
+  ? profile.countryCode
+  : profile?.countryCodeOverridden
+    ? COUNTRY_HIDE_VALUE
+    : "";
 const previewNameRaw =
   profile?.preferredNameRaw ?? player?.latestNameRaw ?? session.steamId;
 ---
@@ -515,16 +534,29 @@ const previewNameRaw =
                 disabled={isBanned || profileLocked}
                 class="border-border bg-canvas text-ink focus:border-fork mt-1 w-full border px-2.5 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <option value="">-- None --</option>
+                <option value="" selected={selectedCountryOption === ""}>
+                  {steamDefaultName
+                    ? `-- Auto (Steam Default: ${steamDefaultName}) --`
+                    : "-- Auto (Steam Default) --"}
+                </option>
+                <option
+                  value={COUNTRY_HIDE_VALUE}
+                  selected={selectedCountryOption === COUNTRY_HIDE_VALUE}
+                >
+                  -- None (Hide Flag) --
+                </option>
                 {COUNTRIES_BY_NAME.map((c) => (
                   <option
                     value={c.code}
-                    selected={(profile?.countryCode ?? "") === c.code}
+                    selected={selectedCountryOption === c.code}
                   >
                     {c.name} ({c.code})
                   </option>
                 ))}
               </select>
+              <p class="text-dim mt-1 text-xs">
+                Defaults to your public Steam profile country when available. Choose a country to override, or select None to hide your flag.
+              </p>
             </div>
 
             <div>

@@ -34,6 +34,7 @@ import {
   CUP_MATCH_RECONCILE_INTERVAL_MS,
   reconcilePendingCupMatches,
 } from "./competitions/cupMatchMatcher.js";
+import { createSteamCountrySyncController } from "./steam/countrySync.js";
 
 export interface WorkerCliArgs {
   dryRun: boolean;
@@ -261,6 +262,8 @@ export async function startWorkerDaemon(
 
   const r2Uploader = createR2Uploader(env, { logger });
   const sftpAuth = sftpAuthFromEnv(env);
+  const steamCountrySyncEnabled =
+    !cliArgs.dryRun && Boolean(env.steamWebApiKey);
 
   logger.info("worker_starting", {
     dryRun: cliArgs.dryRun,
@@ -272,7 +275,23 @@ export async function startWorkerDaemon(
     r2Enabled: r2Uploader.enabled,
     internalApiEnabled: !cliArgs.dryRun && env.internalApiEnabled,
     internalApiPort: env.internalApiPort,
+    steamCountrySyncEnabled,
   });
+
+  const steamCountrySync = steamCountrySyncEnabled
+    ? createSteamCountrySyncController({
+        db,
+        apiKey: env.steamWebApiKey!,
+        intervalMs: env.steamCountrySyncIntervalMs,
+        ttlHours: env.steamCountrySyncTtlHours,
+        maxBatches: env.steamCountrySyncMaxBatches,
+        logger,
+      })
+    : null;
+
+  const onUnsyncedSteamPlayers = steamCountrySync
+    ? () => steamCountrySync.trigger()
+    : undefined;
 
   const internalApiServer =
     !cliArgs.dryRun && env.internalApiEnabled
@@ -282,6 +301,7 @@ export async function startWorkerDaemon(
           botInternalApiToken: env.botInternalApiToken,
           rconEncKey: env.adminRconEncKey,
           allowPublicRcon: env.allowPublicRcon,
+          onUnsyncedSteamPlayers,
         })
       : null;
 
@@ -409,6 +429,7 @@ export async function startWorkerDaemon(
                 logger,
               });
             },
+        onUnsyncedSteamPlayers,
         logger,
       });
 
@@ -537,6 +558,8 @@ export async function startWorkerDaemon(
       )
     : null;
 
+  steamCountrySync?.start();
+
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) {
@@ -562,6 +585,7 @@ export async function startWorkerDaemon(
           cupMatchReconcileLoop
             ? cupMatchReconcileLoop.stop()
             : Promise.resolve(),
+          steamCountrySync ? steamCountrySync.stop() : Promise.resolve(),
           internalApiServer
             ? stopInternalApiServer(internalApiServer)
             : Promise.resolve(),

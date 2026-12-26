@@ -26,8 +26,8 @@ import {
 import {
   ALL_MAPS_SCOPE,
   isEnabledRegion,
-  normalizeCountryCode,
   normalizeMapSlug,
+  resolveEffectiveCountryCode,
   type PlayerItems,
   type PlayerWeapons,
 } from "@warfork-ranked/shared";
@@ -773,7 +773,7 @@ export async function getMatchDetail(
       isSlurRedacted: resolved.isSlurRedacted,
       profileHidden,
     });
-    const profileCountry = detailModCtx.getProfile(p.steamId)?.countryCode ?? null;
+    const profile = detailModCtx.getProfile(p.steamId);
     const fallbackCountry = p.steamId
       ? (fallbackCountryBySteam.get(p.steamId) ?? null)
       : null;
@@ -783,7 +783,13 @@ export async function getMatchDetail(
       teamIndex: p.teamIndex,
       nameClean: resolved.nameClean,
       nameRaw: resolved.nameRaw,
-      countryCode: normalizeCountryCode(profileCountry ?? fallbackCountry),
+      countryCode: profileHidden
+        ? null
+        : resolveEffectiveCountryCode(
+            profile?.countryCode,
+            profile?.countryCodeOverridden,
+            fallbackCountry,
+          ),
       isBot: p.isBot,
       profileHidden,
       score: p.score,

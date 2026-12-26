@@ -290,9 +290,26 @@ export function normalizeCountryCode(
   return isValidCountryCode(upper) ? upper : null;
 }
 
+export const COUNTRY_HIDE_VALUE = "NONE" as const;
+
 export function getCountryName(
   code: string | null | undefined,
 ): string | null {
   const normalized = normalizeCountryCode(code);
   return normalized ? COUNTRY_NAMES[normalized] : null;
+}
+
+export function resolveEffectiveCountryCode(
+  profileCountryCode: string | null | undefined,
+  profileCountryOverridden: boolean | null | undefined,
+  steamCountryCode: string | null | undefined,
+): CountryCode | null {
+  const explicit = normalizeCountryCode(profileCountryCode);
+  if (explicit) {
+    return explicit;
+  }
+  if (profileCountryOverridden) {
+    return null;
+  }
+  return normalizeCountryCode(steamCountryCode);
 }

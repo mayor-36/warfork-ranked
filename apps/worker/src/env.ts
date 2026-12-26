@@ -20,6 +20,9 @@ export const DEFAULT_CLIP_RETENTION_INTERVAL_MS = 900_000;
 export const DEFAULT_R2_BUCKET_SOFT_LIMIT_BYTES = 9_000_000_000;
 export const DEFAULT_R2_BUCKET_TARGET_BYTES = 8_500_000_000;
 export const DEFAULT_CLIP_STALE_JOB_TIMEOUT_MS = 300_000;
+export const DEFAULT_STEAM_COUNTRY_SYNC_INTERVAL_MS = 21_600_000;
+export const DEFAULT_STEAM_COUNTRY_SYNC_TTL_HOURS = 168;
+export const DEFAULT_STEAM_COUNTRY_SYNC_MAX_BATCHES = 5;
 
 export interface WorkerEnv {
   databaseUrl?: string;
@@ -75,6 +78,12 @@ export interface WorkerEnv {
   r2BucketSoftLimitBytes: number;
   r2BucketTargetBytes: number;
   clipStaleJobTimeoutMs: number;
+
+  // Optional Steam Web API (Worker-Only — Default Player Country Flags)
+  steamWebApiKey?: string;
+  steamCountrySyncIntervalMs: number;
+  steamCountrySyncTtlHours: number;
+  steamCountrySyncMaxBatches: number;
 }
 
 export function loadWorkspaceEnv(): void {
@@ -182,6 +191,10 @@ export function parseWorkerEnv(
   source: Readonly<Record<string, string | undefined>> = process.env,
 ): WorkerEnv {
   const isProd = (source.NODE_ENV ?? "").trim().toLowerCase() === "production";
+  const rawSteamWebApiKey = readOptionalString(source, "STEAM_WEB_API_KEY");
+  const steamWebApiKey = isPlaceholderOrEmpty(rawSteamWebApiKey)
+    ? undefined
+    : rawSteamWebApiKey;
   return {
     databaseUrl: readOptionalString(source, "DATABASE_URL"),
 
@@ -314,6 +327,23 @@ export function parseWorkerEnv(
       source,
       "CLIP_STALE_JOB_TIMEOUT_MS",
       DEFAULT_CLIP_STALE_JOB_TIMEOUT_MS,
+    ),
+
+    steamWebApiKey,
+    steamCountrySyncIntervalMs: readPositiveInt(
+      source,
+      "STEAM_COUNTRY_SYNC_INTERVAL_MS",
+      DEFAULT_STEAM_COUNTRY_SYNC_INTERVAL_MS,
+    ),
+    steamCountrySyncTtlHours: readPositiveInt(
+      source,
+      "STEAM_COUNTRY_SYNC_TTL_HOURS",
+      DEFAULT_STEAM_COUNTRY_SYNC_TTL_HOURS,
+    ),
+    steamCountrySyncMaxBatches: readPositiveInt(
+      source,
+      "STEAM_COUNTRY_SYNC_MAX_BATCHES",
+      DEFAULT_STEAM_COUNTRY_SYNC_MAX_BATCHES,
     ),
   };
 }

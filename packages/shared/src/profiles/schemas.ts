@@ -2,7 +2,11 @@ import { z } from "zod";
 import { steamId64Schema } from "../schemas/matchLog.js";
 import { stripWarforkColors } from "../warfork/colors.js";
 import { isEnabledRegion, type EnabledRegionSlug } from "../warfork/regions.js";
-import { normalizeCountryCode, type CountryCode } from "./countries.js";
+import {
+  COUNTRY_HIDE_VALUE,
+  normalizeCountryCode,
+  type CountryCode,
+} from "./countries.js";
 import { normalizeTwitchInput, normalizeYoutubeInput } from "./socials.js";
 
 export const PREFERRED_NAME_MAX_RAW_LENGTH = 64;
@@ -166,6 +170,7 @@ export function validatePreferredName(
 
 export interface ParsedPlayerProfileUpdate {
   countryCode: CountryCode | null;
+  countryCodeOverridden: boolean;
   preferredNameRaw: string | null;
   preferredNameClean: string | null;
   twitchHandle: string | null;
@@ -184,7 +189,11 @@ export const playerProfileUpdateSchema = z
   .strict()
   .superRefine((data, ctx) => {
     const rawCountry = data.countryCode?.trim() ?? "";
-    if (rawCountry.length > 0 && !normalizeCountryCode(rawCountry)) {
+    if (
+      rawCountry.length > 0 &&
+      rawCountry.toUpperCase() !== COUNTRY_HIDE_VALUE &&
+      !normalizeCountryCode(rawCountry)
+    ) {
       ctx.addIssue({
         code: "custom",
         path: ["countryCode"],
@@ -233,7 +242,17 @@ export const playerProfileUpdateSchema = z
   })
   .transform((data): ParsedPlayerProfileUpdate => {
     const rawCountry = data.countryCode?.trim() ?? "";
-    const countryCode = rawCountry.length > 0 ? normalizeCountryCode(rawCountry) : null;
+    let countryCode: CountryCode | null = null;
+    let countryCodeOverridden = false;
+    if (rawCountry.length > 0) {
+      if (rawCountry.toUpperCase() === COUNTRY_HIDE_VALUE) {
+        countryCode = null;
+        countryCodeOverridden = true;
+      } else {
+        countryCode = normalizeCountryCode(rawCountry);
+        countryCodeOverridden = countryCode !== null;
+      }
+    }
     const name = validatePreferredName(data.preferredNameRaw);
     const twitchHandle = normalizeTwitchInput(data.twitchInput);
     const youtubeUrl = normalizeYoutubeInput(data.youtubeInput);
@@ -243,6 +262,7 @@ export const playerProfileUpdateSchema = z
 
     return {
       countryCode,
+      countryCodeOverridden,
       preferredNameRaw: name.raw,
       preferredNameClean: name.clean,
       twitchHandle,
@@ -252,6 +272,24 @@ export const playerProfileUpdateSchema = z
   });
 
 export type PlayerProfileUpdateInput = z.input<typeof playerProfileUpdateSchema>;
+
+export const steamPlayerSummarySchema = z.object({
+  steamid: z.string(),
+  communityvisibilitystate: z.number().int().optional(),
+  loccountrycode: z.string().optional(),
+});
+
+export type SteamPlayerSummary = z.infer<typeof steamPlayerSummarySchema>;
+
+export const steamPlayerSummariesResponseSchema = z.object({
+  response: z.object({
+    players: z.array(steamPlayerSummarySchema),
+  }),
+});
+
+export type SteamPlayerSummariesResponse = z.infer<
+  typeof steamPlayerSummariesResponseSchema
+>;
 
 export const MATCH_REVIEW_REASONS = [
   "suspected_cheating",

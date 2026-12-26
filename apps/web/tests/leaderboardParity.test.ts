@@ -4,6 +4,7 @@ import { eq, inArray } from "drizzle-orm";
 import {
   createDb,
   playerBans,
+  playerProfiles,
   playerRatings,
   players,
   runMigrations,
@@ -236,6 +237,9 @@ describe("P1B-03 getLeaderboard SQL and row mapping", () => {
       'case when "player_ratings"."is_provisional" then null else row_number() over (partition by "player_ratings"."is_provisional" order by "player_ratings"."display_rating" desc, "player_ratings"."wins" desc, "player_ratings"."steam_id" asc)::int end as "rank"',
     );
     expect(sqlText).toContain(
+      'case\n        when "player_profiles"."country_code" is not null then "player_profiles"."country_code"\n        when coalesce("player_profiles"."country_code_overridden", false) then null\n        else "players"."country_code"\n      end as "country_code"',
+    );
+    expect(sqlText).toContain(
       'order by "ranked_leaderboard"."display_rating" desc, "ranked_leaderboard"."wins" desc, "ranked_leaderboard"."steam_id" asc',
     );
     expect(sqlText).not.toContain('order by "ranked_leaderboard"."rank"');
@@ -266,6 +270,9 @@ describe("P1B-03 getLeaderboard SQL and row mapping", () => {
 
     expect(sqlText).toContain(
       'case when "player_ratings"."is_provisional" then null else row_number() over (partition by "player_ratings"."is_provisional" order by "player_ratings"."display_rating" desc, "player_ratings"."wins" desc, "player_ratings"."steam_id" asc)::int end as "rank"',
+    );
+    expect(sqlText).toContain(
+      'case\n        when "player_profiles"."country_code" is not null then "player_profiles"."country_code"\n        when coalesce("player_profiles"."country_code_overridden", false) then null\n        else "players"."country_code"\n      end as "country_code"',
     );
     expect(sqlText).toContain(
       'order by "ranked_leaderboard"."display_rating" desc, "ranked_leaderboard"."wins" desc, "ranked_leaderboard"."steam_id" asc',
@@ -314,13 +321,25 @@ describePg("P1B-03 leaderboard parity PostgreSQL integration", () => {
     await db
       .insert(players)
       .values([
-        { steamId: STEAM_BANNED, latestName: "P1B03Banned", latestNameRaw: "P1B03Banned", firstSeenAt: now, lastSeenAt: now },
-        { steamId: STEAM_PROV_TOP, latestName: "P1B03ProvTop", latestNameRaw: "P1B03ProvTop", firstSeenAt: now, lastSeenAt: now },
-        { steamId: STEAM_CAL_1, latestName: "P1B03CalOne", latestNameRaw: "P1B03CalOne", firstSeenAt: now, lastSeenAt: now },
-        { steamId: STEAM_PROV_MID, latestName: "P1B03ProvMid", latestNameRaw: "P1B03ProvMid", firstSeenAt: now, lastSeenAt: now },
-        { steamId: STEAM_CAL_2, latestName: "P1B03CalTwo", latestNameRaw: "P1B03CalTwo", firstSeenAt: now, lastSeenAt: now },
-        { steamId: STEAM_CAL_3, latestName: "P1B03CalThree", latestNameRaw: "P1B03CalThree", firstSeenAt: now, lastSeenAt: now },
-        { steamId: STEAM_CAL_4, latestName: "P1B03CalFour", latestNameRaw: "P1B03CalFour", firstSeenAt: now, lastSeenAt: now },
+        { steamId: STEAM_BANNED, latestName: "P1B03Banned", latestNameRaw: "P1B03Banned", countryCode: "US", firstSeenAt: now, lastSeenAt: now },
+        { steamId: STEAM_PROV_TOP, latestName: "P1B03ProvTop", latestNameRaw: "P1B03ProvTop", countryCode: "SE", firstSeenAt: now, lastSeenAt: now },
+        { steamId: STEAM_CAL_1, latestName: "P1B03CalOne", latestNameRaw: "P1B03CalOne", countryCode: "DE", firstSeenAt: now, lastSeenAt: now },
+        { steamId: STEAM_PROV_MID, latestName: "P1B03ProvMid", latestNameRaw: "P1B03ProvMid", countryCode: "FR", firstSeenAt: now, lastSeenAt: now },
+        { steamId: STEAM_CAL_2, latestName: "P1B03CalTwo", latestNameRaw: "P1B03CalTwo", countryCode: "GB", firstSeenAt: now, lastSeenAt: now },
+        { steamId: STEAM_CAL_3, latestName: "P1B03CalThree", latestNameRaw: "P1B03CalThree", countryCode: null, firstSeenAt: now, lastSeenAt: now },
+        { steamId: STEAM_CAL_4, latestName: "P1B03CalFour", latestNameRaw: "P1B03CalFour", countryCode: "PL", firstSeenAt: now, lastSeenAt: now },
+      ])
+      .onConflictDoNothing();
+
+    await db
+      .insert(playerProfiles)
+      .values([
+        // Manual override beats Steam default (DE -> JP)
+        { steamId: STEAM_CAL_1, countryCode: "JP", countryCodeOverridden: true, createdAt: now, updatedAt: now },
+        // Explicit hide suppresses Steam default (FR -> null)
+        { steamId: STEAM_PROV_MID, countryCode: null, countryCodeOverridden: true, createdAt: now, updatedAt: now },
+        // Auto (not overridden) inherits Steam default (GB -> GB)
+        { steamId: STEAM_CAL_2, countryCode: null, countryCodeOverridden: false, createdAt: now, updatedAt: now },
       ])
       .onConflictDoNothing();
 
@@ -478,6 +497,10 @@ describePg("P1B-03 leaderboard parity PostgreSQL integration", () => {
       .where(eq(playerBans.steamId, STEAM_BANNED))
       .catch(() => {});
     await db
+      .delete(playerProfiles)
+      .where(inArray(playerProfiles.steamId, ALL_TEST_STEAM_IDS))
+      .catch(() => {});
+    await db
       .delete(players)
       .where(inArray(players.steamId, ALL_TEST_STEAM_IDS))
       .catch(() => {});
@@ -500,14 +523,15 @@ describePg("P1B-03 leaderboard parity PostgreSQL integration", () => {
         steamId: item.steamId,
         rank: item.rank,
         isProvisional: item.isProvisional,
+        countryCode: item.countryCode,
       })),
     ).toEqual([
-      { steamId: STEAM_PROV_TOP, rank: null, isProvisional: true },
-      { steamId: STEAM_CAL_1, rank: 1, isProvisional: false },
-      { steamId: STEAM_PROV_MID, rank: null, isProvisional: true },
-      { steamId: STEAM_CAL_2, rank: 2, isProvisional: false },
-      { steamId: STEAM_CAL_3, rank: 3, isProvisional: false },
-      { steamId: STEAM_CAL_4, rank: 4, isProvisional: false },
+      { steamId: STEAM_PROV_TOP, rank: null, isProvisional: true, countryCode: "SE" },
+      { steamId: STEAM_CAL_1, rank: 1, isProvisional: false, countryCode: "JP" },
+      { steamId: STEAM_PROV_MID, rank: null, isProvisional: true, countryCode: null },
+      { steamId: STEAM_CAL_2, rank: 2, isProvisional: false, countryCode: "GB" },
+      { steamId: STEAM_CAL_3, rank: 3, isProvisional: false, countryCode: null },
+      { steamId: STEAM_CAL_4, rank: 4, isProvisional: false, countryCode: "PL" },
     ]);
 
     // Pagination keeps exact interleaved slice and gapless calibrated ranks

@@ -18,8 +18,8 @@ import {
   getProvisionalMatchThreshold,
   isEnabledRegion,
   isValidSteamId64,
-  normalizeCountryCode,
   normalizeMapSlug,
+  resolveEffectiveCountryCode,
   WEAPONS_ORDERED,
   type EnabledRegionSlug,
   type WeaponKey,
@@ -717,8 +717,10 @@ export async function getPlayerProfile(
       steamId: playerRow.steamId,
       latestName: resolvedSelf.nameClean,
       latestNameRaw: resolvedSelf.nameRaw,
-      countryCode: normalizeCountryCode(
-        selfProfile?.countryCode ?? playerRow.countryCode,
+      countryCode: resolveEffectiveCountryCode(
+        selfProfile?.countryCode,
+        selfProfile?.countryCodeOverridden,
+        playerRow.countryCode,
       ),
       twitchHandle: safeTwitchHandle,
       twitchUrl: buildTwitchUrl(safeTwitchHandle),

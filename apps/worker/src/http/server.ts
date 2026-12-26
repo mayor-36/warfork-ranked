@@ -107,6 +107,7 @@ export interface InternalApiDependencies {
     rawPayload: unknown,
     options?: IngestMatchOptions,
   ) => Promise<IngestMatchResult>;
+  onUnsyncedSteamPlayers?: () => void;
   getModerationSnapshotFn?: () => Promise<ModerationSnapshot>;
   getClipPermissionsSnapshotFn?: () => Promise<ClipPermissionsSnapshot>;
   getMappoolsSnapshotFn?: () => Promise<InternalMappoolsSnapshot>;
@@ -834,6 +835,21 @@ export function createInternalApiServer(
           const resolvedRegion = ingestResult.region ?? authServer.region;
           snapshotCache.invalidateRatings(resolvedRegion);
           invalidateRatingsSnapshotCache(resolvedRegion);
+
+          if (
+            ingestResult.hasUnsyncedSteamCountry &&
+            deps.onUnsyncedSteamPlayers
+          ) {
+            try {
+              deps.onUnsyncedSteamPlayers();
+            } catch (triggerErr: unknown) {
+              logger.error("internal_api_steam_country_trigger_error", {
+                serverSlug: authServer.slug,
+                matchId: ingestResult.matchId,
+                error: serializeError(triggerErr),
+              });
+            }
+          }
 
           logger.info("internal_api_match_ingested", {
             serverSlug: authServer.slug,

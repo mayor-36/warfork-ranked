@@ -39,6 +39,7 @@
     "community-kit:package": "node scripts/package-community-kit.mjs",
     "maps:optimize": "node scripts/optimize-map-images.mjs",
     "maps:sync-r2": "pnpm --filter @warfork-ranked/worker maps:sync-r2",
+    "steam:sync-countries": "pnpm --filter @warfork-ranked/worker steam:sync-countries",
     "clip-renderer:start": "pnpm --filter @warfork-ranked/clip-renderer start",
     "clip-renderer:doctor": "pnpm --filter @warfork-ranked/clip-renderer doctor",
     "bot:start": "pnpm --filter @warfork-ranked/bot start",

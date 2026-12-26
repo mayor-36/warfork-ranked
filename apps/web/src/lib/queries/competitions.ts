@@ -7,6 +7,7 @@ import {
   isValidCompetitionSuperRegion,
   isValidRegion,
   normalizeMapSlug,
+  resolveEffectiveCountryCode,
   type CompetitionStatus,
   type CompetitionSuperRegion,
   type CompetitionType,
@@ -334,7 +335,10 @@ function buildSteamConnectUrl(connectAddress: string): string | null {
 
 function resolveIdentity(
   steamId: string | null | undefined,
-  rawNamesBySteam: ReadonlyMap<string, { latestName: string; latestNameRaw: string }>,
+  rawNamesBySteam: ReadonlyMap<
+    string,
+    { latestName: string; latestNameRaw: string; countryCode: string | null }
+  >,
   modCtx: PublicModerationContext,
 ): PublicPlayerIdentity | null {
   if (!steamId) return null;
@@ -349,7 +353,14 @@ function resolveIdentity(
     steamId,
     nameRaw: resolved.nameRaw,
     nameClean: resolved.nameClean,
-    countryCode: isObscured || profileHidden ? null : (profile?.countryCode ?? null),
+    countryCode:
+      isObscured || profileHidden
+        ? null
+        : resolveEffectiveCountryCode(
+            profile?.countryCode,
+            profile?.countryCodeOverridden,
+            row?.countryCode,
+          ),
     profileHidden,
   };
 }
@@ -425,9 +436,14 @@ function normalizeCompetitionListCounts(
 async function fetchPlayerNamesMap(
   db: Database,
   steamIds: readonly string[],
-): Promise<Map<string, { latestName: string; latestNameRaw: string }>> {
+): Promise<
+  Map<string, { latestName: string; latestNameRaw: string; countryCode: string | null }>
+> {
   const unique = [...new Set(steamIds.filter((id) => id.trim().length > 0))];
-  const map = new Map<string, { latestName: string; latestNameRaw: string }>();
+  const map = new Map<
+    string,
+    { latestName: string; latestNameRaw: string; countryCode: string | null }
+  >();
   if (unique.length === 0) return map;
 
   const rows = await db
@@ -435,6 +451,7 @@ async function fetchPlayerNamesMap(
       steamId: players.steamId,
       latestName: players.latestName,
       latestNameRaw: players.latestNameRaw,
+      countryCode: players.countryCode,
     })
     .from(players)
     .where(inArray(players.steamId, unique));
@@ -443,6 +460,7 @@ async function fetchPlayerNamesMap(
     map.set(row.steamId, {
       latestName: row.latestName,
       latestNameRaw: row.latestNameRaw,
+      countryCode: row.countryCode,
     });
   }
   return map;

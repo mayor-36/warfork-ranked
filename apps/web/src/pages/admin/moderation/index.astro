@@ -32,6 +32,7 @@ import {
   BAN_DURATION_PRESETS,
   containsSlur,
   MODERATION_EVENT_TYPES,
+  normalizeCountryCode,
   playerBanCreateSchema,
   playerBanRevokeSchema,
   playerBanUpdateSchema,
@@ -449,6 +450,7 @@ if (Astro.request.method === "POST") {
       }
       if (parsed.clearAll || parsed.clearCountry) {
         setValues.countryCode = null;
+        setValues.countryCodeOverridden = true;
         clearedFields.push("country_code");
       }
       if (parsed.clearAll || parsed.clearSocials) {
@@ -473,8 +475,24 @@ if (Astro.request.method === "POST") {
             .where(eq(playerProfiles.steamId, parsed.steamId))
             .returning({ steamId: playerProfiles.steamId });
 
-          if (!updated[0] && appliedLocks.length === 0) {
-            throw new Error(`No player_profiles row exists for ${parsed.steamId}.`);
+          if (!updated[0]) {
+            if (parsed.clearAll || parsed.clearCountry) {
+              await tx
+                .insert(playerProfiles)
+                .values({
+                  steamId: parsed.steamId,
+                  countryCode: null,
+                  countryCodeOverridden: true,
+                  createdAt: now,
+                  updatedAt: now,
+                })
+                .onConflictDoUpdate({
+                  target: playerProfiles.steamId,
+                  set: setValues,
+                });
+            } else if (appliedLocks.length === 0) {
+              throw new Error(`No player_profiles row exists for ${parsed.steamId}.`);
+            }
           }
         }
 
@@ -827,11 +845,13 @@ const [
           preferredNameRaw: playerProfiles.preferredNameRaw,
           preferredNameClean: playerProfiles.preferredNameClean,
           countryCode: playerProfiles.countryCode,
+          countryCodeOverridden: playerProfiles.countryCodeOverridden,
           twitchHandle: playerProfiles.twitchHandle,
           youtubeUrl: playerProfiles.youtubeUrl,
           defaultRegion: playerProfiles.defaultRegion,
           updatedAt: playerProfiles.updatedAt,
           playerLatestName: players.latestName,
+          playerCountryCode: players.countryCode,
         })
         .from(playerProfiles)
         .leftJoin(players, eq(playerProfiles.steamId, players.steamId))
@@ -870,6 +890,7 @@ const [
             .select({
               steamId: players.steamId,
               latestName: players.latestName,
+              countryCode: players.countryCode,
             })
             .from(players)
             .where(eq(players.steamId, inspectSteamId))
@@ -893,6 +914,16 @@ const inspectedProfile = inspectedProfileRows[0] ?? null;
 const inspectedDiscord = inspectedDiscordRows[0] ?? null;
 const inspectedPlayer = inspectedPlayerRows[0] ?? null;
 const inspectedMod = inspectedModRows[0] ?? null;
+const inspectedSteamCountry = normalizeCountryCode(inspectedPlayer?.countryCode);
+const inspectedProfileCountry = normalizeCountryCode(inspectedProfile?.countryCode);
+const inspectedCountryOverridden = Boolean(inspectedProfile?.countryCodeOverridden);
+const inspectedCountrySummary = inspectedProfileCountry
+  ? `${inspectedProfileCountry} (manual override${inspectedSteamCountry ? `; Steam: ${inspectedSteamCountry}` : ""})`
+  : inspectedCountryOverridden
+    ? `Hidden (override${inspectedSteamCountry ? `; Steam: ${inspectedSteamCountry}` : ""})`
+    : inspectedSteamCountry
+      ? `${inspectedSteamCountry} (inherited from Steam)`
+      : "—";
 
 const banSteamIds = banRows.map((b) => b.steamId);
 const banModLookupRows =
@@ -1534,7 +1565,7 @@ const nowMs = Date.now();
                         </dd>
                         <dt class="text-muted">Country</dt>
                         <dd class="tabular-mono text-ink">
-                          {inspectedProfile.countryCode ?? "—"}
+                          {inspectedCountrySummary}
                         </dd>
                         <dt class="text-muted">Default Region</dt>
                         <dd class="tabular-mono text-ink">
@@ -1598,6 +1629,14 @@ const nowMs = Date.now();
                           </button>
                           <button
                             type="submit"
+                            name="clearCountry"
+                            value="true"
+                            class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                          >
+                            Clear / Hide Country
+                          </button>
+                          <button
+                            type="submit"
                             name="clearSocials"
                             value="true"
                             class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
@@ -1617,7 +1656,40 @@ const nowMs = Date.now();
                       </form>
                     </>
                   ) : (
-                    <div class="text-muted">No player_profiles row found.</div>
+                    <>
+                      <dl class="grid grid-cols-2 gap-x-3 gap-y-1">
+                        <dt class="text-muted">Country</dt>
+                        <dd class="tabular-mono text-ink">
+                          {inspectedCountrySummary}
+                        </dd>
+                      </dl>
+                      <div class="text-muted">No player_profiles row found.</div>
+                      <form
+                        method="post"
+                        action="/admin/moderation"
+                        class="border-border mt-2 space-y-2 border-t pt-2"
+                      >
+                        <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                        <input type="hidden" name="action" value="profile_clear" />
+                        <input type="hidden" name="steamId" value={inspectSteamId} />
+                        <input
+                          name="note"
+                          maxlength={500}
+                          placeholder="Audit note (optional)..."
+                          class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
+                        />
+                        <div class="flex flex-wrap gap-1.5">
+                          <button
+                            type="submit"
+                            name="clearCountry"
+                            value="true"
+                            class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                          >
+                            Clear / Hide Country
+                          </button>
+                        </div>
+                      </form>
+                    </>
                   )}
 
                   <form
@@ -1744,7 +1816,14 @@ const nowMs = Date.now();
                         {p.preferredNameRaw ?? "—"}
                       </td>
                       <td class="tabular-mono text-muted text-xs">
-                        {p.countryCode ?? "—"} / {p.defaultRegion ?? "—"}
+                        {p.countryCode
+                          ? p.countryCode
+                          : p.countryCodeOverridden
+                            ? "Hidden"
+                            : p.playerCountryCode
+                              ? `${p.playerCountryCode} (Steam)`
+                              : "—"}{" "}
+                        / {p.defaultRegion ?? "—"}
                       </td>
                       <td class="tabular-mono text-dim max-w-xs truncate text-xs">
                         {[p.twitchHandle ? `twitch:${p.twitchHandle}` : null, p.youtubeUrl]

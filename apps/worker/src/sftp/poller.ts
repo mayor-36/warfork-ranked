@@ -167,6 +167,7 @@ export interface PollServerSftpOptions {
     demoR2Key: string;
     demoBuffer: Buffer | null;
   }) => Promise<void>;
+  onUnsyncedSteamPlayers?: () => void;
   shouldUseNeutralDemoKeyFn?: (params: {
     participants: readonly { steamId: string | null; rawName: string }[];
     demoFilename: string;
@@ -1858,6 +1859,20 @@ export async function pollServerSftp(
 
           if (ingestResult.status === "ingested") {
             ingested += 1;
+            if (
+              ingestResult.hasUnsyncedSteamCountry &&
+              options.onUnsyncedSteamPlayers
+            ) {
+              try {
+                options.onUnsyncedSteamPlayers();
+              } catch (triggerErr: unknown) {
+                logger.error("sftp_steam_country_trigger_error", {
+                  serverSlug: server.slug,
+                  matchId: ingestResult.matchId,
+                  error: serializeError(triggerErr),
+                });
+              }
+            }
             logger.info("sftp_match_ingested", {
               serverSlug: server.slug,
               filename,

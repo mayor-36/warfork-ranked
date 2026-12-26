@@ -97,6 +97,9 @@ export const players = pgTable(
     latestName: text("latest_name").notNull(),
     latestNameRaw: text("latest_name_raw").notNull(),
     countryCode: varchar("country_code", { length: 2 }),
+    steamCountrySyncedAt: timestamp("steam_country_synced_at", {
+      withTimezone: true,
+    }),
     featuredAchievementId: text("featured_achievement_id"),
     firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull(),
     lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull(),
@@ -106,6 +109,11 @@ export const players = pgTable(
       "players_steam_id_chk",
       sql`${table.steamId} ~ '^[0-9]{17}$' AND (${table.steamId})::bigint >= 76561197960265729 AND (${table.steamId})::bigint <= 76561202255233023`,
     ),
+    check(
+      "players_country_code_chk",
+      sql`${table.countryCode} IS NULL OR ${table.countryCode} ~ '^[A-Z]{2}$'`,
+    ),
+    index("players_steam_country_synced_at_idx").on(table.steamCountrySyncedAt),
   ],
 );
 
@@ -912,6 +920,9 @@ export const playerProfiles = pgTable(
   {
     steamId: varchar("steam_id", { length: 20 }).primaryKey(),
     countryCode: varchar("country_code", { length: 2 }),
+    countryCodeOverridden: boolean("country_code_overridden")
+      .notNull()
+      .default(false),
     preferredNameRaw: text("preferred_name_raw"),
     preferredNameClean: text("preferred_name_clean"),
     twitchHandle: text("twitch_handle"),

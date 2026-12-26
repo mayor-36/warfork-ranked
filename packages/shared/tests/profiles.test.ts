@@ -5,6 +5,7 @@ import {
   buildTwitchUrl,
   buildYoutubeUrl,
   COUNTRY_CODES,
+  COUNTRY_HIDE_VALUE,
   countVisibleGraphemes,
   DISCORD_LINK_ALPHABET,
   extractYoutubeSlurCheckText,
@@ -22,7 +23,10 @@ import {
   normalizeYoutubeInput,
   playerProfileUpdateSchema,
   REDACTED_NAME,
+  resolveEffectiveCountryCode,
   resolvePublicPlayerName,
+  steamPlayerSummariesResponseSchema,
+  steamPlayerSummarySchema,
   type SlurRuleLike,
 } from "../src/index.js";
 
@@ -41,6 +45,34 @@ describe("ISO 3166-1 alpha-2 country catalog", () => {
     expect(normalizeCountryCode("12")).toBeNull();
     expect(normalizeCountryCode("")).toBeNull();
     expect(normalizeCountryCode(null)).toBeNull();
+  });
+
+  it("resolves tri-state effective country code with manual override, explicit hide, and Steam fallback", () => {
+    expect(COUNTRY_HIDE_VALUE).toBe("NONE");
+
+    // Manual country beats Steam regardless of override flag (backwards-compatible with pre-existing rows)
+    expect(resolveEffectiveCountryCode("JP", true, "US")).toBe("JP");
+    expect(resolveEffectiveCountryCode("jp", false, "US")).toBe("JP");
+    expect(resolveEffectiveCountryCode(" de ", null, "US")).toBe("DE");
+    expect(resolveEffectiveCountryCode("FR", true, null)).toBe("FR");
+
+    // Overridden + null/empty hides Steam default flag
+    expect(resolveEffectiveCountryCode(null, true, "US")).toBeNull();
+    expect(resolveEffectiveCountryCode(undefined, true, "DE")).toBeNull();
+    expect(resolveEffectiveCountryCode("", true, "GB")).toBeNull();
+
+    // Not overridden + null falls back to Steam default flag
+    expect(resolveEffectiveCountryCode(null, false, "US")).toBe("US");
+    expect(resolveEffectiveCountryCode(null, undefined, "de")).toBe("DE");
+    expect(resolveEffectiveCountryCode(undefined, null, " gb ")).toBe("GB");
+    expect(resolveEffectiveCountryCode("", false, "SE")).toBe("SE");
+    expect(resolveEffectiveCountryCode(null, false, null)).toBeNull();
+
+    // Invalid codes are rejected/normalized to null
+    expect(resolveEffectiveCountryCode("ZZ", false, "US")).toBe("US");
+    expect(resolveEffectiveCountryCode("ZZ", true, "US")).toBeNull();
+    expect(resolveEffectiveCountryCode(null, false, "XK")).toBeNull();
+    expect(resolveEffectiveCountryCode(null, false, "USA")).toBeNull();
   });
 });
 
@@ -145,6 +177,7 @@ describe("playerProfileUpdateSchema & preferred display name validation", () => 
     });
 
     expect(parsed.countryCode).toBe("US");
+    expect(parsed.countryCodeOverridden).toBe(true);
     expect(parsed.preferredNameRaw).toBe("^1War^4Fork^7Player");
     expect(parsed.preferredNameClean).toBe("WarForkPlayer");
     expect(parsed.twitchHandle).toBe("mychannel");
@@ -191,6 +224,39 @@ describe("playerProfileUpdateSchema & preferred display name validation", () => 
     expect(() =>
       playerProfileUpdateSchema.parse({ countryCode: "ZZ" }),
     ).toThrow();
+  });
+
+  it("parses tri-state countryCode values (Auto, Hide, Manual) and rejects invalid codes", () => {
+    // Auto (Steam default): empty string, whitespace, null, undefined
+    for (const countryCode of ["", "   ", null, undefined]) {
+      const parsed = playerProfileUpdateSchema.parse({ countryCode });
+      expect(parsed.countryCode).toBeNull();
+      expect(parsed.countryCodeOverridden).toBe(false);
+    }
+
+    // Explicit hide: "NONE" / "none" (case-insensitive, trimmed)
+    for (const countryCode of [COUNTRY_HIDE_VALUE, "none", " None "]) {
+      const parsed = playerProfileUpdateSchema.parse({ countryCode });
+      expect(parsed.countryCode).toBeNull();
+      expect(parsed.countryCodeOverridden).toBe(true);
+    }
+
+    // Manual ISO country code
+    const manual = playerProfileUpdateSchema.parse({ countryCode: " de " });
+    expect(manual.countryCode).toBe("DE");
+    expect(manual.countryCodeOverridden).toBe(true);
+
+    // Invalid codes rejected with specific path and message
+    for (const bad of ["ZZ", "XX", "USA", "NONE2"]) {
+      const result = playerProfileUpdateSchema.safeParse({ countryCode: bad });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0]?.path).toEqual(["countryCode"]);
+        expect(result.error.issues[0]?.message).toBe(
+          "Select a valid ISO country code.",
+        );
+      }
+    }
   });
 
   it("blocks invisible fillers, Zalgo text, line separators, reserved names, and counts graphemes (M1)", () => {
@@ -452,5 +518,79 @@ describe("Match review flag schemas", () => {
       lockProfile: false,
       note: "Repeated abusive links",
     });
+  });
+});
+
+describe("Steam GetPlayerSummaries response schemas", () => {
+  it("parses valid Steam player summaries with optional fields", () => {
+    const parsed = steamPlayerSummariesResponseSchema.parse({
+      response: {
+        players: [
+          {
+            steamid: "76561198000000001",
+            communityvisibilitystate: 3,
+            loccountrycode: "DE",
+            personaname: "IgnoredExtraField",
+          },
+          {
+            steamid: "76561198000000002",
+            communityvisibilitystate: 1,
+          },
+          {
+            steamid: "76561198000000003",
+          },
+        ],
+      },
+    });
+
+    expect(parsed.response.players).toEqual([
+      {
+        steamid: "76561198000000001",
+        communityvisibilitystate: 3,
+        loccountrycode: "DE",
+      },
+      {
+        steamid: "76561198000000002",
+        communityvisibilitystate: 1,
+      },
+      {
+        steamid: "76561198000000003",
+      },
+    ]);
+
+    expect(
+      steamPlayerSummariesResponseSchema.parse({ response: { players: [] } }),
+    ).toEqual({ response: { players: [] } });
+
+    expect(
+      steamPlayerSummarySchema.parse({
+        steamid: "76561198000000001",
+        loccountrycode: "US",
+      }),
+    ).toEqual({
+      steamid: "76561198000000001",
+      loccountrycode: "US",
+    });
+  });
+
+  it("rejects malformed Steam GetPlayerSummaries payloads", () => {
+    expect(() => steamPlayerSummariesResponseSchema.parse({})).toThrow();
+    expect(() =>
+      steamPlayerSummariesResponseSchema.parse({ response: {} }),
+    ).toThrow();
+    expect(() =>
+      steamPlayerSummariesResponseSchema.parse({
+        response: { players: [{ loccountrycode: "US" }] },
+      }),
+    ).toThrow();
+    expect(() =>
+      steamPlayerSummariesResponseSchema.parse({
+        response: {
+          players: [
+            { steamid: "76561198000000001", communityvisibilitystate: 3.5 },
+          ],
+        },
+      }),
+    ).toThrow();
   });
 });

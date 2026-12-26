@@ -1,4 +1,4 @@
-import { and, eq, gt, ne, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
   evaluateDuelEligibility,
@@ -86,6 +86,7 @@ export type IngestMatchResult =
       rankDeltas?: PlayerMatchRatingDelta[] | null;
       achievements?: UnlockedMatchAchievement[];
       outOfOrderReplayed?: boolean;
+      hasUnsyncedSteamCountry?: boolean;
     };
 
 /**
@@ -244,11 +245,13 @@ export async function ingestMatch(
 
     // 5. Upsert players & player_aliases for every human participant with valid SteamID64
     // (never creates player rows for bots)
+    const humanSteamIdSet = new Set<string>();
     for (const team of match.teams) {
       for (const participant of team.players) {
         if (participant.isBot || participant.steamId === null) {
           continue;
         }
+        humanSteamIdSet.add(participant.steamId);
 
         const cleanName = resolveCleanPlayerName(participant.rawName);
 
@@ -610,6 +613,21 @@ export async function ingestMatch(
       }
     }
 
+    let hasUnsyncedSteamCountry = false;
+    if (humanSteamIdSet.size > 0) {
+      const unsyncedRows = await tx
+        .select({ steamId: players.steamId })
+        .from(players)
+        .where(
+          and(
+            inArray(players.steamId, [...humanSteamIdSet]),
+            isNull(players.steamCountrySyncedAt),
+          ),
+        )
+        .limit(1);
+      hasUnsyncedSteamCountry = unsyncedRows.length > 0;
+    }
+
     const notifyPayload = JSON.stringify({
       matchId: insertedMatch.id,
       region: matchRegion,
@@ -634,6 +652,7 @@ export async function ingestMatch(
       rankDeltas,
       achievements: unlockedAchievements,
       outOfOrderReplayed,
+      hasUnsyncedSteamCountry,
     };
   });
 

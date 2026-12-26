@@ -14,6 +14,7 @@
     "rating:recalculate": "tsx src/cli/recalculate.ts",
     "achievements:recalculate": "tsx src/cli/recalculateAchievements.ts",
     "maps:sync-r2": "tsx src/cli/syncMapsR2.ts",
+    "steam:sync-countries": "tsx src/cli/syncSteamCountries.ts",
     "servers": "tsx src/cli/servers.ts"
   },
   "dependencies": {

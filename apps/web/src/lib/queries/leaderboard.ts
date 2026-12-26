@@ -208,9 +208,11 @@ export async function getLeaderboard(
       steamId: playerRatings.steamId,
       latestName: players.latestName,
       latestNameRaw: players.latestNameRaw,
-      countryCode: sql<string | null>`coalesce(${playerProfiles.countryCode}, ${players.countryCode})`.as(
-        "country_code",
-      ),
+      countryCode: sql<string | null>`CASE
+        WHEN ${playerProfiles.countryCode} IS NOT NULL THEN ${playerProfiles.countryCode}
+        WHEN coalesce(${playerProfiles.countryCodeOverridden}, false) THEN NULL
+        ELSE ${players.countryCode}
+      END`.as("country_code"),
       region: playerRatings.region,
       map: playerRatings.mapName,
       displayRating: playerRatings.displayRating,
