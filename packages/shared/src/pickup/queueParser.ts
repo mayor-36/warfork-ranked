@@ -119,7 +119,7 @@ export function queueInputNeedsDefaultRegion(rawInput: string): boolean {
     return (
       normalizeRegionSlug(token) === null &&
       !KNOWN_UNSUPPORTED_GAMETYPE_SET.has(token) &&
-      isValidMappoolSlug(token)
+      (token === "default" || isValidMappoolSlug(token))
     );
   }
 
@@ -191,6 +191,9 @@ export function parseQueueSpec(
         code: "unsupported_gametype",
         error: `Unsupported gametype "${sanitizeEchoInput(token, 32)}". Only "duel" queues are supported.`,
       };
+    } else if (token === "default") {
+      resolvedRegion = resolveDefaultRegion(defaults, enabledSet, allowedSet);
+      mappoolSlug = null;
     } else if (isValidMappoolSlug(token)) {
       resolvedRegion = resolveDefaultRegion(defaults, enabledSet, allowedSet);
       mappoolSlug = token;
@@ -218,16 +221,21 @@ export function parseQueueSpec(
         error: `Unrecognized region "${sanitizeEchoInput(first, 32)}".`,
       };
     }
-    if (!isValidMappoolSlug(second)) {
+    if (second === "default") {
+      resolvedRegion = maybeRegion;
+      mappoolSlug = null;
+      regionWasExplicit = true;
+    } else if (!isValidMappoolSlug(second)) {
       return {
         ok: false,
         code: "invalid_mappool_slug",
         error: `Invalid mappool slug "${sanitizeEchoInput(second, 32)}".`,
       };
+    } else {
+      resolvedRegion = maybeRegion;
+      mappoolSlug = second;
+      regionWasExplicit = true;
     }
-    resolvedRegion = maybeRegion;
-    mappoolSlug = second;
-    regionWasExplicit = true;
   }
 
   if (!resolvedRegion) {

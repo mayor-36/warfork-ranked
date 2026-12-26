@@ -781,7 +781,8 @@ export async function executeMapsAction(
   ctx: BotRuntimeContext,
   params: { rawPool?: string | null },
 ): Promise<CommandReplyPayload> {
-  const poolSlug = params.rawPool?.trim().toLowerCase() || null;
+  const rawPoolSlug = params.rawPool?.trim().toLowerCase() || null;
+  const poolSlug = rawPoolSlug === "default" ? null : rawPoolSlug;
 
   if (poolSlug) {
     const poolRows = await ctx.db

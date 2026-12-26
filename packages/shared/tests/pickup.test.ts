@@ -277,6 +277,8 @@ describe("parseQueueSpec", () => {
     expect(queueInputNeedsDefaultRegion("DUEL")).toBe(true);
     expect(queueInputNeedsDefaultRegion("wintercup")).toBe(true);
     expect(queueInputNeedsDefaultRegion("duel wintercup")).toBe(true);
+    expect(queueInputNeedsDefaultRegion("default")).toBe(true);
+    expect(queueInputNeedsDefaultRegion("duel default")).toBe(true);
 
     expect(queueInputNeedsDefaultRegion("eu")).toBe(false);
     expect(queueInputNeedsDefaultRegion("na-east")).toBe(false);
@@ -286,7 +288,7 @@ describe("parseQueueSpec", () => {
     expect(queueInputNeedsDefaultRegion("tdm")).toBe(false);
     expect(queueInputNeedsDefaultRegion("tdm eu wintercup")).toBe(false);
     expect(queueInputNeedsDefaultRegion("duel eu wintercup extra")).toBe(false);
-    expect(queueInputNeedsDefaultRegion("default")).toBe(false);
+    expect(queueInputNeedsDefaultRegion("all")).toBe(false);
   });
 
   it("enforces enabledRegions and channel allowedRegions", () => {
@@ -327,9 +329,28 @@ describe("parseQueueSpec", () => {
     expect(badRegion.ok).toBe(false);
     if (!badRegion.ok) expect(badRegion.code).toBe("invalid_region");
 
-    const reservedPool = parseQueueSpec("eu default");
+    const reservedPool = parseQueueSpec("eu all");
     expect(reservedPool.ok).toBe(false);
     if (!reservedPool.ok) expect(reservedPool.code).toBe("invalid_mappool_slug");
+
+    expect(
+      parseQueueSpec("default", { playerDefaultRegion: "eu-west" }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+
+    expect(
+      parseQueueSpec("duel default", { playerDefaultRegion: "na-east" }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "na-east", mappoolSlug: null },
+    });
+
+    expect(parseQueueSpec("eu default")).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
 
     const tooMany = parseQueueSpec("duel eu wintercup extra");
     expect(tooMany.ok).toBe(false);

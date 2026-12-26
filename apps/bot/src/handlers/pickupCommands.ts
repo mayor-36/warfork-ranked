@@ -550,10 +550,17 @@ export async function executeRemoveQueueAction(
     if (!parsed.ok) {
       return { ok: false, ephemeral: true, replyText: parsed.error };
     }
+    const tokens = trimmed
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    const explicitDefaultPool =
+      tokens.length > 0 && tokens[tokens.length - 1] === "default";
+
     poolScope = chCtx.poolScope;
     region = parsed.spec.region;
     mappoolSlug = parsed.spec.mappoolSlug;
-    matchMappoolExactly = parsed.spec.mappoolSlug !== null;
+    matchMappoolExactly = parsed.spec.mappoolSlug !== null || explicitDefaultPool;
   }
 
   const res = await removeFromQueue(ctx.db, {

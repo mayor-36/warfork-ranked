@@ -40,7 +40,7 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     .addStringOption((opt) =>
       opt
         .setName("pool")
-        .setDescription("Optional global cup mappool modifier (e.g. wintercup)")
+        .setDescription("Mappool (defaults to Warfork Ranked Duel pool; or pick a custom cup pool)")
         .setRequired(false)
         .setAutocomplete(true),
     );
@@ -59,7 +59,7 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     .addStringOption((opt) =>
       opt
         .setName("pool")
-        .setDescription("Optional cup mappool to leave")
+        .setDescription("Mappool to leave (e.g. default or a custom cup pool)")
         .setRequired(false)
         .setAutocomplete(true),
     );
@@ -117,7 +117,7 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     .addStringOption((opt) =>
       opt
         .setName("pool")
-        .setDescription("Optional cup mappool modifier")
+        .setDescription("Mappool (defaults to Warfork Ranked Duel pool; or pick a custom cup pool)")
         .setRequired(false)
         .setAutocomplete(true),
     );
@@ -234,7 +234,7 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     .addStringOption((opt) =>
       opt
         .setName("pool")
-        .setDescription("Optional cup mappool slug")
+        .setDescription("Mappool to inspect (defaults to Warfork Ranked Duel pool)")
         .setRequired(false)
         .setAutocomplete(true),
     );
@@ -342,7 +342,9 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     .setName("mappool")
     .setDescription("Warfork Ranked staff: manage global pickup cup mappools")
     .addSubcommand((sub) =>
-      sub.setName("list").setDescription("List all configured global pickup mappools"),
+      sub
+        .setName("list")
+        .setDescription("List the default Warfork Ranked Duel mappool and custom cup mappools"),
     )
     .addSubcommand((sub) =>
       sub

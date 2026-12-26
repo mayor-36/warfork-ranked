@@ -771,11 +771,11 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                 Pickup Mappools (Discord Cup Modifiers)
               </h2>
               <p class="text-muted mt-0.5 text-xs">
-                Global named mappools selectable in Discord queues (e.g. <code>duel eu wintercup</code>). Maps are restricted to active Duel maps.
+                The built-in Default pool automatically uses all active Duel maps listed above. Add optional named cup modifiers below for Discord queues (e.g. <code>duel eu wintercup</code>).
               </p>
             </div>
             <span class="tabular-mono text-dim text-xs">
-              {mappoolRows.length} pools ({mappoolRows.filter((p) => p.isActive).length} active)
+              Default ({activeDuelMaps.length} maps) · {mappoolRows.length} custom ({mappoolRows.filter((p) => p.isActive).length} active)
             </span>
           </div>
 
@@ -793,10 +793,50 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                   </tr>
                 </thead>
                 <tbody>
+                  <tr>
+                    <td>
+                      <div class="tabular-mono text-ink font-semibold">
+                        default
+                      </div>
+                      <div class="text-muted text-xs">
+                        Warfork Ranked Active Duel Pool (built-in)
+                      </div>
+                    </td>
+                    <td class="tabular-mono text-xs">
+                      <span class="text-positive">BUILT-IN</span>
+                    </td>
+                    <td class="tabular-mono text-xs whitespace-nowrap">
+                      <span class="text-ink">
+                        {activeDuelMaps.length}/{activeDuelMaps.length}
+                      </span>
+                    </td>
+                    <td>
+                      <div class="flex flex-wrap gap-1">
+                        {activeDuelMaps.length > 0 ? (
+                          activeDuelMaps.map((m) => (
+                            <span
+                              class="tabular-mono border-border bg-canvas text-ink border px-1.5 py-0.5 text-[11px]"
+                              title={m.displayName}
+                            >
+                              {m.slug}
+                            </span>
+                          ))
+                        ) : (
+                          <span class="text-dim text-xs">No active Duel maps</span>
+                        )}
+                      </div>
+                    </td>
+                    <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                      Auto-synced
+                    </td>
+                    <td class="text-dim text-right text-xs whitespace-nowrap">
+                      Managed above
+                    </td>
+                  </tr>
                   {mappoolRows.length === 0 ? (
                     <tr>
-                      <td colspan="6" class="text-dim py-6 text-center text-xs">
-                        No custom pickup mappools configured yet.
+                      <td colspan="6" class="text-dim py-4 text-center text-xs">
+                        No custom cup mappools configured yet.
                       </td>
                     </tr>
                   ) : (

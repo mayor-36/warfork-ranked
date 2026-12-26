@@ -124,14 +124,26 @@ async function handleAutocomplete(
       )
       .orderBy(asc(pickupMappools.slug));
 
-    const choices = rows
+    const defaultOption = {
+      name: "default — Warfork Ranked Active Duel Pool",
+      value: "default",
+    };
+
+    const defaultChoices =
+      activeOnly &&
+      (query.length === 0 ||
+        defaultOption.name.toLowerCase().includes(query) ||
+        defaultOption.value.includes(query))
+        ? [defaultOption]
+        : [];
+
+    const customChoices = rows
       .filter(
         (r) =>
           query.length === 0 ||
           r.slug.toLowerCase().includes(query) ||
           r.displayName.toLowerCase().includes(query),
       )
-      .slice(0, 25)
       .map((r) => ({
         name: `${r.slug} — ${r.displayName}${r.isActive ? "" : " (inactive)"}`.slice(
           0,
@@ -139,6 +151,8 @@ async function handleAutocomplete(
         ),
         value: r.slug,
       }));
+
+    const choices = [...defaultChoices, ...customChoices].slice(0, 25);
 
     await interaction.respond(choices);
     return;

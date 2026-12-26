@@ -33,6 +33,48 @@ async function getActiveDuelMapSlugSet(
   return new Set(rows.map((r) => r.slug.toLowerCase()));
 }
 
+export function buildMappoolListEmbed(
+  defaultDuelMaps: ReadonlyArray<{ slug: string; displayName: string }>,
+  customPools: ReadonlyArray<{
+    slug: string;
+    displayName: string;
+    isActive: boolean;
+    mapSlugs: readonly string[];
+  }>,
+): EmbedBuilder {
+  const defaultSection = [
+    `**Default — Warfork Ranked Active Duel Pool (${defaultDuelMaps.length} maps)**`,
+    defaultDuelMaps.length > 0
+      ? [
+          defaultDuelMaps.map((m) => `\`${m.slug}\``).join(", "),
+          "_Used automatically whenever no custom pool is selected. Managed via /admin/maps._",
+        ].join("\n")
+      : "_No active Duel maps configured._",
+  ].join("\n");
+
+  const customSection = [
+    `**Custom Cup Mappools (${customPools.length})**`,
+    customPools.length > 0
+      ? customPools
+          .map(
+            (r) =>
+              `• \`${r.slug}\` — **${escapeDiscordMarkdown(r.displayName)}** (${
+                r.isActive ? "active" : "inactive"
+              }, ${r.mapSlugs.length} maps): ${r.mapSlugs
+                .map((m) => `\`${m}\``)
+                .join(", ")}`,
+          )
+          .join("\n")
+      : "_No custom cup mappools configured yet. Use `/mappool create` or `/admin/maps` to add one._",
+  ].join("\n");
+
+  return new EmbedBuilder()
+    .setColor(0x3b82f6)
+    .setTitle("Pickup Mappools")
+    .setDescription(`${defaultSection}\n\n${customSection}`.slice(0, 4096))
+    .setTimestamp();
+}
+
 export async function handleMappoolCommand(
   interaction: ChatInputCommandInteraction,
   ctx: BotRuntimeContext,
@@ -56,36 +98,22 @@ export async function handleMappoolCommand(
   const sub = interaction.options.getSubcommand(true);
 
   if (sub === "list") {
-    const rows = await ctx.db
-      .select()
-      .from(pickupMappools)
-      .orderBy(asc(pickupMappools.slug));
+    const [defaultDuelMaps, rows] = await Promise.all([
+      ctx.db
+        .select({
+          slug: maps.slug,
+          displayName: maps.displayName,
+        })
+        .from(maps)
+        .where(sql`${maps.isActive} = true AND 'duel' = ANY(${maps.gametypes})`)
+        .orderBy(asc(maps.slug)),
+      ctx.db
+        .select()
+        .from(pickupMappools)
+        .orderBy(asc(pickupMappools.slug)),
+    ]);
 
-    if (rows.length === 0) {
-      await interaction.editReply({
-        content: "No global pickup mappools are configured yet.",
-        allowedMentions: NO_MENTIONS,
-      });
-      return;
-    }
-
-    const embed = new EmbedBuilder()
-      .setColor(0x3b82f6)
-      .setTitle("Global Pickup Mappools")
-      .setDescription(
-        rows
-          .map(
-            (r) =>
-              `• \`${r.slug}\` — **${escapeDiscordMarkdown(r.displayName)}** (${
-                r.isActive ? "active" : "inactive"
-              }, ${r.mapSlugs.length} maps): ${r.mapSlugs
-                .map((m) => `\`${m}\``)
-                .join(", ")}`,
-          )
-          .join("\n")
-          .slice(0, 4000),
-      )
-      .setTimestamp();
+    const embed = buildMappoolListEmbed(defaultDuelMaps, rows);
 
     await interaction.editReply({
       embeds: [embed],
