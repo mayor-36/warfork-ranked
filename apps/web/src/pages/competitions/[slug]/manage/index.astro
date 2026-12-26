@@ -4,6 +4,8 @@ import {
   CUP_BEST_OF_VALUES,
   CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT,
   CUP_CEREMONIAL_DM_MAX_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MAX,
+  CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MIN,
   CUP_CEREMONIAL_DM_MIN_TIME_LIMIT,
   CUP_GRAND_FINAL_MODES,
   CUP_VETO_MODES,
@@ -12,6 +14,8 @@ import {
   SUPER_REGION_MEMBERS,
   getMaxMapsForMatch,
   getRegionLabel,
+  promoteWaitlistForBracket,
+  shouldTriggerCeremonialDm,
   type AffectedDownstreamMatch,
   type CupBestOf,
 } from "@warfork-ranked/shared";
@@ -53,7 +57,10 @@ import {
   runAsCompetitionManager,
   verifyManageFormCsrf,
 } from "../../../../lib/competitions/manageAuth.js";
-import { loadManagedCupDetail } from "../../../../lib/competitions/manageQueries.js";
+import {
+  loadManagedCupDetail,
+  resolveGroupedDmMapChoices,
+} from "../../../../lib/competitions/manageQueries.js";
 import {
   formatExpiryCountdown,
   getCeremonialDmStatusLabel,
@@ -263,6 +270,15 @@ if (Astro.request.method === "POST") {
           const dmTime = Number.parseInt(dmTimeRaw, 10);
           if (Number.isFinite(dmTime)) rawInput.ceremonialDmTimeLimitMin = dmTime;
         }
+        const dmThresholdRaw = formString(formData, "ceremonialDmMinPlayersGt");
+        if (dmEnabled && dmThresholdRaw !== "") {
+          const dmThreshold = Number.parseInt(dmThresholdRaw, 10);
+          if (Number.isFinite(dmThreshold)) {
+            rawInput.ceremonialDmMinPlayersGt = dmThreshold;
+          }
+        } else {
+          rawInput.ceremonialDmMinPlayersGt = null;
+        }
         const vetoMode = formString(formData, "vetoMode");
         if (vetoMode) rawInput.vetoMode = vetoMode;
         const vetoVenue = formString(formData, "vetoVenue");
@@ -349,8 +365,9 @@ if (Astro.request.method === "POST") {
       }
     } else if (action === "start_ceremonial_dm") {
       activeTab = "lifecycle";
+      const overrideMapSlug = formString(formData, "ceremonialDmMap") || null;
       const res = await runAsCompetitionManager(auth.access, (tx) =>
-        startCeremonialDmOp(tx, comp, settings),
+        startCeremonialDmOp(tx, comp, settings, { overrideMapSlug }),
       );
       if (!res.ok) {
         return redirectManage(managePath, {
@@ -850,6 +867,26 @@ const canManageAdmins = auth.ok && (auth.isCreator || auth.isStaff);
 
 const checkedInCount =
   detail?.registrations.filter((r) => r.status === "checked_in").length ?? 0;
+const promotedCheckedInCount =
+  detail && settings
+    ? promoteWaitlistForBracket(detail.registrations, settings.maxPlayers).promoted.length
+    : 0;
+const dmThresholdMet = settings
+  ? shouldTriggerCeremonialDm(
+      settings.ceremonialDmEnabled,
+      settings.ceremonialDmMinPlayersGt,
+      promotedCheckedInCount,
+    )
+  : false;
+const dmMapChoices =
+  detail && comp
+    ? resolveGroupedDmMapChoices(detail.serverMapsCatalog, comp.regions)
+    : { rankedMaps: [], otherServerMaps: [], totalSyncedServers: 0 };
+const dmSavedMapInChoices =
+  settings?.ceremonialDmMap
+    ? dmMapChoices.rankedMaps.some((m) => m.slug === settings.ceremonialDmMap) ||
+      dmMapChoices.otherServerMaps.some((m) => m.slug === settings.ceremonialDmMap)
+    : true;
 const mainCount =
   detail?.registrations.filter(
     (r) => !r.wasWaitlisted && (r.status === "registered" || r.status === "checked_in"),
@@ -1215,30 +1252,90 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
 
                 {comp.status === "check_in_closed" && !locked && (
                   <>
-                    {settings.ceremonialDmEnabled && detail.ceremonialDm?.status !== "skipped" && detail.ceremonialDm?.status !== "completed" && (
-                      <>
-                        <form method="post">
-                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                          <input type="hidden" name="action" value="start_ceremonial_dm" />
-                          <button
-                            type="submit"
-                            class="border-war bg-war/15 text-war hover:bg-war/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                    {settings.ceremonialDmEnabled &&
+                      detail.ceremonialDm?.status !== "skipped" &&
+                      detail.ceremonialDm?.status !== "completed" &&
+                      dmThresholdMet && (
+                        <>
+                          <form
+                            method="post"
+                            class="border-war/50 bg-war/10 flex flex-wrap items-center gap-2 border px-3 py-2"
                           >
-                            Start Ceremonial DM
-                          </button>
-                        </form>
-                        <form method="post" data-confirm="Skip the Ceremonial DM and proceed directly to bracket generation?">
-                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                          <input type="hidden" name="action" value="skip_ceremonial_dm" />
-                          <button
-                            type="submit"
-                            class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
-                          >
-                            Skip Ceremonial DM
-                          </button>
-                        </form>
-                      </>
-                    )}
+                            <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                            <input type="hidden" name="action" value="start_ceremonial_dm" />
+                            <div
+                              class="flex flex-wrap items-center gap-2"
+                              data-dm-map-picker
+                              data-dm-map-static-regions={JSON.stringify(comp.regions)}
+                              data-dm-map-catalog={JSON.stringify(detail.serverMapsCatalog)}
+                            >
+                              <label for="lifecycle-dm-map" class="text-muted text-xs font-medium">
+                                DM Map:
+                              </label>
+                              <input
+                                id="lifecycle-dm-map-filter"
+                                type="search"
+                                placeholder="Filter…"
+                                aria-label="Filter Ceremonial DM maps"
+                                autocorrect="off"
+                                autocapitalize="none"
+                                spellcheck="false"
+                                data-dm-map-filter
+                                class="border-border bg-canvas text-ink tabular-mono w-32 border px-2 py-1 text-xs"
+                              />
+                              <select
+                                id="lifecycle-dm-map"
+                                name="ceremonialDmMap"
+                                data-dm-map-select
+                                class="border-border bg-canvas text-ink max-w-xs border px-2 py-1 text-xs"
+                              >
+                                <option value="" selected={!settings.ceremonialDmMap}>
+                                  Default ({settings.ceremonialDmMap ?? comp.mappoolSlugs[0] ?? "wfdm2"})
+                                </option>
+                                {settings.ceremonialDmMap && !dmSavedMapInChoices && (
+                                  <option value={settings.ceremonialDmMap} selected>
+                                    {settings.ceremonialDmMap} (current)
+                                  </option>
+                                )}
+                                {dmMapChoices.rankedMaps.length > 0 && (
+                                  <optgroup label="Ranked Pool">
+                                    {dmMapChoices.rankedMaps.map((m) => (
+                                      <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                        {m.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                {dmMapChoices.otherServerMaps.length > 0 && (
+                                  <optgroup label="Other Server Maps">
+                                    {dmMapChoices.otherServerMaps.map((m) => (
+                                      <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                        {m.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                              </select>
+                            </div>
+                            <button
+                              type="submit"
+                              class="border-war bg-war/20 text-war hover:bg-war/30 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                            >
+                              Start Ceremonial DM
+                            </button>
+                          </form>
+                          <form method="post" data-confirm="Skip the Ceremonial DM and proceed directly to bracket generation?">
+                            <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                            <input type="hidden" name="action" value="skip_ceremonial_dm" />
+                            <button
+                              type="submit"
+                              class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
+                            >
+                              Skip Ceremonial DM
+                            </button>
+                          </form>
+                        </>
+                      )}
                     <form method="post">
                       <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                       <input type="hidden" name="action" value="generate_bracket" />
@@ -1313,6 +1410,94 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                   </form>
                 )}
               </div>
+
+              {comp.status === "check_in_closed" &&
+                !locked &&
+                settings.ceremonialDmEnabled &&
+                detail.ceremonialDm?.status !== "skipped" &&
+                detail.ceremonialDm?.status !== "completed" &&
+                !dmThresholdMet && (
+                  <div class="border-border bg-canvas space-y-2 border p-3 text-xs" data-dm-threshold-skipped>
+                    <div class="text-ink">
+                      <strong>Ceremonial DM automatically skipped</strong> —{" "}
+                      <span class="tabular-mono">{promotedCheckedInCount}</span> checked-in player
+                      {promotedCheckedInCount === 1 ? "" : "s"} (requires{" "}
+                      <span class="tabular-mono">&gt; {settings.ceremonialDmMinPlayersGt}</span>).
+                      Bracket generation will use standard seeding.
+                    </div>
+                    <details>
+                      <summary class="text-muted hover:text-ink cursor-pointer">
+                        Override: Start Ceremonial DM anyway
+                      </summary>
+                      <form
+                        method="post"
+                        class="mt-2 flex flex-wrap items-center gap-2"
+                        data-confirm={`Only ${promotedCheckedInCount} players checked in (threshold is > ${settings.ceremonialDmMinPlayersGt}). Start Ceremonial DM anyway?`}
+                      >
+                        <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                        <input type="hidden" name="action" value="start_ceremonial_dm" />
+                        <div
+                          class="flex flex-wrap items-center gap-2"
+                          data-dm-map-picker
+                          data-dm-map-static-regions={JSON.stringify(comp.regions)}
+                          data-dm-map-catalog={JSON.stringify(detail.serverMapsCatalog)}
+                        >
+                          <label for="override-dm-map" class="text-muted">DM Map:</label>
+                          <input
+                            id="override-dm-map-filter"
+                            type="search"
+                            placeholder="Filter…"
+                            aria-label="Filter Ceremonial DM maps"
+                            autocorrect="off"
+                            autocapitalize="none"
+                            spellcheck="false"
+                            data-dm-map-filter
+                            class="border-border bg-surface text-ink tabular-mono w-32 border px-2 py-1 text-xs"
+                          />
+                          <select
+                            id="override-dm-map"
+                            name="ceremonialDmMap"
+                            data-dm-map-select
+                            class="border-border bg-surface text-ink max-w-xs border px-2 py-1 text-xs"
+                          >
+                            <option value="" selected={!settings.ceremonialDmMap}>
+                              Default ({settings.ceremonialDmMap ?? comp.mappoolSlugs[0] ?? "wfdm2"})
+                            </option>
+                            {settings.ceremonialDmMap && !dmSavedMapInChoices && (
+                              <option value={settings.ceremonialDmMap} selected>
+                                {settings.ceremonialDmMap} (current)
+                              </option>
+                            )}
+                            {dmMapChoices.rankedMaps.length > 0 && (
+                              <optgroup label="Ranked Pool">
+                                {dmMapChoices.rankedMaps.map((m) => (
+                                  <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                            {dmMapChoices.otherServerMaps.length > 0 && (
+                              <optgroup label="Other Server Maps">
+                                {dmMapChoices.otherServerMaps.map((m) => (
+                                  <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                          </select>
+                        </div>
+                        <button
+                          type="submit"
+                          class="border-war/70 bg-war/15 text-war hover:bg-war/25 cursor-pointer border px-3 py-1 text-xs font-semibold"
+                        >
+                          Start DM Anyway
+                        </button>
+                      </form>
+                    </details>
+                  </div>
+                )}
 
               {!locked &&
                 (comp.status === "registration" ||
@@ -1777,22 +1962,64 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                             <span>Use DM standings for bracket seeding</span>
                           </label>
                         </div>
-                        <div class="grid gap-3 sm:grid-cols-2">
-                          <div>
+                        <div class="grid gap-3 sm:grid-cols-3">
+                          <div
+                            data-dm-map-picker
+                            data-dm-map-catalog={JSON.stringify(detail.serverMapsCatalog)}
+                          >
                             <label for="edit-dm-map" class="text-muted block">DM Map</label>
+                            <input
+                              id="edit-dm-map-filter"
+                              type="search"
+                              placeholder="Filter server maps…"
+                              aria-label="Filter Ceremonial DM maps"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              data-ceremonial-dm-field
+                              data-dm-map-filter
+                              class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2 py-1 text-xs"
+                            />
                             <select
                               id="edit-dm-map"
                               name="ceremonialDmMap"
                               data-ceremonial-dm-field
+                              data-dm-map-select
                               class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
                             >
                               <option value="" selected={!settings.ceremonialDmMap}>First map from cup mappool</option>
-                              {detail.allMaps.map((m) => (
-                                <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
-                                  {m.slug} — {m.displayName}
+                              {settings.ceremonialDmMap && !dmSavedMapInChoices && (
+                                <option value={settings.ceremonialDmMap} selected>
+                                  {settings.ceremonialDmMap} (current)
                                 </option>
-                              ))}
+                              )}
+                              {dmMapChoices.rankedMaps.length > 0 && (
+                                <optgroup label="Ranked Pool">
+                                  {dmMapChoices.rankedMaps.map((m) => (
+                                    <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                      {m.label}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              {dmMapChoices.otherServerMaps.length > 0 && (
+                                <optgroup label="Other Server Maps">
+                                  {dmMapChoices.otherServerMaps.map((m) => (
+                                    <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                      {m.label}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
                             </select>
+                            <span
+                              data-dm-map-status
+                              role="status"
+                              aria-live="polite"
+                              class="wf-comp-field-help mt-1 block"
+                            >
+                              Includes maps installed on active servers in the selected regions.
+                            </span>
                           </div>
                           <div>
                             <label for="edit-dm-time" class="text-muted block">
@@ -1808,6 +2035,27 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                               data-ceremonial-dm-field
                               class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2 py-1 text-xs"
                             />
+                          </div>
+                          <div>
+                            <label for="edit-dm-min-players-gt" class="text-muted block">
+                              Only run DM if more than X players check in
+                            </label>
+                            <input
+                              id="edit-dm-min-players-gt"
+                              name="ceremonialDmMinPlayersGt"
+                              type="number"
+                              min={CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MIN}
+                              max={CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MAX}
+                              value={settings.ceremonialDmMinPlayersGt ?? ""}
+                              placeholder="Always run"
+                              aria-describedby="edit-dm-min-players-gt-help"
+                              data-ceremonial-dm-field
+                              data-ceremonial-dm-threshold
+                              class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2 py-1 text-xs"
+                            />
+                            <span id="edit-dm-min-players-gt-help" class="wf-comp-field-help mt-1 block">
+                              Leave blank to always run DM. Example: 8 runs DM when 9+ players check in.
+                            </span>
                           </div>
                         </div>
                       </div>

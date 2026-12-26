@@ -155,6 +155,8 @@ export const CUP_MIN_PLAYERS_LIMIT = 2;
 export const CUP_MAX_PLAYERS_LIMIT = 128;
 export const CUP_DEFAULT_MIN_PLAYERS = 4;
 export const CUP_DEFAULT_MAX_PLAYERS = 32;
+export const CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MIN = 1;
+export const CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MAX = CUP_MAX_PLAYERS_LIMIT - 1;
 
 export const CUP_MIN_CHECK_IN_MINUTES = 5;
 export const CUP_MAX_CHECK_IN_MINUTES = 240;
@@ -300,4 +302,22 @@ export function validateCompetitionRegions(
     superRegion: normalizedSuper,
     regions: deduped,
   };
+}
+
+/**
+ * Evaluates whether a cup's Ceremonial DM round should trigger given the final
+ * checked-in bracket player count and optional `> N` threshold (`null` = always).
+ */
+export function shouldTriggerCeremonialDm(
+  enabled: boolean,
+  minPlayersGt: number | null | undefined,
+  checkedInCount: number,
+): boolean {
+  if (!enabled) {
+    return false;
+  }
+  if (minPlayersGt === null || minPlayersGt === undefined) {
+    return true;
+  }
+  return checkedInCount > minPlayersGt;
 }

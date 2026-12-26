@@ -14,12 +14,14 @@ import argparse
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,10 @@ MAX_PARTIAL_JSON_RETRIES = 4
 USER_AGENT = "warfork-ranked-sidecar/1.0"
 _LOCAL_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _REDIRECT_STATUS_CODES = frozenset({300, 301, 302, 303, 305, 307, 308})
+DEFAULT_SERVER_BASEWF_PATH = Path("/home/warfork/server/basewf")
+_MAP_SLUG_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+_EXCLUDED_MAP_PREFIXES = ("ui_", "wftutorial", "tutorial")
+MAX_SYNCED_SERVER_MAPS = 500
 
 log = logging.getLogger("warfork_ranked_sidecar")
 
@@ -516,6 +522,78 @@ def format_cup_assignment_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
     return version, "\n".join(lines) + "\n"
 
 
+def _is_playable_map_slug(slug: str) -> bool:
+    if not _MAP_SLUG_RE.match(slug):
+        return False
+    return not any(slug.startswith(prefix) for prefix in _EXCLUDED_MAP_PREFIXES)
+
+
+def discover_installed_maps(basewf_paths: list[Path]) -> list[str]:
+    """Scans basewf directories for loose `maps/*.bsp` files and `maps/*.bsp` inside `*.pk3` archives."""
+    found: set[str] = set()
+    seen_dirs: set[Path] = set()
+
+    for raw_dir in basewf_paths:
+        try:
+            resolved = raw_dir.resolve()
+        except OSError:
+            resolved = raw_dir
+        if resolved in seen_dirs or not raw_dir.is_dir():
+            continue
+        seen_dirs.add(resolved)
+
+        # 1. Loose maps/*.bsp
+        maps_dir = raw_dir / "maps"
+        if maps_dir.is_dir():
+            try:
+                for entry in os.scandir(maps_dir):
+                    if not entry.is_file():
+                        continue
+                    lower_name = entry.name.lower()
+                    if not lower_name.endswith(".bsp"):
+                        continue
+                    slug = lower_name[:-4]
+                    if _is_playable_map_slug(slug):
+                        found.add(slug)
+            except OSError as exc:
+                log.warning("Failed to scan loose maps dir %s: %s", maps_dir, exc)
+
+        # 2. *.pk3 ZIP archives directly inside basewf/
+        try:
+            pk3_entries = sorted(
+                (
+                    entry
+                    for entry in os.scandir(raw_dir)
+                    if entry.is_file()
+                    and entry.name.lower().endswith(".pk3")
+                    and not entry.name.startswith(".")
+                ),
+                key=lambda e: e.name.lower(),
+            )
+        except OSError as exc:
+            log.warning("Failed to scan pk3 files in %s: %s", raw_dir, exc)
+            continue
+
+        for entry in pk3_entries:
+            try:
+                with zipfile.ZipFile(entry.path, "r") as zf:
+                    for member in zf.namelist():
+                        normalized = member.replace("\\", "/").lstrip("/")
+                        lower_member = normalized.lower()
+                        if not lower_member.startswith("maps/") or not lower_member.endswith(".bsp"):
+                            continue
+                        rel = lower_member[5:]
+                        if "/" in rel:
+                            continue
+                        slug = rel[:-4]
+                        if _is_playable_map_slug(slug):
+                            found.add(slug)
+            except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+                log.warning("Skipping unreadable pk3 %s: %s", entry.path, exc)
+
+    return sorted(found)[:MAX_SYNCED_SERVER_MAPS]
+
+
 @dataclass
 class RetryState:
     attempts: int = 0
@@ -535,6 +613,7 @@ class InstanceConfig:
     slug: str
     basewf_path: Path
     api_token: str
+    server_basewf_path: Path | None = None
 
 
 @dataclass
@@ -555,6 +634,9 @@ class InstanceRuntime:
     cup_assignment_etag: str | None = None
     last_cup_assignment_sync_ts: float = field(default_factory=lambda: float("-inf"))
     cup_assignment_sync_retry: RetryState = field(default_factory=RetryState)
+    last_server_maps_sync_ts: float = field(default_factory=lambda: float("-inf"))
+    server_maps_sync_retry: RetryState = field(default_factory=RetryState)
+    last_synced_maps: list[str] | None = None
     last_veto_events_poll_ts: float = field(default_factory=lambda: float("-inf"))
     veto_event_retries: dict[str, RetryState] = field(default_factory=dict)
     mod_event_retry: RetryState = field(default_factory=RetryState)
@@ -627,7 +709,9 @@ class SidecarConfig:
     sync_clip_perms_interval_sec: float = 15.0
     sync_mappools_interval_sec: float = 15.0
     sync_cup_assignment_interval_sec: float = 5.0
+    sync_server_maps_interval_sec: float = 300.0
     poll_veto_events_interval_sec: float = 1.5
+    server_basewf_path: Path | None = None
 
 
 def load_config(path: Path) -> SidecarConfig:
@@ -639,16 +723,30 @@ def load_config(path: Path) -> SidecarConfig:
     sync_clip_sec = max(5.0, float(raw.get("syncClipPermsIntervalSec", 15.0)))
     sync_mappools_sec = max(5.0, float(raw.get("syncMappoolsIntervalSec", 15.0)))
     sync_cup_assign_sec = max(1.0, float(raw.get("syncCupAssignmentIntervalSec", 5.0)))
+    sync_server_maps_sec = max(30.0, float(raw.get("syncServerMapsIntervalSec", 300.0)))
     poll_veto_sec = max(0.25, float(raw.get("pollVetoEventsIntervalSec", 1.5)))
     timeout_sec = max(1.0, float(raw.get("requestTimeoutSec", 5.0)))
+    raw_global_server_basewf = raw.get("serverBasewfPath")
+    global_server_basewf = (
+        Path(str(raw_global_server_basewf).strip())
+        if isinstance(raw_global_server_basewf, str) and raw_global_server_basewf.strip()
+        else None
+    )
 
     instances: list[InstanceConfig] = []
     for item in raw["instances"]:
+        raw_inst_server_basewf = item.get("serverBasewfPath")
+        inst_server_basewf = (
+            Path(str(raw_inst_server_basewf).strip())
+            if isinstance(raw_inst_server_basewf, str) and raw_inst_server_basewf.strip()
+            else global_server_basewf
+        )
         instances.append(
             InstanceConfig(
                 slug=str(item["slug"]).strip(),
                 basewf_path=Path(str(item["basewfPath"])),
                 api_token=str(item["apiToken"]).strip(),
+                server_basewf_path=inst_server_basewf,
             )
         )
 
@@ -663,9 +761,11 @@ def load_config(path: Path) -> SidecarConfig:
         sync_clip_perms_interval_sec=sync_clip_sec,
         sync_mappools_interval_sec=sync_mappools_sec,
         sync_cup_assignment_interval_sec=sync_cup_assign_sec,
+        sync_server_maps_interval_sec=sync_server_maps_sec,
         poll_veto_events_interval_sec=poll_veto_sec,
         request_timeout_sec=timeout_sec,
         instances=instances,
+        server_basewf_path=global_server_basewf,
     )
 
 
@@ -1551,6 +1651,66 @@ class SidecarRunner:
 
         return ingested_any
 
+    def _resolve_map_scan_paths(self, rt: InstanceRuntime) -> list[Path]:
+        paths: list[Path] = [rt.config.basewf_path]
+        shared = rt.config.server_basewf_path or self.config.server_basewf_path
+        if shared is not None:
+            paths.append(shared)
+        elif DEFAULT_SERVER_BASEWF_PATH.is_dir():
+            paths.append(DEFAULT_SERVER_BASEWF_PATH)
+        return paths
+
+    def sync_server_maps(
+        self,
+        rt: InstanceRuntime,
+        force: bool = False,
+        now_mono: float | None = None,
+    ) -> bool:
+        now_val = time.monotonic() if now_mono is None else now_mono
+        maps_list = discover_installed_maps(self._resolve_map_scan_paths(rt))
+
+        if not force and rt.last_synced_maps is not None and maps_list == rt.last_synced_maps:
+            rt.last_server_maps_sync_ts = now_val
+            rt.server_maps_sync_retry = RetryState()
+            return True
+
+        body_bytes = json.dumps(
+            {"maps": maps_list},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        try:
+            status, _, _ = self._http_request(
+                "POST",
+                "/api/internal/server-maps",
+                rt.config.api_token,
+                body=body_bytes,
+            )
+        except Exception as exc:
+            delay = _advance_backoff(rt.server_maps_sync_retry, now_val)
+            log.warning("[%s] Server maps sync failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
+            return False
+
+        if 200 <= status < 300:
+            rt.last_synced_maps = maps_list
+            rt.last_server_maps_sync_ts = now_val
+            rt.server_maps_sync_retry = RetryState()
+            log.info("[%s] Synced %d installed server map(s)", rt.config.slug, len(maps_list))
+            return True
+
+        delay = _advance_backoff(rt.server_maps_sync_retry, now_val)
+        log.warning("[%s] Server maps sync returned HTTP %d; retry in %.1fs", rt.config.slug, status, delay)
+        return False
+
+    def sync_all_server_maps(self, force: bool = False, now_mono: float | None = None) -> None:
+        mono_val = time.monotonic() if now_mono is None else now_mono
+        for rt in self.runtimes:
+            try:
+                self.sync_server_maps(rt, force=force, now_mono=mono_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error syncing server maps: %s", rt.config.slug, exc)
+
     @staticmethod
     def _is_sync_due(now_mono: float, last_sync_ts: float, interval_sec: float, retry: RetryState) -> bool:
         if retry.attempts > 0:
@@ -1603,6 +1763,13 @@ class SidecarRunner:
                 rt.cup_assignment_sync_retry,
             ):
                 self.sync_cup_assignment(rt, force=False, now_mono=mono_val)
+            if self._is_sync_due(
+                mono_val,
+                rt.last_server_maps_sync_ts,
+                self.config.sync_server_maps_interval_sec,
+                rt.server_maps_sync_retry,
+            ):
+                self.sync_server_maps(rt, force=False, now_mono=mono_val)
 
     def run_forever(self) -> None:
         stop_requested = False
@@ -1620,6 +1787,7 @@ class SidecarRunner:
         self.sync_all_clip_perms(force=False)
         self.sync_all_mappools(force=False)
         self.sync_all_cup_assignments(force=False)
+        self.sync_all_server_maps(force=False)
         interval_sec = self.config.poll_match_interval_ms / 1000.0
 
         while not stop_requested:
@@ -1658,6 +1826,7 @@ def main(argv: list[str] | None = None) -> int:
         runner.sync_all_clip_perms(force=False)
         runner.sync_all_mappools(force=False)
         runner.sync_all_cup_assignments(force=False)
+        runner.sync_all_server_maps(force=False)
         runner.tick()
         return 0
 

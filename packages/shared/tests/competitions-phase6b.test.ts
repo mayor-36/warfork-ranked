@@ -22,11 +22,13 @@ import {
   getCurrentVetoTurn,
   getMaxMapsForMatch,
   initializeVetoState,
+  internalServerMapsSyncSchema,
   internalVetoEventSchema,
   isVetoComplete,
   maxRequiredMapsForCup,
   planMatchAdvancement,
   rconCommandSchema,
+  shouldTriggerCeremonialDm,
   updateCupCompetitionSchema,
   type ActiveCupVetoMode,
   type BracketParticipant,
@@ -192,6 +194,81 @@ describe("Phase 6B schemas & super-refinements", () => {
         ...baseCup,
         ceremonialDmEnabled: true,
         ceremonialDmTimeLimitMin: 31,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates ceremonialDmMinPlayersGt threshold and evaluates shouldTriggerCeremonialDm", () => {
+    const defaultParsed = createCupCompetitionSchema.parse(baseCup);
+    expect(defaultParsed.ceremonialDmMinPlayersGt).toBeNull();
+
+    expect(
+      createCupCompetitionSchema.safeParse({
+        ...baseCup,
+        ceremonialDmEnabled: false,
+        ceremonialDmMinPlayersGt: 8,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      createCupCompetitionSchema.safeParse({
+        ...baseCup,
+        maxPlayers: 8,
+        ceremonialDmEnabled: true,
+        ceremonialDmMinPlayersGt: 8,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      createCupCompetitionSchema.safeParse({
+        ...baseCup,
+        ceremonialDmEnabled: true,
+        ceremonialDmMinPlayersGt: 0,
+      }).success,
+    ).toBe(false);
+
+    const valid = createCupCompetitionSchema.parse({
+      ...baseCup,
+      maxPlayers: 16,
+      ceremonialDmEnabled: true,
+      ceremonialDmMinPlayersGt: 8,
+    });
+    expect(valid.ceremonialDmMinPlayersGt).toBe(8);
+
+    expect(
+      updateCupCompetitionSchema.safeParse({
+        ceremonialDmEnabled: false,
+        ceremonialDmMinPlayersGt: 8,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      updateCupCompetitionSchema.safeParse({
+        maxPlayers: 8,
+        ceremonialDmMinPlayersGt: 8,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      updateCupCompetitionSchema.parse({ ceremonialDmMinPlayersGt: null })
+        .ceremonialDmMinPlayersGt,
+    ).toBeNull();
+
+    expect(shouldTriggerCeremonialDm(false, null, 16)).toBe(false);
+    expect(shouldTriggerCeremonialDm(true, null, 2)).toBe(true);
+    expect(shouldTriggerCeremonialDm(true, 8, 8)).toBe(false);
+    expect(shouldTriggerCeremonialDm(true, 8, 9)).toBe(true);
+  });
+
+  it("validates and normalizes internalServerMapsSyncSchema", () => {
+    const parsed = internalServerMapsSyncSchema.parse({
+      maps: ["WFDM17", "wfdm2", "wfdm17", "big_ffa-1"],
+    });
+    expect(parsed.maps).toEqual(["big_ffa-1", "wfdm17", "wfdm2"]);
+
+    expect(
+      internalServerMapsSyncSchema.safeParse({
+        maps: ["../etc/passwd"],
       }).success,
     ).toBe(false);
   });

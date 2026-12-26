@@ -132,6 +132,11 @@ const {
   updateMatchExternalVodUrlOp,
 } = await import("../src/lib/competitions/cupManageOps.js");
 
+const {
+  buildServerMapsCatalog,
+  resolveGroupedDmMapChoices,
+} = await import("../src/lib/competitions/manageQueries.js");
+
 const { GET: getManageVods } = await import(
   "../src/pages/competitions/[slug]/manage/vods.js"
 );
@@ -1239,6 +1244,121 @@ describe("Chunk 6: cupManageOps unit tests", () => {
     });
     expect(okOverrideDb.inserts).toHaveLength(1);
     expect(okOverrideDb.executedSql).toHaveLength(1); // pg_notify veto_completed
+  });
+
+  it("groups ranked pool vs other server-installed maps by region and annotates partial availability", () => {
+    const catalog = buildServerMapsCatalog(
+      [
+        { slug: "wfdm2", displayName: "dream on" },
+        { slug: "wfdm12", displayName: "courtyard" },
+      ],
+      [
+        { region: "eu-west", installedMaps: ["wfdm2", "wfdm12", "wfdm17", "big_ffa"] },
+        { region: "eu-west", installedMaps: ["wfdm2", "wfdm17"] },
+        { region: "na-east", installedMaps: ["wfdm2", "na_only_map"] },
+      ],
+    );
+
+    const euChoices = resolveGroupedDmMapChoices(catalog, ["eu-west"]);
+    expect(euChoices.totalSyncedServers).toBe(2);
+    expect(euChoices.rankedMaps.map((m) => m.label)).toEqual([
+      "wfdm2 — dream on",
+      "wfdm12 — courtyard (1/2 servers)",
+    ]);
+    expect(euChoices.otherServerMaps.map((m) => m.label)).toEqual([
+      "big_ffa (1/2 servers)",
+      "wfdm17",
+    ]);
+  });
+
+  it("startCeremonialDmOp accepts an inline server-installed map override and rejects unavailable maps", async () => {
+    // 1. Not in maps table (select #1 empty), found in servers.installed_maps (select #2 hit)
+    const okDb = makeScriptedDb([[], [{ id: 7 }]]);
+    const okRes = await startCeremonialDmOp(
+      okDb.db,
+      { id: 1, status: "check_in_closed", mappoolSlugs: ["wfdm2"], regions: ["eu-west"] },
+      {
+        ceremonialDmEnabled: true,
+        ceremonialDmMap: "wfdm2",
+        ceremonialDmTimeLimitMin: 10,
+        bracketGeneratedAt: null,
+      },
+      { overrideMapSlug: "WFDM17" },
+    );
+    expect(okRes).toEqual({ ok: true, data: { mapName: "wfdm17" } });
+    // Updates cup_settings.ceremonialDmMap and competitions.status
+    expect(okDb.updates.length).toBeGreaterThanOrEqual(2);
+
+    // 2. Neither in maps table nor on any regional server -> invalid_map
+    const badDb = makeScriptedDb([[], []]);
+    const badRes = await startCeremonialDmOp(
+      badDb.db,
+      { id: 1, status: "check_in_closed", mappoolSlugs: ["wfdm2"], regions: ["eu-west"] },
+      {
+        ceremonialDmEnabled: true,
+        ceremonialDmMap: "wfdm2",
+        ceremonialDmTimeLimitMin: 10,
+        bracketGeneratedAt: null,
+      },
+      { overrideMapSlug: "missing_map" },
+    );
+    expect(badRes).toMatchObject({ ok: false, code: "invalid_map" });
+  });
+
+  it("updateCupSettingsOp enforces ceremonialDmMinPlayersGt lock and maxPlayers bounds", async () => {
+    const baseComp = {
+      id: 1,
+      status: "registration",
+      superRegion: "eu",
+      regions: ["eu-west"],
+      mappoolSlugs: ["wfdm2", "wfdm12"],
+      startsAt: new Date("2027-01-01T18:00:00Z"),
+    };
+    const baseSettings = {
+      format: "double_elim",
+      checkInOpensAt: new Date("2027-01-01T17:30:00Z"),
+      checkInClosesAt: new Date("2027-01-01T18:00:00Z"),
+      minPlayers: 4,
+      maxPlayers: 16,
+      grandFinalMode: "bracket_reset" as const,
+      ceremonialDmEnabled: true,
+      ceremonialDmDeterminesSeeding: false,
+      ceremonialDmMap: "wfdm2",
+      ceremonialDmTimeLimitMin: 10,
+      ceremonialDmMinPlayersGt: 8,
+      vetoMode: "none" as const,
+      vetoVenue: "either" as const,
+      bestOfRulesJson: createDefaultCupBestOfRules(3),
+      bracketGeneratedAt: null as Date | null,
+    };
+
+    // Locked bracket rejects ceremonialDmMinPlayersGt updates
+    const lockedRes = await updateCupSettingsOp(
+      makeScriptedDb([]).db,
+      baseComp,
+      { ...baseSettings, bracketGeneratedAt: new Date() },
+      { ceremonialDmMinPlayersGt: 10 },
+    );
+    expect(lockedRes).toMatchObject({ ok: false, code: "bracket_locked" });
+
+    // Threshold >= maxPlayers rejected
+    const badBoundRes = await updateCupSettingsOp(
+      makeScriptedDb([]).db,
+      baseComp,
+      baseSettings,
+      { maxPlayers: 8, ceremonialDmMinPlayersGt: 8 },
+    );
+    expect(badBoundRes).toMatchObject({ ok: false, code: "invalid_input" });
+
+    // Valid threshold update succeeds
+    const okDb = makeScriptedDb([]);
+    const okRes = await updateCupSettingsOp(
+      okDb.db,
+      baseComp,
+      baseSettings,
+      { ceremonialDmMinPlayersGt: 10 },
+    );
+    expect(okRes).toEqual({ ok: true });
   });
 });
 

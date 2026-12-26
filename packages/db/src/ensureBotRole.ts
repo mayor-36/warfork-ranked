@@ -120,7 +120,7 @@ export async function ensureBotRole(
         -- Column-level SELECT on servers (never expose RCON, SFTP, or API token columns)
         IF to_regclass('public.servers') IS NOT NULL THEN
           EXECUTE format(
-            'GRANT SELECT (id, slug, name, host, udp_port, region, is_active, archived_at, created_at, updated_at) ON TABLE public.servers TO %I',
+            'GRANT SELECT (id, slug, name, host, udp_port, region, installed_maps, installed_maps_synced_at, is_active, archived_at, created_at, updated_at) ON TABLE public.servers TO %I',
             v_user
           );
         END IF;

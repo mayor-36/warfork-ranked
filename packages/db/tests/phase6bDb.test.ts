@@ -115,8 +115,13 @@ describe("Phase 6B schema exports & columns", () => {
     expect(settingsCols).toHaveProperty("ceremonialDmDeterminesSeeding");
     expect(settingsCols).toHaveProperty("ceremonialDmMap");
     expect(settingsCols).toHaveProperty("ceremonialDmTimeLimitMin");
+    expect(settingsCols).toHaveProperty("ceremonialDmMinPlayersGt");
     expect(settingsCols).toHaveProperty("vetoMode");
     expect(settingsCols).toHaveProperty("vetoVenue");
+
+    const serverCols = getTableColumns(servers);
+    expect(serverCols).toHaveProperty("installedMaps");
+    expect(serverCols).toHaveProperty("installedMapsSyncedAt");
 
     const matchCols = getTableColumns(cupMatches);
     expect(matchCols).toHaveProperty("player1MapAdvantage");

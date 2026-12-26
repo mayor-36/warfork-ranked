@@ -404,6 +404,8 @@ describe("Server connection test & internal-sftp deploy", () => {
         host: "172.237.100.92",
         rconHost: null,
         rconPasswordEnc: null,
+        installedMaps: [],
+        installedMapsSyncedAt: null,
         udpPort: 44400,
         region: "eu-west",
         sftpEnabled: true,

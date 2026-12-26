@@ -54,7 +54,17 @@ const {
   servers,
 } = detail;
 const cup = comp.cup;
-const showCeremonialDmTab = Boolean(cup?.ceremonialDmEnabled || ceremonialDm);
+const bracketStarted =
+  comp.status === "in_progress" ||
+  comp.status === "completed" ||
+  comp.status === "cancelled";
+const dmWasPlayed = Boolean(
+  ceremonialDm &&
+    (ceremonialDm.status !== "skipped" || ceremonialDm.results.length > 0),
+);
+const showCeremonialDmTab = bracketStarted
+  ? dmWasPlayed
+  : Boolean(cup?.ceremonialDmEnabled || ceremonialDm);
 
 const noticeMessage = resolveCompetitionNotice(noticeCode);
 const errorMessage = resolveCompetitionError(errorCode);
@@ -1125,10 +1135,18 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                 <span>Map: <strong class="text-ink">{ceremonialDm?.mapName ?? cup?.ceremonialDmMap ?? mappool[0]?.slug ?? "TBD"}</strong></span>
                 <span>·</span>
                 <span>Time Limit: <strong class="text-ink">{ceremonialDm?.timeLimitMin ?? cup?.ceremonialDmTimeLimitMin ?? 10}m</strong></span>
+                {cup?.ceremonialDmMinPlayersGt != null && (
+                  <>
+                    <span>·</span>
+                    <span>Condition: <strong class="text-ink">if &gt; {cup.ceremonialDmMinPlayersGt} players check in</strong></span>
+                  </>
+                )}
                 {cup?.ceremonialDmDeterminesSeeding && (
                   <>
                     <span>·</span>
-                    <span class="text-war">Determines Bracket Seeding</span>
+                    <span class="text-war">
+                      Determines Bracket Seeding{cup.ceremonialDmMinPlayersGt != null ? " (otherwise standard seeding)" : ""}
+                    </span>
                   </>
                 )}
               </div>

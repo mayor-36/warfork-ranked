@@ -11,6 +11,8 @@ import {
   COMPETITION_TYPES,
   CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT,
   CUP_CEREMONIAL_DM_MAX_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MAX,
+  CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MIN,
   CUP_CEREMONIAL_DM_MIN_TIME_LIMIT,
   CUP_DEFAULT_CHECK_IN_MINUTES,
   CUP_DEFAULT_MAX_PLAYERS,
@@ -275,6 +277,14 @@ export const createCupCompetitionSchema = z
       .min(CUP_CEREMONIAL_DM_MIN_TIME_LIMIT)
       .max(CUP_CEREMONIAL_DM_MAX_TIME_LIMIT)
       .default(CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT),
+    ceremonialDmMinPlayersGt: z
+      .number()
+      .int()
+      .min(CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MIN)
+      .max(CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MAX)
+      .nullable()
+      .optional()
+      .default(null),
     vetoMode: z.enum(CUP_VETO_MODES).default("none"),
     vetoVenue: z.enum(CUP_VETO_VENUES).default("either"),
   })
@@ -327,6 +337,25 @@ export const createCupCompetitionSchema = z
         path: ["ceremonialDmDeterminesSeeding"],
         message:
           "Ceremonial DM seeding requires Ceremonial DM to be enabled",
+      });
+    }
+    if (data.ceremonialDmMinPlayersGt !== null && !data.ceremonialDmEnabled) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ceremonialDmMinPlayersGt"],
+        message:
+          "Ceremonial DM player threshold requires Ceremonial DM to be enabled",
+      });
+    }
+    if (
+      data.ceremonialDmMinPlayersGt !== null &&
+      data.ceremonialDmMinPlayersGt >= data.maxPlayers
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ceremonialDmMinPlayersGt"],
+        message:
+          "Ceremonial DM player threshold must be less than maxPlayers",
       });
     }
     if (data.vetoMode !== "none") {
@@ -392,6 +421,13 @@ export const updateCupCompetitionSchema = z
       .int()
       .min(CUP_CEREMONIAL_DM_MIN_TIME_LIMIT)
       .max(CUP_CEREMONIAL_DM_MAX_TIME_LIMIT)
+      .optional(),
+    ceremonialDmMinPlayersGt: z
+      .number()
+      .int()
+      .min(CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MIN)
+      .max(CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MAX)
+      .nullable()
       .optional(),
     vetoMode: z.enum(CUP_VETO_MODES).optional(),
     vetoVenue: z.enum(CUP_VETO_VENUES).optional(),
@@ -464,6 +500,31 @@ export const updateCupCompetitionSchema = z
         path: ["ceremonialDmDeterminesSeeding"],
         message:
           "Ceremonial DM seeding requires Ceremonial DM to be enabled",
+      });
+    }
+    if (
+      data.ceremonialDmMinPlayersGt !== undefined &&
+      data.ceremonialDmMinPlayersGt !== null &&
+      data.ceremonialDmEnabled === false
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ceremonialDmMinPlayersGt"],
+        message:
+          "Ceremonial DM player threshold requires Ceremonial DM to be enabled",
+      });
+    }
+    if (
+      data.ceremonialDmMinPlayersGt !== undefined &&
+      data.ceremonialDmMinPlayersGt !== null &&
+      data.maxPlayers !== undefined &&
+      data.ceremonialDmMinPlayersGt >= data.maxPlayers
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ceremonialDmMinPlayersGt"],
+        message:
+          "Ceremonial DM player threshold must be less than maxPlayers",
       });
     }
     if (
@@ -828,4 +889,29 @@ export type CeremonialDmManualResultInput = z.input<
 >;
 export type CeremonialDmManualResult = z.output<
   typeof ceremonialDmManualResultSchema
+>;
+
+export const internalServerMapsSyncSchema = z
+  .object({
+    maps: z
+      .array(
+        z
+          .string()
+          .trim()
+          .toLowerCase()
+          .regex(
+            COMPETITION_MAP_SLUG_REGEX,
+            "Map slug must be 1-64 lowercase alphanumeric, underscore, or hyphen characters",
+          ),
+      )
+      .max(500)
+      .transform((arr) => dedupeStrings(arr).sort((a, b) => a.localeCompare(b))),
+  })
+  .strict();
+
+export type InternalServerMapsSyncInput = z.input<
+  typeof internalServerMapsSyncSchema
+>;
+export type InternalServerMapsSync = z.output<
+  typeof internalServerMapsSyncSchema
 >;

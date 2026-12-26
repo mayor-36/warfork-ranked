@@ -4,6 +4,8 @@
   "syncRatingsIntervalSec": 30,
   "syncModerationIntervalSec": 15,
   "syncClipPermsIntervalSec": 15,
+  "syncServerMapsIntervalSec": 300,
+  "serverBasewfPath": "/home/warfork/server/basewf",
   "requestTimeoutSec": 5,
   "instances": [
     {

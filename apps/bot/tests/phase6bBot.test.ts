@@ -162,6 +162,7 @@ interface FakePhase6bState {
     ceremonialDmDeterminesSeeding: boolean;
     ceremonialDmMap: string | null;
     ceremonialDmTimeLimitMin: number;
+    ceremonialDmMinPlayersGt?: number | null;
     vetoMode: string;
     vetoVenue: string;
     bracketGeneratedAt: Date | null;
@@ -293,6 +294,7 @@ function makeState(overrides: Partial<FakePhase6bState> = {}): FakePhase6bState 
         ceremonialDmDeterminesSeeding: true,
         ceremonialDmMap: "wfdm2",
         ceremonialDmTimeLimitMin: 10,
+        ceremonialDmMinPlayersGt: null,
         vetoMode: "ban_first",
         vetoVenue: "either",
         bracketGeneratedAt: now,

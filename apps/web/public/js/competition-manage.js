@@ -222,8 +222,39 @@
         if (el instanceof HTMLInputElement || el instanceof HTMLSelectElement) {
           el.disabled = !enabled;
           el.classList.toggle("opacity-50", !enabled);
+          if (!enabled && el.hasAttribute("data-ceremonial-dm-threshold")) {
+            el.setCustomValidity("");
+          }
         }
       });
+    };
+
+    const syncCeremonialDmThresholdValidity = () => {
+      const thresholdInput = form.querySelector("[data-ceremonial-dm-threshold]");
+      const maxPlayersInput = form.querySelector('input[name="maxPlayers"]');
+      const toggle = form.querySelector("[data-ceremonial-dm-toggle]");
+      if (!(thresholdInput instanceof HTMLInputElement)) return;
+      if (toggle instanceof HTMLInputElement && !toggle.checked) {
+        thresholdInput.setCustomValidity("");
+        return;
+      }
+      const raw = thresholdInput.value.trim();
+      if (!raw) {
+        thresholdInput.setCustomValidity("");
+        return;
+      }
+      const val = Number.parseInt(raw, 10);
+      const maxVal =
+        maxPlayersInput instanceof HTMLInputElement
+          ? Number.parseInt(maxPlayersInput.value, 10)
+          : NaN;
+      if (Number.isFinite(val) && Number.isFinite(maxVal) && val >= maxVal) {
+        thresholdInput.setCustomValidity(
+          `Must be less than Max Players (${maxVal}).`,
+        );
+      } else {
+        thresholdInput.setCustomValidity("");
+      }
     };
 
     const syncFormatOptions = () => {
@@ -297,7 +328,23 @@
 
     const dmToggle = form.querySelector("[data-ceremonial-dm-toggle]");
     if (dmToggle instanceof HTMLInputElement) {
-      dmToggle.addEventListener("change", syncCeremonialDmOptions);
+      dmToggle.addEventListener("change", () => {
+        syncCeremonialDmOptions();
+        syncCeremonialDmThresholdValidity();
+      });
+    }
+
+    const dmThresholdInput = form.querySelector("[data-ceremonial-dm-threshold]");
+    const maxPlayersInput = form.querySelector('input[name="maxPlayers"]');
+    if (dmThresholdInput instanceof HTMLInputElement) {
+      dmThresholdInput.addEventListener("input", () => {
+        dmThresholdInput.setCustomValidity("");
+      });
+      dmThresholdInput.addEventListener("blur", syncCeremonialDmThresholdValidity);
+      dmThresholdInput.addEventListener("change", syncCeremonialDmThresholdValidity);
+    }
+    if (maxPlayersInput instanceof HTMLInputElement) {
+      maxPlayersInput.addEventListener("change", syncCeremonialDmThresholdValidity);
     }
 
     const vetoModeSel = form.querySelector("[data-veto-mode-select]");
@@ -311,6 +358,7 @@
 
     syncRegions();
     syncCeremonialDmOptions();
+    syncCeremonialDmThresholdValidity();
     syncFormatOptions();
 
     const poolSelect = form.querySelector("[data-clone-pool-select]");
@@ -344,6 +392,182 @@
         syncVetoValidation();
       });
     }
+  });
+
+  // 3b. Ceremonial DM Server Map Pickers (region-aware grouped options + quick filter)
+  document.querySelectorAll("[data-dm-map-picker]").forEach((picker) => {
+    const rawCatalog = picker.getAttribute("data-dm-map-catalog");
+    const select = picker.querySelector("[data-dm-map-select]");
+    const filterInput = picker.querySelector("[data-dm-map-filter]");
+    const statusEl = picker.querySelector("[data-dm-map-status]");
+    if (!rawCatalog || !(select instanceof HTMLSelectElement)) return;
+
+    let catalog = null;
+    try {
+      catalog = JSON.parse(rawCatalog);
+    } catch {
+      return;
+    }
+    if (!catalog || typeof catalog !== "object") return;
+
+    const firstOpt = select.options[0];
+    const defaultOptionLabel = firstOpt ? firstOpt.textContent || "First map from cup mappool" : "First map from cup mappool";
+    const staticRegionsRaw = picker.getAttribute("data-dm-map-static-regions");
+    let staticRegions = null;
+    if (staticRegionsRaw) {
+      try {
+        const parsed = JSON.parse(staticRegionsRaw);
+        if (Array.isArray(parsed)) {
+          staticRegions = parsed.map((r) => String(r));
+        }
+      } catch {
+        staticRegions = null;
+      }
+    }
+
+    const parentForm = picker.closest("[data-cup-settings-form]");
+
+    const getActiveRegions = () => {
+      if (staticRegions) return staticRegions;
+      if (parentForm) {
+        const checked = Array.from(
+          parentForm.querySelectorAll("[data-subregion-checkbox]"),
+        )
+          .filter(
+            (cb) =>
+              cb instanceof HTMLInputElement && cb.checked && !cb.disabled,
+          )
+          .map((cb) => cb.value);
+        if (checked.length > 0) return checked;
+      }
+      return Object.keys(catalog.regions || {});
+    };
+
+    const rebuildOptions = () => {
+      const currentVal = select.value;
+      const query =
+        filterInput instanceof HTMLInputElement
+          ? filterInput.value.trim().toLowerCase()
+          : "";
+      const regions = getActiveRegions();
+      const regionMap = catalog.regions || {};
+      let totalSynced = 0;
+      const countsBySlug = new Map();
+
+      for (const region of regions) {
+        const bucket = regionMap[region];
+        if (!bucket || typeof bucket !== "object") continue;
+        totalSynced += Number(bucket.syncedServerCount || 0);
+        const mapsObj = bucket.maps || {};
+        for (const [slug, cnt] of Object.entries(mapsObj)) {
+          countsBySlug.set(slug, (countsBySlug.get(slug) || 0) + Number(cnt || 0));
+        }
+      }
+
+      const rankedList = Array.isArray(catalog.rankedMaps) ? catalog.rankedMaps : [];
+      const rankedSlugs = new Set();
+      const rankedOptions = [];
+      for (const m of rankedList) {
+        const slug = String(m.slug || "").toLowerCase();
+        if (!slug) continue;
+        rankedSlugs.add(slug);
+        const displayName = String(m.displayName || slug);
+        const installed = countsBySlug.get(slug) || 0;
+        const badge =
+          totalSynced > 0 && installed > 0 && installed < totalSynced
+            ? ` (${installed}/${totalSynced} servers)`
+            : "";
+        const label = `${slug} — ${displayName}${badge}`;
+        if (!query || label.toLowerCase().includes(query)) {
+          rankedOptions.push({ slug, label });
+        }
+      }
+
+      const otherOptions = [];
+      const otherSlugs = Array.from(countsBySlug.keys())
+        .filter((s) => !rankedSlugs.has(s))
+        .sort((a, b) => a.localeCompare(b));
+      for (const slug of otherSlugs) {
+        const installed = countsBySlug.get(slug) || 0;
+        const badge =
+          totalSynced > 1 && installed < totalSynced
+            ? ` (${installed}/${totalSynced} servers)`
+            : "";
+        const label = `${slug}${badge}`;
+        if (!query || label.toLowerCase().includes(query)) {
+          otherOptions.push({ slug, label });
+        }
+      }
+
+      const nodes = [];
+      const defOpt = document.createElement("option");
+      defOpt.value = "";
+      defOpt.textContent = defaultOptionLabel;
+      nodes.push(defOpt);
+
+      const allVisibleSlugs = new Set([
+        ...rankedOptions.map((o) => o.slug),
+        ...otherOptions.map((o) => o.slug),
+      ]);
+      if (currentVal && !allVisibleSlugs.has(currentVal)) {
+        const keepOpt = document.createElement("option");
+        keepOpt.value = currentVal;
+        keepOpt.textContent = `${currentVal} (selected)`;
+        nodes.push(keepOpt);
+      }
+
+      if (rankedOptions.length > 0) {
+        const grp = document.createElement("optgroup");
+        grp.label = "Ranked Pool";
+        for (const item of rankedOptions) {
+          const opt = document.createElement("option");
+          opt.value = item.slug;
+          opt.textContent = item.label;
+          grp.append(opt);
+        }
+        nodes.push(grp);
+      }
+
+      if (otherOptions.length > 0) {
+        const grp = document.createElement("optgroup");
+        grp.label = "Other Server Maps";
+        for (const item of otherOptions) {
+          const opt = document.createElement("option");
+          opt.value = item.slug;
+          opt.textContent = item.label;
+          grp.append(opt);
+        }
+        nodes.push(grp);
+      }
+
+      select.replaceChildren(...nodes);
+      select.value = currentVal;
+
+      if (statusEl instanceof HTMLElement) {
+        const totalShown = rankedOptions.length + otherOptions.length;
+        if (query) {
+          statusEl.textContent = `${totalShown} matching map${totalShown === 1 ? "" : "s"} (${otherOptions.length} extra server map${otherOptions.length === 1 ? "" : "s"}).`;
+        } else if (otherOptions.length > 0) {
+          statusEl.textContent = `${rankedOptions.length} ranked + ${otherOptions.length} other server map${otherOptions.length === 1 ? "" : "s"} available across selected region(s).`;
+        } else {
+          statusEl.textContent =
+            "Includes maps installed on active servers in the selected regions.";
+        }
+      }
+    };
+
+    if (filterInput instanceof HTMLInputElement) {
+      filterInput.addEventListener("input", rebuildOptions);
+    }
+    if (parentForm && !staticRegions) {
+      parentForm
+        .querySelectorAll("[data-super-region-radio], [data-subregion-checkbox]")
+        .forEach((el) => {
+          el.addEventListener("change", rebuildOptions);
+        });
+    }
+
+    rebuildOptions();
   });
 
   // 4. Manual Seeding Reorder List (pointer drag + moveBefore/before fallback + keyboard)

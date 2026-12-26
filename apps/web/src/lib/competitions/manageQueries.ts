@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   clipRenderPresets,
   competitionAdmins,
@@ -17,14 +17,15 @@ import {
   players,
   servers,
 } from "@warfork-ranked/db";
-import type {
-  CupBestOfRules,
-  CupCeremonialDmStatus,
-  CupGrandFinalMode,
-  CupVetoMode,
-  CupVetoStatus,
-  CupVetoStepRecord,
-  CupVetoVenue,
+import {
+  normalizeMapSlug,
+  type CupBestOfRules,
+  type CupCeremonialDmStatus,
+  type CupGrandFinalMode,
+  type CupVetoMode,
+  type CupVetoStatus,
+  type CupVetoStepRecord,
+  type CupVetoVenue,
 } from "@warfork-ranked/shared";
 import {
   isActiveCompetitionStatus,
@@ -35,6 +36,115 @@ import {
 export interface ManageMapChoice {
   slug: string;
   displayName: string;
+}
+
+export interface ServerMapsRegionBucket {
+  syncedServerCount: number;
+  maps: Record<string, number>;
+}
+
+export interface ServerMapsCatalog {
+  rankedMaps: ManageMapChoice[];
+  regions: Record<string, ServerMapsRegionBucket>;
+}
+
+export interface GroupedDmMapOption {
+  slug: string;
+  label: string;
+  installedServers: number;
+  totalSyncedServers: number;
+}
+
+export interface GroupedDmMapChoices {
+  rankedMaps: GroupedDmMapOption[];
+  otherServerMaps: GroupedDmMapOption[];
+  totalSyncedServers: number;
+}
+
+export function buildServerMapsCatalog(
+  allActiveMaps: readonly ManageMapChoice[],
+  activeServers: ReadonlyArray<{ region: string; installedMaps: readonly string[] | null }>,
+): ServerMapsCatalog {
+  const regions: Record<string, ServerMapsRegionBucket> = {};
+  for (const srv of activeServers) {
+    const installed = [
+      ...new Set(
+        (srv.installedMaps ?? [])
+          .map((m) => normalizeMapSlug(m))
+          .filter(Boolean),
+      ),
+    ];
+    if (installed.length === 0) continue;
+    const bucket = regions[srv.region] ?? { syncedServerCount: 0, maps: {} };
+    bucket.syncedServerCount += 1;
+    for (const slug of installed) {
+      bucket.maps[slug] = (bucket.maps[slug] ?? 0) + 1;
+    }
+    regions[srv.region] = bucket;
+  }
+
+  return {
+    rankedMaps: allActiveMaps.map((m) => ({
+      slug: normalizeMapSlug(m.slug),
+      displayName: m.displayName || m.slug,
+    })),
+    regions,
+  };
+}
+
+export function resolveGroupedDmMapChoices(
+  catalog: ServerMapsCatalog,
+  selectedRegions: readonly string[],
+): GroupedDmMapChoices {
+  let totalSyncedServers = 0;
+  const countsBySlug = new Map<string, number>();
+
+  for (const region of selectedRegions) {
+    const bucket = catalog.regions[region];
+    if (!bucket) continue;
+    totalSyncedServers += bucket.syncedServerCount;
+    for (const [slug, cnt] of Object.entries(bucket.maps)) {
+      countsBySlug.set(slug, (countsBySlug.get(slug) ?? 0) + cnt);
+    }
+  }
+
+  const rankedSlugSet = new Set<string>();
+  const rankedMaps: GroupedDmMapOption[] = catalog.rankedMaps.map((m) => {
+    rankedSlugSet.add(m.slug);
+    const installedServers = countsBySlug.get(m.slug) ?? 0;
+    const availability =
+      totalSyncedServers > 0 && installedServers > 0 && installedServers < totalSyncedServers
+        ? ` (${installedServers}/${totalSyncedServers} servers)`
+        : "";
+    return {
+      slug: m.slug,
+      label: `${m.slug} — ${m.displayName}${availability}`,
+      installedServers,
+      totalSyncedServers,
+    };
+  });
+
+  const otherServerMaps: GroupedDmMapOption[] = [...countsBySlug.entries()]
+    .filter(([slug]) => !rankedSlugSet.has(slug))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([slug, installedServers]) => {
+      const availability =
+        totalSyncedServers > 1 && installedServers < totalSyncedServers
+          ? ` (${installedServers}/${totalSyncedServers} servers)`
+          : "";
+      return {
+        slug,
+        label: `${slug}${availability}`,
+        installedServers,
+        totalSyncedServers,
+      };
+    });
+
+  return {
+    rankedMaps,
+    otherServerMaps,
+    totalSyncedServers,
+  };
 }
 
 export interface ManagePickupPoolChoice {
@@ -71,10 +181,11 @@ export interface ManagedCompetitionListItem {
 export async function loadCreateCupFormChoices(access: CompetitionManagerAccess): Promise<{
   maps: ManageMapChoice[];
   allMaps: ManageMapChoice[];
+  serverMapsCatalog: ServerMapsCatalog;
   pickupPools: ManagePickupPoolChoice[];
 }> {
   return runAsCompetitionManager(access, async (tx) => {
-    const [mapRows, allMapRows, poolRows] = await Promise.all([
+    const [mapRows, allMapRows, poolRows, activeServerRows] = await Promise.all([
       tx
         .select({
           slug: maps.slug,
@@ -111,17 +222,27 @@ export async function loadCreateCupFormChoices(access: CompetitionManagerAccess)
           ),
         )
         .orderBy(asc(pickupMappools.displayName)),
+      tx
+        .select({
+          region: servers.region,
+          installedMaps: servers.installedMaps,
+        })
+        .from(servers)
+        .where(and(eq(servers.isActive, true), isNull(servers.archivedAt))),
     ]);
+
+    const normalizedAllMaps = allMapRows.map((m) => ({
+      slug: m.slug,
+      displayName: m.displayName || m.slug,
+    }));
 
     return {
       maps: mapRows.map((m) => ({
         slug: m.slug,
         displayName: m.displayName || m.slug,
       })),
-      allMaps: allMapRows.map((m) => ({
-        slug: m.slug,
-        displayName: m.displayName || m.slug,
-      })),
+      allMaps: normalizedAllMaps,
+      serverMapsCatalog: buildServerMapsCatalog(normalizedAllMaps, activeServerRows),
       pickupPools: poolRows.map((p) => ({
         id: p.id,
         slug: p.slug,
@@ -305,6 +426,7 @@ export interface ManageCupDetailData {
     ceremonialDmDeterminesSeeding: boolean;
     ceremonialDmMap: string | null;
     ceremonialDmTimeLimitMin: number;
+    ceremonialDmMinPlayersGt: number | null;
     vetoMode: CupVetoMode;
     vetoVenue: CupVetoVenue;
     bestOfRulesJson: CupBestOfRules;
@@ -408,6 +530,7 @@ export interface ManageCupDetailData {
   }>;
   maps: ManageMapChoice[];
   allMaps: ManageMapChoice[];
+  serverMapsCatalog: ServerMapsCatalog;
   pickupPools: ManagePickupPoolChoice[];
   presets: ManagePresetChoice[];
   activeGlobalVodCount: number;
@@ -442,6 +565,7 @@ export async function loadManagedCupDetail(
       allMapRows,
       poolRows,
       presetRows,
+      activeServerRows,
     ] = await Promise.all([
       tx
         .select()
@@ -546,6 +670,13 @@ export async function loadManagedCupDetail(
         .from(clipRenderPresets)
         .where(eq(clipRenderPresets.isActive, true))
         .orderBy(desc(clipRenderPresets.isDefault), asc(clipRenderPresets.slug)),
+      tx
+        .select({
+          region: servers.region,
+          installedMaps: servers.installedMaps,
+        })
+        .from(servers)
+        .where(and(eq(servers.isActive, true), isNull(servers.archivedAt))),
     ]);
 
     const settings = settingsRows[0];
@@ -705,6 +836,7 @@ export async function loadManagedCupDetail(
         ceremonialDmDeterminesSeeding: settings.ceremonialDmDeterminesSeeding,
         ceremonialDmMap: settings.ceremonialDmMap,
         ceremonialDmTimeLimitMin: settings.ceremonialDmTimeLimitMin,
+        ceremonialDmMinPlayersGt: settings.ceremonialDmMinPlayersGt,
         vetoMode: settings.vetoMode as CupVetoMode,
         vetoVenue: settings.vetoVenue as CupVetoVenue,
         bestOfRulesJson: settings.bestOfRulesJson,
@@ -825,6 +957,13 @@ export async function loadManagedCupDetail(
         slug: m.slug,
         displayName: m.displayName || m.slug,
       })),
+      serverMapsCatalog: buildServerMapsCatalog(
+        allMapRows.map((m) => ({
+          slug: m.slug,
+          displayName: m.displayName || m.slug,
+        })),
+        activeServerRows,
+      ),
       pickupPools: poolRows.map((p) => ({
         id: p.id,
         slug: p.slug,

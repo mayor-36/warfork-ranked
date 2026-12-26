@@ -4,6 +4,8 @@ import {
   CUP_BEST_OF_VALUES,
   CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT,
   CUP_CEREMONIAL_DM_MAX_TIME_LIMIT,
+  CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MAX,
+  CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MIN,
   CUP_CEREMONIAL_DM_MIN_TIME_LIMIT,
   CUP_GRAND_FINAL_MODES,
   CUP_VETO_MODES,
@@ -31,6 +33,7 @@ import {
 import {
   listManagedCompetitions,
   loadCreateCupFormChoices,
+  resolveGroupedDmMapChoices,
 } from "../../../lib/competitions/manageQueries.js";
 import {
   getCompetitionStatusLabel,
@@ -106,6 +109,10 @@ if (Astro.request.method === "POST") {
     formString(formData, "ceremonialDmTimeLimitMin"),
     10,
   );
+  const ceremonialDmMinPlayersGtRaw = formString(formData, "ceremonialDmMinPlayersGt");
+  const ceremonialDmMinPlayersGtParsed = ceremonialDmMinPlayersGtRaw
+    ? Number.parseInt(ceremonialDmMinPlayersGtRaw, 10)
+    : null;
 
   const rawInput = {
     slug: formString(formData, "slug"),
@@ -131,6 +138,12 @@ if (Astro.request.method === "POST") {
     ceremonialDmTimeLimitMin: Number.isFinite(ceremonialDmTimeLimitRaw)
       ? ceremonialDmTimeLimitRaw
       : CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT,
+    ceremonialDmMinPlayersGt:
+      ceremonialDmEnabled &&
+      ceremonialDmMinPlayersGtParsed !== null &&
+      Number.isFinite(ceremonialDmMinPlayersGtParsed)
+        ? ceremonialDmMinPlayersGtParsed
+        : null,
     vetoMode: formString(formData, "vetoMode") || "none",
     vetoVenue: formString(formData, "vetoVenue") || "either",
     bestOfRules: parseBestOfRulesFromForm(formData),
@@ -184,7 +197,20 @@ const [managedList, formChoices] = auth.ok
       listManagedCompetitions(auth.access),
       loadCreateCupFormChoices(auth.access),
     ])
-  : [{ items: [], activeOwnedCount: 0 }, { maps: [], allMaps: [], pickupPools: [] }];
+  : [
+      { items: [], activeOwnedCount: 0 },
+      {
+        maps: [],
+        allMaps: [],
+        serverMapsCatalog: { rankedMaps: [], regions: {} },
+        pickupPools: [],
+      },
+    ];
+
+const initialDmMapChoices = resolveGroupedDmMapChoices(
+  formChoices.serverMapsCatalog,
+  SUPER_REGION_MEMBERS.eu,
+);
 
 const defaultStartDate = new Date(Date.now() + 2 * 60 * 60 * 1000);
 defaultStartDate.setUTCMinutes(0, 0, 0);
@@ -720,20 +746,55 @@ const stageRuleFields = [
                       <span>Use DM standings to determine bracket seeding</span>
                     </label>
                   </div>
-                  <div class="grid gap-4 sm:grid-cols-2" data-ceremonial-dm-fields>
-                    <div>
+                  <div class="grid gap-4 sm:grid-cols-3" data-ceremonial-dm-fields>
+                    <div
+                      data-dm-map-picker
+                      data-dm-map-catalog={JSON.stringify(formChoices.serverMapsCatalog)}
+                    >
                       <label for="cup-dm-map" class="text-muted block text-xs">DM Map</label>
+                      <input
+                        id="cup-dm-map-filter"
+                        type="search"
+                        placeholder="Filter server maps…"
+                        aria-label="Filter Ceremonial DM maps"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        data-ceremonial-dm-field
+                        data-dm-map-filter
+                        class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2 py-1 text-xs"
+                      />
                       <select
                         id="cup-dm-map"
                         name="ceremonialDmMap"
                         data-ceremonial-dm-field
+                        data-dm-map-select
                         class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs"
                       >
                         <option value="">First map from cup mappool</option>
-                        {formChoices.allMaps.map((m) => (
-                          <option value={m.slug}>{m.slug} — {m.displayName}</option>
-                        ))}
+                        {initialDmMapChoices.rankedMaps.length > 0 && (
+                          <optgroup label="Ranked Pool">
+                            {initialDmMapChoices.rankedMaps.map((m) => (
+                              <option value={m.slug}>{m.label}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {initialDmMapChoices.otherServerMaps.length > 0 && (
+                          <optgroup label="Other Server Maps">
+                            {initialDmMapChoices.otherServerMaps.map((m) => (
+                              <option value={m.slug}>{m.label}</option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
+                      <span
+                        data-dm-map-status
+                        role="status"
+                        aria-live="polite"
+                        class="wf-comp-field-help mt-1 block"
+                      >
+                        Includes maps installed on active servers in the selected regions.
+                      </span>
                     </div>
                     <div>
                       <label for="cup-dm-timelimit" class="text-muted block text-xs">
@@ -749,6 +810,26 @@ const stageRuleFields = [
                         data-ceremonial-dm-field
                         class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
                       />
+                    </div>
+                    <div>
+                      <label for="cup-dm-min-players-gt" class="text-muted block text-xs">
+                        Only run DM if more than X players check in
+                      </label>
+                      <input
+                        id="cup-dm-min-players-gt"
+                        name="ceremonialDmMinPlayersGt"
+                        type="number"
+                        min={CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MIN}
+                        max={CUP_CEREMONIAL_DM_MIN_PLAYERS_GT_MAX}
+                        placeholder="Always run"
+                        aria-describedby="cup-dm-min-players-gt-help"
+                        data-ceremonial-dm-field
+                        data-ceremonial-dm-threshold
+                        class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
+                      />
+                      <span id="cup-dm-min-players-gt-help" class="wf-comp-field-help mt-1 block">
+                        Leave blank to always run DM. Example: 8 runs DM when 9+ players check in.
+                      </span>
                     </div>
                   </div>
                 </div>

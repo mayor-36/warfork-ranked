@@ -11,12 +11,14 @@ import {
   botInternalRerollSchema,
   getRegionLabel,
   internalModerationEventsBatchSchema,
+  internalServerMapsSyncSchema,
   internalVetoEventSchema,
   matchLogSchema,
   type InternalModerationEvent,
   type InternalVetoEvent,
 } from "@warfork-ranked/shared";
-import type { Database } from "@warfork-ranked/db";
+import { eq } from "drizzle-orm";
+import { servers, type Database } from "@warfork-ranked/db";
 import type { UnlockedMatchAchievement } from "../ingest/achievements.js";
 import {
   getClipPermissionsSnapshot,
@@ -120,6 +122,10 @@ export interface InternalApiDependencies {
     serverId: number,
     events: readonly InternalModerationEvent[],
   ) => Promise<number>;
+  updateServerInstalledMapsFn?: (
+    serverId: number,
+    maps: readonly string[],
+  ) => Promise<void>;
   redactMatchIngestNamesFn?: (
     players: readonly PlayerMatchRatingDelta[],
     achievements: readonly UnlockedMatchAchievement[],
@@ -371,6 +377,23 @@ export function createInternalApiServer(
         throw new Error("Database connection is required for moderation events.");
       }
       return recordModerationEvents(deps.db, serverId, events);
+    });
+
+  const saveServerInstalledMaps =
+    deps.updateServerInstalledMapsFn ??
+    (async (serverId: number, installedMaps: readonly string[]) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for server maps sync.");
+      }
+      const now = new Date();
+      await deps.db
+        .update(servers)
+        .set({
+          installedMaps: [...installedMaps],
+          installedMapsSyncedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(servers.id, serverId));
     });
 
   const redactIngest =
@@ -651,6 +674,63 @@ export function createInternalApiServer(
 
           const outcome = await handleVetoEvent(authServer.id, validation.data);
           sendJson(res, outcome.status, outcome.body);
+          return;
+        }
+
+        if (pathname === "/api/internal/server-maps") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+            return;
+          }
+
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
+            return;
+          }
+
+          let rawPayload: unknown;
+          try {
+            rawPayload = await readJsonBody(req);
+          } catch (err: unknown) {
+            if (err instanceof PayloadTooLargeError) {
+              sendPayloadTooLarge(req, res, err.message);
+              return;
+            }
+            if (err instanceof InvalidJsonError) {
+              sendJson(res, 400, { error: err.message });
+              return;
+            }
+            throw err;
+          }
+
+          const validation = internalServerMapsSyncSchema.safeParse(rawPayload);
+          if (!validation.success) {
+            sendJson(res, 400, {
+              error: "Invalid server maps payload.",
+              issues: validation.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+            return;
+          }
+
+          await saveServerInstalledMaps(authServer.id, validation.data.maps);
+          logger.info("internal_api_server_maps_synced", {
+            serverSlug: authServer.slug,
+            serverId: authServer.id,
+            mapCount: validation.data.maps.length,
+          });
+
+          sendJson(res, 200, {
+            ok: true,
+            serverSlug: authServer.slug,
+            mapCount: validation.data.maps.length,
+          });
           return;
         }
 

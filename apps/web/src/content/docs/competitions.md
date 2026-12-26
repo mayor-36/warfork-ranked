@@ -48,7 +48,9 @@ Play your maps normally on **any** Warfork Ranked Duel server — matches are tr
 Some cups open with a **Ceremonial First Match** — an unranked FFA Deathmatch (`dm_ranked`) played after check-in closes and before the bracket launches.
 
 - **Unranked:** Ceremonial DM matches never affect your Duel OpenSkill rating or Duel achievements.
-- **Auto-Provisioning:** When the host starts the Ceremonial DM, the Discord bot provisions a regional server onto `dm_ranked` with the configured map and time limit (`3–30` min) and posts `/connect` and `steam://connect/` links. Once finished, the server automatically returns to `duel_ranked`.
+- **Any Installed Server Map:** Hosts can choose any map installed on the cup's regional servers (not just the Warfork Ranked Duel pool) — ideal for large 8+ player FFA maps — and can adjust the DM map right before clicking **Start Ceremonial DM**.
+- **Optional Player Threshold (`> N` players):** Hosts can configure the Ceremonial DM to run only when strictly more than a chosen number of players check in. If the checked-in count is at or below the threshold, the host console automatically skips the DM step (with standard seeding fallback) while still allowing a manual override.
+- **Auto-Provisioning:** When the host starts the Ceremonial DM, the Discord bot provisions a regional server that has the chosen map installed onto `dm_ranked` with the configured map and time limit (`3–30` min) and posts `/connect` and `steam://connect/` links. Once finished, the server automatically returns to `duel_ranked`.
 - **Optional DM Seeding:** If the host enabled **Use DM standings to determine bracket seeding**, checked-in players are seeded by DM `Score` → `Damage Given` → `Deaths` (lowest) → OpenSkill `ordinal` → `displayRating`. Checked-in players who did not play in the DM are placed strictly below DM finishers and ordered by OpenSkill ordinal.
 
 ### 6. Map Veto (Discord or In-Game)

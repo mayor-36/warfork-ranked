@@ -63,7 +63,9 @@ export type BotCandidateServer = Pick<
   | "region"
   | "rconHost"
   | "rconPasswordEnc"
->;
+> & {
+  installedMaps?: string[] | null;
+};
 
 export interface ProvisionedServerInfo {
   id: number;
@@ -419,6 +421,7 @@ async function defaultLoadRegionalServers(
       region: servers.region,
       rconHost: servers.rconHost,
       rconPasswordEnc: servers.rconPasswordEnc,
+      installedMaps: servers.installedMaps,
     })
     .from(servers)
     .where(
@@ -445,6 +448,7 @@ async function defaultLoadServerById(
       region: servers.region,
       rconHost: servers.rconHost,
       rconPasswordEnc: servers.rconPasswordEnc,
+      installedMaps: servers.installedMaps,
     })
     .from(servers)
     .where(
@@ -1617,17 +1621,6 @@ export async function provisionCeremonialDmServer(
           );
         }));
 
-  const activeMaps = await loadMaps();
-  const normalizedMap = normalizeMapSlug(input.mapSlug);
-  if (!activeMaps.has(normalizedMap)) {
-    return {
-      status: 400,
-      body: {
-        error: `Map "${input.mapSlug}" is not an active map.`,
-      },
-    };
-  }
-
   const loadServers =
     deps.loadRegionalServersFn ??
     ((region: string) => {
@@ -1636,6 +1629,54 @@ export async function provisionCeremonialDmServer(
       }
       return defaultLoadRegionalServers(deps.db, region);
     });
+
+  const activeMaps = await loadMaps();
+  const normalizedMap = normalizeMapSlug(input.mapSlug);
+
+  // Load regional servers up front so we can validate against both active DB maps
+  // and maps actually installed on active servers in the cup's selected regions.
+  const allRegionalServersById = new Map<number, BotCandidateServer>();
+  for (const region of input.regions) {
+    const regionServers = await loadServers(region);
+    for (const srv of regionServers) {
+      if (!allRegionalServersById.has(srv.id)) {
+        allRegionalServersById.set(srv.id, srv);
+      }
+    }
+  }
+  const allRegionalServers = [...allRegionalServersById.values()];
+  const installedOnRegionalServers = new Set<string>();
+  for (const srv of allRegionalServers) {
+    for (const m of srv.installedMaps ?? []) {
+      const slug = normalizeMapSlug(m);
+      if (slug) installedOnRegionalServers.add(slug);
+    }
+  }
+
+  const allowedDmMaps = new Set<string>([
+    ...activeMaps,
+    ...installedOnRegionalServers,
+  ]);
+  if (!allowedDmMaps.has(normalizedMap)) {
+    return {
+      status: 400,
+      body: {
+        error: `Map "${input.mapSlug}" is not installed on any active server in the selected regions or registered as an active map.`,
+      },
+    };
+  }
+
+  const serverHasDmMap = (srv: BotCandidateServer): boolean => {
+    const installed = (srv.installedMaps ?? [])
+      .map((m) => normalizeMapSlug(m))
+      .filter(Boolean);
+    if (installed.length > 0) {
+      return installed.includes(normalizedMap);
+    }
+    // Pre-sync fallback: if a server hasn't synced installedMaps yet, only allow
+    // it when the map is in the active DB maps table.
+    return activeMaps.has(normalizedMap);
+  };
 
   const loadReservedIds =
     deps.loadActiveDmReservedServerIdsFn ??
@@ -1665,22 +1706,19 @@ export async function provisionCeremonialDmServer(
       ...leasedIds,
     ]);
 
-    const seenServerIds = new Set<number>();
-    const candidates: BotCandidateServer[] = [];
-    for (const region of input.regions) {
-      const regionServers = await loadServers(region);
-      for (const srv of regionServers) {
-        if (!reservedSet.has(srv.id) && !seenServerIds.has(srv.id)) {
-          seenServerIds.add(srv.id);
-          candidates.push(srv);
-        }
-      }
-    }
+    const unreservedCandidates = allRegionalServers.filter(
+      (srv) => !reservedSet.has(srv.id),
+    );
+    const candidates = unreservedCandidates.filter(serverHasDmMap);
 
     if (candidates.length === 0) {
+      const warning =
+        unreservedCandidates.length > 0
+          ? `No available servers in regions "${input.regions.join(", ")}" have map "${normalizedMap}" installed.`
+          : `No unreserved active servers available in regions "${input.regions.join(", ")}".`;
       return {
         kind: "none" as const,
-        warning: `No unreserved active servers available in regions "${input.regions.join(", ")}".`,
+        warning,
       };
     }
 
@@ -1837,7 +1875,7 @@ export async function provisionCeremonialDmServer(
         },
         opts: {
           ...rconOpts,
-          registeredMapSlugs: activeMaps,
+          registeredMapSlugs: allowedDmMaps,
         },
       },
     ];

@@ -3,6 +3,7 @@ import json
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -14,6 +15,7 @@ from sidecar.warfork_ranked_sidecar import (
     SidecarConfig,
     SidecarRunner,
     atomic_write_text,
+    discover_installed_maps,
     format_clip_perms_dat,
     format_cup_assignment_dat,
     format_mappools_dat,
@@ -1470,6 +1472,112 @@ class SidecarIntegrationTests(unittest.TestCase):
                 self.assertIn(dm_match_file.name, rt.sent_set)
                 self.assertEqual(hub_state.ingest_requests[-1]["gametype"], "dm")
                 self.assertEqual(hub_state.ingest_requests[-1]["gametypeVariant"], "dm_ranked")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class SidecarServerMapsTests(unittest.TestCase):
+    def test_discover_installed_maps_scans_pk3_and_loose_bsp_across_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inst_basewf = root / "instance_basewf"
+            shared_basewf = root / "server_basewf"
+            (inst_basewf / "maps").mkdir(parents=True)
+            shared_basewf.mkdir(parents=True)
+
+            # Loose BSPs in instance basewf
+            (inst_basewf / "maps" / "big_ffa_1.bsp").write_bytes(b"IBSP")
+            (inst_basewf / "maps" / "UI_Background.bsp").write_bytes(b"IBSP")
+            (inst_basewf / "maps" / "bad name!.bsp").write_bytes(b"IBSP")
+
+            # Valid stock/custom pk3 in shared server basewf
+            with zipfile.ZipFile(shared_basewf / "data0_21.pk3", "w") as zf:
+                zf.writestr("maps/wfdm2.bsp", b"IBSP")
+                zf.writestr("maps/WFDM17.bsp", b"IBSP")
+                zf.writestr("maps/wftutorial1.bsp", b"IBSP")
+                zf.writestr("maps/nested/submap.bsp", b"IBSP")
+                zf.writestr("textures/wall.tga", b"TGA")
+
+            # Corrupt pk3 should be skipped gracefully
+            (shared_basewf / "corrupt.pk3").write_bytes(b"not a zip")
+
+            maps = discover_installed_maps([inst_basewf, shared_basewf])
+            self.assertEqual(maps, ["big_ffa_1", "wfdm17", "wfdm2"])
+
+    def test_sync_server_maps_posts_deduped_and_skips_unchanged_and_backs_off(self) -> None:
+        received: list[dict[str, object]] = []
+        next_status = [200]
+
+        class MapsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                if self.path == "/api/internal/server-maps":
+                    received.append(json.loads(raw.decode("utf-8")))
+                    code = next_status[0]
+                    body = json.dumps({"ok": code == 200}).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MapsHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                basewf = Path(tmp) / "basewf"
+                (basewf / "maps").mkdir(parents=True)
+                (basewf / "maps" / "wfdm17.bsp").write_bytes(b"IBSP")
+
+                cfg = SidecarConfig(
+                    hub_url=f"http://127.0.0.1:{port}",
+                    poll_match_interval_ms=100,
+                    sync_ratings_interval_sec=30.0,
+                    request_timeout_sec=5.0,
+                    instances=[
+                        InstanceConfig(
+                            slug="eu-duel-1",
+                            basewf_path=basewf,
+                            api_token="tok_server_maps",
+                        )
+                    ],
+                )
+                runner = SidecarRunner(cfg)
+                rt = runner.runtimes[0]
+
+                # 1. Initial sync posts discovered maps
+                self.assertTrue(runner.sync_server_maps(rt, now_mono=10.0))
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0], {"maps": ["wfdm17"]})
+
+                # 2. Unchanged subsequent sync skips HTTP POST
+                self.assertTrue(runner.sync_server_maps(rt, now_mono=400.0))
+                self.assertEqual(len(received), 1)
+
+                # 3. Adding a new map triggers POST; HTTP 500 triggers retry backoff
+                (basewf / "maps" / "wfca1.bsp").write_bytes(b"IBSP")
+                next_status[0] = 500
+                self.assertFalse(runner.sync_server_maps(rt, now_mono=800.0))
+                self.assertEqual(len(received), 2)
+                self.assertEqual(rt.server_maps_sync_retry.attempts, 1)
+
+                # 4. Succeeds on retry
+                next_status[0] = 200
+                self.assertTrue(runner.sync_server_maps(rt, now_mono=805.0))
+                self.assertEqual(len(received), 3)
+                self.assertEqual(received[2], {"maps": ["wfca1", "wfdm17"]})
+                self.assertEqual(rt.server_maps_sync_retry.attempts, 0)
         finally:
             server.shutdown()
             server.server_close()

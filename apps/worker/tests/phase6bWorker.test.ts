@@ -1502,4 +1502,107 @@ describe("Phase 6B Provisioning (initialMapSlug, provisionCeremonialDmServer, sh
       await stopInternalApiServer(httpServer);
     }
   });
+
+  it("POST /api/internal/server-maps validates and persists installed maps for authenticated server", async () => {
+    const saved: Array<{ serverId: number; maps: readonly string[] }> = [];
+    const serverToken = "wfr_server_maps_token_1234567890abcdef";
+    const expectedHash = hashApiToken(serverToken);
+    const httpServer = createInternalApiServer({
+      findServerByTokenHashFn: async (hash) =>
+        hash === expectedHash
+          ? {
+              id: 7,
+              slug: "eu-lon-duel-1",
+              name: "EU London Duel #1",
+              region: "eu-west",
+              apiTokenHash: expectedHash,
+              isActive: true,
+            }
+          : null,
+      updateServerInstalledMapsFn: async (serverId, installedMaps) => {
+        saved.push({ serverId, maps: installedMaps });
+      },
+    });
+    const port = await startInternalApiServer(httpServer, "127.0.0.1", 0);
+    const url = `http://127.0.0.1:${port}/api/internal/server-maps`;
+
+    try {
+      const okRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${serverToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ maps: ["WFDM17", "wfdm2", "wfdm17", "big_ffa"] }),
+      });
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toEqual({
+        ok: true,
+        serverSlug: "eu-lon-duel-1",
+        mapCount: 3,
+      });
+      expect(saved).toEqual([
+        { serverId: 7, maps: ["big_ffa", "wfdm17", "wfdm2"] },
+      ]);
+
+      const badRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${serverToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ maps: ["../bad"] }),
+      });
+      expect(badRes.status).toBe(400);
+    } finally {
+      await stopInternalApiServer(httpServer);
+    }
+  });
+
+  it("provisionCeremonialDmServer allows server-installed non-mappool maps and skips servers lacking the map", async () => {
+    const srvWithoutBigMap: BotCandidateServer = {
+      ...makeCandidateServer({ id: 21, slug: "eu-duel-a", region: "eu-west" }),
+      installedMaps: ["wfdm2", "wfdm12"],
+    };
+    const srvWithBigMap: BotCandidateServer = {
+      ...makeCandidateServer({ id: 22, slug: "eu-duel-b", region: "eu-west" }),
+      installedMaps: ["wfdm2", "wfdm12", "big_ffa_map"],
+    };
+    const rconCalls: Array<{ serverSlug: string; command: unknown }> = [];
+
+    const res = await provisionCeremonialDmServer(
+      {
+        competitionId: 99,
+        regions: ["eu-west"],
+        mapSlug: "big_ffa_map",
+        timeLimitMin: 12,
+        competitionTitle: "Big FFA Cup",
+        reservedServerIds: [],
+      },
+      {
+        loadActiveDmMapSlugsFn: async () => new Set(["wfdm2", "wfdm12"]),
+        loadRegionalServersFn: async () => [srvWithoutBigMap, srvWithBigMap],
+        queryServerStatusFn: async () => makeOnlineProbe(5),
+        executeServerRconFn: async (srv, input): Promise<ServerControlResult> => {
+          rconCalls.push({ serverSlug: srv.slug, command: input });
+          return {
+            ok: true,
+            targetHost: srv.rconHost ?? srv.host,
+            udpPort: srv.udpPort,
+            wireCommand: "ok",
+            response: "ok",
+            latencyMs: 3,
+          };
+        },
+      },
+    );
+
+    expect(res.status).toBe(200);
+    if (res.status === 200) {
+      expect(res.body.ok).toBe(true);
+      expect(res.body.server?.slug).toBe("eu-duel-b");
+      expect(res.body.mapSlug).toBe("big_ffa_map");
+    }
+    expect(rconCalls.every((c) => c.serverSlug === "eu-duel-b")).toBe(true);
+  });
 });

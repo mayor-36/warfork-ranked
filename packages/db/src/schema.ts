@@ -70,6 +70,13 @@ export const servers = pgTable(
     apiTokenHash: text("api_token_hash"),
     rconHost: text("rcon_host"),
     rconPasswordEnc: text("rcon_password_enc"),
+    installedMaps: text("installed_maps")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    installedMapsSyncedAt: timestamp("installed_maps_synced_at", {
+      withTimezone: true,
+    }),
     isActive: boolean("is_active").notNull().default(true),
     archivedAt: timestamp("archived_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
@@ -1480,6 +1487,7 @@ export const cupSettings = pgTable(
     ceremonialDmTimeLimitMin: integer("ceremonial_dm_time_limit_min")
       .notNull()
       .default(10),
+    ceremonialDmMinPlayersGt: integer("ceremonial_dm_min_players_gt"),
     vetoMode: text("veto_mode").notNull().default("none"),
     vetoVenue: text("veto_venue").notNull().default("either"),
     bestOfRulesJson: jsonb("best_of_rules_json")
@@ -1527,6 +1535,14 @@ export const cupSettings = pgTable(
     check(
       "cup_settings_ceremonial_dm_timelimit_chk",
       sql`${table.ceremonialDmTimeLimitMin} >= 3 AND ${table.ceremonialDmTimeLimitMin} <= 30`,
+    ),
+    check(
+      "cup_settings_ceremonial_dm_min_players_gt_chk",
+      sql`${table.ceremonialDmMinPlayersGt} IS NULL OR (${table.ceremonialDmMinPlayersGt} >= 1 AND ${table.ceremonialDmMinPlayersGt} <= 127)`,
+    ),
+    check(
+      "cup_settings_ceremonial_dm_threshold_enabled_chk",
+      sql`${table.ceremonialDmMinPlayersGt} IS NULL OR ${table.ceremonialDmEnabled}`,
     ),
     check(
       "cup_settings_veto_mode_chk",

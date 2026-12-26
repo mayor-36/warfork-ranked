@@ -1258,7 +1258,7 @@ export async function handleCupInfoCommand(
           : []),
         ...(settings.ceremonialDmEnabled
           ? [
-              `• **Ceremonial DM:** ${settings.ceremonialDmMap ? `\`${sanitizeInlineCode(settings.ceremonialDmMap)}\`` : "Enabled"} (${settings.ceremonialDmTimeLimitMin}m${settings.ceremonialDmDeterminesSeeding ? " · Determines Seeding" : ""})`,
+              `• **Ceremonial DM:** ${settings.ceremonialDmMap ? `\`${sanitizeInlineCode(settings.ceremonialDmMap)}\`` : "Enabled"} (${settings.ceremonialDmTimeLimitMin}m${settings.ceremonialDmMinPlayersGt != null ? ` · if > ${settings.ceremonialDmMinPlayersGt} players check in` : ""}${settings.ceremonialDmDeterminesSeeding ? " · Determines Seeding" : ""})`,
             ]
           : []),
       ]

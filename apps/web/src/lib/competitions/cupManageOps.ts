@@ -1,4 +1,4 @@
-import { and, asc, count, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import {
   COMPETITION_EVENT_NOTIFY_CHANNEL,
   ceremonialDmManualResultSchema,
@@ -56,6 +56,7 @@ import {
   matchParticipants,
   playerRatings,
   players,
+  servers,
 } from "@warfork-ranked/db";
 import {
   ACTIVE_COMPETITION_STATUSES,
@@ -150,14 +151,40 @@ async function verifyActiveDuelMaps(
   return mappoolSlugs.every((s) => validSet.has(normalizeMapSlug(s)));
 }
 
-async function verifyActiveMap(tx: ManageDb, slug: string): Promise<boolean> {
+async function verifyAvailableDmMap(
+  tx: ManageDb,
+  slug: string,
+  regions: readonly string[],
+): Promise<boolean> {
   const normalized = normalizeMapSlug(slug);
-  const rows = await tx
+  if (!normalized) return false;
+
+  const activeMapRows = await tx
     .select({ slug: maps.slug })
     .from(maps)
     .where(and(eq(maps.isActive, true), eq(maps.slug, normalized)))
     .limit(1);
-  return rows.length > 0;
+  if (activeMapRows.length > 0) {
+    return true;
+  }
+
+  if (regions.length === 0) {
+    return false;
+  }
+
+  const serverRows = await tx
+    .select({ id: servers.id })
+    .from(servers)
+    .where(
+      and(
+        eq(servers.isActive, true),
+        isNull(servers.archivedAt),
+        inArray(servers.region, [...regions]),
+        sql`${normalized} = ANY(${servers.installedMaps})`,
+      ),
+    )
+    .limit(1);
+  return serverRows.length > 0;
 }
 
 async function emitCompetitionEvent(
@@ -246,12 +273,17 @@ export async function createCupCompetitionOp(
   }
 
   if (input.ceremonialDmEnabled && input.ceremonialDmMap) {
-    const dmMapValid = await verifyActiveMap(tx, input.ceremonialDmMap);
+    const dmMapValid = await verifyAvailableDmMap(
+      tx,
+      input.ceremonialDmMap,
+      input.regions,
+    );
     if (!dmMapValid) {
       return {
         ok: false,
         code: "invalid_map",
-        detail: "Selected Ceremonial DM map is not an active map.",
+        detail:
+          "Selected Ceremonial DM map is not installed on any active server in the selected regions or registered as an active map.",
       };
     }
   }
@@ -298,6 +330,9 @@ export async function createCupCompetitionOp(
       : false,
     ceremonialDmMap: input.ceremonialDmMap,
     ceremonialDmTimeLimitMin: input.ceremonialDmTimeLimitMin,
+    ceremonialDmMinPlayersGt: input.ceremonialDmEnabled
+      ? input.ceremonialDmMinPlayersGt
+      : null,
     vetoMode: input.vetoMode,
     vetoVenue: input.vetoVenue,
     bestOfRulesJson: input.bestOfRules,
@@ -329,6 +364,7 @@ export async function updateCupSettingsOp(
     ceremonialDmDeterminesSeeding: boolean;
     ceremonialDmMap: string | null;
     ceremonialDmTimeLimitMin: number;
+    ceremonialDmMinPlayersGt?: number | null;
     vetoMode: CupVetoMode;
     vetoVenue: CupVetoVenue;
     bestOfRulesJson: CupBestOfRules;
@@ -362,6 +398,7 @@ export async function updateCupSettingsOp(
       input.ceremonialDmDeterminesSeeding !== undefined ||
       input.ceremonialDmMap !== undefined ||
       input.ceremonialDmTimeLimitMin !== undefined ||
+      input.ceremonialDmMinPlayersGt !== undefined ||
       input.vetoMode !== undefined ||
       input.vetoVenue !== undefined)
   ) {
@@ -415,6 +452,27 @@ export async function updateCupSettingsOp(
       detail: "Ceremonial DM seeding requires Ceremonial DM to be enabled",
     };
   }
+  const nextDmMinPlayersGt =
+    input.ceremonialDmMinPlayersGt !== undefined
+      ? input.ceremonialDmMinPlayersGt
+      : nextDmEnabled
+        ? (settings.ceremonialDmMinPlayersGt ?? null)
+        : null;
+  if (nextDmMinPlayersGt !== null && !nextDmEnabled) {
+    return {
+      ok: false,
+      code: "invalid_input",
+      detail:
+        "Ceremonial DM player threshold requires Ceremonial DM to be enabled",
+    };
+  }
+  if (nextDmMinPlayersGt !== null && nextDmMinPlayersGt >= nextMax) {
+    return {
+      ok: false,
+      code: "invalid_input",
+      detail: "Ceremonial DM player threshold must be less than maxPlayers",
+    };
+  }
 
   const nextVetoMode: CupVetoMode = input.vetoMode ?? settings.vetoMode;
   const nextMappoolSlugs = input.mappoolSlugs ?? comp.mappoolSlugs;
@@ -441,12 +499,17 @@ export async function updateCupSettingsOp(
   }
 
   if (input.ceremonialDmMap !== undefined && input.ceremonialDmMap !== null) {
-    const validDmMap = await verifyActiveMap(tx, input.ceremonialDmMap);
+    const validDmMap = await verifyAvailableDmMap(
+      tx,
+      input.ceremonialDmMap,
+      input.regions ?? comp.regions,
+    );
     if (!validDmMap) {
       return {
         ok: false,
         code: "invalid_map",
-        detail: "Selected Ceremonial DM map is not an active map.",
+        detail:
+          "Selected Ceremonial DM map is not installed on any active server in the selected regions or registered as an active map.",
       };
     }
   }
@@ -482,6 +545,7 @@ export async function updateCupSettingsOp(
     settingsUpdate.ceremonialDmEnabled = input.ceremonialDmEnabled;
     if (!input.ceremonialDmEnabled) {
       settingsUpdate.ceremonialDmDeterminesSeeding = false;
+      settingsUpdate.ceremonialDmMinPlayersGt = null;
     }
   }
   if (input.ceremonialDmDeterminesSeeding !== undefined)
@@ -492,6 +556,10 @@ export async function updateCupSettingsOp(
     settingsUpdate.ceremonialDmMap = input.ceremonialDmMap;
   if (input.ceremonialDmTimeLimitMin !== undefined)
     settingsUpdate.ceremonialDmTimeLimitMin = input.ceremonialDmTimeLimitMin;
+  if (input.ceremonialDmMinPlayersGt !== undefined)
+    settingsUpdate.ceremonialDmMinPlayersGt = nextDmEnabled
+      ? input.ceremonialDmMinPlayersGt
+      : null;
   if (input.vetoMode !== undefined) settingsUpdate.vetoMode = input.vetoMode;
   if (input.vetoVenue !== undefined) settingsUpdate.vetoVenue = input.vetoVenue;
   if (input.bestOfRules !== undefined)
@@ -785,13 +853,14 @@ export async function applyCeremonialDmSeedsOp(
 
 export async function startCeremonialDmOp(
   tx: ManageDb,
-  comp: { id: number; status: string; mappoolSlugs: string[] },
+  comp: { id: number; status: string; mappoolSlugs: string[]; regions?: string[] },
   settings: {
     ceremonialDmEnabled: boolean;
     ceremonialDmMap: string | null;
     ceremonialDmTimeLimitMin: number;
     bracketGeneratedAt: Date | null;
   },
+  options: { overrideMapSlug?: string | null } = {},
 ): Promise<OpResult<{ mapName: string }>> {
   if (!settings.ceremonialDmEnabled) {
     return { ok: false, code: "ceremonial_dm_disabled" };
@@ -807,8 +876,33 @@ export async function startCeremonialDmOp(
     sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_reg:${comp.id}`}))`,
   );
 
-  const mapName = settings.ceremonialDmMap ?? comp.mappoolSlugs[0] ?? "wfdm2";
+  const rawOverride = options.overrideMapSlug?.trim() ?? "";
+  let mapName = settings.ceremonialDmMap ?? comp.mappoolSlugs[0] ?? "wfdm2";
   const now = new Date();
+
+  if (rawOverride.length > 0) {
+    const normalizedOverride = normalizeMapSlug(rawOverride);
+    const valid = await verifyAvailableDmMap(
+      tx,
+      normalizedOverride,
+      comp.regions ?? [],
+    );
+    if (!valid) {
+      return {
+        ok: false,
+        code: "invalid_map",
+        detail:
+          "Selected Ceremonial DM map is not installed on any active server in the cup's regions or registered as an active map.",
+      };
+    }
+    mapName = normalizedOverride;
+    if (normalizedOverride !== settings.ceremonialDmMap) {
+      await tx
+        .update(cupSettings)
+        .set({ ceremonialDmMap: normalizedOverride, updatedAt: now })
+        .where(eq(cupSettings.competitionId, comp.id));
+    }
+  }
 
   await tx
     .insert(cupCeremonialDm)

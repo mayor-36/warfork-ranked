@@ -900,4 +900,54 @@ describe("/cup bind, unbind, provision, and retry_server authorization", () => {
       }),
     );
   });
+
+  it("displays conditional Ceremonial DM player threshold in /cup info only when set", async () => {
+    const runCupInfo = async (ceremonialDmMinPlayersGt: number | null) => {
+      const state = makeBaseState();
+      Object.assign(state.settings[0]!, {
+        ceremonialDmEnabled: true,
+        ceremonialDmDeterminesSeeding: true,
+        ceremonialDmMap: "wfdm17",
+        ceremonialDmTimeLimitMin: 12,
+        ceremonialDmMinPlayersGt,
+        vetoMode: "none",
+        vetoVenue: "either",
+      });
+      const ctx = createCtx(createFakeCupDb(state));
+      const deferReply = vi.fn(async () => {});
+      const editReply = vi.fn(async (_payload?: unknown) => {});
+      const interaction = {
+        type: 2,
+        commandName: "cup",
+        guildId: "g_1",
+        channelId: "ch_1",
+        user: { id: "d_player" },
+        memberPermissions: new PermissionsBitField([]),
+        options: {
+          getSubcommand: vi.fn(() => "info"),
+          getString: vi.fn(() => "winter-cup-1"),
+        },
+        deferReply,
+        editReply,
+        isAutocomplete: () => false,
+        isButton: () => false,
+        isChatInputCommand: () => true,
+        isRepliable: () => true,
+      } as unknown as ChatInputCommandInteraction;
+
+      await handleInteraction(interaction, ctx);
+      const replyArg = (editReply.mock.calls[0]?.[0] ?? {}) as {
+        embeds?: Array<{ toJSON(): { description?: string } }>;
+      };
+      return replyArg.embeds?.[0]?.toJSON().description ?? "";
+    };
+
+    const withThreshold = await runCupInfo(8);
+    expect(withThreshold).toContain("`wfdm17`");
+    expect(withThreshold).toContain("if > 8 players check in");
+
+    const withoutThreshold = await runCupInfo(null);
+    expect(withoutThreshold).toContain("`wfdm17`");
+    expect(withoutThreshold).not.toContain("if >");
+  });
 });
