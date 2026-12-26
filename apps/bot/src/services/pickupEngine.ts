@@ -1,6 +1,7 @@
 import { createHash, randomInt } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import {
+  competitions,
   discordChannelConfigs,
   discordLinks,
   discordServerConfigs,
@@ -22,7 +23,10 @@ import {
   type PickupOriginChannel,
   type PickupSavedQueueEntry,
 } from "@warfork-ranked/db";
-import type { AdminRole } from "@warfork-ranked/shared";
+import {
+  ACTIVE_COMPETITION_MAPPOOL_STATUSES,
+  type AdminRole,
+} from "@warfork-ranked/shared";
 import { writeBotAuditLog } from "../audit.js";
 import { isSteamIdBanned } from "./playerContext.js";
 import type {
@@ -186,6 +190,221 @@ export interface ChannelQueueContext {
   scopeLabel: "global" | "private";
   allowedRegions: string[] | null;
   mode: "pickup" | "feed" | "both";
+  configuredLockedMappool: string | null;
+  effectiveLockedMappool: string | null;
+  lockedMappoolDisplayName: string | null;
+  lockedMappoolFallback: boolean;
+}
+
+export interface ActivePickupMappool {
+  slug: string;
+  displayName: string;
+  source: "competition" | "pickup";
+  mapSlugs: string[];
+  activeMaps: GameMap[];
+}
+
+export interface EffectiveLockedMappoolInfo {
+  configuredLockedMappool: string | null;
+  effectiveLockedMappool: string | null;
+  lockedMappoolDisplayName: string | null;
+  lockedMappoolFallback: boolean;
+}
+
+export type ChannelMappoolLockResult =
+  | { ok: true; mappoolSlug: string | null }
+  | { ok: false; error: string };
+
+export function applyChannelMappoolLock(params: {
+  parsedMappoolSlug: string | null;
+  explicitDefaultPool: boolean;
+  effectiveLockedMappool?: string | null;
+}): ChannelMappoolLockResult {
+  const { parsedMappoolSlug, explicitDefaultPool } = params;
+  const effectiveLockedMappool = params.effectiveLockedMappool ?? null;
+
+  if (effectiveLockedMappool === null) {
+    return { ok: true, mappoolSlug: parsedMappoolSlug };
+  }
+
+  if (effectiveLockedMappool === "default") {
+    if (parsedMappoolSlug !== null) {
+      return {
+        ok: false,
+        error:
+          "This channel is locked to the **default** Warfork Ranked Duel mappool.",
+      };
+    }
+    return { ok: true, mappoolSlug: null };
+  }
+
+  if (explicitDefaultPool) {
+    return {
+      ok: false,
+      error: `This channel is locked to the \`${effectiveLockedMappool}\` mappool.`,
+    };
+  }
+
+  if (
+    parsedMappoolSlug !== null &&
+    parsedMappoolSlug !== effectiveLockedMappool
+  ) {
+    return {
+      ok: false,
+      error: `This channel is locked to the \`${effectiveLockedMappool}\` mappool.`,
+    };
+  }
+
+  return { ok: true, mappoolSlug: effectiveLockedMappool };
+}
+
+export async function loadActivePickupMappools(
+  db: Pick<Database, "select">,
+): Promise<{
+  activeDuelMaps: GameMap[];
+  pools: ActivePickupMappool[];
+}> {
+  const [activeDuelMaps, liveCups, customPools] = await Promise.all([
+    db
+      .select()
+      .from(maps)
+      .where(and(eq(maps.isActive, true), sql`'duel' = ANY(${maps.gametypes})`))
+      .orderBy(asc(maps.slug)),
+    db
+      .select({
+        slug: competitions.slug,
+        title: competitions.title,
+        mappoolSlugs: competitions.mappoolSlugs,
+      })
+      .from(competitions)
+      .where(
+        and(
+          eq(competitions.gametype, "duel"),
+          inArray(competitions.status, [...ACTIVE_COMPETITION_MAPPOOL_STATUSES]),
+        ),
+      )
+      .orderBy(asc(competitions.slug)),
+    db
+      .select({
+        slug: pickupMappools.slug,
+        displayName: pickupMappools.displayName,
+        mapSlugs: pickupMappools.mapSlugs,
+      })
+      .from(pickupMappools)
+      .where(
+        and(
+          eq(pickupMappools.gametype, "duel"),
+          eq(pickupMappools.isActive, true),
+        ),
+      )
+      .orderBy(asc(pickupMappools.slug)),
+  ]);
+
+  const activeBySlug = new Map(
+    activeDuelMaps.map((m) => [m.slug.toLowerCase(), m]),
+  );
+
+  const intersectMaps = (rawSlugs: readonly string[]): GameMap[] => {
+    const seen = new Set<string>();
+    const out: GameMap[] = [];
+    for (const raw of rawSlugs) {
+      const slug = raw.trim().toLowerCase();
+      if (!slug || seen.has(slug)) {
+        continue;
+      }
+      const found = activeBySlug.get(slug);
+      if (found) {
+        seen.add(slug);
+        out.push(found);
+      }
+    }
+    return out;
+  };
+
+  const pools: ActivePickupMappool[] = [];
+  const seenPoolSlugs = new Set<string>(["default"]);
+
+  // Live/upcoming competitions take precedence on slug collision
+  for (const comp of liveCups) {
+    const slug = comp.slug.trim().toLowerCase();
+    if (!slug || seenPoolSlugs.has(slug)) {
+      continue;
+    }
+    const activeMaps = intersectMaps(comp.mappoolSlugs);
+    if (activeMaps.length === 0) {
+      continue;
+    }
+    seenPoolSlugs.add(slug);
+    pools.push({
+      slug,
+      displayName: comp.title.trim() || slug,
+      source: "competition",
+      mapSlugs: activeMaps.map((m) => m.slug),
+      activeMaps,
+    });
+  }
+
+  for (const pool of customPools) {
+    const slug = pool.slug.trim().toLowerCase();
+    if (!slug || seenPoolSlugs.has(slug)) {
+      continue;
+    }
+    const activeMaps = intersectMaps(pool.mapSlugs);
+    if (activeMaps.length === 0) {
+      continue;
+    }
+    seenPoolSlugs.add(slug);
+    pools.push({
+      slug,
+      displayName: pool.displayName.trim() || slug,
+      source: "pickup",
+      mapSlugs: activeMaps.map((m) => m.slug),
+      activeMaps,
+    });
+  }
+
+  return { activeDuelMaps, pools };
+}
+
+export async function resolveEffectiveLockedMappool(
+  db: Pick<Database, "select">,
+  configuredLockedMappool: string | null | undefined,
+): Promise<EffectiveLockedMappoolInfo> {
+  const raw = configuredLockedMappool?.trim().toLowerCase() || null;
+  if (!raw) {
+    return {
+      configuredLockedMappool: null,
+      effectiveLockedMappool: null,
+      lockedMappoolDisplayName: null,
+      lockedMappoolFallback: false,
+    };
+  }
+
+  if (raw === "default") {
+    return {
+      configuredLockedMappool: "default",
+      effectiveLockedMappool: "default",
+      lockedMappoolDisplayName: "Warfork Ranked Active Duel Pool",
+      lockedMappoolFallback: false,
+    };
+  }
+
+  const loaded = await loadCandidateDuelMaps(db, raw);
+  if (!loaded.mappoolNotFound && loaded.maps.length > 0) {
+    return {
+      configuredLockedMappool: raw,
+      effectiveLockedMappool: raw,
+      lockedMappoolDisplayName: loaded.displayName ?? raw,
+      lockedMappoolFallback: false,
+    };
+  }
+
+  return {
+    configuredLockedMappool: raw,
+    effectiveLockedMappool: "default",
+    lockedMappoolDisplayName: "Warfork Ranked Active Duel Pool",
+    lockedMappoolFallback: true,
+  };
 }
 
 export async function resolveChannelContext(
@@ -224,6 +443,11 @@ export async function resolveChannelContext(
       ? channelConfig.allowedRegions
       : null;
 
+  const lockInfo = await resolveEffectiveLockedMappool(
+    db,
+    channelConfig?.lockedMappool ?? null,
+  );
+
   return {
     channelConfig,
     serverConfig,
@@ -231,6 +455,7 @@ export async function resolveChannelContext(
     scopeLabel,
     allowedRegions,
     mode,
+    ...lockInfo,
   };
 }
 
@@ -240,6 +465,8 @@ export async function loadCandidateDuelMaps(
 ): Promise<{
   maps: GameMap[];
   mappoolNotFound: boolean;
+  source?: "default" | "competition" | "pickup";
+  displayName?: string;
 }> {
   const activeDuelMaps = await db
     .select()
@@ -247,16 +474,71 @@ export async function loadCandidateDuelMaps(
     .where(and(eq(maps.isActive, true), sql`'duel' = ANY(${maps.gametypes})`))
     .orderBy(asc(maps.slug));
 
-  if (!mappoolSlug) {
-    return { maps: activeDuelMaps, mappoolNotFound: false };
+  const normalizedSlug = mappoolSlug?.trim().toLowerCase() || null;
+  if (!normalizedSlug) {
+    return {
+      maps: activeDuelMaps,
+      mappoolNotFound: false,
+      source: "default",
+      displayName: "Warfork Ranked Active Duel Pool",
+    };
   }
 
+  const activeBySlug = new Map(
+    activeDuelMaps.map((m) => [m.slug.toLowerCase(), m]),
+  );
+
+  const intersect = (rawSlugs: readonly string[]): GameMap[] => {
+    const seen = new Set<string>();
+    const filtered: GameMap[] = [];
+    for (const raw of rawSlugs) {
+      const slug = raw.trim().toLowerCase();
+      if (!slug || seen.has(slug)) {
+        continue;
+      }
+      const found = activeBySlug.get(slug);
+      if (found) {
+        seen.add(slug);
+        filtered.push(found);
+      }
+    }
+    return filtered;
+  };
+
+  // 1. Live/upcoming Duel competition takes precedence on slug collision
+  const compRows = await db
+    .select({
+      slug: competitions.slug,
+      title: competitions.title,
+      mappoolSlugs: competitions.mappoolSlugs,
+    })
+    .from(competitions)
+    .where(
+      and(
+        eq(competitions.slug, normalizedSlug),
+        eq(competitions.gametype, "duel"),
+        inArray(competitions.status, [...ACTIVE_COMPETITION_MAPPOOL_STATUSES]),
+      ),
+    )
+    .limit(1);
+
+  const comp = compRows[0];
+  if (comp) {
+    return {
+      maps: intersect(comp.mappoolSlugs),
+      mappoolNotFound: false,
+      source: "competition",
+      displayName: comp.title.trim() || comp.slug,
+    };
+  }
+
+  // 2. Fallback to manual active pickup_mappools
   const poolRows = await db
     .select()
     .from(pickupMappools)
     .where(
       and(
-        eq(pickupMappools.slug, mappoolSlug),
+        eq(pickupMappools.slug, normalizedSlug),
         eq(pickupMappools.gametype, "duel"),
         eq(pickupMappools.isActive, true),
       ),
@@ -268,16 +550,12 @@ export async function loadCandidateDuelMaps(
     return { maps: [], mappoolNotFound: true };
   }
 
-  const activeBySlug = new Map(activeDuelMaps.map((m) => [m.slug, m]));
-  const filtered: GameMap[] = [];
-  for (const slug of pool.mapSlugs) {
-    const found = activeBySlug.get(slug.toLowerCase());
-    if (found) {
-      filtered.push(found);
-    }
-  }
-
-  return { maps: filtered, mappoolNotFound: false };
+  return {
+    maps: intersect(pool.mapSlugs),
+    mappoolNotFound: false,
+    source: "pickup",
+    displayName: pool.displayName.trim() || pool.slug,
+  };
 }
 
 function dedupeOriginChannels(

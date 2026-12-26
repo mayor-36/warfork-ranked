@@ -281,38 +281,62 @@ export function buildStickyPanelMessage(params: {
   activeMappools: ReadonlyArray<{ slug: string; displayName: string }>;
   buckets: readonly StickyQueueBucketView[];
   activeMatches: readonly StickyActiveMatchView[];
+  lockedMappool?: string | null;
+  lockedMappoolDisplayName?: string | null;
+  configuredLockedMappool?: string | null;
+  lockedMappoolFallback?: boolean;
 }): MessageCreateOptions {
   const regions =
     params.allowedRegions && params.allowedRegions.length > 0
       ? params.allowedRegions
       : [...ENABLED_REGIONS];
 
+  const lockedMappool = params.lockedMappool ?? null;
+  const scopeText =
+    params.scopeLabel === "private" ? "Private Server Pool" : "Global Pool";
+  const lockSuffix =
+    lockedMappool === "default"
+      ? " · Default Pool Only"
+      : lockedMappool
+        ? ` · ${params.lockedMappoolDisplayName ?? lockedMappool}`
+        : "";
+
   const queueLines: string[] = [];
   if (params.buckets.length === 0) {
-    queueLines.push("_No players currently queued. Click a button below or use `/add` to join!_");
+    queueLines.push(
+      "_No players currently queued. Click a button below or use `/add` to join!_",
+    );
   } else {
     for (const bucket of params.buckets) {
       const label = formatQueueLabel(bucket.region, bucket.mappoolSlug);
       const members = bucket.players
         .map((p) => `**${p.escapedDisplayName}** (${p.regionalBadge})`)
         .join(", ");
-      queueLines.push(`• **${escapeDiscordMarkdown(label)}** (${bucket.players.length}/2): ${members}`);
+      queueLines.push(
+        `• **${escapeDiscordMarkdown(label)}** (${bucket.players.length}/2): ${members}`,
+      );
     }
   }
+
+  const footerText =
+    params.lockedMappoolFallback && params.configuredLockedMappool
+      ? `Locked pool "${params.configuredLockedMappool}" is inactive — using Default Pool · /add · /remove`
+      : "Link once with /link · Join with buttons or /add · Leave with /remove";
 
   const embed = new EmbedBuilder()
     .setColor(COLOR_BRAND)
     .setTitle(
-      `Warfork Ranked — Live Duel Pickups (${
-        params.scopeLabel === "private" ? "Private Server Pool" : "Global Pool"
-      })`,
+      `Warfork Ranked — Live Duel Pickups (${scopeText}${lockSuffix})`.slice(
+        0,
+        256,
+      ),
     )
     .addFields({
       name: "Active Queues",
       value: queueLines.join("\n").slice(0, 1024),
     })
     .setFooter({
-      text: "Link once with /link · Join with buttons or /add · Leave with /remove",
+      text: footerText.slice(0, 2048),
     })
     .setTimestamp();
 
@@ -336,46 +360,68 @@ export function buildStickyPanelMessage(params: {
 
   const rows: ActionRowBuilder<ButtonBuilder>[] = [];
 
-  // Row 1: regional Join buttons (up to 4) + Leave All button
-  const primaryRow = new ActionRowBuilder<ButtonBuilder>();
-  for (const region of regions.slice(0, 4)) {
-    primaryRow.addComponents(
-      new ButtonBuilder()
-        .setCustomId(`wfr:panel:join:${region}:_`)
-        .setLabel(`Join ${getRegionLabel(region)}`)
-        .setStyle(ButtonStyle.Primary),
-    );
-  }
-  primaryRow.addComponents(
-    new ButtonBuilder()
-      .setCustomId("wfr:panel:leave")
-      .setLabel("Leave All")
-      .setStyle(ButtonStyle.Danger),
-  );
-  rows.push(primaryRow);
-
-  // Additional rows for active cup mappools (capped to max 4 extra rows = 20 buttons)
-  const cupButtons: ButtonBuilder[] = [];
-  for (const pool of params.activeMappools) {
-    for (const region of regions) {
-      if (cupButtons.length >= 15) {
-        break;
-      }
-      cupButtons.push(
+  if (lockedMappool !== null && lockedMappool !== "default") {
+    // Locked to a specific custom or live cup mappool: only show Join buttons for that pool + Leave All
+    const lockedRow = new ActionRowBuilder<ButtonBuilder>();
+    for (const region of regions.slice(0, 4)) {
+      lockedRow.addComponents(
         new ButtonBuilder()
-          .setCustomId(`wfr:panel:join:${region}:${pool.slug}`)
-          .setLabel(`Join ${getRegionLabel(region)} ${pool.slug}`.slice(0, 80))
-          .setStyle(ButtonStyle.Secondary),
+          .setCustomId(`wfr:panel:join:${region}:${lockedMappool}`)
+          .setLabel(`Join ${getRegionLabel(region)} ${lockedMappool}`.slice(0, 80))
+          .setStyle(ButtonStyle.Primary),
       );
     }
-  }
-
-  for (let i = 0; i < cupButtons.length && rows.length < 5; i += 5) {
-    rows.push(
-      new ActionRowBuilder<ButtonBuilder>().addComponents(
-        ...cupButtons.slice(i, i + 5),
-      ),
+    lockedRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId("wfr:panel:leave")
+        .setLabel("Leave All")
+        .setStyle(ButtonStyle.Danger),
     );
+    rows.push(lockedRow);
+  } else {
+    // Row 1: default regional Join buttons (up to 4) + Leave All button
+    const primaryRow = new ActionRowBuilder<ButtonBuilder>();
+    for (const region of regions.slice(0, 4)) {
+      primaryRow.addComponents(
+        new ButtonBuilder()
+          .setCustomId(`wfr:panel:join:${region}:_`)
+          .setLabel(`Join ${getRegionLabel(region)}`)
+          .setStyle(ButtonStyle.Primary),
+      );
+    }
+    primaryRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId("wfr:panel:leave")
+        .setLabel("Leave All")
+        .setStyle(ButtonStyle.Danger),
+    );
+    rows.push(primaryRow);
+
+    // Additional rows for active live cup & custom mappools (only when unlocked)
+    if (lockedMappool === null) {
+      const cupButtons: ButtonBuilder[] = [];
+      for (const pool of params.activeMappools) {
+        for (const region of regions) {
+          if (cupButtons.length >= 15) {
+            break;
+          }
+          cupButtons.push(
+            new ButtonBuilder()
+              .setCustomId(`wfr:panel:join:${region}:${pool.slug}`)
+              .setLabel(`Join ${getRegionLabel(region)} ${pool.slug}`.slice(0, 80))
+              .setStyle(ButtonStyle.Secondary),
+          );
+        }
+      }
+
+      for (let i = 0; i < cupButtons.length && rows.length < 5; i += 5) {
+        rows.push(
+          new ActionRowBuilder<ButtonBuilder>().addComponents(
+            ...cupButtons.slice(i, i + 5),
+          ),
+        );
+      }
+    }
   }
 
   return {
@@ -390,18 +436,35 @@ export function buildWhoEmbed(params: {
   regionFilter: string | null;
   buckets: readonly StickyQueueBucketView[];
   activeMatches: readonly StickyActiveMatchView[];
+  lockedMappool?: string | null;
+  lockedMappoolDisplayName?: string | null;
+  configuredLockedMappool?: string | null;
+  lockedMappoolFallback?: boolean;
 }): EmbedBuilder {
   const titleSuffix = params.regionFilter
     ? ` — ${getRegionLabel(params.regionFilter)}`
     : "";
+  const lockedMappool = params.lockedMappool ?? null;
+  const lockSuffix =
+    lockedMappool === "default"
+      ? " · Default Pool"
+      : lockedMappool
+        ? ` · ${params.lockedMappoolDisplayName ?? lockedMappool}`
+        : "";
   const embed = new EmbedBuilder()
     .setColor(COLOR_BRAND)
     .setTitle(
       `Active Pickups (${
         params.scopeLabel === "private" ? "Private Pool" : "Global Pool"
-      })${titleSuffix}`,
+      }${lockSuffix})${titleSuffix}`.slice(0, 256),
     )
     .setTimestamp();
+
+  if (params.lockedMappoolFallback && params.configuredLockedMappool) {
+    embed.setFooter({
+      text: `Locked pool "${params.configuredLockedMappool}" is inactive — showing Default Pool`,
+    });
+  }
 
   if (params.buckets.length === 0) {
     embed.addFields({

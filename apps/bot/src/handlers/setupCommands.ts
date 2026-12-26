@@ -7,12 +7,14 @@ import {
 import { discordChannelConfigs, discordServerConfigs } from "@warfork-ranked/db";
 import {
   ENABLED_REGIONS,
+  escapeDiscordMarkdown,
   getRegionLabel,
   isEnabledRegion,
   normalizeRegionSlug,
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import { NO_MENTIONS } from "../services/embeds.js";
+import { loadCandidateDuelMaps } from "../services/pickupEngine.js";
 import type { BotRuntimeContext } from "./context.js";
 import { invalidateChannelConfigCache } from "./textRouter.js";
 
@@ -198,6 +200,7 @@ export async function handleSetupCommand(
       | "private"
       | null;
     const regionsRaw = interaction.options.getString("regions");
+    const mappoolRaw = interaction.options.getString("mappool");
     const textCommands = interaction.options.getBoolean("text_commands");
     const prefixRaw = interaction.options.getString("prefix");
     const shorthand = interaction.options.getBoolean("shorthand");
@@ -214,6 +217,35 @@ export async function handleSetupCommand(
         return;
       }
       allowedRegions = parsed.regions;
+    }
+
+    let lockedMappool: string | null | undefined = undefined;
+    let lockedMappoolDisplay: string | null = null;
+    if (mappoolRaw !== null) {
+      const normalizedPool = mappoolRaw.trim().toLowerCase();
+      if (
+        normalizedPool === "" ||
+        normalizedPool === "any" ||
+        normalizedPool === "all" ||
+        normalizedPool === "none" ||
+        normalizedPool === "*"
+      ) {
+        lockedMappool = null;
+      } else if (normalizedPool === "default") {
+        lockedMappool = "default";
+        lockedMappoolDisplay = "default (Warfork Ranked Active Duel Pool)";
+      } else {
+        const candidate = await loadCandidateDuelMaps(ctx.db, normalizedPool);
+        if (candidate.mappoolNotFound || candidate.maps.length === 0) {
+          await interaction.editReply({
+            content: `Mappool \`${escapeDiscordMarkdown(normalizedPool)}\` was not found or has no active Duel maps. Use \`any\`, \`default\`, or an active cup/custom mappool slug.`,
+            allowedMentions: NO_MENTIONS,
+          });
+          return;
+        }
+        lockedMappool = normalizedPool;
+        lockedMappoolDisplay = `\`${normalizedPool}\` (${escapeDiscordMarkdown(candidate.displayName ?? normalizedPool)})`;
+      }
     }
 
     let textPrefix: string | undefined = undefined;
@@ -241,6 +273,10 @@ export async function handleSetupCommand(
       allowedRegions !== undefined
         ? allowedRegions
         : (existing?.allowedRegions ?? null);
+    const finalLockedMappool =
+      lockedMappool !== undefined
+        ? lockedMappool
+        : (existing?.lockedMappool ?? null);
     const finalTextCommands =
       textCommands ?? existing?.textCommandsEnabled ?? false;
     const finalPrefix = textPrefix ?? existing?.textPrefix ?? "!";
@@ -258,6 +294,7 @@ export async function handleSetupCommand(
         mode,
         queueScope: finalScope,
         allowedRegions: finalAllowedRegions,
+        lockedMappool: finalLockedMappool,
         textCommandsEnabled: finalTextCommands,
         textPrefix: finalPrefix,
         shorthandEnabled: finalShorthand,
@@ -273,6 +310,7 @@ export async function handleSetupCommand(
           mode,
           queueScope: finalScope,
           allowedRegions: finalAllowedRegions,
+          lockedMappool: finalLockedMappool,
           textCommandsEnabled: finalTextCommands,
           textPrefix: finalPrefix,
           shorthandEnabled: finalShorthand,
@@ -287,6 +325,13 @@ export async function handleSetupCommand(
       await ctx.stickyPanels.refreshChannelPanel(interaction.channelId);
     }
 
+    const mappoolSummary =
+      finalLockedMappool === null
+        ? "Unlocked (Default + all active cup/custom pools)"
+        : finalLockedMappool === "default"
+          ? "Locked to **default** (Warfork Ranked Active Duel Pool)"
+          : `Locked to ${lockedMappoolDisplay ?? `\`${escapeDiscordMarkdown(finalLockedMappool)}\``}`;
+
     await interaction.editReply({
       content: [
         "✅ Updated channel configuration for this channel:",
@@ -297,6 +342,7 @@ export async function handleSetupCommand(
             ? finalAllowedRegions.map((r) => getRegionLabel(r)).join(", ")
             : "All enabled"
         }**`,
+        `• Mappool Lock: ${mappoolSummary}`,
         `• Text Commands: **${finalTextCommands ? `Enabled (prefix \`${finalPrefix}\`, shorthand ${finalShorthand ? "on" : "off"})` : "Disabled (PUBobot2-safe)"}**`,
         `• Live Sticky Queue Panel: **${finalStickyPanel ? "Enabled" : "Disabled"}**`,
       ].join("\n"),

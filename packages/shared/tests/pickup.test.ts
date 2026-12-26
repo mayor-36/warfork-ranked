@@ -352,6 +352,17 @@ describe("parseQueueSpec", () => {
       spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
     });
 
+    expect(
+      parseQueueSpec("eu warfork-winter-duel-cup-2026-europe-edition"),
+    ).toEqual({
+      ok: true,
+      spec: {
+        gametype: "duel",
+        region: "eu-west",
+        mappoolSlug: "warfork-winter-duel-cup-2026-europe-edition",
+      },
+    });
+
     const tooMany = parseQueueSpec("duel eu wintercup extra");
     expect(tooMany.ok).toBe(false);
     if (!tooMany.ok) expect(tooMany.code).toBe("too_many_arguments");

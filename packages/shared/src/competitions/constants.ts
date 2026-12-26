@@ -163,6 +163,14 @@ export const CUP_DEFAULT_CHECK_IN_MINUTES = 30;
 export const CUP_MIN_MAPPOOL_SIZE = 1;
 export const CUP_MAX_MAPPOOL_SIZE = 32;
 
+export const ACTIVE_COMPETITION_MAPPOOL_STATUSES = [
+  "registration",
+  "check_in",
+  "check_in_closed",
+  "ceremonial_dm",
+  "in_progress",
+] as const;
+
 export const COMPETITION_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{2,47}$/;
 export const COMPETITION_POOL_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const COMPETITION_MAP_SLUG_REGEX = /^[a-z0-9_-]{1,64}$/;

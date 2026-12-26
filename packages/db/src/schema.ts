@@ -1083,6 +1083,7 @@ export const discordChannelConfigs = pgTable(
     mode: text("mode").notNull().default("pickup"),
     queueScope: text("queue_scope").notNull().default("global"),
     allowedRegions: text("allowed_regions").array(),
+    lockedMappool: text("locked_mappool"),
     textCommandsEnabled: boolean("text_commands_enabled")
       .notNull()
       .default(false),

@@ -1,7 +1,8 @@
 ---
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
-import { adminJobs, maps, pickupMappools } from "@warfork-ranked/db";
+import { adminJobs, competitions, maps, pickupMappools } from "@warfork-ranked/db";
 import {
+  ACTIVE_COMPETITION_MAPPOOL_STATUSES,
   hasPermission,
   mapUpsertSchema,
   pickupMappoolUpsertSchema,
@@ -333,10 +334,26 @@ const editSlug = Astro.url.searchParams.get("edit")?.trim().toLowerCase() ?? "";
 const editPoolSlug =
   Astro.url.searchParams.get("editPool")?.trim().toLowerCase() ?? "";
 
-const [mapRows, mappoolRows, uploadJobs] = auth.ok
+const [mapRows, mappoolRows, liveCupRows, uploadJobs] = auth.ok
   ? await Promise.all([
       auth.db.select().from(maps).orderBy(asc(maps.slug)),
       auth.db.select().from(pickupMappools).orderBy(asc(pickupMappools.slug)),
+      auth.db
+        .select({
+          slug: competitions.slug,
+          title: competitions.title,
+          status: competitions.status,
+          mappoolSlugs: competitions.mappoolSlugs,
+          updatedAt: competitions.updatedAt,
+        })
+        .from(competitions)
+        .where(
+          and(
+            eq(competitions.gametype, "duel"),
+            inArray(competitions.status, [...ACTIVE_COMPETITION_MAPPOOL_STATUSES]),
+          ),
+        )
+        .orderBy(asc(competitions.slug)),
       auth.db
         .select()
         .from(adminJobs)
@@ -351,7 +368,7 @@ const [mapRows, mappoolRows, uploadJobs] = auth.ok
         .orderBy(desc(adminJobs.createdAt))
         .limit(10),
     ])
-  : [[], [], []];
+  : [[], [], [], []];
 
 const editingMap = editSlug
   ? (mapRows.find((m) => m.slug === editSlug) ?? null)
@@ -771,11 +788,11 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                 Pickup Mappools (Discord Cup Modifiers)
               </h2>
               <p class="text-muted mt-0.5 text-xs">
-                The built-in Default pool automatically uses all active Duel maps listed above. Add optional named cup modifiers below for Discord queues (e.g. <code>duel eu wintercup</code>).
+                The built-in Default pool uses all active Duel maps listed above, and open/upcoming/live Duel cups are auto-exposed by slug. Add optional named custom modifiers below for Discord queues (e.g. <code>duel eu wintercup</code>).
               </p>
             </div>
             <span class="tabular-mono text-dim text-xs">
-              Default ({activeDuelMaps.length} maps) · {mappoolRows.length} custom ({mappoolRows.filter((p) => p.isActive).length} active)
+              Default ({activeDuelMaps.length} maps) · {liveCupRows.length} live cup · {mappoolRows.length} custom ({mappoolRows.filter((p) => p.isActive).length} active)
             </span>
           </div>
 
@@ -833,6 +850,72 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                       Managed above
                     </td>
                   </tr>
+                  {liveCupRows.map((cup) => {
+                    const activeCount = cup.mappoolSlugs.filter((s) =>
+                      activeDuelSlugSet.has(s.toLowerCase()),
+                    ).length;
+                    return (
+                      <tr>
+                        <td>
+                          <div class="tabular-mono text-ink font-semibold">
+                            {cup.slug}
+                          </div>
+                          <div class="text-muted text-xs">{cup.title}</div>
+                        </td>
+                        <td class="tabular-mono text-xs">
+                          <span class="text-fork">LIVE CUP</span>
+                        </td>
+                        <td class="tabular-mono text-xs whitespace-nowrap">
+                          <span
+                            class={
+                              activeCount === cup.mappoolSlugs.length
+                                ? "text-ink"
+                                : "text-war"
+                            }
+                          >
+                            {activeCount}/{cup.mappoolSlugs.length}
+                          </span>
+                        </td>
+                        <td>
+                          <div class="flex flex-wrap gap-1">
+                            {cup.mappoolSlugs.map((slug) => {
+                              const isActiveMap = activeDuelSlugSet.has(
+                                slug.toLowerCase(),
+                              );
+                              return (
+                                <span
+                                  class:list={[
+                                    "tabular-mono border px-1.5 py-0.5 text-[11px]",
+                                    isActiveMap
+                                      ? "border-border bg-canvas text-ink"
+                                      : "border-war/50 bg-war/10 text-war",
+                                  ]}
+                                  title={
+                                    isActiveMap
+                                      ? slug
+                                      : `${slug} is currently disabled or not a Duel map`
+                                  }
+                                >
+                                  {slug}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </td>
+                        <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                          {formatUtcTimestamp(cup.updatedAt)}
+                        </td>
+                        <td class="text-right whitespace-nowrap">
+                          <a
+                            href={`/competitions/${encodeURIComponent(cup.slug)}`}
+                            class="border-border bg-surface-alt text-ink hover:border-fork border px-2.5 py-1 text-xs no-underline hover:no-underline"
+                          >
+                            Manage cup
+                          </a>
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {mappoolRows.length === 0 ? (
                     <tr>
                       <td colspan="6" class="text-dim py-4 text-center text-xs">

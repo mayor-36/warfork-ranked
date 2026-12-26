@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
+  ACTIVE_COMPETITION_MAPPOOL_STATUSES,
   COMPETITION_POOL_SLUG_REGEX,
   normalizeMapSlug,
 } from "@warfork-ranked/shared";
@@ -11,16 +12,10 @@ import {
   type Database,
 } from "@warfork-ranked/db";
 
+export { ACTIVE_COMPETITION_MAPPOOL_STATUSES };
+
 export const DEFAULT_MAPPOOL_SLUG = "default";
 export const DEFAULT_MAPPOOL_DISPLAY_NAME = "Default Ranked Duel";
-
-export const ACTIVE_COMPETITION_MAPPOOL_STATUSES = [
-  "registration",
-  "check_in",
-  "check_in_closed",
-  "ceremonial_dm",
-  "in_progress",
-] as const;
 
 const SAFE_MAPPOOL_MAP_SLUG_REGEX = /^[#a-z0-9_-]{1,64}$/;
 

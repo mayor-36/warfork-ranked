@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import {
   EmbedBuilder,
   MessageFlags,
@@ -7,8 +7,6 @@ import {
 import {
   discordLinks,
   discordServerConfigs,
-  maps,
-  pickupMappools,
   pickupQueueEntries,
   type Database,
 } from "@warfork-ranked/db";
@@ -34,6 +32,8 @@ import {
 } from "../services/embeds.js";
 import { queryHeadToHead } from "../services/h2h.js";
 import {
+  applyChannelMappoolLock,
+  loadActivePickupMappools,
   loadCandidateDuelMaps,
   resolveChannelContext,
 } from "../services/pickupEngine.js";
@@ -785,31 +785,19 @@ export async function executeMapsAction(
   const poolSlug = rawPoolSlug === "default" ? null : rawPoolSlug;
 
   if (poolSlug) {
-    const poolRows = await ctx.db
-      .select()
-      .from(pickupMappools)
-      .where(
-        and(
-          eq(pickupMappools.slug, poolSlug),
-          eq(pickupMappools.gametype, "duel"),
-          eq(pickupMappools.isActive, true),
-        ),
-      )
-      .limit(1);
-
-    const pool = poolRows[0];
-    if (!pool) {
+    const loaded = await loadCandidateDuelMaps(ctx.db, poolSlug);
+    if (loaded.mappoolNotFound) {
       return {
-        content: `Active cup mappool \`${escapeDiscordMarkdown(poolSlug)}\` was not found.`,
+        content: `Active cup or custom mappool \`${escapeDiscordMarkdown(poolSlug)}\` was not found.`,
         ephemeral: true,
         allowedMentions: NO_MENTIONS,
       };
     }
 
-    const { maps: candidateMaps } = await loadCandidateDuelMaps(
-      ctx.db,
-      pool.slug,
-    );
+    const candidateMaps = loaded.maps;
+    const displayName = loaded.displayName ?? poolSlug;
+    const titlePrefix =
+      loaded.source === "competition" ? "Live Cup Mappool" : "Pickup Mappool";
     const mapLines =
       candidateMaps.length > 0
         ? candidateMaps.map(
@@ -820,41 +808,20 @@ export async function executeMapsAction(
     const embed = new EmbedBuilder()
       .setColor(COLOR_BRAND)
       .setTitle(
-        `Pickup Mappool: ${escapeDiscordMarkdown(pool.displayName)} (\`${pool.slug}\`)`,
+        `${titlePrefix}: ${escapeDiscordMarkdown(displayName)} (\`${poolSlug}\`)`,
       )
       .setDescription(mapLines.join("\n").slice(0, 4096))
       .setFooter({
-        text: `${candidateMaps.length} map(s) · Queue with /add pool:${pool.slug}`,
+        text: `${candidateMaps.length} map(s) · Queue with /add pool:${poolSlug}`,
       })
       .setTimestamp();
 
     return { embeds: [embed], allowedMentions: NO_MENTIONS };
   }
 
-  const [activeDuelMaps, activePools] = await Promise.all([
-    ctx.db
-      .select({
-        slug: maps.slug,
-        displayName: maps.displayName,
-      })
-      .from(maps)
-      .where(and(eq(maps.isActive, true), sql`'duel' = ANY(${maps.gametypes})`))
-      .orderBy(asc(maps.slug)),
-    ctx.db
-      .select({
-        slug: pickupMappools.slug,
-        displayName: pickupMappools.displayName,
-        mapSlugs: pickupMappools.mapSlugs,
-      })
-      .from(pickupMappools)
-      .where(
-        and(
-          eq(pickupMappools.gametype, "duel"),
-          eq(pickupMappools.isActive, true),
-        ),
-      )
-      .orderBy(asc(pickupMappools.slug)),
-  ]);
+  const { activeDuelMaps, pools: activePools } = await loadActivePickupMappools(
+    ctx.db,
+  );
 
   const mapLines =
     activeDuelMaps.length > 0
@@ -876,10 +843,12 @@ export async function executeMapsAction(
   if (activePools.length > 0) {
     const poolLines = activePools.map(
       (p) =>
-        `• \`${p.slug}\` — **${escapeDiscordMarkdown(p.displayName)}** (${p.mapSlugs.length} maps)`,
+        `• \`${p.slug}\` — **${escapeDiscordMarkdown(p.displayName)}**${
+          p.source === "competition" ? " _(live cup)_" : ""
+        } (${p.activeMaps.length} maps)`,
     );
     embed.addFields({
-      name: "Active Cup Mappools",
+      name: "Active Cup & Custom Mappools",
       value: poolLines.join("\n").slice(0, 1024),
       inline: false,
     });
@@ -1047,14 +1016,36 @@ export async function executePromoteAction(
     };
   }
 
-  if (parsed.spec.mappoolSlug) {
+  const rawTokens = params.rawQueueInput
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const explicitDefaultPool =
+    rawTokens.length > 0 && rawTokens[rawTokens.length - 1] === "default";
+  const lockRes = applyChannelMappoolLock({
+    parsedMappoolSlug: parsed.spec.mappoolSlug,
+    explicitDefaultPool,
+    effectiveLockedMappool: chCtx.effectiveLockedMappool,
+  });
+  if (!lockRes.ok) {
+    return {
+      content: lockRes.error,
+      ephemeral: true,
+      allowedMentions: NO_MENTIONS,
+    };
+  }
+
+  const targetMappoolSlug = lockRes.mappoolSlug;
+
+  if (targetMappoolSlug) {
     const { mappoolNotFound } = await loadCandidateDuelMaps(
       ctx.db,
-      parsed.spec.mappoolSlug,
+      targetMappoolSlug,
     );
     if (mappoolNotFound) {
       return {
-        content: `Mappool \`${escapeDiscordMarkdown(parsed.spec.mappoolSlug)}\` was not found or is inactive.`,
+        content: `Mappool \`${escapeDiscordMarkdown(targetMappoolSlug)}\` was not found or is inactive.`,
         ephemeral: true,
         allowedMentions: NO_MENTIONS,
       };
@@ -1090,8 +1081,8 @@ export async function executePromoteAction(
     };
   }
 
-  const mappoolCond = parsed.spec.mappoolSlug
-    ? eq(pickupQueueEntries.mappoolSlug, parsed.spec.mappoolSlug)
+  const mappoolCond = targetMappoolSlug
+    ? eq(pickupQueueEntries.mappoolSlug, targetMappoolSlug)
     : isNull(pickupQueueEntries.mappoolSlug);
 
   const queuedRows = await ctx.db
@@ -1112,7 +1103,7 @@ export async function executePromoteAction(
 
   const queueLabel = formatQueueLabel(
     parsed.spec.region,
-    parsed.spec.mappoolSlug,
+    targetMappoolSlug,
   );
   const queuedCount = queuedRows.length;
   const needed = Math.max(1, 2 - queuedCount);

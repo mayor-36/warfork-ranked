@@ -22,6 +22,7 @@ function createMockStickyDeps(options: { editDelayMs?: number } = {}) {
               mode: "pickup",
               queueScope: "global",
               allowedRegions: ["eu-west"],
+              lockedMappool: null,
               stickyPanelEnabled: true,
               stickyMessageId,
             },

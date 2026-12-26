@@ -275,6 +275,15 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
             .setDescription('Allowed regions (e.g. "all", "eu", "na", or "eu, na")')
             .setRequired(false),
         )
+        .addStringOption((opt) =>
+          opt
+            .setName("mappool")
+            .setDescription(
+              'Lock channel to one mappool ("any" to unlock, "default", or a cup/custom pool slug)',
+            )
+            .setRequired(false)
+            .setAutocomplete(true),
+        )
         .addBooleanOption((opt) =>
           opt
             .setName("text_commands")
@@ -344,7 +353,9 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     .addSubcommand((sub) =>
       sub
         .setName("list")
-        .setDescription("List the default Warfork Ranked Duel mappool and custom cup mappools"),
+        .setDescription(
+          "List default, active live cup, and custom pickup mappools",
+        ),
     )
     .addSubcommand((sub) =>
       sub

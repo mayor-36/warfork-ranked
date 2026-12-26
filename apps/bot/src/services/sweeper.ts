@@ -3,6 +3,7 @@ import type { Database, PickupOriginChannel } from "@warfork-ranked/db";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import { buildMatchEndedEdit, formatQueueLabel } from "./embeds.js";
 import {
+  loadActivePickupMappools,
   sweepExpiredPickups,
   type RepoppedPickup,
 } from "./pickupEngine.js";
@@ -74,6 +75,7 @@ export async function updateOriginMessages(
 export class PickupSweeper {
   private timer: ReturnType<typeof setInterval> | null = null;
   private inFlight = false;
+  private lastActiveMappoolFingerprint: string | null = null;
 
   constructor(
     private readonly db: Database,
@@ -228,6 +230,27 @@ export class PickupSweeper {
             error: serializeError(err),
           });
         }
+      }
+
+      try {
+        const { pools } = await loadActivePickupMappools(this.db);
+        const fingerprint = pools
+          .map(
+            (p) =>
+              `${p.slug}:${p.source}:${p.displayName}:${p.activeMaps.length}`,
+          )
+          .join("|");
+        if (
+          this.lastActiveMappoolFingerprint !== null &&
+          fingerprint !== this.lastActiveMappoolFingerprint
+        ) {
+          await this.stickyPanels.scheduleRefreshAll();
+        }
+        this.lastActiveMappoolFingerprint = fingerprint;
+      } catch (err: unknown) {
+        this.logger.warn("pickup_sweeper_mappool_sync_failed", {
+          error: serializeError(err),
+        });
       }
     } finally {
       this.inFlight = false;

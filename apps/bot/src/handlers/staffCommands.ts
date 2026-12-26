@@ -1,11 +1,17 @@
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   EmbedBuilder,
   MessageFlags,
   type ChatInputCommandInteraction,
 } from "discord.js";
-import { maps, pickupMappools, pickupQueueEntries } from "@warfork-ranked/db";
 import {
+  competitions,
+  maps,
+  pickupMappools,
+  pickupQueueEntries,
+} from "@warfork-ranked/db";
+import {
+  ACTIVE_COMPETITION_MAPPOOL_STATUSES,
   escapeDiscordMarkdown,
   pickupMappoolUpsertSchema,
 } from "@warfork-ranked/shared";
@@ -41,6 +47,11 @@ export function buildMappoolListEmbed(
     isActive: boolean;
     mapSlugs: readonly string[];
   }>,
+  liveCupPools: ReadonlyArray<{
+    slug: string;
+    displayName: string;
+    mapSlugs: readonly string[];
+  }> = [],
 ): EmbedBuilder {
   const defaultSection = [
     `**Default — Warfork Ranked Active Duel Pool (${defaultDuelMaps.length} maps)**`,
@@ -52,8 +63,22 @@ export function buildMappoolListEmbed(
       : "_No active Duel maps configured._",
   ].join("\n");
 
+  const liveCupSection = [
+    `**Active Live Cup Mappools (${liveCupPools.length})**`,
+    liveCupPools.length > 0
+      ? liveCupPools
+          .map(
+            (c) =>
+              `• \`${c.slug}\` — **${escapeDiscordMarkdown(c.displayName)}** (auto-synced, ${c.mapSlugs.length} maps): ${c.mapSlugs
+                .map((m) => `\`${m}\``)
+                .join(", ")}`,
+          )
+          .join("\n")
+      : "_No open or live Duel cups right now. Active cup mappools appear here automatically._",
+  ].join("\n");
+
   const customSection = [
-    `**Custom Cup Mappools (${customPools.length})**`,
+    `**Custom Pickup Mappools (${customPools.length})**`,
     customPools.length > 0
       ? customPools
           .map(
@@ -65,13 +90,18 @@ export function buildMappoolListEmbed(
                 .join(", ")}`,
           )
           .join("\n")
-      : "_No custom cup mappools configured yet. Use `/mappool create` or `/admin/maps` to add one._",
+      : "_No custom pickup mappools configured yet. Use `/mappool create` or `/admin/maps` to add one._",
   ].join("\n");
 
   return new EmbedBuilder()
     .setColor(0x3b82f6)
     .setTitle("Pickup Mappools")
-    .setDescription(`${defaultSection}\n\n${customSection}`.slice(0, 4096))
+    .setDescription(
+      `${defaultSection}\n\n${liveCupSection}\n\n${customSection}`.slice(
+        0,
+        4096,
+      ),
+    )
     .setTimestamp();
 }
 
@@ -98,7 +128,7 @@ export async function handleMappoolCommand(
   const sub = interaction.options.getSubcommand(true);
 
   if (sub === "list") {
-    const [defaultDuelMaps, rows] = await Promise.all([
+    const [defaultDuelMaps, liveCups, rows] = await Promise.all([
       ctx.db
         .select({
           slug: maps.slug,
@@ -108,12 +138,39 @@ export async function handleMappoolCommand(
         .where(sql`${maps.isActive} = true AND 'duel' = ANY(${maps.gametypes})`)
         .orderBy(asc(maps.slug)),
       ctx.db
+        .select({
+          slug: competitions.slug,
+          title: competitions.title,
+          mappoolSlugs: competitions.mappoolSlugs,
+        })
+        .from(competitions)
+        .where(
+          and(
+            eq(competitions.gametype, "duel"),
+            inArray(competitions.status, [...ACTIVE_COMPETITION_MAPPOOL_STATUSES]),
+          ),
+        )
+        .orderBy(asc(competitions.slug)),
+      ctx.db
         .select()
         .from(pickupMappools)
         .orderBy(asc(pickupMappools.slug)),
     ]);
 
-    const embed = buildMappoolListEmbed(defaultDuelMaps, rows);
+    const activeSlugSet = new Set(
+      defaultDuelMaps.map((m) => m.slug.toLowerCase()),
+    );
+    const liveCupPools = liveCups
+      .map((c) => ({
+        slug: c.slug,
+        displayName: c.title,
+        mapSlugs: c.mappoolSlugs.filter((s) =>
+          activeSlugSet.has(s.toLowerCase()),
+        ),
+      }))
+      .filter((c) => c.mapSlugs.length > 0);
+
+    const embed = buildMappoolListEmbed(defaultDuelMaps, rows, liveCupPools);
 
     await interaction.editReply({
       embeds: [embed],
@@ -202,7 +259,7 @@ export async function handleMappoolCommand(
       return;
     }
 
-    await ctx.stickyPanels.scheduleRefreshForScopes(["global"]);
+    await ctx.stickyPanels.scheduleRefreshAll();
 
     await interaction.editReply({
       content: `✅ Created global mappool \`${parsed.slug}\` (**${escapeDiscordMarkdown(parsed.displayName)}**, ${parsed.mapSlugs.length} maps).`,
@@ -284,7 +341,7 @@ export async function handleMappoolCommand(
       });
     });
 
-    await ctx.stickyPanels.scheduleRefreshForScopes(["global"]);
+    await ctx.stickyPanels.scheduleRefreshAll();
 
     await interaction.editReply({
       content: `✅ Updated mappool \`${parsed.slug}\` (**${escapeDiscordMarkdown(parsed.displayName)}**, ${parsed.isActive ? "active" : "inactive"}, ${parsed.mapSlugs.length} maps).`,
@@ -340,7 +397,7 @@ export async function handleMappoolCommand(
       return;
     }
 
-    await ctx.stickyPanels.scheduleRefreshForScopes(deleted.affectedScopes);
+    await ctx.stickyPanels.scheduleRefreshAll();
 
     await interaction.editReply({
       content: `✅ Deleted mappool \`${slug}\`.`,

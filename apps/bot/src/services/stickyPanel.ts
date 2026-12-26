@@ -2,7 +2,6 @@ import { and, asc, eq, gt, inArray } from "drizzle-orm";
 import type { Client, TextBasedChannel } from "discord.js";
 import {
   discordChannelConfigs,
-  pickupMappools,
   pickupMatches,
   pickupMatchPlayers,
   pickupQueueEntries,
@@ -16,7 +15,11 @@ import {
   type StickyActiveMatchView,
   type StickyQueueBucketView,
 } from "./embeds.js";
-import { computePoolScope } from "./pickupEngine.js";
+import {
+  computePoolScope,
+  loadActivePickupMappools,
+  resolveEffectiveLockedMappool,
+} from "./pickupEngine.js";
 import { resolvePlayerContexts } from "./playerContext.js";
 
 function isSendableChannel(
@@ -55,6 +58,7 @@ export async function loadScopeSnapshot(
     poolScope: string;
     regionFilter?: string | null;
     allowedRegions?: readonly string[] | null;
+    lockedMappool?: string | null;
     now?: Date;
   },
 ): Promise<{
@@ -64,7 +68,7 @@ export async function loadScopeSnapshot(
 }> {
   const now = params.now ?? new Date();
 
-  const [queueRows, matchRows, mappoolRows] = await Promise.all([
+  const [queueRows, matchRows, activePoolsResult] = await Promise.all([
     db
       .select()
       .from(pickupQueueEntries)
@@ -86,31 +90,38 @@ export async function loadScopeSnapshot(
         ),
       )
       .orderBy(asc(pickupMatches.createdAt)),
-    db
-      .select({
-        slug: pickupMappools.slug,
-        displayName: pickupMappools.displayName,
-      })
-      .from(pickupMappools)
-      .where(
-        and(
-          eq(pickupMappools.gametype, "duel"),
-          eq(pickupMappools.isActive, true),
-        ),
-      )
-      .orderBy(asc(pickupMappools.slug)),
+    loadActivePickupMappools(db),
   ]);
+
+  const mappoolRows = activePoolsResult.pools.map((p) => ({
+    slug: p.slug,
+    displayName: p.displayName,
+  }));
 
   const allowedSet =
     params.allowedRegions && params.allowedRegions.length > 0
       ? new Set(params.allowedRegions)
       : null;
 
+  const matchesLockedMappool = (rowMappoolSlug: string | null): boolean => {
+    const locked = params.lockedMappool ?? null;
+    if (locked === null) {
+      return true;
+    }
+    if (locked === "default") {
+      return rowMappoolSlug === null;
+    }
+    return rowMappoolSlug === locked;
+  };
+
   const filteredQueues = queueRows.filter((row) => {
     if (params.regionFilter && row.region !== params.regionFilter) {
       return false;
     }
     if (allowedSet && !allowedSet.has(row.region)) {
+      return false;
+    }
+    if (!matchesLockedMappool(row.mappoolSlug)) {
       return false;
     }
     return true;
@@ -121,6 +132,9 @@ export async function loadScopeSnapshot(
       return false;
     }
     if (allowedSet && !allowedSet.has(row.region)) {
+      return false;
+    }
+    if (!matchesLockedMappool(row.mappoolSlug)) {
       return false;
     }
     return true;
@@ -317,6 +331,22 @@ export class StickyPanelManager {
     }
   }
 
+  async scheduleRefreshAll(): Promise<void> {
+    const channels = await this.db
+      .select({ channelId: discordChannelConfigs.channelId })
+      .from(discordChannelConfigs)
+      .where(
+        and(
+          eq(discordChannelConfigs.stickyPanelEnabled, true),
+          inArray(discordChannelConfigs.mode, ["pickup", "both"]),
+        ),
+      );
+
+    for (const cfg of channels) {
+      this.scheduleChannelRefresh(cfg.channelId);
+    }
+  }
+
   async refreshChannelPanel(
     channelId: string,
     options: { forceRepost?: boolean } = {},
@@ -403,9 +433,14 @@ export class StickyPanelManager {
     const scopeLabel: "global" | "private" =
       cfg.queueScope === "private" ? "private" : "global";
     const poolScope = computePoolScope(scopeLabel, cfg.discordServerId);
+    const lockInfo = await resolveEffectiveLockedMappool(
+      this.db,
+      cfg.lockedMappool ?? null,
+    );
     const snapshot = await loadScopeSnapshot(this.db, {
       poolScope,
       allowedRegions: cfg.allowedRegions,
+      lockedMappool: lockInfo.effectiveLockedMappool,
     });
 
     const payload = buildStickyPanelMessage({
@@ -414,6 +449,10 @@ export class StickyPanelManager {
       activeMappools: snapshot.activeMappools,
       buckets: snapshot.buckets,
       activeMatches: snapshot.activeMatches,
+      lockedMappool: lockInfo.effectiveLockedMappool,
+      lockedMappoolDisplayName: lockInfo.lockedMappoolDisplayName,
+      configuredLockedMappool: lockInfo.configuredLockedMappool,
+      lockedMappoolFallback: lockInfo.lockedMappoolFallback,
     });
 
     if (cfg.stickyMessageId && !options.forceRepost) {

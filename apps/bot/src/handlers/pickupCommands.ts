@@ -33,6 +33,7 @@ import {
   NO_MENTIONS,
 } from "../services/embeds.js";
 import {
+  applyChannelMappoolLock,
   cancelCheckIn,
   confirmCheckInReady,
   joinQueue,
@@ -357,6 +358,15 @@ async function editActiveMatchEmbeds(
   }
 }
 
+function hasExplicitDefaultPoolToken(rawInput: string): boolean {
+  const tokens = rawInput
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  return tokens.length > 0 && tokens[tokens.length - 1] === "default";
+}
+
 export async function executeJoinQueueAction(
   ctx: BotRuntimeContext,
   params: {
@@ -418,13 +428,24 @@ export async function executeJoinQueueAction(
     return { ok: false, ephemeral: true, replyText: parsed.error };
   }
 
+  const lockRes = applyChannelMappoolLock({
+    parsedMappoolSlug: parsed.spec.mappoolSlug,
+    explicitDefaultPool: hasExplicitDefaultPoolToken(params.rawQueueInput),
+    effectiveLockedMappool: chCtx.effectiveLockedMappool,
+  });
+  if (!lockRes.ok) {
+    return { ok: false, ephemeral: true, replyText: lockRes.error };
+  }
+
+  const targetMappoolSlug = lockRes.mappoolSlug;
+
   const joinRes = await joinQueue(ctx.db, {
     discordUserId: params.discordUserId,
     guildId: params.guildId,
     channelId: params.channelId,
     poolScope: chCtx.poolScope,
     region: parsed.spec.region,
-    mappoolSlug: parsed.spec.mappoolSlug,
+    mappoolSlug: targetMappoolSlug,
   });
 
   if (!joinRes.ok) {
@@ -432,7 +453,7 @@ export async function executeJoinQueueAction(
       not_linked: `Link your Steam account at ${ctx.env.publicSiteUrl}/profile and run \`/link\` first.`,
       banned: BANNED_PLAYER_NOTICE,
       already_in_match: `You are already in Pickup **#${joinRes.pickupId}**. Finish or \`/cancel\` it before queueing again.`,
-      invalid_mappool: `Mappool \`${parsed.spec.mappoolSlug}\` was not found or is inactive.`,
+      invalid_mappool: `Mappool \`${targetMappoolSlug}\` was not found or is inactive.`,
       no_active_maps: "No active Duel maps are currently configured for this queue.",
     };
     return { ok: false, ephemeral: true, replyText: errors[joinRes.code] };
@@ -440,7 +461,7 @@ export async function executeJoinQueueAction(
 
   const queueLabel = formatQueueLabel(
     parsed.spec.region,
-    parsed.spec.mappoolSlug,
+    targetMappoolSlug,
   );
   const escapedQueueLabel = escapeDiscordMarkdown(queueLabel);
 
@@ -550,17 +571,23 @@ export async function executeRemoveQueueAction(
     if (!parsed.ok) {
       return { ok: false, ephemeral: true, replyText: parsed.error };
     }
-    const tokens = trimmed
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
-    const explicitDefaultPool =
-      tokens.length > 0 && tokens[tokens.length - 1] === "default";
+    const explicitDefaultPool = hasExplicitDefaultPoolToken(trimmed);
+    const lockRes = applyChannelMappoolLock({
+      parsedMappoolSlug: parsed.spec.mappoolSlug,
+      explicitDefaultPool,
+      effectiveLockedMappool: chCtx.effectiveLockedMappool,
+    });
+    if (!lockRes.ok) {
+      return { ok: false, ephemeral: true, replyText: lockRes.error };
+    }
 
     poolScope = chCtx.poolScope;
     region = parsed.spec.region;
-    mappoolSlug = parsed.spec.mappoolSlug;
-    matchMappoolExactly = parsed.spec.mappoolSlug !== null || explicitDefaultPool;
+    mappoolSlug = lockRes.mappoolSlug;
+    matchMappoolExactly =
+      lockRes.mappoolSlug !== null ||
+      explicitDefaultPool ||
+      Boolean(chCtx.effectiveLockedMappool);
   }
 
   const res = await removeFromQueue(ctx.db, {
@@ -708,6 +735,7 @@ export async function handleWhoCommand(
     poolScope: chCtx.poolScope,
     regionFilter,
     allowedRegions: chCtx.allowedRegions,
+    lockedMappool: chCtx.effectiveLockedMappool,
   });
 
   const embed = buildWhoEmbed({
@@ -715,6 +743,10 @@ export async function handleWhoCommand(
     regionFilter,
     buckets: snapshot.buckets,
     activeMatches: snapshot.activeMatches,
+    lockedMappool: chCtx.effectiveLockedMappool,
+    lockedMappoolDisplayName: chCtx.lockedMappoolDisplayName,
+    configuredLockedMappool: chCtx.configuredLockedMappool,
+    lockedMappoolFallback: chCtx.lockedMappoolFallback,
   });
 
   await interaction.editReply({

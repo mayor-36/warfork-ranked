@@ -226,6 +226,18 @@ export class MatchIngestListener {
               });
             });
         }
+        if (
+          parsedComp &&
+          (parsedComp.eventType === "check_in_opened" ||
+            parsedComp.eventType === "competition_completed")
+        ) {
+          void this.stickyPanels.scheduleRefreshAll().catch((err: unknown) => {
+            this.logger.warn("competition_event_panel_refresh_failed", {
+              event: parsedComp,
+              error: serializeError(err),
+            });
+          });
+        }
         return;
       }
       if (msg.channel !== MATCH_INGESTED_NOTIFY_CHANNEL) {

@@ -7,9 +7,11 @@ import {
 import { sanitizeEchoInput } from "./format.js";
 import {
   KNOWN_UNSUPPORTED_GAMETYPES,
-  PICKUP_MAPPOOL_SLUG_REGEX,
   RESERVED_MAPPOOL_SLUG_SET,
 } from "./schemas.js";
+
+// Matches both manual pickup_mappools (2-32 chars) and live competition slugs (3-48 chars)
+const PICKUP_QUEUE_MAPPOOL_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 
 const KNOWN_UNSUPPORTED_GAMETYPE_SET: ReadonlySet<string> = new Set(
   KNOWN_UNSUPPORTED_GAMETYPES,
@@ -44,7 +46,7 @@ export type ParseQueueSpecResult =
 
 function isValidMappoolSlug(token: string): boolean {
   return (
-    PICKUP_MAPPOOL_SLUG_REGEX.test(token) &&
+    PICKUP_QUEUE_MAPPOOL_SLUG_REGEX.test(token) &&
     !RESERVED_MAPPOOL_SLUG_SET.has(token)
   );
 }

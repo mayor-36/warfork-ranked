@@ -18,7 +18,10 @@ import {
 } from "@warfork-ranked/shared";
 import { serializeError } from "../logger.js";
 import { NO_MENTIONS } from "../services/embeds.js";
-import { resolveChannelContext } from "../services/pickupEngine.js";
+import {
+  loadActivePickupMappools,
+  resolveChannelContext,
+} from "../services/pickupEngine.js";
 import { resolveDiscordStaffActor } from "../services/playerContext.js";
 import {
   handleH2hCommand,
@@ -93,19 +96,108 @@ async function handleAutocomplete(
     return;
   }
 
-  if (focused.name === "pool" || focused.name === "slug") {
-    const activeOnly = focused.name === "pool";
-    if (!activeOnly) {
-      const auth = await resolveDiscordStaffActor(
+  if (focused.name === "mappool") {
+    const { pools } = await loadActivePickupMappools(ctx.db);
+    const allChoices = [
+      {
+        name: "any — Allow Default + all active cup/custom mappools",
+        value: "any",
+      },
+      {
+        name: "default — Warfork Ranked Active Duel Pool only",
+        value: "default",
+      },
+      ...pools.map((p) => ({
+        name: `${p.slug} — ${p.displayName}${p.source === "competition" ? " (live cup)" : ""}`.slice(
+          0,
+          100,
+        ),
+        value: p.slug,
+      })),
+    ];
+
+    const choices = allChoices
+      .filter(
+        (c) =>
+          query.length === 0 ||
+          c.name.toLowerCase().includes(query) ||
+          c.value.toLowerCase().includes(query),
+      )
+      .slice(0, 25);
+
+    await interaction.respond(choices);
+    return;
+  }
+
+  if (focused.name === "pool") {
+    const { pools } = await loadActivePickupMappools(ctx.db);
+    const defaultOption = {
+      name: "default — Warfork Ranked Active Duel Pool",
+      value: "default",
+    };
+
+    let lockedMappool: string | null = null;
+    if (interaction.guildId && interaction.commandName !== "maps") {
+      const chCtx = await resolveChannelContext(
         ctx.db,
-        interaction.user.id,
-        ctx.env.adminOwnerSteamIds,
-        "maps:write",
+        interaction.guildId,
+        interaction.channelId,
       );
-      if (!auth.ok) {
-        await interaction.respond([]);
-        return;
-      }
+      lockedMappool = chCtx.effectiveLockedMappool;
+    }
+
+    let candidateChoices: Array<{ name: string; value: string }>;
+    if (lockedMappool === "default") {
+      candidateChoices = [defaultOption];
+    } else if (lockedMappool !== null) {
+      const matched = pools.find((p) => p.slug === lockedMappool);
+      candidateChoices = matched
+        ? [
+            {
+              name: `${matched.slug} — ${matched.displayName}${matched.source === "competition" ? " (live cup)" : ""}`.slice(
+                0,
+                100,
+              ),
+              value: matched.slug,
+            },
+          ]
+        : [defaultOption];
+    } else {
+      candidateChoices = [
+        defaultOption,
+        ...pools.map((p) => ({
+          name: `${p.slug} — ${p.displayName}${p.source === "competition" ? " (live cup)" : ""}`.slice(
+            0,
+            100,
+          ),
+          value: p.slug,
+        })),
+      ];
+    }
+
+    const choices = candidateChoices
+      .filter(
+        (c) =>
+          query.length === 0 ||
+          c.name.toLowerCase().includes(query) ||
+          c.value.toLowerCase().includes(query),
+      )
+      .slice(0, 25);
+
+    await interaction.respond(choices);
+    return;
+  }
+
+  if (focused.name === "slug") {
+    const auth = await resolveDiscordStaffActor(
+      ctx.db,
+      interaction.user.id,
+      ctx.env.adminOwnerSteamIds,
+      "maps:write",
+    );
+    if (!auth.ok) {
+      await interaction.respond([]);
+      return;
     }
     const rows = await ctx.db
       .select({
@@ -114,36 +206,17 @@ async function handleAutocomplete(
         isActive: pickupMappools.isActive,
       })
       .from(pickupMappools)
-      .where(
-        activeOnly
-          ? and(
-              eq(pickupMappools.gametype, "duel"),
-              eq(pickupMappools.isActive, true),
-            )
-          : eq(pickupMappools.gametype, "duel"),
-      )
+      .where(eq(pickupMappools.gametype, "duel"))
       .orderBy(asc(pickupMappools.slug));
 
-    const defaultOption = {
-      name: "default — Warfork Ranked Active Duel Pool",
-      value: "default",
-    };
-
-    const defaultChoices =
-      activeOnly &&
-      (query.length === 0 ||
-        defaultOption.name.toLowerCase().includes(query) ||
-        defaultOption.value.includes(query))
-        ? [defaultOption]
-        : [];
-
-    const customChoices = rows
+    const choices = rows
       .filter(
         (r) =>
           query.length === 0 ||
           r.slug.toLowerCase().includes(query) ||
           r.displayName.toLowerCase().includes(query),
       )
+      .slice(0, 25)
       .map((r) => ({
         name: `${r.slug} — ${r.displayName}${r.isActive ? "" : " (inactive)"}`.slice(
           0,
@@ -151,8 +224,6 @@ async function handleAutocomplete(
         ),
         value: r.slug,
       }));
-
-    const choices = [...defaultChoices, ...customChoices].slice(0, 25);
 
     await interaction.respond(choices);
     return;

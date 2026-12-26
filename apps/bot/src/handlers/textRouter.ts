@@ -52,7 +52,7 @@ export interface TextRouterConfig {
   shorthandEnabled: boolean;
 }
 
-const SHORTHAND_ARG_TOKEN_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const SHORTHAND_ARG_TOKEN_REGEX = /^[a-z0-9][a-z0-9_-]{0,47}$/i;
 const CHANNEL_CONFIG_CACHE_TTL_MS = 60_000;
 const CHANNEL_CONFIG_CACHE_MAX_SIZE = 5_000;
 
@@ -302,12 +302,17 @@ export async function handleTextMessage(
         poolScope: chCtx.poolScope,
         regionFilter,
         allowedRegions: chCtx.allowedRegions,
+        lockedMappool: chCtx.effectiveLockedMappool,
       });
       const embed = buildWhoEmbed({
         scopeLabel: chCtx.scopeLabel,
         regionFilter,
         buckets: snapshot.buckets,
         activeMatches: snapshot.activeMatches,
+        lockedMappool: chCtx.effectiveLockedMappool,
+        lockedMappoolDisplayName: chCtx.lockedMappoolDisplayName,
+        configuredLockedMappool: chCtx.configuredLockedMappool,
+        lockedMappoolFallback: chCtx.lockedMappoolFallback,
       });
       await message.reply({
         embeds: [embed],

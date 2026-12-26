@@ -176,6 +176,13 @@
       "when": 1798830000000,
       "tag": "0024_steam_country_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1798916400000,
+      "tag": "0025_channel_locked_mappool",
+      "breakpoints": true
     }
   ]
 }
