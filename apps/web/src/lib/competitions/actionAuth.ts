@@ -43,12 +43,47 @@ function jsonNoStore(body: unknown, status: number, extraHeaders?: Headers): Res
   return new Response(JSON.stringify(body), { status, headers });
 }
 
+export function sanitizeCompetitionReturnPath(
+  raw: string | null | undefined,
+  fallbackSlug: string,
+): string {
+  const fallback = `/competitions/${encodeURIComponent(fallbackSlug)}`;
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 512 ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return fallback;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, "https://warforkranked.local");
+  } catch {
+    return fallback;
+  }
+  if (parsed.origin !== "https://warforkranked.local") {
+    return fallback;
+  }
+  if (parsed.pathname !== "/competitions") {
+    return fallback;
+  }
+  parsed.searchParams.delete("notice");
+  parsed.searchParams.delete("error");
+  const qs = parsed.searchParams.toString();
+  return qs ? `/competitions?${qs}` : "/competitions";
+}
+
 export function competitionActionErrorResponse(
   request: Request,
   slug: string | null,
   status: number,
   code: CompetitionErrorCode,
   extraHeaders?: Headers,
+  returnTo?: string | null,
 ): Response {
   const message = COMPETITION_ERROR_MESSAGES[code];
   if (requestWantsJson(request)) {
@@ -56,7 +91,8 @@ export function competitionActionErrorResponse(
   }
   if (status === 401 || status === 403 || status === 404) {
     if (slug && (code === "banned" || code === "disqualified" || code === "closed" || code === "check_in_closed" || code === "not_registered" || code === "bracket_locked")) {
-      const res = redirectWithStatus(`/competitions/${encodeURIComponent(slug)}`, {
+      const target = sanitizeCompetitionReturnPath(returnTo, slug);
+      const res = redirectWithStatus(target, {
         error: code,
       });
       if (extraHeaders) {
@@ -70,7 +106,8 @@ export function competitionActionErrorResponse(
     return new Response(message, { status, headers });
   }
   if (slug) {
-    return redirectWithStatus(`/competitions/${encodeURIComponent(slug)}`, {
+    const target = sanitizeCompetitionReturnPath(returnTo, slug);
+    return redirectWithStatus(target, {
       error: code,
     });
   }
@@ -85,6 +122,7 @@ export function competitionActionSuccessResponse(
   slug: string,
   code: CompetitionNoticeCode,
   extra?: Record<string, unknown>,
+  returnTo?: string | null,
 ): Response {
   if (requestWantsJson(request)) {
     return jsonNoStore(
@@ -97,7 +135,8 @@ export function competitionActionSuccessResponse(
       200,
     );
   }
-  return redirectWithStatus(`/competitions/${encodeURIComponent(slug)}`, {
+  const target = sanitizeCompetitionReturnPath(returnTo, slug);
+  return redirectWithStatus(target, {
     notice: code,
   });
 }

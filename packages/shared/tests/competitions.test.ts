@@ -256,6 +256,12 @@ describe("Competition Zod schemas", () => {
         regions: ["na-east", "na-central"],
       }).success,
     ).toBe(true);
+
+    // Mappool slugs are deduped and sorted alphabetically by slug
+    const sortedUpdate = updateCupCompetitionSchema.parse({
+      mappoolSlugs: ["wfdm6", "wfda1", "wfdm2", "wfda1"],
+    });
+    expect(sortedUpdate.mappoolSlugs).toEqual(["wfda1", "wfdm2", "wfdm6"]);
   });
 
   it("validates external VOD URLs, manual results, VOD requests, host permissions, and bot provision payloads", () => {

@@ -83,6 +83,7 @@ export interface PublicCupSummary {
   ceremonialDmDeterminesSeeding: boolean;
   ceremonialDmMap: string | null;
   ceremonialDmTimeLimitMin: number;
+  ceremonialDmMinPlayersGt: number | null;
   vetoMode: CupVetoMode;
   vetoVenue: CupVetoVenue;
   bestOfRules: CupBestOfRules;
@@ -331,6 +332,13 @@ function buildSteamConnectUrl(connectAddress: string): string | null {
   return SAFE_CONNECT_ADDR_REGEX.test(connectAddress)
     ? `steam://connect/${connectAddress}`
     : null;
+}
+
+function sortMapSlugs(slugs: readonly string[]): string[] {
+  return [...slugs]
+    .map((s) => normalizeMapSlug(s))
+    .filter((s) => s.length > 0)
+    .sort((a, b) => a.localeCompare(b));
 }
 
 function resolveIdentity(
@@ -606,7 +614,7 @@ export async function listPublicCompetitions(
       superRegion,
       superRegionLabel: SUPER_REGION_LABELS[superRegion],
       regions: c.regions,
-      mappoolSlugs: c.mappoolSlugs,
+      mappoolSlugs: sortMapSlugs(c.mappoolSlugs),
       startsAt: toIso(c.startsAt) ?? "",
       endsAt: toIso(c.endsAt),
       status: c.status as CompetitionStatus,
@@ -631,6 +639,7 @@ export async function listPublicCompetitions(
               ceremonialDmDeterminesSeeding: s.ceremonialDmDeterminesSeeding,
               ceremonialDmMap: s.ceremonialDmMap,
               ceremonialDmTimeLimitMin: s.ceremonialDmTimeLimitMin,
+              ceremonialDmMinPlayersGt: s.ceremonialDmMinPlayersGt,
               vetoMode: s.vetoMode as CupVetoMode,
               vetoVenue: s.vetoVenue as CupVetoVenue,
               bestOfRules: s.bestOfRulesJson,
@@ -987,8 +996,8 @@ export async function getPublicCompetitionDetail(
     });
   }
 
-  const mappool: PublicCompetitionMapItem[] = comp.mappoolSlugs.map((raw) => {
-    const slug = normalizeMapSlug(raw);
+  const sortedMappoolSlugs = sortMapSlugs(comp.mappoolSlugs);
+  const mappool: PublicCompetitionMapItem[] = sortedMappoolSlugs.map((slug) => {
     const meta = mapMetaBySlug.get(slug);
     return {
       slug,
@@ -1326,7 +1335,7 @@ export async function getPublicCompetitionDetail(
       superRegion,
       superRegionLabel: SUPER_REGION_LABELS[superRegion],
       regions: comp.regions,
-      mappoolSlugs: comp.mappoolSlugs,
+      mappoolSlugs: sortedMappoolSlugs,
       startsAt: toIso(comp.startsAt) ?? "",
       endsAt: toIso(comp.endsAt),
       status: comp.status as CompetitionStatus,
@@ -1351,6 +1360,7 @@ export async function getPublicCompetitionDetail(
               ceremonialDmDeterminesSeeding: s.ceremonialDmDeterminesSeeding,
               ceremonialDmMap: s.ceremonialDmMap,
               ceremonialDmTimeLimitMin: s.ceremonialDmTimeLimitMin,
+              ceremonialDmMinPlayersGt: s.ceremonialDmMinPlayersGt,
               vetoMode: s.vetoMode as CupVetoMode,
               vetoVenue: s.vetoVenue as CupVetoVenue,
               bestOfRules: s.bestOfRulesJson,

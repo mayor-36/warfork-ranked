@@ -198,7 +198,7 @@ export const competitionMappoolSlugsSchema = z
         "Map slug must be 1-64 lowercase alphanumeric, underscore, or hyphen characters",
       ),
   )
-  .transform((slugs) => dedupeStrings(slugs))
+  .transform((slugs) => dedupeStrings(slugs).sort((a, b) => a.localeCompare(b)))
   .refine(
     (slugs) => slugs.length >= CUP_MIN_MAPPOOL_SIZE,
     `At least ${CUP_MIN_MAPPOOL_SIZE} map is required`,

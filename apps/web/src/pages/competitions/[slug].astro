@@ -9,6 +9,7 @@ import {
   hasPlayerSessionCookie,
   resolvePlayerSession,
 } from "../../lib/playerSession.js";
+import { resolveViewerManageableCupIds } from "../../lib/competitions/manageAuth.js";
 import { getPublicCompetitionDetail } from "../../lib/queries/competitions.js";
 
 // Renders user-specific Steam session state, registration controls, and CSRF token.
@@ -26,16 +27,22 @@ const hasPlayerCookie = hasPlayerSessionCookie(Astro.request, env);
 let playerSteamId: string | null = null;
 let playerCsrfToken: string | null = null;
 let isPlayerBanned = false;
+let canManage = false;
 
-if (detail && hasPlayerCookie) {
-  const playerDb = getPlayerDb();
-  const session = await resolvePlayerSession(playerDb, Astro.request, env);
-  if (!session) {
+if (detail) {
+  const [session, manageInfo] = await Promise.all([
+    hasPlayerCookie
+      ? resolvePlayerSession(getPlayerDb(), Astro.request, env)
+      : Promise.resolve(null),
+    resolveViewerManageableCupIds(Astro.request, [detail.competition.id], env),
+  ]);
+  canManage = manageInfo.manageableIds.has(detail.competition.id);
+  if (hasPlayerCookie && !session) {
     appendClearPlayerCookies(Astro.response.headers, env);
-  } else {
+  } else if (session) {
     playerSteamId = session.steamId;
     playerCsrfToken = session.csrfToken;
-    const ban = await getActivePlayerBan(playerDb, session.steamId);
+    const ban = await getActivePlayerBan(getPlayerDb(), session.steamId);
     isPlayerBanned = ban !== null;
   }
 }
@@ -63,6 +70,7 @@ const pageDescription = detail?.competition.description ?? undefined;
       playerSteamId={playerSteamId}
       playerCsrfToken={playerCsrfToken}
       isPlayerBanned={isPlayerBanned}
+      canManage={canManage}
       noticeCode={noticeCode}
       errorCode={errorCode}
     />

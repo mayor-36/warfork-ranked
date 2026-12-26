@@ -38,6 +38,7 @@ export const POST: APIRoute = async (context) => {
   const { slug, player, playerDb, formData } = auth.ctx;
   const rawAction = formString(formData, "action").toLowerCase();
   const action = rawAction === "" ? "register" : rawAction;
+  const returnTo = formString(formData, "returnTo") || null;
 
   if (action !== "register" && action !== "withdraw") {
     return competitionActionErrorResponse(
@@ -45,6 +46,8 @@ export const POST: APIRoute = async (context) => {
       slug,
       400,
       "invalid_action",
+      undefined,
+      returnTo,
     );
   }
 
@@ -225,6 +228,8 @@ export const POST: APIRoute = async (context) => {
       slug,
       500,
       "server_error",
+      undefined,
+      returnTo,
     );
   }
 
@@ -234,10 +239,16 @@ export const POST: APIRoute = async (context) => {
       slug,
       outcome.httpStatus,
       outcome.code,
+      undefined,
+      returnTo,
     );
   }
 
-  return competitionActionSuccessResponse(context.request, slug, outcome.code, {
-    status: outcome.status,
-  });
+  return competitionActionSuccessResponse(
+    context.request,
+    slug,
+    outcome.code,
+    { status: outcome.status },
+    returnTo,
+  );
 };

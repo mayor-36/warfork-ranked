@@ -1,4 +1,6 @@
 ---
+import { and, eq, inArray } from "drizzle-orm";
+import { cupRegistrations } from "@warfork-ranked/db";
 import {
   COMPETITION_SUPER_REGIONS,
   COMPETITION_TYPES,
@@ -6,18 +8,31 @@ import {
   getRegionLabel,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
-import { getDb } from "../../lib/db.js";
+import { getDb, getPlayerDb } from "../../lib/db.js";
+import { getWebEnv } from "../../lib/env.js";
 import { MAX_PAGE, formatUtcTimestamp, parseIntParam, sanitizeSearchQuery } from "../../lib/format.js";
+import { resolveViewerManageableCupIds } from "../../lib/competitions/manageAuth.js";
 import {
   getCompetitionStatusLabel,
   getCompetitionTypeLabel,
   getCupFormatLabel,
+  resolveCompetitionError,
+  resolveCompetitionNotice,
 } from "../../lib/competitions/messages.js";
+import {
+  appendClearPlayerCookies,
+  hasPlayerSessionCookie,
+  resolvePlayerSession,
+} from "../../lib/playerSession.js";
 import {
   listPublicCompetitions,
   type PublicCompetitionSummary,
 } from "../../lib/queries/competitions.js";
 
+// Renders user-specific Steam registration state, Withdraw CSRF tokens, and Manage links.
+Astro.response.headers.set("Cache-Control", "no-store, private");
+
+const env = getWebEnv();
 const params = Astro.url.searchParams;
 const typeFilter = sanitizeSearchQuery(params.get("type"), 32).toLowerCase();
 const statusFilter = sanitizeSearchQuery(params.get("status"), 32).toLowerCase();
@@ -25,13 +40,59 @@ const regionFilter = sanitizeSearchQuery(params.get("super_region") ?? params.ge
 const page = parseIntParam(params.get("page"), 1, 1, MAX_PAGE);
 const limit = 20;
 
-const result = await listPublicCompetitions(getDb(), {
+const noticeMessage = resolveCompetitionNotice(params.get("notice"));
+const errorMessage = resolveCompetitionError(params.get("error"));
+
+const db = getDb();
+const result = await listPublicCompetitions(db, {
   type: typeFilter || undefined,
   status: statusFilter || undefined,
   superRegion: regionFilter || undefined,
   page,
   limit,
 });
+
+const compIds = result.items.map((c) => c.id);
+
+let playerSteamId: string | null = null;
+let playerCsrfToken: string | null = null;
+const myRegByCompId = new Map<number, { status: string; wasWaitlisted: boolean }>();
+
+const hasPlayerCookie = hasPlayerSessionCookie(Astro.request, env);
+const [playerSession, manageInfo] = await Promise.all([
+  hasPlayerCookie
+    ? resolvePlayerSession(getPlayerDb(), Astro.request, env)
+    : Promise.resolve(null),
+  resolveViewerManageableCupIds(Astro.request, compIds, env),
+]);
+
+if (hasPlayerCookie && !playerSession) {
+  appendClearPlayerCookies(Astro.response.headers, env);
+} else if (playerSession) {
+  playerSteamId = playerSession.steamId;
+  playerCsrfToken = playerSession.csrfToken;
+  if (compIds.length > 0) {
+    const regRows = await db
+      .select({
+        competitionId: cupRegistrations.competitionId,
+        status: cupRegistrations.status,
+        wasWaitlisted: cupRegistrations.wasWaitlisted,
+      })
+      .from(cupRegistrations)
+      .where(
+        and(
+          inArray(cupRegistrations.competitionId, compIds),
+          eq(cupRegistrations.steamId, playerSteamId),
+        ),
+      );
+    for (const r of regRows) {
+      myRegByCompId.set(r.competitionId, {
+        status: r.status,
+        wasWaitlisted: r.wasWaitlisted,
+      });
+    }
+  }
+}
 
 const totalPages = Math.max(1, Math.ceil(result.total / limit));
 
@@ -48,6 +109,8 @@ function buildFilterHref(overrides: Record<string, string | undefined>): string 
   const s = qs.toString();
   return s ? `/competitions?${s}` : "/competitions";
 }
+
+const currentReturnTo = buildFilterHref({ page: page > 1 ? String(page) : undefined });
 
 function getCtaLabel(comp: PublicCompetitionSummary): string {
   switch (comp.status) {
@@ -70,8 +133,7 @@ function getCtaLabel(comp: PublicCompetitionSummary): string {
 
 function formatMappoolSummary(slugs: readonly string[]): string {
   if (slugs.length === 0) return "—";
-  const shown = slugs.slice(0, 4).join(", ");
-  return slugs.length > 4 ? `${shown} +${slugs.length - 4}` : shown;
+  return [...slugs].sort((a, b) => a.localeCompare(b)).join(", ");
 }
 
 const statusChoices = [
@@ -101,6 +163,17 @@ const statusChoices = [
         Host Console
       </a>
     </div>
+
+    {noticeMessage && (
+      <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+        {noticeMessage}
+      </div>
+    )}
+    {errorMessage && (
+      <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+        {errorMessage}
+      </div>
+    )}
 
     <div class="border-border bg-surface flex flex-wrap items-center gap-x-6 gap-y-3 border px-4 py-3 text-sm">
       <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by type">
@@ -191,6 +264,22 @@ const statusChoices = [
             comp.status === "registration" ||
             comp.status === "check_in" ||
             comp.status === "in_progress";
+          const myReg = myRegByCompId.get(comp.id) ?? null;
+          const isActiveReg =
+            myReg !== null &&
+            (myReg.status === "registered" ||
+              myReg.status === "waitlisted" ||
+              myReg.status === "checked_in");
+          const bracketLocked =
+            cup?.bracketGeneratedAt !== null && cup?.bracketGeneratedAt !== undefined;
+          const canWithdrawNow =
+            isActiveReg &&
+            !bracketLocked &&
+            Boolean(playerCsrfToken) &&
+            (comp.status === "registration" ||
+              comp.status === "check_in" ||
+              comp.status === "check_in_closed");
+          const canManage = manageInfo.manageableIds.has(comp.id);
 
           return (
             <article class="border-border bg-surface hover:border-border-strong border transition-colors">
@@ -219,6 +308,24 @@ const statusChoices = [
                     <span class="text-dim tabular-mono text-xs">
                       {comp.regions.map((r) => getRegionLabel(r)).join(", ")}
                     </span>
+                    {isActiveReg && myReg && (
+                      <span
+                        class:list={[
+                          "tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
+                          myReg.status === "checked_in"
+                            ? "border-positive/50 bg-positive/10 text-positive"
+                            : myReg.status === "waitlisted"
+                              ? "border-war/50 bg-war/10 text-war"
+                              : "border-fork/50 bg-fork/10 text-fork",
+                        ]}
+                      >
+                        {myReg.status === "checked_in"
+                          ? "Checked In"
+                          : myReg.status === "waitlisted"
+                            ? "Waitlisted"
+                            : "Registered"}
+                      </span>
+                    )}
                   </div>
 
                   <div>
@@ -272,18 +379,87 @@ const statusChoices = [
                   )}
                 </div>
 
-                <div class="shrink-0">
-                  <a
-                    href={`/competitions/${comp.slug}`}
-                    class:list={[
-                      "inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline",
-                      isHighlightCta
-                        ? "border-fork/70 bg-fork/15 text-fork hover:bg-fork/25"
-                        : "border-border bg-surface-alt text-ink hover:border-fork hover:text-fork",
-                    ]}
-                  >
-                    {cta} &rarr;
-                  </a>
+                <div class="flex shrink-0 flex-wrap items-center gap-2">
+                  {canWithdrawNow && myReg ? (
+                    comp.status === "registration" ? (
+                      <form
+                        method="post"
+                        action={`/competitions/${comp.slug}/register`}
+                        data-confirm={`Withdraw from "${comp.title}"?`}
+                      >
+                        <input type="hidden" name="_csrf" value={playerCsrfToken!} />
+                        <input type="hidden" name="action" value="withdraw" />
+                        <input type="hidden" name="returnTo" value={currentReturnTo} />
+                        <button
+                          type="submit"
+                          aria-label={`Withdraw from ${comp.title}`}
+                          class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 inline-flex cursor-pointer items-center border px-4 py-2 text-sm font-semibold transition-colors"
+                        >
+                          Withdraw
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        {myReg.status === "checked_in" ? (
+                          <a
+                            href={`/competitions/${comp.slug}`}
+                            class="border-positive/50 bg-positive/10 text-positive hover:bg-positive/20 inline-flex items-center border px-3 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline"
+                          >
+                            Checked In &rarr;
+                          </a>
+                        ) : (
+                          <a
+                            href={`/competitions/${comp.slug}`}
+                            class:list={[
+                              "inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline",
+                              comp.status === "check_in"
+                                ? "border-war/70 bg-war/15 text-war hover:bg-war/25"
+                                : "border-border bg-surface-alt text-ink hover:border-fork hover:text-fork",
+                            ]}
+                          >
+                            {cta} &rarr;
+                          </a>
+                        )}
+                        <form
+                          method="post"
+                          action={`/competitions/${comp.slug}/register`}
+                          data-confirm={`Withdraw from "${comp.title}"?`}
+                        >
+                          <input type="hidden" name="_csrf" value={playerCsrfToken!} />
+                          <input type="hidden" name="action" value="withdraw" />
+                          <input type="hidden" name="returnTo" value={currentReturnTo} />
+                          <button
+                            type="submit"
+                            aria-label={`Withdraw from ${comp.title}`}
+                            class="border-border text-muted hover:border-negative hover:text-negative inline-flex cursor-pointer items-center border px-3 py-2 text-xs font-medium transition-colors"
+                          >
+                            Withdraw
+                          </button>
+                        </form>
+                      </>
+                    )
+                  ) : (
+                    <a
+                      href={`/competitions/${comp.slug}`}
+                      class:list={[
+                        "inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline",
+                        isHighlightCta
+                          ? "border-fork/70 bg-fork/15 text-fork hover:bg-fork/25"
+                          : "border-border bg-surface-alt text-ink hover:border-fork hover:text-fork",
+                      ]}
+                    >
+                      {cta} &rarr;
+                    </a>
+                  )}
+                  {canManage && (
+                    <a
+                      href={`/competitions/${comp.slug}/manage`}
+                      aria-label={`Manage ${comp.title}`}
+                      class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork inline-flex items-center border px-3 py-2 text-xs font-medium no-underline transition-colors hover:no-underline"
+                    >
+                      Manage
+                    </a>
+                  )}
                 </div>
               </div>
             </article>
@@ -317,4 +493,5 @@ const statusChoices = [
     )}
   </div>
   <script src="/js/competition-time.js" defer></script>
+  <script src="/js/competition-list.js" defer></script>
 </BaseLayout>

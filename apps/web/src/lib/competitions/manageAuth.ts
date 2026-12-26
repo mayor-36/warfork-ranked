@@ -1,11 +1,13 @@
 import type { APIContext } from "astro";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import {
   competitionSlugSchema,
   hasPermission,
+  resolveEffectiveRole,
   type CompetitionStatus,
 } from "@warfork-ranked/shared";
 import {
+  adminUsers,
   competitionAdmins,
   competitionHostPermissions,
   competitions,
@@ -21,6 +23,7 @@ import {
 import { formString, redirectWithStatus } from "../admin/pageHelpers.js";
 import {
   getAdminDb,
+  getDb,
   getPlayerDb,
   withPlayerScope,
   type PlayerDbTransaction,
@@ -215,6 +218,40 @@ export async function resolveCompetitionManagerSession(
     const playerDb = getPlayerDb();
     const playerSession = await resolvePlayerSession(playerDb, request, env);
     if (playerSession) {
+      const adminDb = getAdminDb();
+      const userRows = await adminDb
+        .select({
+          role: adminUsers.role,
+          label: adminUsers.label,
+          isActive: adminUsers.isActive,
+        })
+        .from(adminUsers)
+        .where(eq(adminUsers.steamId, playerSession.steamId))
+        .limit(1);
+      const userRow = userRows[0] ?? null;
+      const effectiveRole = resolveEffectiveRole(
+        playerSession.steamId,
+        userRow,
+        env.adminOwnerSteamIds,
+      );
+      if (effectiveRole && hasPermission(effectiveRole, "competitions:manage")) {
+        return {
+          mode: "staff",
+          db: adminDb,
+          adminSession: {
+            steamId: playerSession.steamId,
+            role: effectiveRole,
+            label: userRow?.label ?? null,
+            csrfToken: playerSession.csrfToken,
+            tokenHash: playerSession.tokenHash,
+            expiresAt: playerSession.expiresAt,
+          },
+          actorSteamId: playerSession.steamId,
+          csrfToken: playerSession.csrfToken,
+          env,
+        };
+      }
+
       return {
         mode: "player",
         db: playerDb,
@@ -227,6 +264,59 @@ export async function resolveCompetitionManagerSession(
   }
 
   return null;
+}
+
+export async function resolveViewerManageableCupIds(
+  request: Request,
+  compIds: readonly number[],
+  env: WebEnv = getWebEnv(),
+): Promise<{ isStaff: boolean; manageableIds: Set<number> }> {
+  if (compIds.length === 0) {
+    return { isStaff: false, manageableIds: new Set() };
+  }
+
+  const cookies = parseCookies(request.headers.get("cookie"));
+  const adminCookieName = getSessionCookieName(env.publicSiteUrl);
+  const maybeHasAdminCookie = Boolean(cookies[adminCookieName]);
+  if (!maybeHasAdminCookie && !hasPlayerSessionCookie(request, env)) {
+    return { isStaff: false, manageableIds: new Set() };
+  }
+
+  const access = await resolveCompetitionManagerSession(request, env);
+  if (!access) {
+    return { isStaff: false, manageableIds: new Set() };
+  }
+
+  if (access.mode === "staff") {
+    return { isStaff: true, manageableIds: new Set(compIds) };
+  }
+
+  const db = getDb();
+  const [createdRows, coAdminRows] = await Promise.all([
+    db
+      .select({ id: competitions.id })
+      .from(competitions)
+      .where(
+        and(
+          inArray(competitions.id, [...compIds]),
+          eq(competitions.createdBySteamId, access.actorSteamId),
+        ),
+      ),
+    db
+      .select({ competitionId: competitionAdmins.competitionId })
+      .from(competitionAdmins)
+      .where(
+        and(
+          inArray(competitionAdmins.competitionId, [...compIds]),
+          eq(competitionAdmins.steamId, access.actorSteamId),
+        ),
+      ),
+  ]);
+
+  const manageableIds = new Set<number>();
+  for (const row of createdRows) manageableIds.add(row.id);
+  for (const row of coAdminRows) manageableIds.add(row.competitionId);
+  return { isStaff: false, manageableIds };
 }
 
 export function verifyManageFormCsrf(
@@ -277,11 +367,11 @@ export async function authorizeHostConsole(
     };
   }
 
-  const permRows = await withPlayerScope(
+  const { perm, hasAssignedCups } = await withPlayerScope(
     access.db,
     access.actorSteamId,
-    async (tx) =>
-      tx
+    async (tx) => {
+      const permRows = await tx
         .select({
           steamId: competitionHostPermissions.steamId,
           allowedTypes: competitionHostPermissions.allowedTypes,
@@ -290,11 +380,42 @@ export async function authorizeHostConsole(
         })
         .from(competitionHostPermissions)
         .where(eq(competitionHostPermissions.steamId, access.actorSteamId))
-        .limit(1),
+        .limit(1);
+
+      const foundPerm = permRows[0] ?? null;
+      if (foundPerm && foundPerm.isActive) {
+        return { perm: foundPerm, hasAssignedCups: false };
+      }
+
+      const [coAdminRows, createdRows] = await Promise.all([
+        tx
+          .select({ competitionId: competitionAdmins.competitionId })
+          .from(competitionAdmins)
+          .where(eq(competitionAdmins.steamId, access.actorSteamId))
+          .limit(1),
+        tx
+          .select({ id: competitions.id })
+          .from(competitions)
+          .where(eq(competitions.createdBySteamId, access.actorSteamId))
+          .limit(1),
+      ]);
+
+      return {
+        perm: foundPerm,
+        hasAssignedCups: coAdminRows.length > 0 || createdRows.length > 0,
+      };
+    },
   );
 
-  const perm = permRows[0] ?? null;
   if (!perm || !perm.isActive) {
+    if (hasAssignedCups) {
+      return {
+        ok: true,
+        access,
+        hostPermission: null,
+        canCreateCup: false,
+      };
+    }
     return {
       ok: false,
       status: 403,

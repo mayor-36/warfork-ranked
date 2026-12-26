@@ -1267,7 +1267,8 @@ export async function handleCupInfoCommand(
     )
     .addFields({
       name: `Mappool (${comp.mappoolSlugs.length})`,
-      value: comp.mappoolSlugs
+      value: [...comp.mappoolSlugs]
+        .sort((a, b) => a.localeCompare(b))
         .map((m) => `\`${sanitizeInlineCode(m)}\``)
         .join(", ")
         .slice(0, 1024),

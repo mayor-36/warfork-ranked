@@ -31,6 +31,7 @@ interface Props {
   playerSteamId: string | null;
   playerCsrfToken: string | null;
   isPlayerBanned: boolean;
+  canManage?: boolean;
   noticeCode: string | null;
   errorCode: string | null;
 }
@@ -40,6 +41,7 @@ const {
   playerSteamId,
   playerCsrfToken,
   isPlayerBanned,
+  canManage = false,
   noticeCode,
   errorCode,
 } = Astro.props;
@@ -229,6 +231,7 @@ function getPlayerLink(p: PublicPlayerIdentity | null): string | null {
 }
 
 const defaultLeaderboardRegion = comp.regions[0] ?? null;
+const defaultTab = matches.length > 0 ? "bracket" : "participants";
 
 const focusgroupTablistAttrs = { focusgroup: "tablist nomemory" } as Record<string, string>;
 const focusgroupStartAttrs = { focusgroupstart: "" } as Record<string, string>;
@@ -244,10 +247,20 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
   data-has-active-vod={String(detail.hasActiveVodRender)}
   data-bracket-sig={bracketSig}
 >
-  <div class="text-dim tabular-mono flex items-center gap-2 text-sm">
-    <a href="/competitions" class="text-muted hover:text-fork">competitions</a>
-    <span>/</span>
-    <span class="text-ink">{comp.slug}</span>
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="text-dim tabular-mono flex items-center gap-2 text-sm">
+      <a href="/competitions" class="text-muted hover:text-fork">competitions</a>
+      <span>/</span>
+      <span class="text-ink">{comp.slug}</span>
+    </div>
+    {canManage && (
+      <a
+        href={`/competitions/${comp.slug}/manage`}
+        class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 border px-3 py-1 text-xs font-semibold no-underline transition-colors hover:no-underline"
+      >
+        Manage / Edit Cup &rarr;
+      </a>
+    )}
   </div>
 
   {noticeMessage && (
@@ -585,7 +598,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
     </div>
   </section>
 
-  {/* Tabs: Bracket, Participants & Seeds, Match History */}
+  {/* Tabs: Participants & Seeds, Bracket, Match History */}
   <div data-comp-tabs class="space-y-4">
     <div
       class="wf-tablist"
@@ -595,25 +608,27 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
     >
       <button
         type="button"
-        id="tab-bracket"
-        class="wf-tab"
-        role="tab"
-        aria-selected="true"
-        data-tab-key="bracket"
-        {...focusgroupStartAttrs}
-      >
-        Bracket
-      </button>
-      <button
-        type="button"
         id="tab-participants"
         class="wf-tab"
         role="tab"
-        aria-selected="false"
-        tabindex="-1"
+        aria-selected={String(defaultTab === "participants")}
+        tabindex={defaultTab === "participants" ? "0" : "-1"}
         data-tab-key="participants"
+        {...(defaultTab === "participants" ? focusgroupStartAttrs : {})}
       >
         Participants &amp; Seeds ({registrations.filter((r) => r.status !== "withdrawn").length})
+      </button>
+      <button
+        type="button"
+        id="tab-bracket"
+        class="wf-tab"
+        role="tab"
+        aria-selected={String(defaultTab === "bracket")}
+        tabindex={defaultTab === "bracket" ? "0" : "-1"}
+        data-tab-key="bracket"
+        {...(defaultTab === "bracket" ? focusgroupStartAttrs : {})}
+      >
+        Bracket
       </button>
       <button
         type="button"
@@ -641,12 +656,119 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
       )}
     </div>
 
+    {/* Participants & Seeds Panel */}
+    <div
+      role="tabpanel"
+      aria-labelledby="tab-participants"
+      tabindex={defaultTab === "participants" ? "0" : undefined}
+      data-tab-panel="participants"
+      {...(defaultTab === "participants" ? {} : hiddenUntilFoundAttrs)}
+    >
+      <div class="border-border bg-surface overflow-hidden border">
+        {sortedRegistrations.length === 0 ? (
+          <div class="text-muted px-4 py-8 text-center text-sm">
+            No players have registered yet.
+          </div>
+        ) : (
+          <div class="overflow-x-auto">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-right">Seed</th>
+                  <th class="text-left">Player</th>
+                  <th class="text-left">Status</th>
+                  <th class="text-right">Rating Snapshot</th>
+                  <th class="text-right">Registered</th>
+                  <th class="text-right">Checked In</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sortedRegistrations.map((reg) => {
+                  const playerLink = getPlayerLink(reg.player);
+                  return (
+                    <tr>
+                      <td class="tabular-mono text-right font-semibold">
+                        {reg.seed !== null ? `#${reg.seed}` : "—"}
+                      </td>
+                      <td>
+                        <div class="inline-flex items-center gap-2">
+                          <CountryFlag code={reg.player.countryCode} />
+                          {playerLink ? (
+                            <a
+                              href={playerLink}
+                              class="text-ink hover:text-fork font-medium no-underline hover:underline"
+                            >
+                              <WarforkName raw={reg.player.nameRaw} />
+                            </a>
+                          ) : (
+                            <span class="font-medium">
+                              <WarforkName raw={reg.player.nameRaw} />
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <span
+                          class:list={[
+                            "tabular-mono inline-block border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
+                            renderRegBadgeClass(reg.status),
+                          ]}
+                        >
+                          {reg.status === "waitlisted" && reg.waitlistPosition !== null
+                            ? `Waitlist #${reg.waitlistPosition}`
+                            : getRegistrationStatusLabel(reg.status)}
+                        </span>
+                        {reg.status === "checked_in" && reg.wasWaitlisted && reg.waitlistPosition !== null && (
+                          <span class="text-dim tabular-mono ml-1 text-[11px]">
+                            (WL #{reg.waitlistPosition})
+                          </span>
+                        )}
+                      </td>
+                      <td class="tabular-mono text-right text-xs">
+                        {reg.seedRatingSnapshot !== null ? (
+                          <span>
+                            <span class="text-ink font-semibold">{reg.seedRatingSnapshot}</span>
+                            {reg.seedRegionSnapshot && (
+                              <span class="text-dim ml-1">
+                                ({getRegionLabel(reg.seedRegionSnapshot)})
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span class="text-dim">Unrated</span>
+                        )}
+                      </td>
+                      <td class="text-muted tabular-mono text-right text-xs">
+                        <time datetime={reg.registeredAt} data-local-time>
+                          {formatUtcTimestamp(reg.registeredAt)}
+                        </time>
+                      </td>
+                      <td class="text-muted tabular-mono text-right text-xs">
+                        {reg.checkedInAt ? (
+                          <time datetime={reg.checkedInAt} data-local-time>
+                            {formatUtcTimestamp(reg.checkedInAt)}
+                          </time>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+
     {/* Bracket Panel */}
     <div
       role="tabpanel"
       aria-labelledby="tab-bracket"
-      tabindex="0"
+      tabindex={defaultTab === "bracket" ? "0" : undefined}
       data-tab-panel="bracket"
+      {...(defaultTab === "bracket" ? {} : hiddenUntilFoundAttrs)}
     >
       {matches.length === 0 ? (
         <div class="border-border bg-surface text-muted border px-4 py-8 text-center text-sm">
@@ -856,111 +978,6 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
           </p>
         </div>
       )}
-    </div>
-
-    {/* Participants & Seeds Panel */}
-    <div
-      role="tabpanel"
-      aria-labelledby="tab-participants"
-      data-tab-panel="participants"
-      {...hiddenUntilFoundAttrs}
-    >
-      <div class="border-border bg-surface overflow-hidden border">
-        {sortedRegistrations.length === 0 ? (
-          <div class="text-muted px-4 py-8 text-center text-sm">
-            No players have registered yet.
-          </div>
-        ) : (
-          <div class="overflow-x-auto">
-            <table class="wf-table">
-              <thead>
-                <tr>
-                  <th class="text-right">Seed</th>
-                  <th class="text-left">Player</th>
-                  <th class="text-left">Status</th>
-                  <th class="text-right">Rating Snapshot</th>
-                  <th class="text-right">Registered</th>
-                  <th class="text-right">Checked In</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sortedRegistrations.map((reg) => {
-                  const playerLink = getPlayerLink(reg.player);
-                  return (
-                    <tr>
-                      <td class="tabular-mono text-right font-semibold">
-                        {reg.seed !== null ? `#${reg.seed}` : "—"}
-                      </td>
-                      <td>
-                        <div class="inline-flex items-center gap-2">
-                          <CountryFlag code={reg.player.countryCode} />
-                          {playerLink ? (
-                            <a
-                              href={playerLink}
-                              class="text-ink hover:text-fork font-medium no-underline hover:underline"
-                            >
-                              <WarforkName raw={reg.player.nameRaw} />
-                            </a>
-                          ) : (
-                            <span class="font-medium">
-                              <WarforkName raw={reg.player.nameRaw} />
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td>
-                        <span
-                          class:list={[
-                            "tabular-mono inline-block border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
-                            renderRegBadgeClass(reg.status),
-                          ]}
-                        >
-                          {reg.status === "waitlisted" && reg.waitlistPosition !== null
-                            ? `Waitlist #${reg.waitlistPosition}`
-                            : getRegistrationStatusLabel(reg.status)}
-                        </span>
-                        {reg.status === "checked_in" && reg.wasWaitlisted && reg.waitlistPosition !== null && (
-                          <span class="text-dim tabular-mono ml-1 text-[11px]">
-                            (WL #{reg.waitlistPosition})
-                          </span>
-                        )}
-                      </td>
-                      <td class="tabular-mono text-right text-xs">
-                        {reg.seedRatingSnapshot !== null ? (
-                          <span>
-                            <span class="text-ink font-semibold">{reg.seedRatingSnapshot}</span>
-                            {reg.seedRegionSnapshot && (
-                              <span class="text-dim ml-1">
-                                ({getRegionLabel(reg.seedRegionSnapshot)})
-                              </span>
-                            )}
-                          </span>
-                        ) : (
-                          <span class="text-dim">Unrated</span>
-                        )}
-                      </td>
-                      <td class="text-muted tabular-mono text-right text-xs">
-                        <time datetime={reg.registeredAt} data-local-time>
-                          {formatUtcTimestamp(reg.registeredAt)}
-                        </time>
-                      </td>
-                      <td class="text-muted tabular-mono text-right text-xs">
-                        {reg.checkedInAt ? (
-                          <time datetime={reg.checkedInAt} data-local-time>
-                            {formatUtcTimestamp(reg.checkedInAt)}
-                          </time>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
     </div>
 
     {/* Match History Panel */}

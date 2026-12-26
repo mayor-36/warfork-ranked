@@ -140,6 +140,9 @@ const {
 const { GET: getManageVods } = await import(
   "../src/pages/competitions/[slug]/manage/vods.js"
 );
+const { GET: getManagePlayers } = await import(
+  "../src/pages/competitions/[slug]/manage/players.js"
+);
 const { GET: getAdminCompPlayers } = await import(
   "../src/pages/admin/competitions/players.js"
 );
@@ -1359,6 +1362,154 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       { ceremonialDmMinPlayersGt: 10 },
     );
     expect(okRes).toEqual({ ok: true });
+
+    // Check-in window & seeding mode updates succeed before bracket lock
+    const editDb = makeScriptedDb([]);
+    const editRes = await updateCupSettingsOp(
+      editDb.db,
+      baseComp,
+      baseSettings,
+      { checkInMinutes: 45, seedingMode: "manual" },
+    );
+    expect(editRes).toEqual({ ok: true });
+    expect(editDb.updates[1]?.values).toMatchObject({
+      seedingMode: "manual",
+    });
+  });
+
+  it("elevates site staff logged in via Steam player session and allows co-admins onto Host Console", async () => {
+    // Site staff with only Steam player session (no admin cookie)
+    authMockState.hasPlayerCookie = true;
+    authMockState.playerSession = {
+      steamId: STAFF_ID,
+      csrfToken: "player-staff-csrf",
+      tokenHash: "ph",
+      expiresAt: new Date(Date.now() + 60_000),
+    };
+    authMockState.adminDb = makeScriptedDb([
+      [{ role: "operator", label: "Site Admin", isActive: true }],
+    ]).db;
+
+    const staffHostRes = await authorizeHostConsole({
+      request: new Request(`${SITE}/competitions/manage`),
+    });
+    expect(staffHostRes.ok).toBe(true);
+    if (staffHostRes.ok) {
+      expect(staffHostRes.access.mode).toBe("staff");
+      expect(staffHostRes.canCreateCup).toBe(true);
+      expect(
+        verifyManageFormCsrf(
+          staffHostRes.access,
+          makeFormData({ _csrf: "player-staff-csrf" }),
+        ),
+      ).toBe(true);
+    }
+
+    // Co-admin without competition_host_permissions can still open Host Console with canCreateCup: false
+    authMockState.playerSession = {
+      steamId: COADMIN_ID,
+      csrfToken: "coadmin-csrf",
+      tokenHash: "ch",
+      expiresAt: new Date(Date.now() + 60_000),
+    };
+    authMockState.adminDb = makeScriptedDb([]).db;
+    authMockState.playerDb = makeScriptedDb([
+      [], // no host permission row
+      [{ competitionId: 10 }], // co-admin row
+      [], // created competitions row
+    ]).db;
+
+    const coAdminConsole = await authorizeHostConsole({
+      request: new Request(`${SITE}/competitions/manage`),
+    });
+    expect(coAdminConsole.ok).toBe(true);
+    if (coAdminConsole.ok) {
+      expect(coAdminConsole.access.mode).toBe("player");
+      expect(coAdminConsole.canCreateCup).toBe(false);
+    }
+  });
+
+  it("authorizes /competitions/[slug]/manage/players for hosts & staff and filters obscured names for non-staff", async () => {
+    // 401 when unauthenticated
+    authMockState.hasPlayerCookie = false;
+    authMockState.playerSession = null;
+    authMockState.adminSession = null;
+    const unauthRes = await getManagePlayers({
+      request: new Request(`${SITE}/competitions/winter-eu-1/manage/players?q=alpha`),
+      url: new URL(`${SITE}/competitions/winter-eu-1/manage/players?q=alpha`),
+      params: { slug: "winter-eu-1" },
+    } as never);
+    expect(unauthRes.status).toBe(401);
+
+    // 200 for cup creator searching players, hiding obscured player matched by name
+    authMockState.hasPlayerCookie = true;
+    authMockState.playerSession = {
+      steamId: HOST_ID,
+      csrfToken: "host-csrf",
+      tokenHash: "hh",
+      expiresAt: new Date(Date.now() + 60_000),
+    };
+    authMockState.adminDb = makeScriptedDb([]).db;
+    authMockState.playerDb = makeScriptedDb([
+      // authorizeCompetitionManage: competition lookup
+      [{
+        id: 10,
+        slug: "winter-eu-1",
+        type: "cup",
+        title: "Winter EU",
+        description: null,
+        gametype: "duel",
+        superRegion: "eu",
+        regions: ["eu-west"],
+        mappoolSlugs: ["wfdm2"],
+        startsAt: new Date(),
+        endsAt: null,
+        status: "registration",
+        createdBySteamId: HOST_ID,
+        winnerSteamId: null,
+        runnerUpSteamId: null,
+        thirdPlaceSteamId: null,
+        startedAt: null,
+        completedAt: null,
+      }],
+      // players search query
+      [
+        {
+          steamId: P1,
+          latestName: "AlphaRaw",
+          latestNameRaw: "AlphaRaw",
+          preferredNameClean: "AlphaPro",
+          lastSeenAt: new Date(),
+        },
+        {
+          steamId: P2,
+          latestName: "AlphaObscured",
+          latestNameRaw: "AlphaObscured",
+          preferredNameClean: null,
+          lastSeenAt: new Date(),
+        },
+      ],
+      // loadPublicModerationContext: rules, allowlist, playerModeration, playerBans, playerProfiles
+      [],
+      [],
+      [{ steamId: P2, obscureName: true, lockSocials: false, lockProfile: false, displayNameOverride: "Player" }],
+      [],
+      [{ steamId: P1, countryCode: null, countryCodeOverridden: false, preferredNameRaw: "AlphaPro", preferredNameClean: "AlphaPro", twitchHandle: null, youtubeUrl: null, defaultRegion: null }],
+    ]).db;
+
+    const hostRes = await getManagePlayers({
+      request: new Request(`${SITE}/competitions/winter-eu-1/manage/players?q=Alpha`),
+      url: new URL(`${SITE}/competitions/winter-eu-1/manage/players?q=Alpha`),
+      params: { slug: "winter-eu-1" },
+    } as never);
+    expect(hostRes.status).toBe(200);
+    const body = await hostRes.json();
+    expect(body.items).toHaveLength(1);
+    expect(body.items[0]).toMatchObject({
+      steamId: P1,
+      displayName: "AlphaPro",
+      latestName: "AlphaRaw",
+    });
   });
 });
 

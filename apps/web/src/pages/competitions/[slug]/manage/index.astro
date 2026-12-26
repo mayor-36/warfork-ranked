@@ -1773,7 +1773,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                 <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                 <input type="hidden" name="action" value="update_settings" />
 
-                <div class="grid gap-4 md:grid-cols-2">
+                <div class="grid gap-4 md:grid-cols-3">
                   <div>
                     <label for="edit-title" class="text-muted block text-xs">Title</label>
                     <input
@@ -1796,6 +1796,18 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                       class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
                   </div>
+                  <div>
+                    <label for="edit-checkin-mins" class="text-muted block text-xs">Check-In Window (min)</label>
+                    <input
+                      id="edit-checkin-mins"
+                      name="checkInMinutes"
+                      type="number"
+                      min="5"
+                      max="240"
+                      value={prevCheckInMins}
+                      class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
                 </div>
 
                 <div>
@@ -1811,20 +1823,35 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
 
                 {!locked && (
                   <>
-                    <div class="grid gap-4 md:grid-cols-3">
+                    <div class="grid gap-4 md:grid-cols-2">
                       <fieldset class="border-border border p-2.5 text-xs">
                         <legend class="text-muted px-1 uppercase">Format</legend>
                         <div class="flex flex-wrap gap-3">
-                          <label class="flex items-center gap-1.5">
+                          <label class="flex cursor-pointer items-center gap-1.5">
                             <input type="radio" name="format" value="double_elim" checked={settings.format === "double_elim"} data-cup-format-radio />
                             <span>Double Elim</span>
                           </label>
-                          <label class="flex items-center gap-1.5">
+                          <label class="flex cursor-pointer items-center gap-1.5">
                             <input type="radio" name="format" value="single_elim" checked={settings.format === "single_elim"} data-cup-format-radio />
                             <span>Single Elim</span>
                           </label>
                         </div>
                       </fieldset>
+                      <fieldset class="border-border border p-2.5 text-xs">
+                        <legend class="text-muted px-1 uppercase">Seeding Mode</legend>
+                        <div class="flex flex-wrap gap-3">
+                          <label class="flex cursor-pointer items-center gap-1.5">
+                            <input type="radio" name="seedingMode" value="auto_ordinal" checked={settings.seedingMode === "auto_ordinal"} />
+                            <span>Auto (OpenSkill ordinal)</span>
+                          </label>
+                          <label class="flex cursor-pointer items-center gap-1.5">
+                            <input type="radio" name="seedingMode" value="manual" checked={settings.seedingMode === "manual"} />
+                            <span>Manual</span>
+                          </label>
+                        </div>
+                      </fieldset>
+                    </div>
+                    <div class="grid gap-4 md:grid-cols-2">
                       <div>
                         <label for="edit-min" class="text-muted block text-xs">Min Players</label>
                         <input id="edit-min" name="minPlayers" type="number" min="2" max="128" value={settings.minPlayers} class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2 py-1 text-sm" />
@@ -2150,6 +2177,36 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                 <form method="post" class="flex flex-wrap items-end gap-2 text-xs">
                   <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                   <input type="hidden" name="action" value="add_admin" />
+                  <div class="relative w-64 max-w-full">
+                    <label for="add-admin-player-search" class="text-muted block">Search player by name</label>
+                    <input
+                      id="add-admin-player-search"
+                      type="search"
+                      autocomplete="off"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                      placeholder="Type Warfork Ranked name…"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded="false"
+                      aria-controls="add-admin-player-results"
+                      data-manage-player-search
+                      data-search-url={`/competitions/${encodeURIComponent(comp.slug)}/manage/players`}
+                      data-target-input="add-admin-steamid"
+                      data-results-id="add-admin-player-results"
+                      data-status-id="add-admin-player-status"
+                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1 text-xs"
+                    />
+                    <div
+                      id="add-admin-player-results"
+                      role="listbox"
+                      aria-label="Co-admin player suggestions"
+                      hidden
+                      class="border-border bg-surface-alt absolute z-20 mt-1 max-h-56 w-full overflow-y-auto border shadow-lg"
+                    ></div>
+                    <span id="add-admin-player-status" role="status" aria-live="polite" class="sr-only"></span>
+                  </div>
                   <div>
                     <label for="add-admin-steamid" class="text-muted block">SteamID64</label>
                     <input
@@ -2157,6 +2214,9 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                       name="steamId"
                       required
                       pattern="7656119[0-9]{10}"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
                       placeholder="76561198000000001"
                       class="border-border bg-canvas text-ink tabular-mono mt-1 border px-2.5 py-1 text-xs"
                     />
@@ -2396,14 +2456,48 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                   Roster ({detail.registrations.length})
                 </h2>
                 {!locked && (
-                  <form method="post" class="flex flex-wrap items-center gap-2 text-xs">
+                  <form method="post" class="flex flex-wrap items-end gap-2 text-xs">
                     <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                     <input type="hidden" name="action" value="add_player" />
+                    <div class="relative w-56 max-w-full">
+                      <label for="add-roster-player-search" class="sr-only">Search player by name</label>
+                      <input
+                        id="add-roster-player-search"
+                        type="search"
+                        autocomplete="off"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        placeholder="Search player name…"
+                        role="combobox"
+                        aria-autocomplete="list"
+                        aria-expanded="false"
+                        aria-controls="add-roster-player-results"
+                        data-manage-player-search
+                        data-search-url={`/competitions/${encodeURIComponent(comp.slug)}/manage/players`}
+                        data-target-input="add-roster-steamid"
+                        data-results-id="add-roster-player-results"
+                        data-status-id="add-roster-player-status"
+                        class="border-border bg-canvas text-ink w-full border px-2.5 py-1 text-xs"
+                      />
+                      <div
+                        id="add-roster-player-results"
+                        role="listbox"
+                        aria-label="Roster player suggestions"
+                        hidden
+                        class="border-border bg-surface-alt absolute z-20 mt-1 max-h-56 w-full overflow-y-auto border shadow-lg"
+                      ></div>
+                      <span id="add-roster-player-status" role="status" aria-live="polite" class="sr-only"></span>
+                    </div>
                     <input
+                      id="add-roster-steamid"
                       name="steamId"
                       required
                       pattern="7656119[0-9]{10}"
-                      placeholder="Add SteamID64"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                      placeholder="SteamID64"
                       aria-label="Add player SteamID64"
                       class="border-border bg-canvas text-ink tabular-mono border px-2.5 py-1 text-xs"
                     />
@@ -2723,10 +2817,10 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                                           aria-label={`Override map ${idx + 1} for ${m.matchKey}`}
                                           class="border-border bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
                                         >
-                                          {comp.mappoolSlugs.map((slug) => (
+                                          {[...comp.mappoolSlugs].sort((a, b) => a.localeCompare(b)).map((slug, _i, sortedPool) => (
                                             <option
                                               value={slug}
-                                              selected={(m.veto?.pickedMaps[idx] ?? comp.mappoolSlugs[idx]) === slug}
+                                              selected={(m.veto?.pickedMaps[idx] ?? sortedPool[idx]) === slug}
                                             >
                                               {slug}
                                             </option>

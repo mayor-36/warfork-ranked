@@ -972,4 +972,177 @@
     if (activeInput instanceof HTMLInputElement) activeInput.checked = isActive;
     if (noteInput instanceof HTMLInputElement) noteInput.value = note;
   });
+
+  // 7. Reusable player-name autocomplete on /competitions/[slug]/manage (Co-Admins & Add Player)
+  document.querySelectorAll("[data-manage-player-search]").forEach((input) => {
+    if (!(input instanceof HTMLInputElement)) return;
+    const searchUrl = input.getAttribute("data-search-url");
+    const targetInputId = input.getAttribute("data-target-input");
+    const resultsId = input.getAttribute("data-results-id");
+    const statusId = input.getAttribute("data-status-id");
+    if (!searchUrl || !targetInputId || !resultsId) return;
+
+    const resultsEl = document.getElementById(resultsId);
+    const statusEl = statusId ? document.getElementById(statusId) : null;
+    if (!(resultsEl instanceof HTMLElement)) return;
+
+    let timer = 0;
+    let reqSeq = 0;
+    let activeIdx = -1;
+    let currentItems = [];
+
+    const closeResults = () => {
+      resultsEl.replaceChildren();
+      resultsEl.hidden = true;
+      input.setAttribute("aria-expanded", "false");
+      input.removeAttribute("aria-activedescendant");
+      activeIdx = -1;
+      currentItems = [];
+    };
+
+    const setActive = (nextIdx) => {
+      const options = Array.from(resultsEl.querySelectorAll('[role="option"]'));
+      if (options.length === 0) {
+        activeIdx = -1;
+        input.removeAttribute("aria-activedescendant");
+        return;
+      }
+      activeIdx = ((nextIdx % options.length) + options.length) % options.length;
+      options.forEach((opt, i) => {
+        const selected = i === activeIdx;
+        opt.setAttribute("aria-selected", String(selected));
+        opt.classList.toggle("bg-surface", selected);
+        if (selected && opt.id) {
+          input.setAttribute("aria-activedescendant", opt.id);
+        }
+      });
+    };
+
+    const chooseItem = (item) => {
+      const targetInput = document.getElementById(targetInputId);
+      if (targetInput instanceof HTMLInputElement) {
+        targetInput.value = item.steamId;
+        targetInput.focus();
+      }
+      const label = item.displayName || item.preferredNameClean || item.latestName || item.steamId;
+      input.value = `${label} (${item.steamId})`;
+      closeResults();
+      if (statusEl instanceof HTMLElement) {
+        statusEl.textContent = `Selected ${label}.`;
+      }
+    };
+
+    input.addEventListener("input", () => {
+      window.clearTimeout(timer);
+      const q = input.value.trim();
+
+      if (/^7656119\d{10}$/.test(q)) {
+        const targetInput = document.getElementById(targetInputId);
+        if (targetInput instanceof HTMLInputElement) {
+          targetInput.value = q;
+        }
+      }
+
+      if (q.length < 2) {
+        closeResults();
+        if (statusEl instanceof HTMLElement) statusEl.textContent = "";
+        return;
+      }
+
+      const seq = ++reqSeq;
+      timer = window.setTimeout(async () => {
+        try {
+          const resp = await fetch(`${searchUrl}?q=${encodeURIComponent(q)}`, {
+            credentials: "same-origin",
+            headers: { Accept: "application/json" },
+          });
+          if (seq !== reqSeq || !resp.ok) return;
+          const data = await resp.json();
+          const items = Array.isArray(data?.items) ? data.items : [];
+          if (seq !== reqSeq) return;
+
+          resultsEl.replaceChildren();
+          currentItems = items;
+          activeIdx = -1;
+
+          if (items.length === 0) {
+            resultsEl.hidden = true;
+            input.setAttribute("aria-expanded", "false");
+            input.removeAttribute("aria-activedescendant");
+            if (statusEl instanceof HTMLElement) {
+              statusEl.textContent = "No matching players found.";
+            }
+            return;
+          }
+
+          items.forEach((item, idx) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.id = `${resultsId}-opt-${idx}`;
+            btn.setAttribute("role", "option");
+            btn.setAttribute("aria-selected", "false");
+            btn.className =
+              "hover:bg-surface flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs";
+
+            const leftWrap = document.createElement("span");
+            leftWrap.className = "min-w-0 truncate";
+            const primary = document.createElement("span");
+            primary.className = "text-ink font-medium";
+            const displayName =
+              item.displayName || item.preferredNameClean || item.latestName || item.steamId;
+            primary.textContent = displayName;
+            leftWrap.append(primary);
+            if (item.latestName && item.latestName !== displayName) {
+              const alias = document.createElement("span");
+              alias.className = "text-dim ml-1.5";
+              alias.textContent = `(${item.latestName})`;
+              leftWrap.append(alias);
+            }
+
+            const right = document.createElement("span");
+            right.className = "tabular-mono text-dim shrink-0";
+            right.textContent = item.steamId;
+
+            btn.append(leftWrap, right);
+            btn.addEventListener("click", () => chooseItem(item));
+            resultsEl.appendChild(btn);
+          });
+
+          resultsEl.hidden = false;
+          input.setAttribute("aria-expanded", "true");
+          if (statusEl instanceof HTMLElement) {
+            statusEl.textContent = `${items.length} player${items.length === 1 ? "" : "s"} found.`;
+          }
+        } catch {
+          // Ignore transient fetch errors
+        }
+      }, 220);
+    });
+
+    input.addEventListener("keydown", (event) => {
+      if (resultsEl.hidden || currentItems.length === 0) return;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setActive(activeIdx + 1);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setActive(activeIdx <= 0 ? currentItems.length - 1 : activeIdx - 1);
+      } else if (event.key === "Enter" && !event.isComposing && activeIdx >= 0) {
+        event.preventDefault();
+        const chosen = currentItems[activeIdx];
+        if (chosen) chooseItem(chosen);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        closeResults();
+      }
+    });
+
+    document.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (!input.contains(target) && !resultsEl.contains(target)) {
+        closeResults();
+      }
+    });
+  });
 })();

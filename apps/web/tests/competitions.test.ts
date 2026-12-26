@@ -1077,9 +1077,57 @@ describe("player cup registration, waitlist, withdraw & check-in POST handlers",
       checkedInAt: null,
     });
   });
+
+  it("redirects back to /competitions with filters when returnTo is valid, and rejects unsafe returnTo", async () => {
+    const { sanitizeCompetitionReturnPath } = await import(
+      "../src/lib/competitions/actionAuth.js"
+    );
+    expect(sanitizeCompetitionReturnPath("/competitions", "winter-eu-1")).toBe(
+      "/competitions",
+    );
+    expect(
+      sanitizeCompetitionReturnPath(
+        "/competitions?status=upcoming&super_region=eu&notice=old",
+        "winter-eu-1",
+      ),
+    ).toBe("/competitions?status=upcoming&super_region=eu");
+    expect(
+      sanitizeCompetitionReturnPath("https://evil.example/competitions", "winter-eu-1"),
+    ).toBe("/competitions/winter-eu-1");
+    expect(
+      sanitizeCompetitionReturnPath("//evil.example/competitions", "winter-eu-1"),
+    ).toBe("/competitions/winter-eu-1");
+    expect(
+      sanitizeCompetitionReturnPath("/admin/competitions", "winter-eu-1"),
+    ).toBe("/competitions/winter-eu-1");
+
+    const openMock = createMutatingMockDb([
+      [{ id: 10, type: "cup", status: "registration" }],
+      [{ maxPlayers: 16, bracketGeneratedAt: null }],
+      [{ id: 77, status: "registered", wasWaitlisted: false }],
+    ]);
+    mockPlayerState.txDb = openMock.db;
+
+    const redirectRes = await postCompetitionRegister({
+      params: { slug: "winter-eu-1" },
+      request: makeFormRequest(
+        "/competitions/winter-eu-1/register",
+        {
+          _csrf: "good-csrf",
+          action: "withdraw",
+          returnTo: "/competitions?status=upcoming",
+        },
+        false,
+      ),
+    } as never);
+    expect(redirectRes.status).toBe(303);
+    expect(redirectRes.headers.get("Location")).toBe(
+      "/competitions?status=upcoming&notice=withdrawn",
+    );
+  });
 });
 
-describe("strict CSP compliance for Chunk 5 templates and scripts", () => {
+describe("competition page structure & strict CSP compliance", () => {
   const astroFiles = [
     "src/pages/competitions/index.astro",
     "src/pages/competitions/[slug].astro",
@@ -1088,7 +1136,27 @@ describe("strict CSP compliance for Chunk 5 templates and scripts", () => {
   const jsFiles = [
     "public/js/competition-time.js",
     "public/js/competition-detail.js",
+    "public/js/competition-list.js",
   ];
+
+  it("places Participants & Seeds tab before Bracket with smart default and shows all maps alphabetically on /competitions", () => {
+    const cupDetail = readFileSync(
+      resolve(WEB_ROOT, "src/components/competitions/CupDetail.astro"),
+      "utf8",
+    );
+    const participantsTabIdx = cupDetail.indexOf('id="tab-participants"');
+    const bracketTabIdx = cupDetail.indexOf('id="tab-bracket"');
+    expect(participantsTabIdx).toBeGreaterThan(-1);
+    expect(bracketTabIdx).toBeGreaterThan(participantsTabIdx);
+    expect(cupDetail).toContain('const defaultTab = matches.length > 0 ? "bracket" : "participants";');
+
+    const compList = readFileSync(
+      resolve(WEB_ROOT, "src/pages/competitions/index.astro"),
+      "utf8",
+    );
+    expect(compList).toContain('Cache-Control", "no-store, private"');
+    expect(compList).not.toContain("slugs.slice(0, 4)");
+  });
 
   it("contains zero inline <script> tags, zero inline style attributes, and zero inline event handlers", () => {
     for (const rel of astroFiles) {
