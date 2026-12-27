@@ -12,6 +12,7 @@ import {
   CUP_BEST_OF_VALUES,
   CUP_CEREMONIAL_DM_STATUSES,
   CUP_GRAND_FINAL_MODES,
+  CUP_STOCK_WFDM_MAPS,
   CUP_VETO_MODES,
   CUP_VETO_RECORDED_VENUES,
   CUP_VETO_STATUSES,
@@ -24,6 +25,7 @@ import {
   initializeVetoState,
   internalServerMapsSyncSchema,
   internalVetoEventSchema,
+  isStockWfdmMap,
   isVetoComplete,
   maxRequiredMapsForCup,
   planMatchAdvancement,
@@ -86,6 +88,22 @@ describe("Phase 6B constants & Bo7 / 1-map advantage helpers", () => {
     ]);
     expect(CUP_VETO_STATUSES).toEqual(["pending", "in_progress", "completed"]);
     expect(CUP_VETO_RECORDED_VENUES).toEqual(["discord", "ingame", "manual"]);
+  });
+
+  it("exposes all 20 stock wfdm1-wfdm20 maps in natural order and validates via isStockWfdmMap", () => {
+    const slugs = CUP_STOCK_WFDM_MAPS.map((m) => m.slug);
+    expect(slugs).toEqual(Array.from({ length: 20 }, (_, i) => `wfdm${i + 1}`));
+    expect(new Set(slugs).size).toBe(20);
+    for (const m of CUP_STOCK_WFDM_MAPS) {
+      expect(m.displayName.trim().length).toBeGreaterThan(0);
+    }
+    expect(isStockWfdmMap("wfdm17")).toBe(true);
+    expect(isStockWfdmMap("WFDM20")).toBe(true);
+    expect(isStockWfdmMap(" wfdm4 ")).toBe(true);
+    expect(isStockWfdmMap("wfdm21")).toBe(false);
+    expect(isStockWfdmMap("wfdm0")).toBe(false);
+    expect(isStockWfdmMap("wfca1")).toBe(false);
+    expect(isStockWfdmMap("wfdm3beta")).toBe(false);
   });
 
   it("computes getMaxMapsForMatch and maxRequiredMapsForCup accurately", () => {

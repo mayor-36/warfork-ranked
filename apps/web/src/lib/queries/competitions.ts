@@ -757,7 +757,12 @@ export async function getPublicCompetitionDetail(
         checkedInAt: cupRegistrations.checkedInAt,
       })
       .from(cupRegistrations)
-      .where(eq(cupRegistrations.competitionId, comp.id))
+      .where(
+        and(
+          eq(cupRegistrations.competitionId, comp.id),
+          ne(cupRegistrations.status, "withdrawn"),
+        ),
+      )
       .orderBy(asc(cupRegistrations.registeredAt), asc(cupRegistrations.id)),
     db
       .select({
@@ -1287,8 +1292,9 @@ export async function getPublicCompetitionDetail(
     vods: vodsByCupMatchId.get(m.id) ?? [],
   }));
 
-  const waitlistPositions = computeWaitlistPositions(regRows);
-  const publicRegistrations: PublicCupRegistrationItem[] = regRows.map((r) => ({
+  const activeRegRows = regRows.filter((r) => r.status !== "withdrawn");
+  const waitlistPositions = computeWaitlistPositions(activeRegRows);
+  const publicRegistrations: PublicCupRegistrationItem[] = activeRegRows.map((r) => ({
     id: r.id,
     player: resolveIdentity(r.steamId, playerNames, modCtx)!,
     status: r.status as CupRegistrationStatus,
@@ -1307,7 +1313,7 @@ export async function getPublicCompetitionDetail(
   let registeredCount = 0;
   let checkedInCount = 0;
   let waitlistCount = 0;
-  for (const r of regRows) {
+  for (const r of activeRegRows) {
     if (r.status === "registered") {
       registeredCount++;
       if (!r.wasWaitlisted) mainCount++;

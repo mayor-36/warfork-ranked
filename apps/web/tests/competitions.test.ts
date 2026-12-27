@@ -591,6 +591,18 @@ describe("waitlist ordering & public competition queries/APIs", () => {
           registeredAt: new Date("2026-12-28T10:01:00Z"),
           checkedInAt: new Date("2026-12-29T17:36:00Z"),
         },
+        {
+          id: 3,
+          steamId: "76561198000000099",
+          status: "withdrawn",
+          wasWaitlisted: false,
+          seed: null,
+          seedOrdinalSnapshot: null,
+          seedRatingSnapshot: null,
+          seedRegionSnapshot: null,
+          registeredAt: new Date("2026-12-28T10:02:00Z"),
+          checkedInAt: null,
+        },
       ],
       // 4. cupMatches
       [
@@ -792,6 +804,9 @@ describe("waitlist ordering & public competition queries/APIs", () => {
 
     const detail = await getPublicCompetitionDetail(mockDb, "spring-eu-cup");
     expect(detail).not.toBeNull();
+    expect(detail!.registrations).toHaveLength(2);
+    expect(detail!.registrations.every((r) => r.status !== "withdrawn")).toBe(true);
+    expect(detail!.competition.cup?.mainCount).toBe(2);
     expect(detail!.servers).toHaveLength(1);
     expect(detail!.servers[0]?.region).toBe("eu-west"); // NA server filtered out
 
@@ -1149,6 +1164,8 @@ describe("competition page structure & strict CSP compliance", () => {
     expect(participantsTabIdx).toBeGreaterThan(-1);
     expect(bracketTabIdx).toBeGreaterThan(participantsTabIdx);
     expect(cupDetail).toContain('const defaultTab = matches.length > 0 ? "bracket" : "participants";');
+    expect(cupDetail).toContain('.filter((r) => r.status !== "withdrawn")');
+    expect(cupDetail).toContain("Participants &amp; Seeds ({sortedRegistrations.length})");
 
     const compList = readFileSync(
       resolve(WEB_ROOT, "src/pages/competitions/index.astro"),

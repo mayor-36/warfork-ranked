@@ -1249,7 +1249,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
     expect(okOverrideDb.executedSql).toHaveLength(1); // pg_notify veto_completed
   });
 
-  it("groups ranked pool vs other server-installed maps by region and annotates partial availability", () => {
+  it("groups ranked pool, stock wfdm maps, and other server-installed maps by region without duplicates", () => {
     const catalog = buildServerMapsCatalog(
       [
         { slug: "wfdm2", displayName: "dream on" },
@@ -1268,17 +1268,25 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       "wfdm2 — dream on",
       "wfdm12 — courtyard (1/2 servers)",
     ]);
+    // 20 stock wfdm maps minus the 2 already in rankedMaps (wfdm2, wfdm12) = 18 in natural order
+    expect(euChoices.stockDmMaps).toHaveLength(18);
+    expect(euChoices.stockDmMaps[0]?.slug).toBe("wfdm1");
+    expect(euChoices.stockDmMaps[euChoices.stockDmMaps.length - 1]?.slug).toBe("wfdm20");
+    expect(euChoices.stockDmMaps.some((m) => m.slug === "wfdm2" || m.slug === "wfdm12")).toBe(false);
+    expect(euChoices.stockDmMaps.find((m) => m.slug === "wfdm17")?.label).toBe(
+      "wfdm17 — Le Toxiquet",
+    );
+    // wfdm17 is in stockDmMaps, so otherServerMaps only includes non-ranked, non-stock maps
     expect(euChoices.otherServerMaps.map((m) => m.label)).toEqual([
       "big_ffa (1/2 servers)",
-      "wfdm17",
     ]);
   });
 
-  it("startCeremonialDmOp accepts an inline server-installed map override and rejects unavailable maps", async () => {
-    // 1. Not in maps table (select #1 empty), found in servers.installed_maps (select #2 hit)
-    const okDb = makeScriptedDb([[], [{ id: 7 }]]);
-    const okRes = await startCeremonialDmOp(
-      okDb.db,
+  it("startCeremonialDmOp accepts stock wfdm maps and custom server-installed maps and rejects unavailable maps", async () => {
+    // 1. Stock wfdm map succeeds without requiring a maps table or servers.installed_maps row
+    const stockDb = makeScriptedDb([]);
+    const stockRes = await startCeremonialDmOp(
+      stockDb.db,
       { id: 1, status: "check_in_closed", mappoolSlugs: ["wfdm2"], regions: ["eu-west"] },
       {
         ceremonialDmEnabled: true,
@@ -1288,11 +1296,27 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       },
       { overrideMapSlug: "WFDM17" },
     );
-    expect(okRes).toEqual({ ok: true, data: { mapName: "wfdm17" } });
+    expect(stockRes).toEqual({ ok: true, data: { mapName: "wfdm17" } });
     // Updates cup_settings.ceremonialDmMap and competitions.status
-    expect(okDb.updates.length).toBeGreaterThanOrEqual(2);
+    expect(stockDb.updates.length).toBeGreaterThanOrEqual(2);
 
-    // 2. Neither in maps table nor on any regional server -> invalid_map
+    // 2. Non-stock custom map not in maps table (select #1 empty), found in servers.installed_maps (select #2 hit)
+    const customDb = makeScriptedDb([[], [{ id: 7 }]]);
+    const customRes = await startCeremonialDmOp(
+      customDb.db,
+      { id: 1, status: "check_in_closed", mappoolSlugs: ["wfdm2"], regions: ["eu-west"] },
+      {
+        ceremonialDmEnabled: true,
+        ceremonialDmMap: "wfdm2",
+        ceremonialDmTimeLimitMin: 10,
+        bracketGeneratedAt: null,
+      },
+      { overrideMapSlug: "big_ffa" },
+    );
+    expect(customRes).toEqual({ ok: true, data: { mapName: "big_ffa" } });
+    expect(customDb.updates.length).toBeGreaterThanOrEqual(2);
+
+    // 3. Neither stock wfdm, active map, nor on any regional server -> invalid_map
     const badDb = makeScriptedDb([[], []]);
     const badRes = await startCeremonialDmOp(
       badDb.db,
@@ -1369,12 +1393,23 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       editDb.db,
       baseComp,
       baseSettings,
-      { checkInMinutes: 45, seedingMode: "manual" },
+      { checkInMinutes: 45, seedingMode: "manual", ceremonialDmMap: "wfdm17" },
     );
     expect(editRes).toEqual({ ok: true });
     expect(editDb.updates[1]?.values).toMatchObject({
       seedingMode: "manual",
+      ceremonialDmMap: "wfdm17",
     });
+
+    // Non-ranked stock wfdm map is still rejected in Duel mappoolSlugs
+    const badPoolDb = makeScriptedDb([[{ slug: "wfdm2" }]]);
+    const badPoolRes = await updateCupSettingsOp(
+      badPoolDb.db,
+      baseComp,
+      baseSettings,
+      { mappoolSlugs: ["wfdm2", "wfdm17"] },
+    );
+    expect(badPoolRes).toMatchObject({ ok: false, code: "invalid_map" });
   });
 
   it("elevates site staff logged in via Steam player session and allows co-admins onto Host Console", async () => {

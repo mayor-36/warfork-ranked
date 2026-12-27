@@ -14,6 +14,7 @@ import {
   generateDoubleElimBracket,
   generateSingleElimBracket,
   getMaxMapsForMatch,
+  isStockWfdmMap,
   isValidRegion,
   maxRequiredMapsForCup,
   normalizeMapSlug,
@@ -159,6 +160,10 @@ async function verifyAvailableDmMap(
   const normalized = normalizeMapSlug(slug);
   if (!normalized) return false;
 
+  if (isStockWfdmMap(normalized)) {
+    return true;
+  }
+
   const activeMapRows = await tx
     .select({ slug: maps.slug })
     .from(maps)
@@ -283,7 +288,7 @@ export async function createCupCompetitionOp(
         ok: false,
         code: "invalid_map",
         detail:
-          "Selected Ceremonial DM map is not installed on any active server in the selected regions or registered as an active map.",
+          "Selected Ceremonial DM map is not a stock wfdm map, active map, or installed on any active server in the selected regions.",
       };
     }
   }
@@ -509,7 +514,7 @@ export async function updateCupSettingsOp(
         ok: false,
         code: "invalid_map",
         detail:
-          "Selected Ceremonial DM map is not installed on any active server in the selected regions or registered as an active map.",
+          "Selected Ceremonial DM map is not a stock wfdm map, active map, or installed on any active server in the selected regions.",
       };
     }
   }
@@ -892,7 +897,7 @@ export async function startCeremonialDmOp(
         ok: false,
         code: "invalid_map",
         detail:
-          "Selected Ceremonial DM map is not installed on any active server in the cup's regions or registered as an active map.",
+          "Selected Ceremonial DM map is not a stock wfdm map, active map, or installed on any active server in the cup's regions.",
       };
     }
     mapName = normalizedOverride;

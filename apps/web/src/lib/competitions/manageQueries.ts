@@ -18,6 +18,7 @@ import {
   servers,
 } from "@warfork-ranked/db";
 import {
+  CUP_STOCK_WFDM_MAPS,
   normalizeMapSlug,
   type CupBestOfRules,
   type CupCeremonialDmStatus,
@@ -45,6 +46,7 @@ export interface ServerMapsRegionBucket {
 
 export interface ServerMapsCatalog {
   rankedMaps: ManageMapChoice[];
+  stockDmMaps: ManageMapChoice[];
   regions: Record<string, ServerMapsRegionBucket>;
 }
 
@@ -57,6 +59,7 @@ export interface GroupedDmMapOption {
 
 export interface GroupedDmMapChoices {
   rankedMaps: GroupedDmMapOption[];
+  stockDmMaps: GroupedDmMapOption[];
   otherServerMaps: GroupedDmMapOption[];
   totalSyncedServers: number;
 }
@@ -83,11 +86,21 @@ export function buildServerMapsCatalog(
     regions[srv.region] = bucket;
   }
 
+  const rankedMaps = allActiveMaps.map((m) => ({
+    slug: normalizeMapSlug(m.slug),
+    displayName: m.displayName || m.slug,
+  }));
+  const rankedSlugSet = new Set(rankedMaps.map((m) => m.slug));
+  const stockDmMaps: ManageMapChoice[] = CUP_STOCK_WFDM_MAPS
+    .filter((m) => !rankedSlugSet.has(m.slug))
+    .map((m) => ({
+      slug: m.slug,
+      displayName: m.displayName,
+    }));
+
   return {
-    rankedMaps: allActiveMaps.map((m) => ({
-      slug: normalizeMapSlug(m.slug),
-      displayName: m.displayName || m.slug,
-    })),
+    rankedMaps,
+    stockDmMaps,
     regions,
   };
 }
@@ -124,8 +137,26 @@ export function resolveGroupedDmMapChoices(
     };
   });
 
+  const stockDmSlugSet = new Set<string>();
+  const stockDmMaps: GroupedDmMapOption[] = (catalog.stockDmMaps ?? [])
+    .filter((m) => !rankedSlugSet.has(m.slug))
+    .map((m) => {
+      stockDmSlugSet.add(m.slug);
+      const installedServers = countsBySlug.get(m.slug) ?? 0;
+      const availability =
+        totalSyncedServers > 0 && installedServers > 0 && installedServers < totalSyncedServers
+          ? ` (${installedServers}/${totalSyncedServers} servers)`
+          : "";
+      return {
+        slug: m.slug,
+        label: `${m.slug} — ${m.displayName}${availability}`,
+        installedServers,
+        totalSyncedServers,
+      };
+    });
+
   const otherServerMaps: GroupedDmMapOption[] = [...countsBySlug.entries()]
-    .filter(([slug]) => !rankedSlugSet.has(slug))
+    .filter(([slug]) => !rankedSlugSet.has(slug) && !stockDmSlugSet.has(slug))
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([slug, installedServers]) => {
       const availability =
@@ -142,6 +173,7 @@ export function resolveGroupedDmMapChoices(
 
   return {
     rankedMaps,
+    stockDmMaps,
     otherServerMaps,
     totalSyncedServers,
   };

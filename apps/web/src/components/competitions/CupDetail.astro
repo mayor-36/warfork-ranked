@@ -187,26 +187,27 @@ const bracketSig = `${comp.status}|${ceremonialDm?.status ?? ""}:${ceremonialDm?
   .map((m) => `${m.matchKey}:${m.status}:${m.player1Wins}-${m.player2Wins}:${m.games.length}:${m.veto?.status ?? ""}`)
   .join(",")}`;
 
-const sortedRegistrations = [...registrations].sort((a, b) => {
-  const rankStatus = (s: string, w: boolean): number => {
-    if (s === "checked_in" && !w) return 0;
-    if (s === "checked_in" && w) return 1;
-    if (s === "registered") return 2;
-    if (s === "waitlisted") return 3;
-    if (s === "no_show") return 4;
-    if (s === "withdrawn") return 5;
-    return 6;
-  };
-  if (a.seed !== null && b.seed !== null) return a.seed - b.seed;
-  if (a.seed !== null) return -1;
-  if (b.seed !== null) return 1;
-  const rs = rankStatus(a.status, a.wasWaitlisted) - rankStatus(b.status, b.wasWaitlisted);
-  if (rs !== 0) return rs;
-  if (a.waitlistPosition !== null && b.waitlistPosition !== null) {
-    return a.waitlistPosition - b.waitlistPosition;
-  }
-  return Date.parse(a.registeredAt) - Date.parse(b.registeredAt);
-});
+const sortedRegistrations = registrations
+  .filter((r) => r.status !== "withdrawn")
+  .sort((a, b) => {
+    const rankStatus = (s: string, w: boolean): number => {
+      if (s === "checked_in" && !w) return 0;
+      if (s === "checked_in" && w) return 1;
+      if (s === "registered") return 2;
+      if (s === "waitlisted") return 3;
+      if (s === "no_show") return 4;
+      return 5;
+    };
+    if (a.seed !== null && b.seed !== null) return a.seed - b.seed;
+    if (a.seed !== null) return -1;
+    if (b.seed !== null) return 1;
+    const rs = rankStatus(a.status, a.wasWaitlisted) - rankStatus(b.status, b.wasWaitlisted);
+    if (rs !== 0) return rs;
+    if (a.waitlistPosition !== null && b.waitlistPosition !== null) {
+      return a.waitlistPosition - b.waitlistPosition;
+    }
+    return Date.parse(a.registeredAt) - Date.parse(b.registeredAt);
+  });
 
 const historyMaps = [...new Set(matchHistory.map((g) => g.mapName).filter((m): m is string => Boolean(m)))].sort();
 
@@ -611,19 +612,19 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
         id="tab-participants"
         class="wf-tab"
         role="tab"
-        aria-selected={String(defaultTab === "participants")}
+        aria-selected={defaultTab === "participants" ? "true" : "false"}
         tabindex={defaultTab === "participants" ? "0" : "-1"}
         data-tab-key="participants"
         {...(defaultTab === "participants" ? focusgroupStartAttrs : {})}
       >
-        Participants &amp; Seeds ({registrations.filter((r) => r.status !== "withdrawn").length})
+        Participants &amp; Seeds ({sortedRegistrations.length})
       </button>
       <button
         type="button"
         id="tab-bracket"
         class="wf-tab"
         role="tab"
-        aria-selected={String(defaultTab === "bracket")}
+        aria-selected={defaultTab === "bracket" ? "true" : "false"}
         tabindex={defaultTab === "bracket" ? "0" : "-1"}
         data-tab-key="bracket"
         {...(defaultTab === "bracket" ? focusgroupStartAttrs : {})}

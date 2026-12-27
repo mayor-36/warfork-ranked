@@ -483,9 +483,28 @@
         }
       }
 
+      const stockList = Array.isArray(catalog.stockDmMaps) ? catalog.stockDmMaps : [];
+      const stockDmSlugs = new Set();
+      const stockDmOptions = [];
+      for (const m of stockList) {
+        const slug = String(m.slug || "").toLowerCase();
+        if (!slug || rankedSlugs.has(slug)) continue;
+        stockDmSlugs.add(slug);
+        const displayName = String(m.displayName || slug);
+        const installed = countsBySlug.get(slug) || 0;
+        const badge =
+          totalSynced > 0 && installed > 0 && installed < totalSynced
+            ? ` (${installed}/${totalSynced} servers)`
+            : "";
+        const label = `${slug} — ${displayName}${badge}`;
+        if (!query || label.toLowerCase().includes(query)) {
+          stockDmOptions.push({ slug, label });
+        }
+      }
+
       const otherOptions = [];
       const otherSlugs = Array.from(countsBySlug.keys())
-        .filter((s) => !rankedSlugs.has(s))
+        .filter((s) => !rankedSlugs.has(s) && !stockDmSlugs.has(s))
         .sort((a, b) => a.localeCompare(b));
       for (const slug of otherSlugs) {
         const installed = countsBySlug.get(slug) || 0;
@@ -507,6 +526,7 @@
 
       const allVisibleSlugs = new Set([
         ...rankedOptions.map((o) => o.slug),
+        ...stockDmOptions.map((o) => o.slug),
         ...otherOptions.map((o) => o.slug),
       ]);
       if (currentVal && !allVisibleSlugs.has(currentVal)) {
@@ -520,6 +540,18 @@
         const grp = document.createElement("optgroup");
         grp.label = "Ranked Pool";
         for (const item of rankedOptions) {
+          const opt = document.createElement("option");
+          opt.value = item.slug;
+          opt.textContent = item.label;
+          grp.append(opt);
+        }
+        nodes.push(grp);
+      }
+
+      if (stockDmOptions.length > 0) {
+        const grp = document.createElement("optgroup");
+        grp.label = "Stock DM Maps (wfdm)";
+        for (const item of stockDmOptions) {
           const opt = document.createElement("option");
           opt.value = item.slug;
           opt.textContent = item.label;
@@ -544,14 +576,16 @@
       select.value = currentVal;
 
       if (statusEl instanceof HTMLElement) {
-        const totalShown = rankedOptions.length + otherOptions.length;
+        const totalShown = rankedOptions.length + stockDmOptions.length + otherOptions.length;
         if (query) {
-          statusEl.textContent = `${totalShown} matching map${totalShown === 1 ? "" : "s"} (${otherOptions.length} extra server map${otherOptions.length === 1 ? "" : "s"}).`;
+          statusEl.textContent = `${totalShown} matching map${totalShown === 1 ? "" : "s"} (${stockDmOptions.length} stock wfdm, ${otherOptions.length} extra server).`;
         } else if (otherOptions.length > 0) {
-          statusEl.textContent = `${rankedOptions.length} ranked + ${otherOptions.length} other server map${otherOptions.length === 1 ? "" : "s"} available across selected region(s).`;
+          statusEl.textContent = `${rankedOptions.length} ranked + ${stockDmOptions.length} stock wfdm + ${otherOptions.length} other server map${otherOptions.length === 1 ? "" : "s"} available.`;
+        } else if (stockDmOptions.length > 0) {
+          statusEl.textContent = `${rankedOptions.length} ranked + ${stockDmOptions.length} stock wfdm maps available.`;
         } else {
           statusEl.textContent =
-            "Includes maps installed on active servers in the selected regions.";
+            "Includes ranked maps, stock wfdm1–wfdm20 maps, and any extra regional server maps.";
         }
       }
     };

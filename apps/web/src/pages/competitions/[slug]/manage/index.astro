@@ -881,10 +881,11 @@ const dmThresholdMet = settings
 const dmMapChoices =
   detail && comp
     ? resolveGroupedDmMapChoices(detail.serverMapsCatalog, comp.regions)
-    : { rankedMaps: [], otherServerMaps: [], totalSyncedServers: 0 };
+    : { rankedMaps: [], stockDmMaps: [], otherServerMaps: [], totalSyncedServers: 0 };
 const dmSavedMapInChoices =
   settings?.ceremonialDmMap
     ? dmMapChoices.rankedMaps.some((m) => m.slug === settings.ceremonialDmMap) ||
+      dmMapChoices.stockDmMaps.some((m) => m.slug === settings.ceremonialDmMap) ||
       dmMapChoices.otherServerMaps.some((m) => m.slug === settings.ceremonialDmMap)
     : true;
 const mainCount =
@@ -1306,6 +1307,15 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                                     ))}
                                   </optgroup>
                                 )}
+                                {dmMapChoices.stockDmMaps.length > 0 && (
+                                  <optgroup label="Stock DM Maps (wfdm)">
+                                    {dmMapChoices.stockDmMaps.map((m) => (
+                                      <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                        {m.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
                                 {dmMapChoices.otherServerMaps.length > 0 && (
                                   <optgroup label="Other Server Maps">
                                     {dmMapChoices.otherServerMaps.map((m) => (
@@ -1471,6 +1481,15 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                             {dmMapChoices.rankedMaps.length > 0 && (
                               <optgroup label="Ranked Pool">
                                 {dmMapChoices.rankedMaps.map((m) => (
+                                  <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                            {dmMapChoices.stockDmMaps.length > 0 && (
+                              <optgroup label="Stock DM Maps (wfdm)">
+                                {dmMapChoices.stockDmMaps.map((m) => (
                                   <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
                                     {m.label}
                                   </option>
@@ -2029,6 +2048,15 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                                   ))}
                                 </optgroup>
                               )}
+                              {dmMapChoices.stockDmMaps.length > 0 && (
+                                <optgroup label="Stock DM Maps (wfdm)">
+                                  {dmMapChoices.stockDmMaps.map((m) => (
+                                    <option value={m.slug} selected={settings.ceremonialDmMap === m.slug}>
+                                      {m.label}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
                               {dmMapChoices.otherServerMaps.length > 0 && (
                                 <optgroup label="Other Server Maps">
                                   {dmMapChoices.otherServerMaps.map((m) => (
@@ -2045,7 +2073,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                               aria-live="polite"
                               class="wf-comp-field-help mt-1 block"
                             >
-                              Includes maps installed on active servers in the selected regions.
+                              Includes ranked maps, stock wfdm1–wfdm20 maps, and any extra regional server maps.
                             </span>
                           </div>
                           <div>

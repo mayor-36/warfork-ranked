@@ -151,6 +151,47 @@ export const CUP_CEREMONIAL_DM_MAX_TIME_LIMIT = 30;
 export const CUP_CEREMONIAL_DM_DEFAULT_TIME_LIMIT = 10;
 export const CUP_CEREMONIAL_DM_MAX_SINGLE_SERVER_PLAYERS = 16;
 
+export interface StockDmMapEntry {
+  readonly slug: string;
+  readonly displayName: string;
+}
+
+/**
+ * Built-in Warfork stock `wfdm*` maps bundled with every game server (`data0_21*.pk3`).
+ * Used exclusively for Ceremonial DM map selection, validation, and server provisioning —
+ * never added to the ranked `maps` table or public `/maps` catalog.
+ */
+export const CUP_STOCK_WFDM_MAPS: readonly StockDmMapEntry[] = [
+  { slug: "wfdm1", displayName: "Flew over" },
+  { slug: "wfdm2", displayName: "Le Dream On" },
+  { slug: "wfdm3", displayName: "Deeper Underground" },
+  { slug: "wfdm4", displayName: "Hazard" },
+  { slug: "wfdm5", displayName: "viciious' lair" },
+  { slug: "wfdm6", displayName: "deeemsix" },
+  { slug: "wfdm7", displayName: "Crocinus bridge" },
+  { slug: "wfdm8", displayName: "Baxandall" },
+  { slug: "wfdm9", displayName: "Supersym" },
+  { slug: "wfdm10", displayName: "Deflected" },
+  { slug: "wfdm11", displayName: "Warehouse: C" },
+  { slug: "wfdm12", displayName: "Courtyard" },
+  { slug: "wfdm13", displayName: "Get Up, Stand Up" },
+  { slug: "wfdm14", displayName: "Reflected" },
+  { slug: "wfdm15", displayName: "Simply Put" },
+  { slug: "wfdm16", displayName: "The Deepest Underground" },
+  { slug: "wfdm17", displayName: "Le Toxiquet" },
+  { slug: "wfdm18", displayName: "Praxtor" },
+  { slug: "wfdm19", displayName: "Beyond the Lair" },
+  { slug: "wfdm20", displayName: "Retrophobopolis" },
+] as const;
+
+export const CUP_STOCK_WFDM_MAP_SLUG_SET: ReadonlySet<string> = new Set(
+  CUP_STOCK_WFDM_MAPS.map((m) => m.slug),
+);
+
+export function isStockWfdmMap(slug: string): boolean {
+  return CUP_STOCK_WFDM_MAP_SLUG_SET.has(slug.trim().toLowerCase());
+}
+
 export const CUP_MIN_PLAYERS_LIMIT = 2;
 export const CUP_MAX_PLAYERS_LIMIT = 128;
 export const CUP_DEFAULT_MIN_PLAYERS = 4;

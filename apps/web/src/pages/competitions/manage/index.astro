@@ -202,7 +202,7 @@ const [managedList, formChoices] = auth.ok
       {
         maps: [],
         allMaps: [],
-        serverMapsCatalog: { rankedMaps: [], regions: {} },
+        serverMapsCatalog: { rankedMaps: [], stockDmMaps: [], regions: {} },
         pickupPools: [],
       },
     ];
@@ -779,6 +779,13 @@ const stageRuleFields = [
                             ))}
                           </optgroup>
                         )}
+                        {initialDmMapChoices.stockDmMaps.length > 0 && (
+                          <optgroup label="Stock DM Maps (wfdm)">
+                            {initialDmMapChoices.stockDmMaps.map((m) => (
+                              <option value={m.slug}>{m.label}</option>
+                            ))}
+                          </optgroup>
+                        )}
                         {initialDmMapChoices.otherServerMaps.length > 0 && (
                           <optgroup label="Other Server Maps">
                             {initialDmMapChoices.otherServerMaps.map((m) => (
@@ -793,7 +800,7 @@ const stageRuleFields = [
                         aria-live="polite"
                         class="wf-comp-field-help mt-1 block"
                       >
-                        Includes maps installed on active servers in the selected regions.
+                        Includes ranked maps, stock wfdm1–wfdm20 maps, and any extra regional server maps.
                       </span>
                     </div>
                     <div>

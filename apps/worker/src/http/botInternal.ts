@@ -1,6 +1,8 @@
 import net from "node:net";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import {
+  CUP_STOCK_WFDM_MAP_SLUG_SET,
+  isStockWfdmMap,
   normalizeMapSlug,
   sanitizeRconAnnouncementName,
   type BotInternalCeremonialDmProvision,
@@ -1655,18 +1657,22 @@ export async function provisionCeremonialDmServer(
 
   const allowedDmMaps = new Set<string>([
     ...activeMaps,
+    ...CUP_STOCK_WFDM_MAP_SLUG_SET,
     ...installedOnRegionalServers,
   ]);
   if (!allowedDmMaps.has(normalizedMap)) {
     return {
       status: 400,
       body: {
-        error: `Map "${input.mapSlug}" is not installed on any active server in the selected regions or registered as an active map.`,
+        error: `Map "${input.mapSlug}" is not a stock wfdm map, registered active map, or installed on any active server in the selected regions.`,
       },
     };
   }
 
   const serverHasDmMap = (srv: BotCandidateServer): boolean => {
+    if (isStockWfdmMap(normalizedMap)) {
+      return true;
+    }
     const installed = (srv.installedMaps ?? [])
       .map((m) => normalizeMapSlug(m))
       .filter(Boolean);

@@ -1605,4 +1605,64 @@ describe("Phase 6B Provisioning (initialMapSlug, provisionCeremonialDmServer, sh
     }
     expect(rconCalls.every((c) => c.serverSlug === "eu-duel-b")).toBe(true);
   });
+
+  it("provisionCeremonialDmServer allows stock wfdm maps even when servers have not synced installedMaps", async () => {
+    const unsyncedServer: BotCandidateServer = {
+      ...makeCandidateServer({ id: 31, slug: "eu-duel-unsynced", region: "eu-west" }),
+      installedMaps: null,
+    };
+    const rconCalls: Array<{ serverSlug: string; command: unknown }> = [];
+
+    const okRes = await provisionCeremonialDmServer(
+      {
+        competitionId: 101,
+        regions: ["eu-west"],
+        mapSlug: "wfdm17",
+        timeLimitMin: 10,
+        competitionTitle: "Stock DM Cup",
+        reservedServerIds: [],
+      },
+      {
+        loadActiveDmMapSlugsFn: async () => new Set(["wfdm2", "wfdm12"]),
+        loadRegionalServersFn: async () => [unsyncedServer],
+        queryServerStatusFn: async () => makeOnlineProbe(5),
+        executeServerRconFn: async (srv, input): Promise<ServerControlResult> => {
+          rconCalls.push({ serverSlug: srv.slug, command: input });
+          return {
+            ok: true,
+            targetHost: srv.rconHost ?? srv.host,
+            udpPort: srv.udpPort,
+            wireCommand: "ok",
+            response: "ok",
+            latencyMs: 3,
+          };
+        },
+      },
+    );
+
+    expect(okRes.status).toBe(200);
+    if (okRes.status === 200) {
+      expect(okRes.body.ok).toBe(true);
+      expect(okRes.body.server?.slug).toBe("eu-duel-unsynced");
+      expect(okRes.body.mapSlug).toBe("wfdm17");
+    }
+    expect(rconCalls.some((c) => JSON.stringify(c.command).includes("wfdm17"))).toBe(true);
+
+    const badRes = await provisionCeremonialDmServer(
+      {
+        competitionId: 102,
+        regions: ["eu-west"],
+        mapSlug: "nonexistent_map",
+        timeLimitMin: 10,
+        competitionTitle: "Stock DM Cup",
+        reservedServerIds: [],
+      },
+      {
+        loadActiveDmMapSlugsFn: async () => new Set(["wfdm2", "wfdm12"]),
+        loadRegionalServersFn: async () => [unsyncedServer],
+        queryServerStatusFn: async () => makeOnlineProbe(5),
+      },
+    );
+    expect(badRes.status).toBe(400);
+  });
 });
