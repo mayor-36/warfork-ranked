@@ -147,7 +147,8 @@ export async function ensureWorkerRole(
           'slur_allowlist',
           'clip_permissions',
           'clip_render_presets',
-          'pickup_mappools'
+          'pickup_mappools',
+          'pickup_community_servers'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);

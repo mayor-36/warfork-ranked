@@ -6,6 +6,7 @@ import {
 } from "node:http";
 import {
   botInternalCeremonialDmProvisionSchema,
+  botInternalCommunityProbeSchema,
   botInternalCompetitionProvisionSchema,
   botInternalProvisionSchema,
   botInternalRerollSchema,
@@ -62,6 +63,7 @@ import {
 } from "./auth.js";
 import {
   isAllowedBotSourceIp,
+  probeCommunityServers,
   provisionCeremonialDmServer,
   provisionCupMatchServer,
   provisionPickupServer,
@@ -969,7 +971,8 @@ export function createInternalApiServer(
         pathname === "/api/bot-internal/servers/provision" ||
         pathname === "/api/bot-internal/servers/reroll" ||
         pathname === "/api/bot-internal/competitions/provision" ||
-        pathname === "/api/bot-internal/competitions/provision-dm"
+        pathname === "/api/bot-internal/competitions/provision-dm" ||
+        pathname === "/api/bot-internal/community-servers/probe"
       ) {
         if (method !== "POST") {
           sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
@@ -1130,6 +1133,35 @@ export function createInternalApiServer(
               outcome.status === 200 ? outcome.body.server?.slug ?? null : null,
             mapSwitched:
               outcome.status === 200 ? outcome.body.mapSwitched : false,
+          });
+          sendJson(res, outcome.status, outcome.body);
+          return;
+        }
+
+        if (pathname === "/api/bot-internal/community-servers/probe") {
+          const validation =
+            botInternalCommunityProbeSchema.safeParse(rawPayload);
+          if (!validation.success) {
+            sendJson(res, 400, {
+              error: "Invalid community servers probe payload.",
+              issues: validation.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+            return;
+          }
+
+          const outcome = await probeCommunityServers(validation.data, botDeps);
+          logger.info("bot_internal_community_servers_probe", {
+            gametype: validation.data.gametype,
+            status: outcome.status,
+            serverCount:
+              outcome.status === 200 ? outcome.body.servers.length : 0,
+            onlineCount:
+              outcome.status === 200
+                ? outcome.body.servers.filter((s) => s.isOnline).length
+                : 0,
           });
           sendJson(res, outcome.status, outcome.body);
           return;

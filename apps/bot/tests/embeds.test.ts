@@ -2,9 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { APIEmbed } from "discord.js";
 import type { PickupMatch, PickupMatchPlayer } from "@warfork-ranked/db";
 import {
+  buildCheckInMessage,
   buildMatchStartedMessage,
   buildStickyPanelMessage,
+  buildUnrankedPoppedMessage,
+  formatQueueLabel,
 } from "../src/services/embeds.js";
+import type { ProbedCommunityServerInfo } from "../src/services/workerClient.js";
 import type { ResolvedPlayerContext } from "../src/services/playerContext.js";
 
 function toJson<T>(item: unknown): T {
@@ -51,13 +55,14 @@ function makePickup(overrides: Partial<PickupMatch> = {}): PickupMatch {
 function makePlayer(
   teamIndex: number,
   discordUserId: string,
-  steamId: string,
+  steamId: string | null,
   overrides: Partial<PickupMatchPlayer> = {},
 ): PickupMatchPlayer {
   return {
     pickupMatchId: 42,
     discordUserId,
     steamId,
+    discordDisplayName: null,
     teamIndex,
     isReady: true,
     wantsReroll: false,
@@ -82,9 +87,9 @@ describe("Discord embed builders & mention safety", () => {
 
     const contexts = new Map<string, ResolvedPlayerContext>([
       [
-        p0.steamId,
+        p0.steamId!,
         {
-          steamId: p0.steamId,
+          steamId: p0.steamId!,
           displayName: "*Alice*",
           escapedDisplayName: "\\*Alice\\*",
           rconName: "Alice",
@@ -98,9 +103,9 @@ describe("Discord embed builders & mention safety", () => {
         },
       ],
       [
-        p1.steamId,
+        p1.steamId!,
         {
-          steamId: p1.steamId,
+          steamId: p1.steamId!,
           displayName: "Bob",
           escapedDisplayName: "Bob",
           rconName: "Bob",
@@ -235,5 +240,142 @@ describe("Discord embed builders & mention safety", () => {
     expect(firstRow.components.some((c) => c.custom_id === "wfr:panel:leave")).toBe(
       true,
     );
+  });
+
+  it("formats queue labels for Ranked Duel, Unranked Duel, and Unranked Bomb", () => {
+    expect(formatQueueLabel("eu-west", null, "duel")).toBe("Ranked Duel EU");
+    expect(formatQueueLabel("na-east", "wintercup", "duel")).toBe(
+      "Ranked Duel NA · wintercup",
+    );
+    expect(formatQueueLabel("any", null, "unranked-duel")).toBe("Unranked Duel");
+    expect(formatQueueLabel("any", null, "unranked-bomb")).toBe("Unranked Bomb");
+  });
+
+  it("renders Unranked-only and Mixed Sticky Panels with <= 5 rows and no ratings on unranked buckets", () => {
+    const unrankedOnly = buildStickyPanelMessage({
+      scopeLabel: "global",
+      allowedGametypes: ["unranked-duel", "unranked-bomb"],
+      allowedRegions: null,
+      activeMappools: [],
+      buckets: [
+        {
+          gametype: "unranked-bomb",
+          requiredPlayers: 6,
+          region: "any",
+          mappoolSlug: null,
+          players: [
+            {
+              discordUserId: "1",
+              escapedDisplayName: "Alice",
+              regionalBadge: null,
+              expiresAt: new Date(Date.now() + 60_000),
+            },
+          ],
+        },
+      ],
+      activeMatches: [],
+    });
+
+    const unrankedEmbed = toJson<APIEmbed>(unrankedOnly.embeds?.[0]);
+    expect(unrankedEmbed.footer?.text).toContain("No Steam link required");
+    expect(unrankedEmbed.fields?.[0]?.value).toContain("**Unranked Bomb** (1/6): **Alice**");
+    expect(unrankedOnly.components?.length).toBe(1);
+    const unrankedRow = toJson<{ components: Array<{ custom_id: string }> }>(
+      unrankedOnly.components?.[0],
+    );
+    expect(unrankedRow.components.map((c) => c.custom_id)).toEqual([
+      "wfr:panel:join_unranked:unranked-duel",
+      "wfr:panel:join_unranked:unranked-bomb",
+      "wfr:panel:leave",
+    ]);
+
+    const mixed = buildStickyPanelMessage({
+      scopeLabel: "global",
+      allowedGametypes: ["duel", "unranked-duel", "unranked-bomb"],
+      allowedRegions: ["eu-west", "na-east"],
+      activeMappools: [{ slug: "wintercup", displayName: "Winter Cup" }],
+      buckets: [],
+      activeMatches: [],
+    });
+    expect((mixed.components ?? []).length).toBeLessThanOrEqual(5);
+    const row2 = toJson<{ components: Array<{ custom_id: string }> }>(
+      mixed.components?.[1],
+    );
+    expect(row2.components.map((c) => c.custom_id)).toEqual([
+      "wfr:panel:join_unranked:unranked-duel",
+      "wfr:panel:join_unranked:unranked-bomb",
+    ]);
+  });
+
+  it("chunks 7 community servers across <=1024-char fields with passworded and open connect links", () => {
+    const players = Array.from({ length: 6 }, (_, i) =>
+      makePlayer(0, `u${i + 1}`, null, {
+        discordDisplayName: `Player${i + 1}`,
+      }),
+    );
+    const servers: ProbedCommunityServerInfo[] = [
+      { id: 1, gametype: "unranked-bomb", host: "5.78.129.42", udpPort: 44405, connectAddress: "5.78.129.42:44405", locationLabel: "US West", password: "itkpickup", isOnline: true, hostname: "ITK West", mapName: "wfbdm1", clients: 2, maxPlayers: 16, activePlayers: 2, latencyMs: 20 },
+      { id: 2, gametype: "unranked-bomb", host: "216.14.112.200", udpPort: 44405, connectAddress: "216.14.112.200:44405", locationLabel: "US Central", password: "itkpickup", isOnline: true, hostname: "ITK Central", mapName: "wfbdm2", clients: 0, maxPlayers: 16, activePlayers: 0, latencyMs: 30 },
+      { id: 3, gametype: "unranked-bomb", host: "5.161.254.251", udpPort: 44405, connectAddress: "5.161.254.251:44405", locationLabel: "US East", password: "itkpickup", isOnline: false, hostname: null, mapName: null, clients: null, maxPlayers: null, activePlayers: null, latencyMs: null },
+      { id: 4, gametype: "unranked-bomb", host: "192.155.95.81", udpPort: 44400, connectAddress: "192.155.95.81:44400", locationLabel: "US East", password: null, isOnline: true, hostname: "Open 1", mapName: "wfdm1", clients: 4, maxPlayers: 12, activePlayers: 4, latencyMs: 18 },
+      { id: 5, gametype: "unranked-bomb", host: "23.92.20.245", udpPort: 44400, connectAddress: "23.92.20.245:44400", locationLabel: "US East", password: null, isOnline: false, hostname: null, mapName: null, clients: null, maxPlayers: null, activePlayers: null, latencyMs: null },
+      { id: 6, gametype: "unranked-bomb", host: "188.245.187.0", udpPort: 44405, connectAddress: "188.245.187.0:44405", locationLabel: "EU", password: "itkpickup", isOnline: true, hostname: "ITK EU", mapName: "wfbdm3", clients: 0, maxPlayers: 16, activePlayers: 0, latencyMs: 12 },
+      { id: 7, gametype: "unranked-bomb", host: "5.223.52.165", udpPort: 44405, connectAddress: "5.223.52.165:44405", locationLabel: "SG", password: "itkpickup", isOnline: true, hostname: "ITK SG", mapName: "wfbdm4", clients: 0, maxPlayers: 16, activePlayers: 0, latencyMs: 90 },
+    ];
+
+    const msg = buildUnrankedPoppedMessage({
+      pickup: makePickup({
+        gametype: "unranked-bomb",
+        region: "any",
+        mappoolSlug: null,
+        status: "completed",
+      }),
+      players,
+      displayNamesByDiscordId: new Map(
+        players.map((p) => [p.discordUserId, p.discordDisplayName!]),
+      ),
+      servers,
+    });
+
+    expect(msg.allowedMentions).toEqual({
+      parse: [],
+      users: ["u1", "u2", "u3", "u4", "u5", "u6"],
+    });
+    const embedJson = toJson<APIEmbed>(msg.embeds?.[0]);
+    expect(embedJson.fields?.length).toBeGreaterThanOrEqual(2);
+    for (const f of embedJson.fields ?? []) {
+      expect(f.value.length).toBeLessThanOrEqual(1024);
+    }
+    const allFields = (embedJson.fields ?? []).map((f) => f.value).join("\n");
+    expect(allFields).toContain("/password itkpickup; connect 5.78.129.42:44405");
+    expect(allFields).toContain("steam://connect/5.78.129.42:44405/itkpickup");
+    expect(allFields).toContain("/connect 192.155.95.81:44400");
+    expect(allFields).toContain("steam://connect/192.155.95.81:44400");
+    expect(allFields).toContain("🔴 **US East** — Status unavailable");
+    expect(embedJson.footer?.text).toContain("Unranked Bomb · 6-Player Pickup");
+
+    const row = toJson<{ components: Array<{ custom_id: string }> }>(
+      msg.components?.[0],
+    );
+    expect(row.components.map((c) => c.custom_id)).toEqual([
+      "wfr:unranked:refresh_servers:42",
+    ]);
+
+    // Unranked check-in shows X/6 Ready without Duel ratings
+    const checkIn = buildCheckInMessage({
+      pickup: makePickup({
+        gametype: "unranked-bomb",
+        region: "any",
+        mappoolSlug: null,
+        status: "check_in",
+      }),
+      players: players.map((p, idx) => ({ ...p, isReady: idx < 4 })),
+      displayNamesByDiscordId: new Map(
+        players.map((p) => [p.discordUserId, p.discordDisplayName!]),
+      ),
+    });
+    const checkInEmbed = toJson<APIEmbed>(checkIn.embeds?.[0]);
+    expect(checkInEmbed.title).toContain("4/6 Ready");
+    expect(checkInEmbed.description).not.toContain("1540");
   });
 });

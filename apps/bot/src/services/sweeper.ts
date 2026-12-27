@@ -117,6 +117,7 @@ export class PickupSweeper {
             const label = formatQueueLabel(
               item.pickup.region,
               item.pickup.mappoolSlug,
+              item.pickup.gametype,
             );
             const droppedMentions = item.droppedPlayers
               .map((p) => `<@${p.discordUserId}>`)

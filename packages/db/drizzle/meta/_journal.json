@@ -190,6 +190,13 @@
       "when": 1799002800000,
       "tag": "0026_cup_dm_server_maps_and_threshold",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1799089200000,
+      "tag": "0027_unranked_pickups",
+      "breakpoints": true
     }
   ]
 }

@@ -24,6 +24,7 @@ import type {
   CupVodChapter,
   MatchClip,
   MatchLog,
+  PickupGametype,
   PlayerHighlights,
   PlayerItems,
   PlayerWeapons,
@@ -45,6 +46,7 @@ export interface PickupOriginChannel {
 
 export interface PickupSavedQueueEntry {
   poolScope: string;
+  gametype?: PickupGametype;
   region: string;
   mappoolSlug: string | null;
   originServerId: string;
@@ -1065,7 +1067,7 @@ export const pickupMappools = pgTable(
   ],
 );
 
-// 33. discord_server_configs (Phase 4 per-Discord-server defaults & /promote config)
+// 33. discord_server_configs (Phase 4/4B per-Discord-server defaults & /promote config)
 export const discordServerConfigs = pgTable("discord_server_configs", {
   discordServerId: varchar("discord_server_id", { length: 32 }).primaryKey(),
   defaultScope: text("default_scope").notNull().default("global"),
@@ -1073,6 +1075,28 @@ export const discordServerConfigs = pgTable("discord_server_configs", {
   promoteRoleId: varchar("promote_role_id", { length: 32 }),
   promoteCooldownSec: integer("promote_cooldown_sec").notNull().default(900),
   lastPromotedAt: timestamp("last_promoted_at", { withTimezone: true }),
+  unrankedDuelPromoteRoleId: varchar("unranked_duel_promote_role_id", {
+    length: 32,
+  }),
+  unrankedDuelPromoteCooldownSec: integer(
+    "unranked_duel_promote_cooldown_sec",
+  )
+    .notNull()
+    .default(900),
+  unrankedDuelLastPromotedAt: timestamp("unranked_duel_last_promoted_at", {
+    withTimezone: true,
+  }),
+  unrankedBombPromoteRoleId: varchar("unranked_bomb_promote_role_id", {
+    length: 32,
+  }),
+  unrankedBombPromoteCooldownSec: integer(
+    "unranked_bomb_promote_cooldown_sec",
+  )
+    .notNull()
+    .default(900),
+  unrankedBombLastPromotedAt: timestamp("unranked_bomb_last_promoted_at", {
+    withTimezone: true,
+  }),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
@@ -1081,7 +1105,7 @@ export const discordServerConfigs = pgTable("discord_server_configs", {
     .defaultNow(),
 });
 
-// 34. discord_channel_configs (Phase 4 registered pickup & Ranked Match Feed channels)
+// 34. discord_channel_configs (Phase 4/4B registered pickup & Ranked Match Feed channels)
 export const discordChannelConfigs = pgTable(
   "discord_channel_configs",
   {
@@ -1089,6 +1113,10 @@ export const discordChannelConfigs = pgTable(
     discordServerId: varchar("discord_server_id", { length: 32 }).notNull(),
     mode: text("mode").notNull().default("pickup"),
     queueScope: text("queue_scope").notNull().default("global"),
+    allowedGametypes: text("allowed_gametypes")
+      .array()
+      .notNull()
+      .default(sql`ARRAY['duel']::text[]`),
     allowedRegions: text("allowed_regions").array(),
     lockedMappool: text("locked_mappool"),
     textCommandsEnabled: boolean("text_commands_enabled")
@@ -1111,6 +1139,53 @@ export const discordChannelConfigs = pgTable(
   },
   (table) => [
     index("discord_channel_configs_server_idx").on(table.discordServerId),
+    check(
+      "discord_channel_configs_allowed_gametypes_nonempty_chk",
+      sql`cardinality(${table.allowedGametypes}) >= 1`,
+    ),
+  ],
+);
+
+// 34b. pickup_community_servers (Phase 4B DB-managed community servers for unranked pickups)
+export const pickupCommunityServers = pgTable(
+  "pickup_community_servers",
+  {
+    id: serial("id").primaryKey(),
+    gametype: text("gametype").notNull(),
+    host: text("host").notNull(),
+    udpPort: integer("udp_port").notNull(),
+    locationLabel: text("location_label").notNull(),
+    password: text("password"),
+    sortOrder: integer("sort_order").notNull().default(0),
+    isActive: boolean("is_active").notNull().default(true),
+    createdBySteamId: varchar("created_by_steam_id", { length: 20 }),
+    updatedBySteamId: varchar("updated_by_steam_id", { length: 20 }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("pickup_community_servers_mode_addr_uidx").on(
+      table.gametype,
+      table.host,
+      table.udpPort,
+    ),
+    index("pickup_community_servers_mode_active_sort_idx").on(
+      table.gametype,
+      table.isActive,
+      table.sortOrder,
+    ),
+    check(
+      "pickup_community_servers_gametype_chk",
+      sql`${table.gametype} IN ('unranked-duel', 'unranked-bomb')`,
+    ),
+    check(
+      "pickup_community_servers_port_chk",
+      sql`${table.udpPort} BETWEEN 1024 AND 65535`,
+    ),
   ],
 );
 
@@ -1124,7 +1199,7 @@ export const pickupUserPrefs = pgTable("pickup_user_prefs", {
     .defaultNow(),
 });
 
-// 36. pickup_queue_entries (Phase 4 restart-persistent active queue entries)
+// 36. pickup_queue_entries (Phase 4/4B restart-persistent active queue entries)
 export const pickupQueueEntries = pgTable(
   "pickup_queue_entries",
   {
@@ -1134,7 +1209,8 @@ export const pickupQueueEntries = pgTable(
     region: text("region").notNull(),
     mappoolSlug: text("mappool_slug"),
     discordUserId: varchar("discord_user_id", { length: 32 }).notNull(),
-    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    steamId: varchar("steam_id", { length: 20 }),
+    discordDisplayName: text("discord_display_name"),
     originServerId: varchar("origin_server_id", { length: 32 }).notNull(),
     originChannelId: varchar("origin_channel_id", { length: 32 }).notNull(),
     joinedAt: timestamp("joined_at", { withTimezone: true })
@@ -1216,7 +1292,7 @@ export const pickupMatches = pgTable(
   ],
 );
 
-// 38. pickup_match_players (Phase 4 participants & voting state per pickup match)
+// 38. pickup_match_players (Phase 4/4B participants & voting state per pickup match)
 export const pickupMatchPlayers = pgTable(
   "pickup_match_players",
   {
@@ -1224,7 +1300,8 @@ export const pickupMatchPlayers = pgTable(
       .notNull()
       .references(() => pickupMatches.id, { onDelete: "cascade" }),
     discordUserId: varchar("discord_user_id", { length: 32 }).notNull(),
-    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    steamId: varchar("steam_id", { length: 20 }),
+    discordDisplayName: text("discord_display_name"),
     teamIndex: integer("team_index").notNull(),
     isReady: boolean("is_ready").notNull().default(false),
     wantsReroll: boolean("wants_reroll").notNull().default(false),
@@ -1254,7 +1331,7 @@ export const pickupActivePlayers = pgTable(
   "pickup_active_players",
   {
     discordUserId: varchar("discord_user_id", { length: 32 }).primaryKey(),
-    steamId: varchar("steam_id", { length: 20 }).notNull().unique(),
+    steamId: varchar("steam_id", { length: 20 }).unique(),
     pickupMatchId: integer("pickup_match_id")
       .notNull()
       .references(() => pickupMatches.id, { onDelete: "cascade" }),
@@ -2437,6 +2514,10 @@ export type NewDiscordServerConfig = typeof discordServerConfigs.$inferInsert;
 
 export type DiscordChannelConfig = typeof discordChannelConfigs.$inferSelect;
 export type NewDiscordChannelConfig = typeof discordChannelConfigs.$inferInsert;
+
+export type PickupCommunityServer = typeof pickupCommunityServers.$inferSelect;
+export type NewPickupCommunityServer =
+  typeof pickupCommunityServers.$inferInsert;
 
 export type PickupUserPref = typeof pickupUserPrefs.$inferSelect;
 export type NewPickupUserPref = typeof pickupUserPrefs.$inferInsert;

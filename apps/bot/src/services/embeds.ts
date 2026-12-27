@@ -12,7 +12,11 @@ import {
   escapeDiscordMarkdown,
   formatRatingBadge,
   formatRatingDelta,
+  getPickupQueueConfig,
   getRegionLabel,
+  isSupportedPickupGametype,
+  isUnrankedGametype,
+  type PickupGametype,
 } from "@warfork-ranked/shared";
 import type { BotEnv } from "../env.js";
 import type { MatchResultView } from "./matchCorrelation.js";
@@ -20,7 +24,10 @@ import {
   resolveMapThumbnailUrl,
   type ResolvedPlayerContext,
 } from "./playerContext.js";
-import type { ProvisionedServerInfo } from "./workerClient.js";
+import type {
+  ProbedCommunityServerInfo,
+  ProvisionedServerInfo,
+} from "./workerClient.js";
 
 const COLOR_BRAND = 0x3b82f6;
 const COLOR_CHECK_IN = 0xf59e0b;
@@ -32,46 +39,69 @@ export const NO_MENTIONS = { parse: [] as const };
 export function formatQueueLabel(
   region: string,
   mappoolSlug: string | null,
+  gametype: string = "duel",
 ): string {
+  if (gametype === "unranked-duel") {
+    return "Unranked Duel";
+  }
+  if (gametype === "unranked-bomb") {
+    return "Unranked Bomb";
+  }
   const regionLabel = getRegionLabel(region);
-  return mappoolSlug ? `Duel ${regionLabel} · ${mappoolSlug}` : `Duel ${regionLabel}`;
+  return mappoolSlug
+    ? `Ranked Duel ${regionLabel} · ${mappoolSlug}`
+    : `Ranked Duel ${regionLabel}`;
 }
 
 export function buildCheckInMessage(params: {
   pickup: PickupMatch;
   players: readonly PickupMatchPlayer[];
-  playerContexts: ReadonlyMap<string, ResolvedPlayerContext>;
+  playerContexts?: ReadonlyMap<string, ResolvedPlayerContext>;
+  displayNamesByDiscordId?: ReadonlyMap<string, string>;
 }): MessageCreateOptions {
   const unready = params.players.filter((p) => !p.isReady);
   const ready = params.players.filter((p) => p.isReady);
   const expiresUnix = Math.floor(
     (params.pickup.checkInExpiresAt?.getTime() ?? Date.now() + 60_000) / 1000,
   );
+  const isUnranked = isUnrankedGametype(params.pickup.gametype);
   const queueLabel = formatQueueLabel(
     params.pickup.region,
     params.pickup.mappoolSlug,
+    params.pickup.gametype,
   );
 
   const lines = params.players.map((p) => {
-    const ctx = params.playerContexts.get(p.steamId);
+    const status = p.isReady ? "✅ Ready" : "⏳ Waiting";
+    if (isUnranked) {
+      const name =
+        params.displayNamesByDiscordId?.get(p.discordUserId) ??
+        escapeDiscordMarkdown(p.discordDisplayName?.trim() || "Player");
+      return `${status} — **${name}** <@${p.discordUserId}>`;
+    }
+    const ctx = p.steamId ? params.playerContexts?.get(p.steamId) : undefined;
     const name = ctx?.escapedDisplayName ?? "Player";
     const badge =
       ctx?.regionalBadge ??
       formatRatingBadge(p.ratingBefore, p.isProvisionalBefore);
-    const status = p.isReady ? "✅ Ready" : "⏳ Waiting";
     return `${status} — **${name}** (${badge}) <@${p.discordUserId}>`;
   });
 
   const embed = new EmbedBuilder()
     .setColor(COLOR_CHECK_IN)
-    .setTitle(`Pickup #${params.pickup.id} — Ready Check (${queueLabel})`)
+    .setTitle(
+      `Pickup #${params.pickup.id} — Ready Check (${queueLabel} · ${ready.length}/${params.players.length} Ready)`.slice(
+        0,
+        256,
+      ),
+    )
     .setDescription(
       [
         ...lines,
         "",
         `Check-in expires <t:${expiresUnix}:R>.`,
         unready.length > 0
-          ? "Click **Ready** to start immediately or **Decline** to leave the queue (no cooldown)."
+          ? "Click **Ready** to confirm or **Decline** to leave the queue (no cooldown)."
           : "All players ready!",
       ].join("\n"),
     )
@@ -96,13 +126,140 @@ export function buildCheckInMessage(params: {
   return {
     content:
       unready.length > 0
-        ? `${unready.map((p) => `<@${p.discordUserId}>`).join(" ")} — your **${escapeDiscordMarkdown(queueLabel)}** match is ready! Please check in.`
+        ? `${unready.map((p) => `<@${p.discordUserId}>`).join(" ")} — your **${escapeDiscordMarkdown(queueLabel)}** pickup is ready! Please check in.`
         : undefined,
     embeds: [embed],
     components: [row],
     allowedMentions: {
       parse: [],
       users: mentionIds,
+    },
+  };
+}
+
+const MAX_EMBED_FIELD_CHARS = 1000;
+
+function formatCommunityServerBlock(server: ProbedCommunityServerInfo): string {
+  const safeLocation = escapeDiscordMarkdown(server.locationLabel);
+  const statusLine = server.isOnline
+    ? `🟢 **${safeLocation}** — ${server.clients ?? server.activePlayers ?? 0}/${server.maxPlayers ?? 0}${
+        server.mapName
+          ? ` · map \`${server.mapName}\``
+          : ""
+      }`
+    : `🔴 **${safeLocation}** — Status unavailable`;
+
+  if (server.password) {
+    return [
+      statusLine,
+      `Password: \`${server.password}\``,
+      `Console: \`/password ${server.password}; connect ${server.connectAddress}\``,
+      `Steam: steam://connect/${server.connectAddress}/${server.password}`,
+    ].join("\n");
+  }
+
+  return [
+    statusLine,
+    `Console: \`/connect ${server.connectAddress}\``,
+    `Steam: steam://connect/${server.connectAddress}`,
+  ].join("\n");
+}
+
+function chunkServerBlocks(blocks: readonly string[]): string[] {
+  const chunks: string[] = [];
+  let current = "";
+  for (const block of blocks) {
+    const candidate = current ? `${current}\n\n${block}` : block;
+    if (candidate.length > MAX_EMBED_FIELD_CHARS && current.length > 0) {
+      chunks.push(current);
+      current = block.slice(0, MAX_EMBED_FIELD_CHARS);
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+export function buildUnrankedPoppedMessage(params: {
+  pickup: PickupMatch;
+  players: readonly PickupMatchPlayer[];
+  displayNamesByDiscordId: ReadonlyMap<string, string>;
+  servers: readonly ProbedCommunityServerInfo[];
+  statusUnavailable?: boolean;
+  includePings?: boolean;
+}): MessageCreateOptions {
+  const isBomb = params.pickup.gametype === "unranked-bomb";
+  const queueLabel = formatQueueLabel(
+    params.pickup.region,
+    params.pickup.mappoolSlug,
+    params.pickup.gametype,
+  );
+  const playerIds = params.players.map((p) => p.discordUserId);
+  const playerLines = params.players.map((p) => {
+    const name =
+      params.displayNamesByDiscordId.get(p.discordUserId) ??
+      escapeDiscordMarkdown(p.discordDisplayName?.trim() || "Player");
+    return `• **${name}** (<@${p.discordUserId}>)`;
+  });
+
+  const descriptionLines = [...playerLines];
+  if (params.statusUnavailable) {
+    descriptionLines.push(
+      "",
+      "⚠️ _Live server status temporarily unavailable — showing configured community server addresses._",
+    );
+  }
+
+  const embed = new EmbedBuilder()
+    .setColor(COLOR_ACTIVE)
+    .setTitle(`Pickup #${params.pickup.id} — ${queueLabel} Ready!`)
+    .setDescription(descriptionLines.join("\n").slice(0, 4096))
+    .setFooter({
+      text: isBomb
+        ? "Unranked Bomb · 6-Player Pickup · Untracked (pick teams & map in-game)"
+        : "Unranked Duel · 2-Player Pickup · Untracked (pick map in-game)",
+    })
+    .setTimestamp();
+
+  if (params.servers.length === 0) {
+    embed.addFields({
+      name: "Available Servers",
+      value:
+        "_No community servers are currently configured for this mode — pick any public server in-game!_",
+      inline: false,
+    });
+  } else {
+    const blocks = params.servers.map(formatCommunityServerBlock);
+    const chunks = chunkServerBlocks(blocks);
+    chunks.forEach((chunk, index) => {
+      embed.addFields({
+        name: index === 0 ? "Available Servers" : "Available Servers (cont.)",
+        value: chunk,
+        inline: false,
+      });
+    });
+  }
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`wfr:unranked:refresh_servers:${params.pickup.id}`)
+      .setLabel("Refresh Server Status")
+      .setStyle(ButtonStyle.Secondary),
+  );
+
+  return {
+    content:
+      params.includePings !== false
+        ? `${playerIds.map((id) => `<@${id}>`).join(" ")} — **${escapeDiscordMarkdown(queueLabel)}** Pickup **#${params.pickup.id}** is ready!`
+        : undefined,
+    embeds: [embed],
+    components: [row],
+    allowedMentions: {
+      parse: [],
+      users: params.includePings !== false ? playerIds : [],
     },
   };
 }
@@ -121,12 +278,13 @@ export function buildMatchStartedMessage(params: {
   const queueLabel = formatQueueLabel(
     params.pickup.region,
     params.pickup.mappoolSlug,
+    params.pickup.gametype,
   );
   const rerollVotes = params.players.filter((p) => p.wantsReroll).length;
   const cancelVotes = params.players.filter((p) => p.wantsCancel).length;
 
   const playerLines = params.players.map((p) => {
-    const ctx = params.playerContexts.get(p.steamId);
+    const ctx = p.steamId ? params.playerContexts.get(p.steamId) : undefined;
     const name = ctx?.escapedDisplayName ?? "Player";
     const regBadge =
       ctx?.regionalBadge ??
@@ -240,6 +398,7 @@ export function buildMatchEndedEdit(params: {
   const queueLabel = formatQueueLabel(
     params.pickup.region,
     params.pickup.mappoolSlug,
+    params.pickup.gametype,
   );
   const embed = new EmbedBuilder()
     .setColor(COLOR_ENDED)
@@ -255,18 +414,21 @@ export function buildMatchEndedEdit(params: {
 }
 
 export interface StickyQueueBucketView {
+  gametype?: PickupGametype;
+  requiredPlayers?: number;
   region: string;
   mappoolSlug: string | null;
   players: Array<{
     discordUserId: string;
     escapedDisplayName: string;
-    regionalBadge: string;
+    regionalBadge: string | null;
     expiresAt: Date;
   }>;
 }
 
 export interface StickyActiveMatchView {
   pickupId: number;
+  gametype?: PickupGametype;
   region: string;
   mappoolSlug: string | null;
   status: string;
@@ -277,6 +439,7 @@ export interface StickyActiveMatchView {
 
 export function buildStickyPanelMessage(params: {
   scopeLabel: "global" | "private";
+  allowedGametypes?: readonly PickupGametype[];
   allowedRegions: readonly string[] | null;
   activeMappools: ReadonlyArray<{ slug: string; displayName: string }>;
   buckets: readonly StickyQueueBucketView[];
@@ -286,12 +449,21 @@ export function buildStickyPanelMessage(params: {
   configuredLockedMappool?: string | null;
   lockedMappoolFallback?: boolean;
 }): MessageCreateOptions {
+  const allowedGametypes: readonly PickupGametype[] =
+    params.allowedGametypes && params.allowedGametypes.length > 0
+      ? params.allowedGametypes
+      : ["duel"];
+  const hasRankedDuel = allowedGametypes.includes("duel");
+  const hasUnrankedDuel = allowedGametypes.includes("unranked-duel");
+  const hasUnrankedBomb = allowedGametypes.includes("unranked-bomb");
+  const hasAnyUnranked = hasUnrankedDuel || hasUnrankedBomb;
+
   const regions =
     params.allowedRegions && params.allowedRegions.length > 0
       ? params.allowedRegions
       : [...ENABLED_REGIONS];
 
-  const lockedMappool = params.lockedMappool ?? null;
+  const lockedMappool = hasRankedDuel ? (params.lockedMappool ?? null) : null;
   const scopeText =
     params.scopeLabel === "private" ? "Private Server Pool" : "Global Pool";
   const lockSuffix =
@@ -308,29 +480,50 @@ export function buildStickyPanelMessage(params: {
     );
   } else {
     for (const bucket of params.buckets) {
-      const label = formatQueueLabel(bucket.region, bucket.mappoolSlug);
+      const gt: PickupGametype =
+        bucket.gametype && isSupportedPickupGametype(bucket.gametype)
+          ? bucket.gametype
+          : "duel";
+      const required =
+        bucket.requiredPlayers ?? getPickupQueueConfig(gt).requiredPlayers;
+      const isUnranked = isUnrankedGametype(gt);
+      const label = formatQueueLabel(bucket.region, bucket.mappoolSlug, gt);
       const members = bucket.players
-        .map((p) => `**${p.escapedDisplayName}** (${p.regionalBadge})`)
+        .map((p) =>
+          isUnranked || !p.regionalBadge
+            ? `**${p.escapedDisplayName}**`
+            : `**${p.escapedDisplayName}** (${p.regionalBadge})`,
+        )
         .join(", ");
       queueLines.push(
-        `• **${escapeDiscordMarkdown(label)}** (${bucket.players.length}/2): ${members}`,
+        `• **${escapeDiscordMarkdown(label)}** (${bucket.players.length}/${required}): ${members}`,
       );
     }
   }
 
-  const footerText =
-    params.lockedMappoolFallback && params.configuredLockedMappool
-      ? `Locked pool "${params.configuredLockedMappool}" is inactive — using Default Pool · /add · /remove`
-      : "Link once with /link · Join with buttons or /add · Leave with /remove";
+  let footerText: string;
+  if (hasRankedDuel && params.lockedMappoolFallback && params.configuredLockedMappool) {
+    footerText = `Locked pool "${params.configuredLockedMappool}" is inactive — using Default Pool · /add · /remove`;
+  } else if (!hasRankedDuel) {
+    footerText =
+      "No Steam link required · Join with buttons or /add · Leave with /remove";
+  } else if (hasAnyUnranked) {
+    footerText =
+      "Ranked Duel requires /link · Unranked modes need no Steam link · /add · /remove";
+  } else {
+    footerText =
+      "Link once with /link · Join with buttons or /add · Leave with /remove";
+  }
+
+  const panelHeading = !hasRankedDuel
+    ? `Warfork Ranked — Unranked Pickups (${scopeText})`
+    : hasAnyUnranked
+      ? `Warfork Ranked — Live Pickups (${scopeText}${lockSuffix})`
+      : `Warfork Ranked — Live Duel Pickups (${scopeText}${lockSuffix})`;
 
   const embed = new EmbedBuilder()
     .setColor(COLOR_BRAND)
-    .setTitle(
-      `Warfork Ranked — Live Duel Pickups (${scopeText}${lockSuffix})`.slice(
-        0,
-        256,
-      ),
-    )
+    .setTitle(panelHeading.slice(0, 256))
     .addFields({
       name: "Active Queues",
       value: queueLines.join("\n").slice(0, 1024),
@@ -342,15 +535,19 @@ export function buildStickyPanelMessage(params: {
 
   if (params.activeMatches.length > 0) {
     const matchLines = params.activeMatches.slice(0, 8).map((m) => {
-      const label = formatQueueLabel(m.region, m.mappoolSlug);
-      const vs = m.playerNames.join(" vs ");
+      const gt = m.gametype ?? "duel";
+      const label = formatQueueLabel(m.region, m.mappoolSlug, gt);
+      const participantsText =
+        m.playerNames.length > 2
+          ? m.playerNames.join(", ")
+          : m.playerNames.join(" vs ");
       const statusText =
         m.status === "check_in"
           ? "⏳ Check-in"
           : `🗺️ \`${m.pickedMapSlug ?? "tbd"}\`${
               m.serverName ? ` · ${escapeDiscordMarkdown(m.serverName)}` : ""
             }`;
-      return `• **#${m.pickupId}** (${escapeDiscordMarkdown(label)}): ${vs} — ${statusText}`;
+      return `• **#${m.pickupId}** (${escapeDiscordMarkdown(label)}): ${participantsText} — ${statusText}`;
     });
     embed.addFields({
       name: "Ongoing Pickups",
@@ -360,55 +557,115 @@ export function buildStickyPanelMessage(params: {
 
   const rows: ActionRowBuilder<ButtonBuilder>[] = [];
 
-  if (lockedMappool !== null && lockedMappool !== "default") {
-    // Locked to a specific custom or live cup mappool: only show Join buttons for that pool + Leave All
-    const lockedRow = new ActionRowBuilder<ButtonBuilder>();
-    for (const region of regions.slice(0, 4)) {
+  if (!hasRankedDuel) {
+    // Unranked-only channel: single row with Unranked Join button(s) + Leave All
+    const unrankedRow = new ActionRowBuilder<ButtonBuilder>();
+    if (hasUnrankedDuel) {
+      unrankedRow.addComponents(
+        new ButtonBuilder()
+          .setCustomId("wfr:panel:join_unranked:unranked-duel")
+          .setLabel("Join Unranked Duel")
+          .setStyle(ButtonStyle.Success),
+      );
+    }
+    if (hasUnrankedBomb) {
+      unrankedRow.addComponents(
+        new ButtonBuilder()
+          .setCustomId("wfr:panel:join_unranked:unranked-bomb")
+          .setLabel("Join Unranked Bomb")
+          .setStyle(ButtonStyle.Success),
+      );
+    }
+    unrankedRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId("wfr:panel:leave")
+        .setLabel("Leave All")
+        .setStyle(ButtonStyle.Danger),
+    );
+    rows.push(unrankedRow);
+  } else {
+    // Ranked Duel (either Ranked-Duel-only or Mixed)
+    if (lockedMappool !== null && lockedMappool !== "default") {
+      const lockedRow = new ActionRowBuilder<ButtonBuilder>();
+      for (const region of regions.slice(0, 4)) {
+        lockedRow.addComponents(
+          new ButtonBuilder()
+            .setCustomId(`wfr:panel:join:${region}:${lockedMappool}`)
+            .setLabel(
+              `Join Ranked Duel ${getRegionLabel(region)} ${lockedMappool}`.slice(
+                0,
+                80,
+              ),
+            )
+            .setStyle(ButtonStyle.Primary),
+        );
+      }
       lockedRow.addComponents(
         new ButtonBuilder()
-          .setCustomId(`wfr:panel:join:${region}:${lockedMappool}`)
-          .setLabel(`Join ${getRegionLabel(region)} ${lockedMappool}`.slice(0, 80))
-          .setStyle(ButtonStyle.Primary),
+          .setCustomId("wfr:panel:leave")
+          .setLabel("Leave All")
+          .setStyle(ButtonStyle.Danger),
       );
-    }
-    lockedRow.addComponents(
-      new ButtonBuilder()
-        .setCustomId("wfr:panel:leave")
-        .setLabel("Leave All")
-        .setStyle(ButtonStyle.Danger),
-    );
-    rows.push(lockedRow);
-  } else {
-    // Row 1: default regional Join buttons (up to 4) + Leave All button
-    const primaryRow = new ActionRowBuilder<ButtonBuilder>();
-    for (const region of regions.slice(0, 4)) {
+      rows.push(lockedRow);
+    } else {
+      const primaryRow = new ActionRowBuilder<ButtonBuilder>();
+      for (const region of regions.slice(0, 4)) {
+        primaryRow.addComponents(
+          new ButtonBuilder()
+            .setCustomId(`wfr:panel:join:${region}:_`)
+            .setLabel(`Join Ranked Duel ${getRegionLabel(region)}`.slice(0, 80))
+            .setStyle(ButtonStyle.Primary),
+        );
+      }
       primaryRow.addComponents(
         new ButtonBuilder()
-          .setCustomId(`wfr:panel:join:${region}:_`)
-          .setLabel(`Join ${getRegionLabel(region)}`)
-          .setStyle(ButtonStyle.Primary),
+          .setCustomId("wfr:panel:leave")
+          .setLabel("Leave All")
+          .setStyle(ButtonStyle.Danger),
       );
+      rows.push(primaryRow);
     }
-    primaryRow.addComponents(
-      new ButtonBuilder()
-        .setCustomId("wfr:panel:leave")
-        .setLabel("Leave All")
-        .setStyle(ButtonStyle.Danger),
-    );
-    rows.push(primaryRow);
 
-    // Additional rows for active live cup & custom mappools (only when unlocked)
+    // Row 2 for unranked buttons in mixed channels
+    if (hasAnyUnranked) {
+      const unrankedRow = new ActionRowBuilder<ButtonBuilder>();
+      if (hasUnrankedDuel) {
+        unrankedRow.addComponents(
+          new ButtonBuilder()
+            .setCustomId("wfr:panel:join_unranked:unranked-duel")
+            .setLabel("Join Unranked Duel")
+            .setStyle(ButtonStyle.Success),
+        );
+      }
+      if (hasUnrankedBomb) {
+        unrankedRow.addComponents(
+          new ButtonBuilder()
+            .setCustomId("wfr:panel:join_unranked:unranked-bomb")
+            .setLabel("Join Unranked Bomb")
+            .setStyle(ButtonStyle.Success),
+        );
+      }
+      rows.push(unrankedRow);
+    }
+
+    // Remaining rows (up to 5 total) for active live cup & custom mappools when unlocked
     if (lockedMappool === null) {
+      const maxCupButtons = Math.max(0, (5 - rows.length) * 5);
       const cupButtons: ButtonBuilder[] = [];
       for (const pool of params.activeMappools) {
         for (const region of regions) {
-          if (cupButtons.length >= 15) {
+          if (cupButtons.length >= maxCupButtons) {
             break;
           }
           cupButtons.push(
             new ButtonBuilder()
               .setCustomId(`wfr:panel:join:${region}:${pool.slug}`)
-              .setLabel(`Join ${getRegionLabel(region)} ${pool.slug}`.slice(0, 80))
+              .setLabel(
+                `Join Ranked Duel ${getRegionLabel(region)} ${pool.slug}`.slice(
+                  0,
+                  80,
+                ),
+              )
               .setStyle(ButtonStyle.Secondary),
           );
         }
@@ -473,14 +730,23 @@ export function buildWhoEmbed(params: {
     });
   } else {
     const lines = params.buckets.map((bucket) => {
-      const label = formatQueueLabel(bucket.region, bucket.mappoolSlug);
+      const gt: PickupGametype =
+        bucket.gametype && isSupportedPickupGametype(bucket.gametype)
+          ? bucket.gametype
+          : "duel";
+      const required =
+        bucket.requiredPlayers ?? getPickupQueueConfig(gt).requiredPlayers;
+      const isUnranked = isUnrankedGametype(gt);
+      const label = formatQueueLabel(bucket.region, bucket.mappoolSlug, gt);
       const members = bucket.players
         .map((p) => {
           const expUnix = Math.floor(p.expiresAt.getTime() / 1000);
-          return `**${p.escapedDisplayName}** (${p.regionalBadge}, exp <t:${expUnix}:R>)`;
+          return isUnranked || !p.regionalBadge
+            ? `**${p.escapedDisplayName}** (exp <t:${expUnix}:R>)`
+            : `**${p.escapedDisplayName}** (${p.regionalBadge}, exp <t:${expUnix}:R>)`;
         })
         .join(", ");
-      return `• **${escapeDiscordMarkdown(label)}** (${bucket.players.length}/2): ${members}`;
+      return `• **${escapeDiscordMarkdown(label)}** (${bucket.players.length}/${required}): ${members}`;
     });
     embed.addFields({
       name: "Queues",
@@ -490,15 +756,19 @@ export function buildWhoEmbed(params: {
 
   if (params.activeMatches.length > 0) {
     const lines = params.activeMatches.slice(0, 10).map((m) => {
-      const label = formatQueueLabel(m.region, m.mappoolSlug);
-      const vs = m.playerNames.join(" vs ");
+      const gt = m.gametype ?? "duel";
+      const label = formatQueueLabel(m.region, m.mappoolSlug, gt);
+      const participantsText =
+        m.playerNames.length > 2
+          ? m.playerNames.join(", ")
+          : m.playerNames.join(" vs ");
       const statusText =
         m.status === "check_in"
           ? "⏳ Check-in"
           : `🗺️ \`${m.pickedMapSlug ?? "tbd"}\`${
               m.serverName ? ` · ${escapeDiscordMarkdown(m.serverName)}` : ""
             }`;
-      return `• **#${m.pickupId}** (${escapeDiscordMarkdown(label)}): ${vs} — ${statusText}`;
+      return `• **#${m.pickupId}** (${escapeDiscordMarkdown(label)}): ${participantsText} — ${statusText}`;
     });
     embed.addFields({
       name: "Ongoing Matches",

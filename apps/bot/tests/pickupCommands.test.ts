@@ -132,8 +132,13 @@ describe("Pickup commands: public slash replies & region default fallback", () =
       serverConfig: null,
       poolScope: "global",
       scopeLabel: "global",
+      allowedGametypes: ["duel"],
       allowedRegions: null,
       mode: "pickup",
+      configuredLockedMappool: null,
+      effectiveLockedMappool: null,
+      lockedMappoolDisplayName: null,
+      lockedMappoolFallback: false,
     });
     mockState.resolvePlayerContexts.mockResolvedValue(
       new Map([
@@ -166,11 +171,13 @@ describe("Pickup commands: public slash replies & region default fallback", () =
       ok: true,
       outcome: "queued",
       steamId: STEAM_VAL,
+      gametype: "duel",
       poolScope: "global",
       region: "eu-west",
       mappoolSlug: null,
       expiresAt: new Date("2026-12-25T19:00:00Z"),
       queueSize: 1,
+      requiredPlayers: 2,
       affectedScopes: ["global"],
     });
 
@@ -190,7 +197,7 @@ describe("Pickup commands: public slash replies & region default fallback", () =
     // Public editReply with player name, queue label, rating
     expect(editReply).toHaveBeenCalledTimes(1);
     const replyArg = editReply.mock.calls[0]?.[0] as { content: string };
-    expect(replyArg.content).toContain("**val** joined **Duel EU** (1/2)");
+    expect(replyArg.content).toContain("**val** joined **Ranked Duel EU** (1/2)");
     expect(replyArg.content).toContain("Rating: **1620**");
     expect(deleteReply).not.toHaveBeenCalled();
     expect(followUp).not.toHaveBeenCalled();
@@ -287,8 +294,9 @@ describe("Pickup commands: public slash replies & region default fallback", () =
     mockState.removeFromQueue.mockResolvedValue({
       removedCount: 1,
       removedRegions: ["eu-west"],
-      removedQueues: [{ region: "eu-west", mappoolSlug: null }],
+      removedQueues: [{ gametype: "duel", region: "eu-west", mappoolSlug: null }],
       steamId: STEAM_VAL,
+      discordDisplayName: null,
       affectedScopes: ["global"],
     });
 
@@ -299,7 +307,7 @@ describe("Pickup commands: public slash replies & region default fallback", () =
     expect(leaveCall.deferReply).toHaveBeenCalledWith();
     expect(leaveCall.editReply).toHaveBeenCalledWith(
       expect.objectContaining({
-        content: "👋 **val** left **Duel EU**.",
+        content: "👋 **val** left **Ranked Duel EU**.",
       }),
     );
     expect(leaveCall.deleteReply).not.toHaveBeenCalled();
@@ -374,5 +382,69 @@ describe("Pickup commands: public slash replies & region default fallback", () =
       }),
     );
     expect(mock.editReply).not.toHaveBeenCalled();
+  });
+
+  it("allows unlinked users to join Unranked Bomb in an unranked channel without ratings or Steam link prompt", async () => {
+    mockState.resolveChannelContext.mockResolvedValue({
+      channelConfig: null,
+      serverConfig: null,
+      poolScope: "global",
+      scopeLabel: "global",
+      allowedGametypes: ["unranked-bomb"],
+      allowedRegions: null,
+      mode: "pickup",
+      configuredLockedMappool: null,
+      effectiveLockedMappool: null,
+      lockedMappoolDisplayName: null,
+      lockedMappoolFallback: false,
+    });
+    mockState.joinQueue.mockResolvedValue({
+      ok: true,
+      outcome: "queued",
+      steamId: null,
+      gametype: "unranked-bomb",
+      poolScope: "global",
+      region: "any",
+      mappoolSlug: null,
+      expiresAt: new Date("2026-12-25T19:00:00Z"),
+      queueSize: 3,
+      requiredPlayers: 6,
+      affectedScopes: ["global"],
+    });
+
+    const unlinkedCtx = createMockCtx(null);
+    // Mock slur_rules / slur_allowlist load for resolveSanitizedDiscordDisplayName
+    (unlinkedCtx.db as unknown as { select: ReturnType<typeof vi.fn> }).select = vi.fn(() => ({
+      from: vi.fn(() => {
+        const res = Promise.resolve([]);
+        return Object.assign(res, {
+          where: vi.fn(() => Object.assign(Promise.resolve([]), {
+            limit: vi.fn(async () => []),
+          })),
+        });
+      }),
+    }));
+
+    const res = await executeJoinQueueAction(unlinkedCtx, {
+      discordUserId: "unlinked_user",
+      guildId: "guild_1",
+      channelId: "chan_1",
+      rawQueueInput: "",
+      discordDisplayName: "UnlinkedPlayer",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.ephemeral).toBe(false);
+    expect(res.replyText).toContain("**UnlinkedPlayer** joined **Unranked Bomb** (3/6)");
+    expect(res.replyText).not.toContain("Rating:");
+    expect(mockState.joinQueue).toHaveBeenCalledWith(
+      unlinkedCtx.db,
+      expect.objectContaining({
+        gametype: "unranked-bomb",
+        region: "any",
+        mappoolSlug: null,
+        discordDisplayName: "UnlinkedPlayer",
+      }),
+    );
   });
 });

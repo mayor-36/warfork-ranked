@@ -8,6 +8,7 @@ import {
   competitions,
   cupMatches,
   maps,
+  pickupCommunityServers,
   pickupMappools,
   pickupMatches,
 } from "@warfork-ranked/db";
@@ -15,9 +16,10 @@ import {
   competitionSlugSchema,
   ENABLED_REGIONS,
   getRegionLabel,
+  isUnrankedGametype,
 } from "@warfork-ranked/shared";
 import { serializeError } from "../logger.js";
-import { NO_MENTIONS } from "../services/embeds.js";
+import { formatQueueLabel, NO_MENTIONS } from "../services/embeds.js";
 import {
   loadActivePickupMappools,
   resolveChannelContext,
@@ -56,6 +58,7 @@ import {
 import { handleSetupCommand } from "./setupCommands.js";
 import {
   handleMappoolCommand,
+  handlePickupServerCommand,
   handlePickupStaffCommand,
 } from "./staffCommands.js";
 
@@ -67,6 +70,15 @@ async function handleAutocomplete(
   const query = String(focused.value ?? "").trim().toLowerCase();
 
   if (focused.name === "region") {
+    const selectedGametype =
+      typeof interaction.options.getString === "function"
+        ? interaction.options.getString("gametype")
+        : null;
+    if (selectedGametype && isUnrankedGametype(selectedGametype)) {
+      await interaction.respond([]);
+      return;
+    }
+
     let regions: readonly string[] = ENABLED_REGIONS;
     if (interaction.guildId) {
       const chCtx = await resolveChannelContext(
@@ -130,6 +142,15 @@ async function handleAutocomplete(
   }
 
   if (focused.name === "pool") {
+    const selectedGametype =
+      typeof interaction.options.getString === "function"
+        ? interaction.options.getString("gametype")
+        : null;
+    if (selectedGametype && isUnrankedGametype(selectedGametype)) {
+      await interaction.respond([]);
+      return;
+    }
+
     const { pools } = await loadActivePickupMappools(ctx.db);
     const defaultOption = {
       name: "default — Warfork Ranked Active Duel Pool",
@@ -275,6 +296,7 @@ async function handleAutocomplete(
     const rows = await ctx.db
       .select({
         id: pickupMatches.id,
+        gametype: pickupMatches.gametype,
         region: pickupMatches.region,
         mappoolSlug: pickupMatches.mappoolSlug,
         status: pickupMatches.status,
@@ -289,10 +311,62 @@ async function handleAutocomplete(
         (r) =>
           query.length === 0 ||
           String(r.id).includes(query) ||
-          r.region.includes(query),
+          r.region.includes(query) ||
+          r.gametype.includes(query),
       )
       .map((r) => ({
-        name: `#${r.id} — ${getRegionLabel(r.region)}${r.mappoolSlug ? ` ${r.mappoolSlug}` : ""} (${r.status})`.slice(
+        name: `#${r.id} — ${formatQueueLabel(r.region, r.mappoolSlug, r.gametype)} (${r.status})`.slice(
+          0,
+          100,
+        ),
+        value: r.id,
+      }));
+
+    await interaction.respond(choices);
+    return;
+  }
+
+  if (focused.name === "id" && interaction.commandName === "pickup-server") {
+    const auth = await resolveDiscordStaffActor(
+      ctx.db,
+      interaction.user.id,
+      ctx.env.adminOwnerSteamIds,
+      "servers:manage",
+    );
+    if (!auth.ok) {
+      await interaction.respond([]);
+      return;
+    }
+
+    const rows = await ctx.db
+      .select({
+        id: pickupCommunityServers.id,
+        gametype: pickupCommunityServers.gametype,
+        host: pickupCommunityServers.host,
+        udpPort: pickupCommunityServers.udpPort,
+        locationLabel: pickupCommunityServers.locationLabel,
+        isActive: pickupCommunityServers.isActive,
+      })
+      .from(pickupCommunityServers)
+      .orderBy(
+        asc(pickupCommunityServers.gametype),
+        asc(pickupCommunityServers.sortOrder),
+        asc(pickupCommunityServers.id),
+      )
+      .limit(50);
+
+    const choices = rows
+      .filter(
+        (r) =>
+          query.length === 0 ||
+          String(r.id).includes(query) ||
+          r.gametype.toLowerCase().includes(query) ||
+          r.locationLabel.toLowerCase().includes(query) ||
+          r.host.includes(query),
+      )
+      .slice(0, 25)
+      .map((r) => ({
+        name: `#${r.id} [${r.gametype}] ${r.locationLabel} — ${r.host}:${r.udpPort}${r.isActive ? "" : " (inactive)"}`.slice(
           0,
           100,
         ),
@@ -517,6 +591,9 @@ export async function handleInteraction(
         return;
       case "pickup":
         await handlePickupStaffCommand(interaction, ctx);
+        return;
+      case "pickup-server":
+        await handlePickupServerCommand(interaction, ctx);
         return;
       case "cup":
         await handleCupCommand(interaction, ctx);

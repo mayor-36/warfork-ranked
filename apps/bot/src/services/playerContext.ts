@@ -230,6 +230,58 @@ export function resolveBotPlayerNames(params: {
   };
 }
 
+/**
+ * Captures the appropriate Discord display name for an unranked pickup while
+ * preventing guild-specific nicknames from leaking across global-scope channels.
+ */
+export function captureDiscordDisplayName(params: {
+  scopeLabel: "global" | "private";
+  username: string;
+  globalName?: string | null;
+  memberDisplayName?: string | null;
+}): string {
+  if (params.scopeLabel === "private") {
+    return (
+      params.memberDisplayName?.trim() ||
+      params.globalName?.trim() ||
+      params.username.trim() ||
+      "Player"
+    );
+  }
+  return params.globalName?.trim() || params.username.trim() || "Player";
+}
+
+export function sanitizeDiscordDisplayNameSync(
+  rawName: string | null | undefined,
+  slurCtx: {
+    rules: readonly SlurRuleLike[];
+    allowlist: readonly string[];
+  },
+): { displayName: string; escapedDisplayName: string } {
+  const trimmed = rawName?.trim() || "Player";
+  const resolved = resolvePublicPlayerName({
+    rawName: trimmed,
+    cleanName: trimmed,
+    preferredNameRaw: null,
+    preferredNameClean: null,
+    moderation: null,
+    slurRules: slurCtx.rules,
+    slurAllowlist: slurCtx.allowlist,
+  });
+  return {
+    displayName: resolved.nameClean,
+    escapedDisplayName: escapeDiscordMarkdown(resolved.nameClean),
+  };
+}
+
+export async function resolveSanitizedDiscordDisplayName(
+  db: Database,
+  rawName: string | null | undefined,
+): Promise<{ displayName: string; escapedDisplayName: string }> {
+  const slurCtx = await loadSlurContext(db);
+  return sanitizeDiscordDisplayNameSync(rawName, slurCtx);
+}
+
 export async function resolvePlayerContexts(
   db: Database,
   steamIds: readonly string[],

@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  botInternalCommunityProbeSchema,
   botInternalProvisionSchema,
   botInternalRerollSchema,
   escapeDiscordMarkdown,
   formatRatingBadge,
   formatRatingDelta,
+  getPickupQueueConfig,
+  isPublicIpv4Address,
+  isUnrankedGametype,
   parseQueueSpec,
+  pickupCommunityServerUpsertSchema,
   pickupMappoolUpsertSchema,
   queueInputNeedsDefaultRegion,
   RESERVED_MAPPOOL_SLUGS,
@@ -413,5 +418,184 @@ describe("Pickup rating & text formatters", () => {
       sanitizeRconAnnouncementName("A".repeat(40)),
     ).toHaveLength(24);
     expect(sanitizeRconAnnouncementName(';;;$$$"""\r\n')).toBe("Player");
+  });
+});
+
+describe("Phase 4B unranked pickup modes, parser & community server schemas", () => {
+  it("returns accurate queue configs for duel, unranked-duel, and unranked-bomb", () => {
+    expect(getPickupQueueConfig("duel")).toMatchObject({
+      requiredPlayers: 2,
+      teamCount: 2,
+      playersPerTeam: 1,
+      isRanked: true,
+      requiresSteamLink: true,
+      isRegionAgnostic: false,
+      tracksMatches: true,
+      supportsMappools: true,
+    });
+    expect(getPickupQueueConfig("unranked-duel")).toMatchObject({
+      requiredPlayers: 2,
+      teamCount: 2,
+      playersPerTeam: 1,
+      isRanked: false,
+      requiresSteamLink: false,
+      isRegionAgnostic: true,
+      tracksMatches: false,
+      supportsMappools: false,
+    });
+    expect(getPickupQueueConfig("unranked-bomb")).toMatchObject({
+      requiredPlayers: 6,
+      teamCount: 2,
+      playersPerTeam: 3,
+      isRanked: false,
+      requiresSteamLink: false,
+      isRegionAgnostic: true,
+      tracksMatches: false,
+      supportsMappools: false,
+    });
+    expect(isUnrankedGametype("duel")).toBe(false);
+    expect(isUnrankedGametype("unranked-duel")).toBe(true);
+    expect(isUnrankedGametype("unranked-bomb")).toBe(true);
+  });
+
+  it("parses all 3-mode aliases, single-mode channel defaults, and region-agnostic rules", () => {
+    const allModes = ["duel", "unranked-duel", "unranked-bomb"] as const;
+
+    for (const input of ["bomb", "ubomb", "unranked-bomb", "unranked_bomb", "unranked bomb"]) {
+      expect(parseQueueSpec(input, { allowedGametypes: allModes })).toEqual({
+        ok: true,
+        spec: { gametype: "unranked-bomb", region: "any", mappoolSlug: null },
+      });
+    }
+    for (const input of ["uduel", "unranked-duel", "unranked_duel", "unranked duel"]) {
+      expect(parseQueueSpec(input, { allowedGametypes: allModes })).toEqual({
+        ok: true,
+        spec: { gametype: "unranked-duel", region: "any", mappoolSlug: null },
+      });
+    }
+    for (const input of ["ranked", "rduel", "ranked-duel", "ranked_duel", "ranked duel"]) {
+      expect(
+        parseQueueSpec(`${input} eu`, { allowedGametypes: allModes }),
+      ).toEqual({
+        ok: true,
+        spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+      });
+    }
+
+    expect(
+      parseQueueSpec("", { allowedGametypes: ["unranked-bomb"] }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "unranked-bomb", region: "any", mappoolSlug: null },
+    });
+    expect(
+      parseQueueSpec("", { allowedGametypes: ["unranked-duel"] }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "unranked-duel", region: "any", mappoolSlug: null },
+    });
+
+    expect(
+      parseQueueSpec("", {
+        allowedGametypes: allModes,
+        playerDefaultRegion: "eu-west",
+      }),
+    ).toEqual({
+      ok: true,
+      spec: { gametype: "duel", region: "eu-west", mappoolSlug: null },
+    });
+
+    const notAllowed = parseQueueSpec("bomb", { allowedGametypes: ["duel"] });
+    expect(notAllowed.ok).toBe(false);
+    if (!notAllowed.ok) {
+      expect(notAllowed.code).toBe("gametype_not_allowed");
+    }
+
+    const bombNa = parseQueueSpec("bomb na", { allowedGametypes: allModes });
+    expect(bombNa.ok).toBe(false);
+    if (!bombNa.ok) {
+      expect(bombNa.code).toBe("region_not_allowed");
+      expect(bombNa.error).toContain("region-agnostic");
+    }
+
+    const bombPool = parseQueueSpec("bomb wintercup", {
+      allowedGametypes: allModes,
+    });
+    expect(bombPool.ok).toBe(false);
+    if (!bombPool.ok) {
+      expect(bombPool.code).toBe("mappool_not_supported");
+    }
+
+    expect(queueInputNeedsDefaultRegion("bomb", allModes)).toBe(false);
+    expect(queueInputNeedsDefaultRegion("uduel", allModes)).toBe(false);
+    expect(queueInputNeedsDefaultRegion("", ["unranked-bomb"])).toBe(false);
+    expect(queueInputNeedsDefaultRegion("", ["unranked-duel"])).toBe(false);
+    expect(queueInputNeedsDefaultRegion("", allModes)).toBe(true);
+    expect(queueInputNeedsDefaultRegion("ranked duel", allModes)).toBe(true);
+    expect(queueInputNeedsDefaultRegion("ranked duel eu", allModes)).toBe(false);
+  });
+
+  it("validates public IPv4 addresses, ports, and safe passwords for community servers", () => {
+    expect(isPublicIpv4Address("5.78.129.42")).toBe(true);
+    expect(isPublicIpv4Address("188.245.187.0")).toBe(true);
+    expect(isPublicIpv4Address("10.0.0.1")).toBe(false);
+    expect(isPublicIpv4Address("172.16.0.1")).toBe(false);
+    expect(isPublicIpv4Address("192.168.1.1")).toBe(false);
+    expect(isPublicIpv4Address("127.0.0.1")).toBe(false);
+    expect(isPublicIpv4Address("169.254.169.254")).toBe(false);
+    expect(isPublicIpv4Address("100.64.0.1")).toBe(false);
+    expect(isPublicIpv4Address("224.0.0.1")).toBe(false);
+    expect(isPublicIpv4Address("240.0.0.1")).toBe(false);
+    expect(isPublicIpv4Address("0.0.0.0")).toBe(false);
+    expect(isPublicIpv4Address("010.1.2.3")).toBe(false);
+    expect(isPublicIpv4Address("example.com")).toBe(false);
+    expect(isPublicIpv4Address("::1")).toBe(false);
+
+    const valid = pickupCommunityServerUpsertSchema.safeParse({
+      gametype: "unranked-bomb",
+      host: "5.78.129.42",
+      udpPort: 44405,
+      locationLabel: "US West",
+      password: "itkpickup",
+      sortOrder: 1,
+    });
+    expect(valid.success).toBe(true);
+
+    expect(
+      pickupCommunityServerUpsertSchema.safeParse({
+        gametype: "unranked-bomb",
+        host: "192.168.1.10",
+        udpPort: 44405,
+        locationLabel: "LAN",
+      }).success,
+    ).toBe(false);
+    expect(
+      pickupCommunityServerUpsertSchema.safeParse({
+        gametype: "unranked-duel",
+        host: "5.78.129.42",
+        udpPort: 80,
+        locationLabel: "US West",
+      }).success,
+    ).toBe(false);
+    expect(
+      pickupCommunityServerUpsertSchema.safeParse({
+        gametype: "unranked-duel",
+        host: "5.78.129.42",
+        udpPort: 44405,
+        locationLabel: "US West",
+        password: "bad;quit",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      botInternalCommunityProbeSchema.safeParse({ gametype: "unranked-bomb" })
+        .success,
+    ).toBe(true);
+    expect(
+      botInternalCommunityProbeSchema.safeParse({
+        gametype: "unranked-bomb",
+        host: "127.0.0.1",
+      }).success,
+    ).toBe(false);
   });
 });

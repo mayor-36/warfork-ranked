@@ -9,6 +9,12 @@ import {
   type Database,
   type DiscordChannelConfig,
 } from "@warfork-ranked/db";
+import {
+  getPickupQueueConfig,
+  isSupportedPickupGametype,
+  isUnrankedGametype,
+  type PickupGametype,
+} from "@warfork-ranked/shared";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import {
   buildStickyPanelMessage,
@@ -18,9 +24,14 @@ import {
 import {
   computePoolScope,
   loadActivePickupMappools,
+  normalizeChannelAllowedGametypes,
   resolveEffectiveLockedMappool,
 } from "./pickupEngine.js";
-import { resolvePlayerContexts } from "./playerContext.js";
+import {
+  loadSlurContext,
+  resolvePlayerContexts,
+  sanitizeDiscordDisplayNameSync,
+} from "./playerContext.js";
 
 function isSendableChannel(
   channel: unknown,
@@ -56,6 +67,8 @@ export async function loadScopeSnapshot(
   db: Database,
   params: {
     poolScope: string;
+    allowedGametypes?: readonly PickupGametype[] | null;
+    gametypeFilter?: PickupGametype | null;
     regionFilter?: string | null;
     allowedRegions?: readonly string[] | null;
     lockedMappool?: string | null;
@@ -67,6 +80,13 @@ export async function loadScopeSnapshot(
   activeMappools: Array<{ slug: string; displayName: string }>;
 }> {
   const now = params.now ?? new Date();
+  const allowedGametypes = normalizeChannelAllowedGametypes(
+    params.allowedGametypes,
+  );
+  const targetGametypes: PickupGametype[] = params.gametypeFilter
+    ? [params.gametypeFilter]
+    : allowedGametypes;
+  const includeRankedDuel = targetGametypes.includes("duel");
 
   const [queueRows, matchRows, activePoolsResult] = await Promise.all([
     db
@@ -75,22 +95,29 @@ export async function loadScopeSnapshot(
       .where(
         and(
           eq(pickupQueueEntries.poolScope, params.poolScope),
-          eq(pickupQueueEntries.gametype, "duel"),
+          inArray(pickupQueueEntries.gametype, targetGametypes),
           gt(pickupQueueEntries.expiresAt, now),
         ),
       )
-      .orderBy(asc(pickupQueueEntries.region), asc(pickupQueueEntries.joinedAt)),
+      .orderBy(
+        asc(pickupQueueEntries.gametype),
+        asc(pickupQueueEntries.region),
+        asc(pickupQueueEntries.joinedAt),
+      ),
     db
       .select()
       .from(pickupMatches)
       .where(
         and(
           eq(pickupMatches.poolScope, params.poolScope),
+          inArray(pickupMatches.gametype, targetGametypes),
           inArray(pickupMatches.status, ["check_in", "active"]),
         ),
       )
       .orderBy(asc(pickupMatches.createdAt)),
-    loadActivePickupMappools(db),
+    includeRankedDuel
+      ? loadActivePickupMappools(db)
+      : Promise.resolve({ activeDuelMaps: [], pools: [] }),
   ]);
 
   const mappoolRows = activePoolsResult.pools.map((p) => ({
@@ -115,6 +142,11 @@ export async function loadScopeSnapshot(
   };
 
   const filteredQueues = queueRows.filter((row) => {
+    if (isUnrankedGametype(row.gametype)) {
+      // Unranked queues are region-agnostic and ignore allowedRegions/lockedMappool;
+      // if an explicit regionFilter was passed (e.g. /who region:eu), exclude unranked queues.
+      return !params.regionFilter;
+    }
     if (params.regionFilter && row.region !== params.regionFilter) {
       return false;
     }
@@ -128,6 +160,9 @@ export async function loadScopeSnapshot(
   });
 
   const filteredMatches = matchRows.filter((row) => {
+    if (isUnrankedGametype(row.gametype)) {
+      return !params.regionFilter;
+    }
     if (params.regionFilter && row.region !== params.regionFilter) {
       return false;
     }
@@ -161,86 +196,143 @@ export async function loadScopeSnapshot(
       : Promise.resolve([]),
   ]);
 
-  const allSteamIds = Array.from(
-    new Set([
-      ...filteredQueues.map((q) => q.steamId),
-      ...matchPlayerRows.map((p) => p.steamId),
-    ]),
+  const rankedQueues = filteredQueues.filter(
+    (q) => !isUnrankedGametype(q.gametype),
   );
+  const rankedMatches = filteredMatches.filter(
+    (m) => !isUnrankedGametype(m.gametype),
+  );
+  const rankedMatchIdSet = new Set(rankedMatches.map((m) => m.id));
+  const hasUnrankedRows =
+    filteredQueues.some((q) => isUnrankedGametype(q.gametype)) ||
+    filteredMatches.some((m) => isUnrankedGametype(m.gametype));
 
-  // Resolve player contexts per region so regional ratings match each queue
-  // (never pass Discord usernames into public cross-guild panels)
-  const regionsPresent = Array.from(
+  const slurCtx = hasUnrankedRows ? await loadSlurContext(db) : null;
+
+  const rankedRegionsPresent = Array.from(
     new Set([
-      ...filteredQueues.map((q) => q.region),
-      ...filteredMatches.map((m) => m.region),
+      ...rankedQueues.map((q) => q.region),
+      ...rankedMatches.map((m) => m.region),
     ]),
   );
   const contextsByRegion = new Map<
     string,
     Awaited<ReturnType<typeof resolvePlayerContexts>>
   >();
-  if (allSteamIds.length > 0) {
+  if (rankedRegionsPresent.length > 0) {
     await Promise.all(
-      regionsPresent.map(async (region) => {
+      rankedRegionsPresent.map(async (region) => {
         const regionSteamIds = Array.from(
           new Set([
-            ...filteredQueues
+            ...rankedQueues
               .filter((q) => q.region === region)
-              .map((q) => q.steamId),
-            ...filteredMatches
+              .map((q) => q.steamId)
+              .filter((s): s is string => typeof s === "string" && s.length > 0),
+            ...rankedMatches
               .filter((m) => m.region === region)
               .flatMap((m) =>
                 matchPlayerRows
-                  .filter((p) => p.pickupMatchId === m.id)
-                  .map((p) => p.steamId),
+                  .filter(
+                    (p) =>
+                      p.pickupMatchId === m.id && rankedMatchIdSet.has(m.id),
+                  )
+                  .map((p) => p.steamId)
+                  .filter(
+                    (s): s is string => typeof s === "string" && s.length > 0,
+                  ),
               ),
           ]),
         );
-        contextsByRegion.set(
-          region,
-          await resolvePlayerContexts(db, regionSteamIds, {
+        if (regionSteamIds.length > 0) {
+          contextsByRegion.set(
             region,
-          }),
-        );
+            await resolvePlayerContexts(db, regionSteamIds, {
+              region,
+            }),
+          );
+        }
       }),
     );
   }
 
   const bucketMap = new Map<string, StickyQueueBucketView>();
   for (const row of filteredQueues) {
-    const key = `${row.region}|${row.mappoolSlug ?? ""}`;
+    const gt: PickupGametype = isSupportedPickupGametype(row.gametype)
+      ? row.gametype
+      : "duel";
+    const key = `${gt}|${row.region}|${row.mappoolSlug ?? ""}`;
     let bucket = bucketMap.get(key);
     if (!bucket) {
       bucket = {
+        gametype: gt,
+        requiredPlayers: getPickupQueueConfig(gt).requiredPlayers,
         region: row.region,
         mappoolSlug: row.mappoolSlug,
         players: [],
       };
       bucketMap.set(key, bucket);
     }
-    const ctx = contextsByRegion.get(row.region)?.get(row.steamId);
-    bucket.players.push({
-      discordUserId: row.discordUserId,
-      escapedDisplayName: ctx?.escapedDisplayName ?? "Player",
-      regionalBadge: ctx?.regionalBadge ?? "Unranked",
-      expiresAt: row.expiresAt,
-    });
+
+    if (isUnrankedGametype(gt)) {
+      const sanitized = slurCtx
+        ? sanitizeDiscordDisplayNameSync(row.discordDisplayName, slurCtx)
+        : { escapedDisplayName: "Player" };
+      bucket.players.push({
+        discordUserId: row.discordUserId,
+        escapedDisplayName: sanitized.escapedDisplayName,
+        regionalBadge: null,
+        expiresAt: row.expiresAt,
+      });
+    } else {
+      const ctx = row.steamId
+        ? contextsByRegion.get(row.region)?.get(row.steamId)
+        : undefined;
+      bucket.players.push({
+        discordUserId: row.discordUserId,
+        escapedDisplayName: ctx?.escapedDisplayName ?? "Player",
+        regionalBadge: ctx?.regionalBadge ?? "Unranked",
+        expiresAt: row.expiresAt,
+      });
+    }
   }
 
   const serverNameById = new Map(serverRows.map((s) => [s.id, s.name]));
   const activeMatches: StickyActiveMatchView[] = filteredMatches.map((m) => {
+    const gt: PickupGametype = isSupportedPickupGametype(m.gametype)
+      ? m.gametype
+      : "duel";
     const pRows = matchPlayerRows.filter((p) => p.pickupMatchId === m.id);
+    if (isUnrankedGametype(gt)) {
+      return {
+        pickupId: m.id,
+        gametype: gt,
+        region: m.region,
+        mappoolSlug: m.mappoolSlug,
+        status: m.status,
+        pickedMapSlug: m.pickedMapSlug,
+        serverName: null,
+        playerNames: pRows.map((p) =>
+          slurCtx
+            ? sanitizeDiscordDisplayNameSync(p.discordDisplayName, slurCtx)
+                .escapedDisplayName
+            : "Player",
+        ),
+      };
+    }
+
     const regionCtx = contextsByRegion.get(m.region);
     return {
       pickupId: m.id,
+      gametype: gt,
       region: m.region,
       mappoolSlug: m.mappoolSlug,
       status: m.status,
       pickedMapSlug: m.pickedMapSlug,
       serverName: m.serverId ? (serverNameById.get(m.serverId) ?? null) : null,
-      playerNames: pRows.map(
-        (p) => regionCtx?.get(p.steamId)?.escapedDisplayName ?? "Player",
+      playerNames: pRows.map((p) =>
+        p.steamId
+          ? (regionCtx?.get(p.steamId)?.escapedDisplayName ?? "Player")
+          : "Player",
       ),
     };
   });
@@ -433,18 +525,23 @@ export class StickyPanelManager {
     const scopeLabel: "global" | "private" =
       cfg.queueScope === "private" ? "private" : "global";
     const poolScope = computePoolScope(scopeLabel, cfg.discordServerId);
+    const allowedGametypes = normalizeChannelAllowedGametypes(
+      cfg.allowedGametypes,
+    );
     const lockInfo = await resolveEffectiveLockedMappool(
       this.db,
       cfg.lockedMappool ?? null,
     );
     const snapshot = await loadScopeSnapshot(this.db, {
       poolScope,
+      allowedGametypes,
       allowedRegions: cfg.allowedRegions,
       lockedMappool: lockInfo.effectiveLockedMappool,
     });
 
     const payload = buildStickyPanelMessage({
       scopeLabel,
+      allowedGametypes,
       allowedRegions: cfg.allowedRegions,
       activeMappools: snapshot.activeMappools,
       buckets: snapshot.buckets,

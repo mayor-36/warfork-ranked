@@ -5,6 +5,33 @@ import {
   type RESTPostAPIChatInputApplicationCommandsJSONBody,
 } from "discord.js";
 
+const PICKUP_GAMETYPE_CHOICES = [
+  { name: "Ranked Duel", value: "duel" },
+  { name: "Unranked Duel", value: "unranked-duel" },
+  { name: "Unranked Bomb", value: "unranked-bomb" },
+] as const;
+
+const UNRANKED_MODE_CHOICES = [
+  { name: "Unranked Duel", value: "unranked-duel" },
+  { name: "Unranked Bomb", value: "unranked-bomb" },
+] as const;
+
+const CHANNEL_GAMETYPES_CHOICES = [
+  { name: "Ranked Duel only (default)", value: "duel" },
+  { name: "Unranked Duel only", value: "unranked-duel" },
+  { name: "Unranked Bomb only", value: "unranked-bomb" },
+  { name: "Ranked Duel + Unranked Duel", value: "duel,unranked-duel" },
+  { name: "Ranked Duel + Unranked Bomb", value: "duel,unranked-bomb" },
+  {
+    name: "Unranked Duel + Unranked Bomb",
+    value: "unranked-duel,unranked-bomb",
+  },
+  {
+    name: "All (Ranked Duel + Unranked Duel + Unranked Bomb)",
+    value: "duel,unranked-duel,unranked-bomb",
+  },
+] as const;
+
 export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationCommandsJSONBody[] {
   const linkCmd = new SlashCommandBuilder()
     .setName("link")
@@ -28,38 +55,52 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
 
   const addCmd = new SlashCommandBuilder()
     .setName("add")
-    .setDescription("Join a Warfork Ranked 1v1 Duel pickup queue")
+    .setDescription("Join a Warfork pickup queue (Ranked Duel, Unranked Duel, or Unranked Bomb)")
     .setContexts(InteractionContextType.Guild)
     .addStringOption((opt) =>
       opt
+        .setName("gametype")
+        .setDescription("Pickup mode (defaults to channel mode)")
+        .setRequired(false)
+        .addChoices(...PICKUP_GAMETYPE_CHOICES),
+    )
+    .addStringOption((opt) =>
+      opt
         .setName("region")
-        .setDescription("Queue region (e.g. eu, na)")
+        .setDescription("Queue region for Ranked Duel (e.g. eu, na)")
         .setRequired(false)
         .setAutocomplete(true),
     )
     .addStringOption((opt) =>
       opt
         .setName("pool")
-        .setDescription("Mappool (defaults to Warfork Ranked Duel pool; or pick a custom cup pool)")
+        .setDescription("Mappool for Ranked Duel (defaults to Warfork Ranked Duel pool)")
         .setRequired(false)
         .setAutocomplete(true),
     );
 
   const removeCmd = new SlashCommandBuilder()
     .setName("remove")
-    .setDescription("Leave one or all Warfork Ranked pickup queues")
+    .setDescription("Leave one or all pickup queues")
     .setContexts(InteractionContextType.Guild)
     .addStringOption((opt) =>
       opt
+        .setName("gametype")
+        .setDescription("Pickup mode to leave (omit to leave all queues)")
+        .setRequired(false)
+        .addChoices(...PICKUP_GAMETYPE_CHOICES),
+    )
+    .addStringOption((opt) =>
+      opt
         .setName("region")
-        .setDescription("Region to leave (omit to leave all queues)")
+        .setDescription("Region to leave for Ranked Duel (omit to leave all queues)")
         .setRequired(false)
         .setAutocomplete(true),
     )
     .addStringOption((opt) =>
       opt
         .setName("pool")
-        .setDescription("Mappool to leave (e.g. default or a custom cup pool)")
+        .setDescription("Mappool to leave for Ranked Duel (e.g. default or a custom cup pool)")
         .setRequired(false)
         .setAutocomplete(true),
     );
@@ -70,8 +111,15 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     .setContexts(InteractionContextType.Guild)
     .addStringOption((opt) =>
       opt
+        .setName("gametype")
+        .setDescription("Filter by pickup mode")
+        .setRequired(false)
+        .addChoices(...PICKUP_GAMETYPE_CHOICES),
+    )
+    .addStringOption((opt) =>
+      opt
         .setName("region")
-        .setDescription("Filter by region")
+        .setDescription("Filter Ranked Duel queues by region")
         .setRequired(false)
         .setAutocomplete(true),
     );
@@ -105,19 +153,26 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
 
   const promoteCmd = new SlashCommandBuilder()
     .setName("promote")
-    .setDescription("Ping the server's pickup role to fill a Duel queue (cooldown enforced)")
+    .setDescription("Ping the server's pickup role to fill a queue (cooldown enforced)")
     .setContexts(InteractionContextType.Guild)
     .addStringOption((opt) =>
       opt
+        .setName("gametype")
+        .setDescription("Pickup mode to promote (defaults to channel mode)")
+        .setRequired(false)
+        .addChoices(...PICKUP_GAMETYPE_CHOICES),
+    )
+    .addStringOption((opt) =>
+      opt
         .setName("region")
-        .setDescription("Queue region (e.g. eu, na)")
+        .setDescription("Queue region for Ranked Duel (e.g. eu, na)")
         .setRequired(false)
         .setAutocomplete(true),
     )
     .addStringOption((opt) =>
       opt
         .setName("pool")
-        .setDescription("Mappool (defaults to Warfork Ranked Duel pool; or pick a custom cup pool)")
+        .setDescription("Mappool for Ranked Duel (defaults to Warfork Ranked Duel pool)")
         .setRequired(false)
         .setAutocomplete(true),
     );
@@ -271,6 +326,13 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
         )
         .addStringOption((opt) =>
           opt
+            .setName("gametypes")
+            .setDescription("Allowed pickup modes in this channel (default: Ranked Duel only)")
+            .setRequired(false)
+            .addChoices(...CHANNEL_GAMETYPES_CHOICES),
+        )
+        .addStringOption((opt) =>
+          opt
             .setName("regions")
             .setDescription('Allowed regions (e.g. "all", "eu", "na", or "eu, na")')
             .setRequired(false),
@@ -328,6 +390,13 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
             .setRequired(false)
             .setMinValue(5)
             .setMaxValue(60),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("gametype")
+            .setDescription("Pickup mode for this promote role (default: Ranked Duel)")
+            .setRequired(false)
+            .addChoices(...PICKUP_GAMETYPE_CHOICES),
         ),
     )
     .addSubcommand((sub) =>
@@ -612,6 +681,152 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
         ),
     );
 
+  const pickupServerCmd = new SlashCommandBuilder()
+    .setName("pickup-server")
+    .setDescription("Warfork Ranked staff: manage community servers for unranked pickups")
+    .addSubcommand((sub) =>
+      sub
+        .setName("list")
+        .setDescription("List configured community servers for unranked pickups")
+        .addStringOption((opt) =>
+          opt
+            .setName("mode")
+            .setDescription("Optional unranked pickup mode filter")
+            .setRequired(false)
+            .addChoices(...UNRANKED_MODE_CHOICES),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("add")
+        .setDescription("Add a community server for unranked pickups")
+        .addStringOption((opt) =>
+          opt
+            .setName("mode")
+            .setDescription("Unranked pickup mode")
+            .setRequired(true)
+            .addChoices(...UNRANKED_MODE_CHOICES),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("host")
+            .setDescription("Public IPv4 address of the server")
+            .setRequired(true)
+            .setMinLength(7)
+            .setMaxLength(15),
+        )
+        .addIntegerOption((opt) =>
+          opt
+            .setName("port")
+            .setDescription("UDP port (1024-65535)")
+            .setRequired(true)
+            .setMinValue(1024)
+            .setMaxValue(65535),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("location")
+            .setDescription("Short location label (e.g. US West, EU, SG)")
+            .setRequired(true)
+            .setMinLength(1)
+            .setMaxLength(32),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("password")
+            .setDescription("Optional server join password")
+            .setRequired(false)
+            .setMinLength(1)
+            .setMaxLength(64),
+        )
+        .addIntegerOption((opt) =>
+          opt
+            .setName("sort_order")
+            .setDescription("Display sort order (0-999, default 0)")
+            .setRequired(false)
+            .setMinValue(0)
+            .setMaxValue(999),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("edit")
+        .setDescription("Edit an existing community server entry")
+        .addIntegerOption((opt) =>
+          opt
+            .setName("id")
+            .setDescription("Community server ID")
+            .setRequired(true)
+            .setMinValue(1)
+            .setAutocomplete(true),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("host")
+            .setDescription("Updated public IPv4 address")
+            .setRequired(false)
+            .setMinLength(7)
+            .setMaxLength(15),
+        )
+        .addIntegerOption((opt) =>
+          opt
+            .setName("port")
+            .setDescription("Updated UDP port (1024-65535)")
+            .setRequired(false)
+            .setMinValue(1024)
+            .setMaxValue(65535),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("location")
+            .setDescription("Updated location label (e.g. US West, EU, SG)")
+            .setRequired(false)
+            .setMinLength(1)
+            .setMaxLength(32),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("password")
+            .setDescription("Updated join password")
+            .setRequired(false)
+            .setMinLength(1)
+            .setMaxLength(64),
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName("clear_password")
+            .setDescription("Clear the server join password (make open)")
+            .setRequired(false),
+        )
+        .addIntegerOption((opt) =>
+          opt
+            .setName("sort_order")
+            .setDescription("Updated display sort order (0-999)")
+            .setRequired(false)
+            .setMinValue(0)
+            .setMaxValue(999),
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName("active")
+            .setDescription("Set active/inactive")
+            .setRequired(false),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("remove")
+        .setDescription("Remove a community server entry")
+        .addIntegerOption((opt) =>
+          opt
+            .setName("id")
+            .setDescription("Community server ID to remove")
+            .setRequired(true)
+            .setMinValue(1)
+            .setAutocomplete(true),
+        ),
+    );
+
   return [
     linkCmd.toJSON(),
     unlinkCmd.toJSON(),
@@ -632,6 +847,7 @@ export function buildSlashCommandDefinitions(): RESTPostAPIChatInputApplicationC
     setupCmd.toJSON(),
     mappoolCmd.toJSON(),
     pickupCmd.toJSON(),
+    pickupServerCmd.toJSON(),
     cupCmd.toJSON(),
   ];
 }

@@ -17,14 +17,17 @@ import {
   escapeDiscordMarkdown,
   formatRatingBadge,
   formatRatingDelta,
+  getPickupQueueConfig,
   getRegionLabel,
   isEnabledRegion,
+  isUnrankedGametype,
   normalizeMapSlug,
   normalizeRegionSlug,
   parseQueueSpec,
   queueInputNeedsDefaultRegion,
   sanitizeEchoInput,
   STEAM_ID_64_REGEX,
+  type PickupGametype,
 } from "@warfork-ranked/shared";
 import {
   formatQueueLabel,
@@ -41,8 +44,10 @@ import {
   BANNED_PLAYER_NOTICE,
   isSteamIdBanned,
   isSteamIdProfileHidden,
+  loadSlurContext,
   resolvePlayerContexts,
   resolvePlayerRegionPreferences,
+  sanitizeDiscordDisplayNameSync,
 } from "../services/playerContext.js";
 import { resolvePlayerTarget } from "../services/playerLookup.js";
 import type { BotRuntimeContext } from "./context.js";
@@ -886,64 +891,137 @@ export type PromoteAttemptResult =
     };
 
 /**
- * Atomically enforces per-server `/promote` cooldown and `@everyone` guard.
+ * Atomically enforces per-server (and per-mode, with fallback to Ranked Duel)
+ * `/promote` cooldown and `@everyone` guard.
  */
 export async function claimPromoteCooldown(
   db: Database,
   guildId: string,
-  now: Date = new Date(),
+  nowOrOptions: Date | { gametype?: PickupGametype; now?: Date } = new Date(),
 ): Promise<PromoteAttemptResult> {
+  const now =
+    nowOrOptions instanceof Date ? nowOrOptions : (nowOrOptions.now ?? new Date());
+  const gametype: PickupGametype =
+    nowOrOptions instanceof Date ? "duel" : (nowOrOptions.gametype ?? "duel");
+
   const existingRows = await db
     .select({
       promoteRoleId: discordServerConfigs.promoteRoleId,
       promoteCooldownSec: discordServerConfigs.promoteCooldownSec,
       lastPromotedAt: discordServerConfigs.lastPromotedAt,
+      unrankedDuelPromoteRoleId: discordServerConfigs.unrankedDuelPromoteRoleId,
+      unrankedDuelPromoteCooldownSec:
+        discordServerConfigs.unrankedDuelPromoteCooldownSec,
+      unrankedDuelLastPromotedAt:
+        discordServerConfigs.unrankedDuelLastPromotedAt,
+      unrankedBombPromoteRoleId: discordServerConfigs.unrankedBombPromoteRoleId,
+      unrankedBombPromoteCooldownSec:
+        discordServerConfigs.unrankedBombPromoteCooldownSec,
+      unrankedBombLastPromotedAt:
+        discordServerConfigs.unrankedBombLastPromotedAt,
     })
     .from(discordServerConfigs)
     .where(eq(discordServerConfigs.discordServerId, guildId))
     .limit(1);
 
   const cfg = existingRows[0];
-  if (!cfg?.promoteRoleId) {
+  if (!cfg) {
     return { ok: false, code: "no_role_configured" };
   }
-  if (cfg.promoteRoleId === guildId) {
+
+  let effectiveSlot: "duel" | "unranked-duel" | "unranked-bomb" = "duel";
+  if (gametype === "unranked-duel" && cfg.unrankedDuelPromoteRoleId) {
+    effectiveSlot = "unranked-duel";
+  } else if (gametype === "unranked-bomb" && cfg.unrankedBombPromoteRoleId) {
+    effectiveSlot = "unranked-bomb";
+  }
+
+  const targetRoleId =
+    effectiveSlot === "unranked-duel"
+      ? cfg.unrankedDuelPromoteRoleId
+      : effectiveSlot === "unranked-bomb"
+        ? cfg.unrankedBombPromoteRoleId
+        : cfg.promoteRoleId;
+
+  const targetCooldownSec =
+    effectiveSlot === "unranked-duel"
+      ? cfg.unrankedDuelPromoteCooldownSec
+      : effectiveSlot === "unranked-bomb"
+        ? cfg.unrankedBombPromoteCooldownSec
+        : cfg.promoteCooldownSec;
+
+  const targetLastPromotedAt =
+    effectiveSlot === "unranked-duel"
+      ? cfg.unrankedDuelLastPromotedAt
+      : effectiveSlot === "unranked-bomb"
+        ? cfg.unrankedBombLastPromotedAt
+        : cfg.lastPromotedAt;
+
+  if (!targetRoleId) {
+    return { ok: false, code: "no_role_configured" };
+  }
+  if (targetRoleId === guildId) {
     return { ok: false, code: "everyone_disallowed" };
   }
 
+  const roleCol =
+    effectiveSlot === "unranked-duel"
+      ? discordServerConfigs.unrankedDuelPromoteRoleId
+      : effectiveSlot === "unranked-bomb"
+        ? discordServerConfigs.unrankedBombPromoteRoleId
+        : discordServerConfigs.promoteRoleId;
+
+  const cooldownCol =
+    effectiveSlot === "unranked-duel"
+      ? discordServerConfigs.unrankedDuelPromoteCooldownSec
+      : effectiveSlot === "unranked-bomb"
+        ? discordServerConfigs.unrankedBombPromoteCooldownSec
+        : discordServerConfigs.promoteCooldownSec;
+
+  const lastPromotedCol =
+    effectiveSlot === "unranked-duel"
+      ? discordServerConfigs.unrankedDuelLastPromotedAt
+      : effectiveSlot === "unranked-bomb"
+        ? discordServerConfigs.unrankedBombLastPromotedAt
+        : discordServerConfigs.lastPromotedAt;
+
+  const setUpdate =
+    effectiveSlot === "unranked-duel"
+      ? { unrankedDuelLastPromotedAt: now, updatedAt: now }
+      : effectiveSlot === "unranked-bomb"
+        ? { unrankedBombLastPromotedAt: now, updatedAt: now }
+        : { lastPromotedAt: now, updatedAt: now };
+
   const updated = await db
     .update(discordServerConfigs)
-    .set({
-      lastPromotedAt: now,
-      updatedAt: now,
-    })
+    .set(setUpdate)
     .where(
       and(
         eq(discordServerConfigs.discordServerId, guildId),
-        eq(discordServerConfigs.promoteRoleId, cfg.promoteRoleId),
+        eq(roleCol, targetRoleId),
         sql`(
-          ${discordServerConfigs.lastPromotedAt} IS NULL
-          OR ${discordServerConfigs.lastPromotedAt} <= (${now}::timestamptz - make_interval(secs => ${discordServerConfigs.promoteCooldownSec}))
+          ${lastPromotedCol} IS NULL
+          OR ${lastPromotedCol} <= (${now}::timestamptz - make_interval(secs => ${cooldownCol}))
         )`,
       ),
     )
     .returning({
-      promoteRoleId: discordServerConfigs.promoteRoleId,
-      promoteCooldownSec: discordServerConfigs.promoteCooldownSec,
+      roleId: roleCol,
+      cooldownSec: cooldownCol,
     });
 
   const row = updated[0];
-  if (!row || !row.promoteRoleId) {
-    const retryAt = cfg.lastPromotedAt
-      ? new Date(cfg.lastPromotedAt.getTime() + cfg.promoteCooldownSec * 1000)
-      : new Date(now.getTime() + cfg.promoteCooldownSec * 1000);
+  if (!row || !row.roleId) {
+    const retryAt = targetLastPromotedAt
+      ? new Date(targetLastPromotedAt.getTime() + targetCooldownSec * 1000)
+      : new Date(now.getTime() + targetCooldownSec * 1000);
     return { ok: false, code: "on_cooldown", retryAt };
   }
 
   return {
     ok: true,
-    roleId: row.promoteRoleId,
-    cooldownSec: row.promoteCooldownSec,
+    roleId: row.roleId,
+    cooldownSec: row.cooldownSec,
   };
 }
 
@@ -956,34 +1034,23 @@ export async function executePromoteAction(
     rawQueueInput: string;
   },
 ): Promise<CommandReplyPayload> {
-  const linkRows = await ctx.db
-    .select({ steamId: discordLinks.steamId })
-    .from(discordLinks)
-    .where(eq(discordLinks.discordUserId, params.discordUserId))
-    .limit(1);
+  const [chCtx, linkRows] = await Promise.all([
+    resolveChannelContext(ctx.db, params.guildId, params.channelId),
+    ctx.db
+      .select({ steamId: discordLinks.steamId })
+      .from(discordLinks)
+      .where(eq(discordLinks.discordUserId, params.discordUserId))
+      .limit(1),
+  ]);
 
   const link = linkRows[0];
-  if (!link) {
-    return {
-      content: `Link your Warfork Ranked Steam account at ${ctx.env.publicSiteUrl}/profile and run \`/link\` before using \`/promote\`.`,
-      ephemeral: true,
-      allowedMentions: NO_MENTIONS,
-    };
-  }
-
-  if (await isSteamIdBanned(ctx.db, link.steamId)) {
+  if (link && (await isSteamIdBanned(ctx.db, link.steamId))) {
     return {
       content: BANNED_PLAYER_NOTICE,
       ephemeral: true,
       allowedMentions: NO_MENTIONS,
     };
   }
-
-  const chCtx = await resolveChannelContext(
-    ctx.db,
-    params.guildId,
-    params.channelId,
-  );
 
   if (
     !chCtx.channelConfig ||
@@ -996,17 +1063,20 @@ export async function executePromoteAction(
     };
   }
 
-  const regionPrefs = queueInputNeedsDefaultRegion(params.rawQueueInput)
-    ? await resolvePlayerRegionPreferences(ctx.db, link.steamId, {
-        allowedRegions: chCtx.allowedRegions,
-      })
-    : { playerDefaultRegion: null, playerMostPlayedRegions: [] };
+  const regionPrefs =
+    link &&
+    queueInputNeedsDefaultRegion(params.rawQueueInput, chCtx.allowedGametypes)
+      ? await resolvePlayerRegionPreferences(ctx.db, link.steamId, {
+          allowedRegions: chCtx.allowedRegions,
+        })
+      : { playerDefaultRegion: null, playerMostPlayedRegions: [] };
 
   const parsed = parseQueueSpec(params.rawQueueInput, {
     playerDefaultRegion: regionPrefs.playerDefaultRegion,
     playerMostPlayedRegions: regionPrefs.playerMostPlayedRegions,
     serverDefaultRegion: chCtx.serverConfig?.defaultRegion ?? null,
     allowedRegions: chCtx.allowedRegions,
+    allowedGametypes: chCtx.allowedGametypes,
   });
   if (!parsed.ok) {
     return {
@@ -1016,44 +1086,61 @@ export async function executePromoteAction(
     };
   }
 
-  const rawTokens = params.rawQueueInput
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
-  const explicitDefaultPool =
-    rawTokens.length > 0 && rawTokens[rawTokens.length - 1] === "default";
-  const lockRes = applyChannelMappoolLock({
-    parsedMappoolSlug: parsed.spec.mappoolSlug,
-    explicitDefaultPool,
-    effectiveLockedMappool: chCtx.effectiveLockedMappool,
-  });
-  if (!lockRes.ok) {
+  const gametype = parsed.spec.gametype;
+  const isUnranked = isUnrankedGametype(gametype);
+
+  if (!isUnranked && !link) {
     return {
-      content: lockRes.error,
+      content: `Link your Warfork Ranked Steam account at ${ctx.env.publicSiteUrl}/profile and run \`/link\` before using \`/promote\` for Ranked Duel.`,
       ephemeral: true,
       allowedMentions: NO_MENTIONS,
     };
   }
 
-  const targetMappoolSlug = lockRes.mappoolSlug;
-
-  if (targetMappoolSlug) {
-    const { mappoolNotFound } = await loadCandidateDuelMaps(
-      ctx.db,
-      targetMappoolSlug,
-    );
-    if (mappoolNotFound) {
+  let targetMappoolSlug: string | null = null;
+  if (!isUnranked) {
+    const rawTokens = params.rawQueueInput
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    const explicitDefaultPool =
+      rawTokens.length > 0 && rawTokens[rawTokens.length - 1] === "default";
+    const lockRes = applyChannelMappoolLock({
+      parsedMappoolSlug: parsed.spec.mappoolSlug,
+      explicitDefaultPool,
+      effectiveLockedMappool: chCtx.effectiveLockedMappool,
+    });
+    if (!lockRes.ok) {
       return {
-        content: `Mappool \`${escapeDiscordMarkdown(targetMappoolSlug)}\` was not found or is inactive.`,
+        content: lockRes.error,
         ephemeral: true,
         allowedMentions: NO_MENTIONS,
       };
     }
+
+    targetMappoolSlug = lockRes.mappoolSlug;
+
+    if (targetMappoolSlug) {
+      const { mappoolNotFound } = await loadCandidateDuelMaps(
+        ctx.db,
+        targetMappoolSlug,
+      );
+      if (mappoolNotFound) {
+        return {
+          content: `Mappool \`${escapeDiscordMarkdown(targetMappoolSlug)}\` was not found or is inactive.`,
+          ephemeral: true,
+          allowedMentions: NO_MENTIONS,
+        };
+      }
+    }
   }
 
   const now = new Date();
-  const claim = await claimPromoteCooldown(ctx.db, params.guildId, now);
+  const claim = await claimPromoteCooldown(ctx.db, params.guildId, {
+    gametype,
+    now,
+  });
   if (!claim.ok) {
     if (claim.code === "no_role_configured") {
       return {
@@ -1089,12 +1176,13 @@ export async function executePromoteAction(
     .select({
       steamId: pickupQueueEntries.steamId,
       discordUserId: pickupQueueEntries.discordUserId,
+      discordDisplayName: pickupQueueEntries.discordDisplayName,
     })
     .from(pickupQueueEntries)
     .where(
       and(
         eq(pickupQueueEntries.poolScope, chCtx.poolScope),
-        eq(pickupQueueEntries.gametype, "duel"),
+        eq(pickupQueueEntries.gametype, gametype),
         eq(pickupQueueEntries.region, parsed.spec.region),
         mappoolCond,
         gt(pickupQueueEntries.expiresAt, now),
@@ -1104,23 +1192,39 @@ export async function executePromoteAction(
   const queueLabel = formatQueueLabel(
     parsed.spec.region,
     targetMappoolSlug,
+    gametype,
   );
+  const requiredPlayers = getPickupQueueConfig(gametype).requiredPlayers;
   const queuedCount = queuedRows.length;
-  const needed = Math.max(1, 2 - queuedCount);
+  const needed = Math.max(1, requiredPlayers - queuedCount);
 
   let queuedLine = "_Queue is currently empty — be the first to join!_";
   if (queuedCount > 0) {
-    const contexts = await resolvePlayerContexts(
-      ctx.db,
-      queuedRows.map((r) => r.steamId),
-      { region: parsed.spec.region },
-    );
-    queuedLine = queuedRows
-      .map((r) => {
-        const c = contexts.get(r.steamId);
-        return `**${c?.escapedDisplayName ?? "Player"}** (${c?.regionalBadge ?? "Unranked"})`;
-      })
-      .join(", ");
+    if (isUnranked) {
+      const slurCtx = await loadSlurContext(ctx.db);
+      queuedLine = queuedRows
+        .map((r) => {
+          const sanitized = sanitizeDiscordDisplayNameSync(
+            r.discordDisplayName,
+            slurCtx,
+          );
+          return `**${sanitized.escapedDisplayName}**`;
+        })
+        .join(", ");
+    } else {
+      const steamIds = queuedRows
+        .map((r) => r.steamId)
+        .filter((s): s is string => typeof s === "string" && s.length > 0);
+      const contexts = await resolvePlayerContexts(ctx.db, steamIds, {
+        region: parsed.spec.region,
+      });
+      queuedLine = queuedRows
+        .map((r) => {
+          const c = r.steamId ? contexts.get(r.steamId) : undefined;
+          return `**${c?.escapedDisplayName ?? "Player"}** (${c?.regionalBadge ?? "Unranked"})`;
+        })
+        .join(", ");
+    }
   }
 
   const embed = new EmbedBuilder()
@@ -1128,11 +1232,13 @@ export async function executePromoteAction(
     .setTitle(`📣 ${escapeDiscordMarkdown(queueLabel)} — +${needed} Needed!`)
     .setDescription(
       [
-        `Current queue (**${queuedCount}/2**): ${queuedLine}`,
+        `Current queue (**${queuedCount}/${requiredPlayers}**): ${queuedLine}`,
         "Click the **Live Sticky Queue Panel** or run `/add` to play!",
       ].join("\n"),
     )
-    .setFooter({ text: `Warfork Ranked · ${chCtx.scopeLabel === "private" ? "Private Pool" : "Global Pool"}` })
+    .setFooter({
+      text: `Warfork Ranked · ${chCtx.scopeLabel === "private" ? "Private Pool" : "Global Pool"}`,
+    })
     .setTimestamp();
 
   return {
@@ -1160,9 +1266,12 @@ export async function handlePromoteCommand(
 
   await interaction.deferReply();
 
+  const gametypeOpt = interaction.options.getString("gametype")?.trim() ?? "";
   const regionOpt = interaction.options.getString("region")?.trim() ?? "";
   const poolOpt = interaction.options.getString("pool")?.trim() ?? "";
-  const rawQueueInput = [regionOpt, poolOpt].filter(Boolean).join(" ");
+  const rawQueueInput = [gametypeOpt, regionOpt, poolOpt]
+    .filter(Boolean)
+    .join(" ");
 
   const payload = await executePromoteAction(ctx, {
     discordUserId: interaction.user.id,

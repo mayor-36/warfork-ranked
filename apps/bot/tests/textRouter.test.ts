@@ -134,6 +134,52 @@ describe("parseTextPickupCommand (PUBobot2-safe text router)", () => {
       args: "duel eu wintercup",
     });
   });
+
+  it("parses Phase 4B unranked shorthand aliases (+bomb, +uduel, +unranked bomb, -ubomb)", () => {
+    expect(parseTextPickupCommand("+bomb", defaultCfg)).toEqual({
+      type: "add",
+      args: "bomb",
+    });
+    expect(parseTextPickupCommand("+ubomb", defaultCfg)).toEqual({
+      type: "add",
+      args: "ubomb",
+    });
+    expect(parseTextPickupCommand("+uduel", defaultCfg)).toEqual({
+      type: "add",
+      args: "uduel",
+    });
+    expect(parseTextPickupCommand("+unranked-duel", defaultCfg)).toEqual({
+      type: "add",
+      args: "unranked-duel",
+    });
+    expect(parseTextPickupCommand("+unranked-bomb", defaultCfg)).toEqual({
+      type: "add",
+      args: "unranked-bomb",
+    });
+    expect(parseTextPickupCommand("+unranked duel", defaultCfg)).toEqual({
+      type: "add",
+      args: "unranked duel",
+    });
+    expect(parseTextPickupCommand("+unranked bomb", defaultCfg)).toEqual({
+      type: "add",
+      args: "unranked bomb",
+    });
+    expect(parseTextPickupCommand("-bomb", defaultCfg)).toEqual({
+      type: "remove",
+      args: "bomb",
+    });
+    expect(parseTextPickupCommand("-uduel", defaultCfg)).toEqual({
+      type: "remove",
+      args: "uduel",
+    });
+    expect(parseTextPickupCommand("-unranked-bomb", defaultCfg)).toEqual({
+      type: "remove",
+      args: "unranked-bomb",
+    });
+    // Still ignores space after + or -
+    expect(parseTextPickupCommand("+ bomb anyone?", defaultCfg)).toBeNull();
+    expect(parseTextPickupCommand("- bomb later", defaultCfg)).toBeNull();
+  });
 });
 
 describe("handleTextMessage resilience, filtering & channel config caching (H5)", () => {

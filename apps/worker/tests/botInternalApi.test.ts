@@ -1039,4 +1039,171 @@ describe("Shared pickup/cup server reservations & /api/bot-internal/competitions
       await stopInternalApiServer(srv);
     }
   });
+
+  it("POST /api/bot-internal/community-servers/probe enforces auth/SSRF guards and aggregates parallel UDP probes", async () => {
+    const probedTargets: string[] = [];
+    let probeRemoteIp: string | undefined = "::ffff:172.18.0.5";
+    const now = new Date();
+    const srv = createInternalApiServer({
+      botInternalApiToken: botToken,
+      getRemoteAddressFn: () => probeRemoteIp,
+      botInternalDeps: {
+        loadCommunityServersFn: async (gametype) => [
+          {
+            id: 1,
+            gametype,
+            host: "5.78.129.42",
+            udpPort: 44405,
+            locationLabel: "US West",
+            password: "itkpickup",
+            sortOrder: 1,
+            isActive: true,
+            createdBySteamId: null,
+            updatedBySteamId: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            id: 2,
+            gametype,
+            host: "192.155.95.81",
+            udpPort: 44400,
+            locationLabel: "US East",
+            password: null,
+            sortOrder: 2,
+            isActive: true,
+            createdBySteamId: null,
+            updatedBySteamId: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            id: 3,
+            gametype,
+            host: "169.254.169.254",
+            udpPort: 44405,
+            locationLabel: "SSRF Blocked",
+            password: null,
+            sortOrder: 3,
+            isActive: true,
+            createdBySteamId: null,
+            updatedBySteamId: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            id: 4,
+            gametype,
+            host: "10.0.0.5",
+            udpPort: 44405,
+            locationLabel: "Private Blocked",
+            password: null,
+            sortOrder: 4,
+            isActive: true,
+            createdBySteamId: null,
+            updatedBySteamId: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        queryServerStatusFn: async (host, port) => {
+          probedTargets.push(`${host}:${port}`);
+          if (host === "5.78.129.42") {
+            return makeOnlineProbe(
+              [
+                { score: 5, team: 1 },
+                { score: -9999, team: 0 },
+              ],
+              25,
+            );
+          }
+          return { isOnline: false, error: "timeout" };
+        },
+      },
+    });
+
+    const port = await startInternalApiServer(srv, "127.0.0.1", 0);
+    const url = `http://127.0.0.1:${port}/api/bot-internal/community-servers/probe`;
+    try {
+      // Non-private remote IP -> 403
+      probeRemoteIp = "203.0.113.99";
+      const pubRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ gametype: "unranked-bomb" }),
+      });
+      expect(pubRes.status).toBe(403);
+
+      // Proxied header -> 403
+      probeRemoteIp = "::ffff:172.18.0.5";
+      const proxiedRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+          "x-forwarded-for": "1.2.3.4",
+        },
+        body: JSON.stringify({ gametype: "unranked-bomb" }),
+      });
+      expect(proxiedRes.status).toBe(403);
+
+      // Extra host field rejected by strict schema -> 400
+      const extraFieldRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ gametype: "unranked-bomb", host: "127.0.0.1" }),
+      });
+      expect(extraFieldRes.status).toBe(400);
+
+      // Valid request probes only public IPv4 rows, excludes spectators, skips private/link-local
+      const okRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ gametype: "unranked-bomb" }),
+      });
+      expect(okRes.status).toBe(200);
+      const body = (await okRes.json()) as {
+        ok: boolean;
+        servers: Array<{
+          id: number;
+          host: string;
+          isOnline: boolean;
+          activePlayers: number | null;
+          clients: number | null;
+          password: string | null;
+        }>;
+      };
+      expect(body.ok).toBe(true);
+      expect(body.servers).toHaveLength(4);
+      expect(probedTargets.sort()).toEqual([
+        "192.155.95.81:44400",
+        "5.78.129.42:44405",
+      ]);
+      expect(body.servers[0]).toMatchObject({
+        id: 1,
+        isOnline: true,
+        clients: 2,
+        activePlayers: 1,
+        password: "itkpickup",
+      });
+      expect(body.servers[1]).toMatchObject({
+        id: 2,
+        isOnline: false,
+        password: null,
+      });
+      expect(body.servers[2]?.isOnline).toBe(false);
+      expect(body.servers[3]?.isOnline).toBe(false);
+    } finally {
+      await stopInternalApiServer(srv);
+    }
+  });
 });

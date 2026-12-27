@@ -2,21 +2,26 @@ import net from "node:net";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import {
   CUP_STOCK_WFDM_MAP_SLUG_SET,
+  isPublicIpv4Address,
   isStockWfdmMap,
   normalizeMapSlug,
   sanitizeRconAnnouncementName,
   type BotInternalCeremonialDmProvision,
+  type BotInternalCommunityProbe,
   type BotInternalCompetitionProvision,
   type BotInternalProvision,
   type BotInternalReroll,
+  type UnrankedPickupGametype,
 } from "@warfork-ranked/shared";
 import {
   cupCeremonialDm,
   cupMatches,
   maps,
+  pickupCommunityServers,
   pickupMatches,
   servers,
   type Database,
+  type PickupCommunityServer,
   type Server,
 } from "@warfork-ranked/db";
 import { executeServerRcon, isPrivateRconHost } from "../admin/rconControl.js";
@@ -87,6 +92,32 @@ export interface BotProvisionResponse {
   warning?: string;
 }
 
+export interface ProbedCommunityServerInfo {
+  id: number;
+  gametype: UnrankedPickupGametype;
+  host: string;
+  udpPort: number;
+  connectAddress: string;
+  locationLabel: string;
+  password: string | null;
+  isOnline: boolean;
+  hostname: string | null;
+  mapName: string | null;
+  clients: number | null;
+  maxPlayers: number | null;
+  activePlayers: number | null;
+  latencyMs: number | null;
+}
+
+export interface BotCommunityProbeResponse {
+  ok: true;
+  servers: ProbedCommunityServerInfo[];
+}
+
+export type BotCommunityProbeEndpointResult =
+  | { status: 200; body: BotCommunityProbeResponse }
+  | { status: 400 | 403 | 404 | 409; body: { error: string } };
+
 export type BotEndpointResult =
   | { status: 200; body: BotProvisionResponse }
   | { status: 400 | 403 | 404 | 409; body: { error: string } };
@@ -148,6 +179,9 @@ export interface BotInternalDeps {
     serverRegion: string;
     mapSlug: string;
   }) => Promise<boolean>;
+  loadCommunityServersFn?: (
+    gametype: UnrankedPickupGametype,
+  ) => Promise<PickupCommunityServer[]>;
 }
 
 // ============================================================================
@@ -1945,4 +1979,115 @@ export async function provisionCeremonialDmServer(
       releaseServerLease(chosenServer.id, ownerKey);
     }
   }
+}
+
+async function defaultLoadCommunityServers(
+  db: Database,
+  gametype: UnrankedPickupGametype,
+): Promise<PickupCommunityServer[]> {
+  return db
+    .select()
+    .from(pickupCommunityServers)
+    .where(
+      and(
+        eq(pickupCommunityServers.gametype, gametype),
+        eq(pickupCommunityServers.isActive, true),
+      ),
+    )
+    .orderBy(
+      asc(pickupCommunityServers.sortOrder),
+      asc(pickupCommunityServers.id),
+    );
+}
+
+/**
+ * Probes active DB-managed community servers for an unranked pickup gametype
+ * in parallel using read-only UDP `getstatus`. Never accepts arbitrary host or
+ * port targets from HTTP callers; re-validates every DB row against strict
+ * public IPv4 / non-private SSRF checks before sending any UDP packet.
+ */
+export async function probeCommunityServers(
+  payload: BotInternalCommunityProbe,
+  deps: BotInternalDeps,
+): Promise<BotCommunityProbeEndpointResult> {
+  const logger = deps.logger ?? defaultLogger;
+  const queryFn = deps.queryServerStatusFn ?? queryServerStatus;
+
+  const loadServers =
+    deps.loadCommunityServersFn ??
+    (deps.db
+      ? (gametype: UnrankedPickupGametype) =>
+          defaultLoadCommunityServers(deps.db!, gametype)
+      : null);
+
+  if (!loadServers) {
+    throw new Error(
+      "Database connection or loadCommunityServersFn is required for probeCommunityServers.",
+    );
+  }
+
+  const rows = await loadServers(payload.gametype);
+
+  const probed = await Promise.all(
+    rows.map(async (row): Promise<ProbedCommunityServerInfo> => {
+      const host = row.host.trim();
+      const base: ProbedCommunityServerInfo = {
+        id: row.id,
+        gametype: payload.gametype,
+        host,
+        udpPort: row.udpPort,
+        connectAddress: `${host}:${row.udpPort}`,
+        locationLabel: row.locationLabel,
+        password: row.password ?? null,
+        isOnline: false,
+        hostname: null,
+        mapName: null,
+        clients: null,
+        maxPlayers: null,
+        activePlayers: null,
+        latencyMs: null,
+      };
+
+      if (
+        !net.isIPv4(host) ||
+        !isPublicIpv4Address(host) ||
+        isPrivateRconHost(host)
+      ) {
+        logger.warn("bot_internal_community_probe_invalid_host", {
+          serverId: row.id,
+          gametype: payload.gametype,
+          host,
+        });
+        return base;
+      }
+
+      const result = await queryFn(host, row.udpPort, BOT_UDP_PROBE_TIMEOUT_MS);
+      if (!result.isOnline) {
+        return base;
+      }
+
+      const activePlayers = result.status.players.filter(
+        (p) => !isSpectatorPlayer(p),
+      ).length;
+
+      return {
+        ...base,
+        isOnline: true,
+        hostname: result.status.hostnameClean ?? result.status.hostnameRaw,
+        mapName: result.status.mapName,
+        clients: result.status.clients,
+        maxPlayers: result.status.maxPlayers,
+        activePlayers,
+        latencyMs: result.latencyMs,
+      };
+    }),
+  );
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      servers: probed,
+    },
+  };
 }

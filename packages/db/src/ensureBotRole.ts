@@ -129,6 +129,7 @@ export async function ensureBotRole(
         FOREACH tbl IN ARRAY ARRAY[
           'discord_links',
           'pickup_mappools',
+          'pickup_community_servers',
           'discord_server_configs',
           'discord_channel_configs',
           'pickup_user_prefs',
@@ -194,6 +195,7 @@ export async function ensureBotRole(
         -- Sequences strictly for tables the bot inserts into
         FOREACH seq IN ARRAY ARRAY[
           'pickup_mappools_id_seq',
+          'pickup_community_servers_id_seq',
           'pickup_queue_entries_id_seq',
           'pickup_matches_id_seq',
           'admin_audit_logs_id_seq',

@@ -130,11 +130,12 @@ export async function ensureReadOnlyWebRole(
           END IF;
         END LOOP;
 
-        -- Explicit defense-in-depth revocation of private competition operational tables
+        -- Explicit defense-in-depth revocation of private operational tables
         FOREACH tbl IN ARRAY ARRAY[
           'competition_host_permissions',
           'competition_discord_channels',
-          'competition_event_deliveries'
+          'competition_event_deliveries',
+          'pickup_community_servers'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);

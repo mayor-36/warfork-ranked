@@ -10,11 +10,16 @@ import {
   escapeDiscordMarkdown,
   getRegionLabel,
   isEnabledRegion,
+  isSupportedPickupGametype,
   normalizeRegionSlug,
   type EnabledRegionSlug,
+  type PickupGametype,
 } from "@warfork-ranked/shared";
 import { NO_MENTIONS } from "../services/embeds.js";
-import { loadCandidateDuelMaps } from "../services/pickupEngine.js";
+import {
+  loadCandidateDuelMaps,
+  normalizeChannelAllowedGametypes,
+} from "../services/pickupEngine.js";
 import type { BotRuntimeContext } from "./context.js";
 import { invalidateChannelConfigCache } from "./textRouter.js";
 
@@ -88,6 +93,49 @@ function parseRegionsList(
   return { ok: true, regions: result };
 }
 
+function formatGametypeName(gametype: PickupGametype): string {
+  switch (gametype) {
+    case "duel":
+      return "Ranked Duel";
+    case "unranked-duel":
+      return "Unranked Duel";
+    case "unranked-bomb":
+      return "Unranked Bomb";
+  }
+}
+
+function parseGametypesList(
+  raw: string,
+): { ok: true; gametypes: PickupGametype[] } | { ok: false; error: string } {
+  const tokens = raw
+    .trim()
+    .toLowerCase()
+    .split(/[\s,]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    return {
+      ok: false,
+      error: "At least one pickup mode must be enabled.",
+    };
+  }
+  const out: PickupGametype[] = [];
+  const seen = new Set<PickupGametype>();
+  for (const token of tokens) {
+    if (!isSupportedPickupGametype(token)) {
+      return {
+        ok: false,
+        error: `Unsupported pickup mode "${token}". Supported modes: duel, unranked-duel, unranked-bomb.`,
+      };
+    }
+    if (!seen.has(token)) {
+      seen.add(token);
+      out.push(token);
+    }
+  }
+  return { ok: true, gametypes: out };
+}
+
 export async function handleSetupCommand(
   interaction: ChatInputCommandInteraction,
   ctx: BotRuntimeContext,
@@ -127,6 +175,10 @@ export async function handleSetupCommand(
     const role = interaction.options.getRole("role", true);
     const cooldownMinutes =
       interaction.options.getInteger("cooldown_minutes") ?? 15;
+    const rawGametype = interaction.options.getString("gametype") ?? "duel";
+    const gametype: PickupGametype = isSupportedPickupGametype(rawGametype)
+      ? rawGametype
+      : "duel";
 
     if (role.id === interaction.guildId) {
       await interaction.reply({
@@ -163,26 +215,40 @@ export async function handleSetupCommand(
     const cooldownSec = Math.min(3600, Math.max(300, cooldownMinutes * 60));
     const now = new Date();
 
+    const modeFields =
+      gametype === "unranked-duel"
+        ? {
+            unrankedDuelPromoteRoleId: role.id,
+            unrankedDuelPromoteCooldownSec: cooldownSec,
+          }
+        : gametype === "unranked-bomb"
+          ? {
+              unrankedBombPromoteRoleId: role.id,
+              unrankedBombPromoteCooldownSec: cooldownSec,
+            }
+          : {
+              promoteRoleId: role.id,
+              promoteCooldownSec: cooldownSec,
+            };
+
     await ctx.db
       .insert(discordServerConfigs)
       .values({
         discordServerId: interaction.guildId,
-        promoteRoleId: role.id,
-        promoteCooldownSec: cooldownSec,
+        ...modeFields,
         createdAt: now,
         updatedAt: now,
       })
       .onConflictDoUpdate({
         target: discordServerConfigs.discordServerId,
         set: {
-          promoteRoleId: role.id,
-          promoteCooldownSec: cooldownSec,
+          ...modeFields,
           updatedAt: now,
         },
       });
 
     await interaction.editReply({
-      content: `✅ Configured \`/promote\` role to <@&${role.id}> with a **${Math.round(cooldownSec / 60)}-minute** cooldown.`,
+      content: `✅ Configured **${formatGametypeName(gametype)}** \`/promote\` role to <@&${role.id}> with a **${Math.round(cooldownSec / 60)}-minute** cooldown.`,
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -199,12 +265,26 @@ export async function handleSetupCommand(
       | "global"
       | "private"
       | null;
+    const gametypesRaw = interaction.options.getString("gametypes");
     const regionsRaw = interaction.options.getString("regions");
     const mappoolRaw = interaction.options.getString("mappool");
     const textCommands = interaction.options.getBoolean("text_commands");
     const prefixRaw = interaction.options.getString("prefix");
     const shorthand = interaction.options.getBoolean("shorthand");
     const stickyPanel = interaction.options.getBoolean("sticky_panel");
+
+    let allowedGametypes: PickupGametype[] | undefined = undefined;
+    if (gametypesRaw !== null) {
+      const parsed = parseGametypesList(gametypesRaw);
+      if (!parsed.ok) {
+        await interaction.editReply({
+          content: parsed.error,
+          allowedMentions: NO_MENTIONS,
+        });
+        return;
+      }
+      allowedGametypes = parsed.gametypes;
+    }
 
     let allowedRegions: EnabledRegionSlug[] | null | undefined = undefined;
     if (regionsRaw !== null) {
@@ -269,6 +349,9 @@ export async function handleSetupCommand(
     const existing = existingRows[0];
 
     const finalScope = scope ?? (existing?.queueScope === "private" ? "private" : "global");
+    const finalAllowedGametypes =
+      allowedGametypes ??
+      normalizeChannelAllowedGametypes(existing?.allowedGametypes);
     const finalAllowedRegions =
       allowedRegions !== undefined
         ? allowedRegions
@@ -293,6 +376,7 @@ export async function handleSetupCommand(
         discordServerId: interaction.guildId,
         mode,
         queueScope: finalScope,
+        allowedGametypes: finalAllowedGametypes,
         allowedRegions: finalAllowedRegions,
         lockedMappool: finalLockedMappool,
         textCommandsEnabled: finalTextCommands,
@@ -309,6 +393,7 @@ export async function handleSetupCommand(
           discordServerId: interaction.guildId,
           mode,
           queueScope: finalScope,
+          allowedGametypes: finalAllowedGametypes,
           allowedRegions: finalAllowedRegions,
           lockedMappool: finalLockedMappool,
           textCommandsEnabled: finalTextCommands,
@@ -337,12 +422,13 @@ export async function handleSetupCommand(
         "✅ Updated channel configuration for this channel:",
         `• Mode: **${mode}**`,
         `• Queue Scope: **${finalScope}**`,
-        `• Allowed Regions: **${
+        `• Allowed Pickup Modes: **${finalAllowedGametypes.map(formatGametypeName).join(", ")}**`,
+        `• Allowed Regions (Ranked Duel): **${
           finalAllowedRegions && finalAllowedRegions.length > 0
             ? finalAllowedRegions.map((r) => getRegionLabel(r)).join(", ")
             : "All enabled"
         }**`,
-        `• Mappool Lock: ${mappoolSummary}`,
+        `• Mappool Lock (Ranked Duel): ${mappoolSummary}`,
         `• Text Commands: **${finalTextCommands ? `Enabled (prefix \`${finalPrefix}\`, shorthand ${finalShorthand ? "on" : "off"})` : "Disabled (PUBobot2-safe)"}**`,
         `• Live Sticky Queue Panel: **${finalStickyPanel ? "Enabled" : "Disabled"}**`,
       ].join("\n"),

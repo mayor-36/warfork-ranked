@@ -167,6 +167,7 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
     const operationalTables = [
       "discord_server_configs",
       "discord_channel_configs",
+      "pickup_community_servers",
       "pickup_user_prefs",
       "pickup_queue_entries",
       "pickup_matches",
@@ -211,6 +212,16 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
     ).resolves.toBeDefined();
 
     // 4. warfork_bot: allowed reads, bot CRUD, audit INSERT; denied sensitive tables & worker writes
+    await expect(
+      botPool.query(
+        "SELECT gametype, COUNT(*)::int AS cnt FROM pickup_community_servers GROUP BY gametype ORDER BY gametype",
+      ),
+    ).resolves.toMatchObject({
+      rows: [
+        { gametype: "unranked-bomb", cnt: 7 },
+        { gametype: "unranked-duel", cnt: 7 },
+      ],
+    });
     await expect(
       botPool.query("SELECT * FROM players LIMIT 1"),
     ).resolves.toBeDefined();

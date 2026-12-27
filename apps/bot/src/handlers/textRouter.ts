@@ -2,11 +2,15 @@ import { eq } from "drizzle-orm";
 import type { Message } from "discord.js";
 import {
   discordChannelConfigs,
-  discordLinks,
   type Database,
   type DiscordChannelConfig,
 } from "@warfork-ranked/db";
-import { normalizeRegionSlug, sanitizeEchoInput } from "@warfork-ranked/shared";
+import {
+  normalizeRegionSlug,
+  parseQueueSpec,
+  sanitizeEchoInput,
+  type PickupGametype,
+} from "@warfork-ranked/shared";
 import { serializeError } from "../logger.js";
 import { buildWhoEmbed, NO_MENTIONS } from "../services/embeds.js";
 import {
@@ -15,6 +19,7 @@ import {
   resolveChannelContext,
   updateUserExpireMinutes,
 } from "../services/pickupEngine.js";
+import { captureDiscordDisplayName } from "../services/playerContext.js";
 import { loadScopeSnapshot } from "../services/stickyPanel.js";
 import {
   executeH2hAction,
@@ -101,17 +106,42 @@ async function getCachedChannelConfig(
   return cfg;
 }
 
+const SHORTHAND_SINGLE_GAMETYPE_TOKENS = new Set([
+  "duel",
+  "ranked",
+  "ranked-duel",
+  "ranked_duel",
+  "rduel",
+  "bomb",
+  "ubomb",
+  "uduel",
+  "unranked-duel",
+  "unranked_duel",
+  "unranked-bomb",
+  "unranked_bomb",
+]);
+
 function parseSingleCharShorthandArgs(rest: string): string | null {
   // Require NO whitespace immediately after '+' or '-' (avoids "- na is lagging", "+ eu anyone?")
   if (!rest || /^\s/.test(rest)) {
     return null;
   }
   const tokens = rest.trim().split(/\s+/);
-  if (tokens.length === 0 || tokens.length > 3) {
+  if (tokens.length === 0 || tokens.length > 4) {
     return null;
   }
   const first = tokens[0]!.toLowerCase();
-  if (first !== "duel" && normalizeRegionSlug(first) === null) {
+  const second = tokens[1]?.toLowerCase();
+  const isTwoWordUnranked =
+    first === "unranked" && (second === "duel" || second === "bomb");
+  const isTwoWordRanked = first === "ranked" && second === "duel";
+
+  if (
+    !SHORTHAND_SINGLE_GAMETYPE_TOKENS.has(first) &&
+    !isTwoWordUnranked &&
+    !isTwoWordRanked &&
+    normalizeRegionSlug(first) === null
+  ) {
     return null;
   }
   for (let i = 1; i < tokens.length; i++) {
@@ -253,12 +283,22 @@ export async function handleTextMessage(
     }
     commandType = parsed.type;
 
+    const scopeLabel: "global" | "private" =
+      cfg.queueScope === "private" ? "private" : "global";
+    const discordDisplayName = captureDiscordDisplayName({
+      scopeLabel,
+      username: message.author.username,
+      globalName: message.author.globalName,
+      memberDisplayName: message.member?.displayName ?? null,
+    });
+
     if (parsed.type === "add") {
       const res = await executeJoinQueueAction(ctx, {
         discordUserId: message.author.id,
         guildId: message.guildId,
         channelId: message.channelId,
         rawQueueInput: parsed.args,
+        discordDisplayName,
       });
       await message.reply({
         content: res.replyText,
@@ -273,6 +313,7 @@ export async function handleTextMessage(
         guildId: message.guildId,
         channelId: message.channelId,
         rawQueueInput: parsed.args,
+        discordDisplayName,
       });
       await message.reply({
         content: res.replyText,
@@ -287,19 +328,37 @@ export async function handleTextMessage(
         message.guildId,
         message.channelId,
       );
-      const regionFilter = parsed.args
-        ? normalizeRegionSlug(parsed.args)
-        : null;
-      if (parsed.args && !regionFilter) {
-        await message.reply({
-          content: `Unrecognized region "${sanitizeEchoInput(parsed.args, 32)}".`,
-          allowedMentions: NO_MENTIONS,
-        });
-        return;
+      let regionFilter: string | null = null;
+      let gametypeFilter: PickupGametype | null = null;
+      if (parsed.args) {
+        const directRegion = normalizeRegionSlug(parsed.args);
+        if (directRegion) {
+          regionFilter = directRegion;
+        } else {
+          const parsedWho = parseQueueSpec(parsed.args, {
+            allowedGametypes: chCtx.allowedGametypes,
+            allowedRegions: chCtx.allowedRegions,
+          });
+          if (!parsedWho.ok) {
+            await message.reply({
+              content: `Unrecognized mode or region "${sanitizeEchoInput(parsed.args, 32)}".`,
+              allowedMentions: NO_MENTIONS,
+            });
+            return;
+          }
+          gametypeFilter = parsedWho.spec.gametype;
+          if (parsedWho.spec.gametype === "duel") {
+            const tokens = parsed.args.trim().toLowerCase().split(/\s+/);
+            const maybeReg = tokens.find((t) => normalizeRegionSlug(t) !== null);
+            regionFilter = maybeReg ? normalizeRegionSlug(maybeReg) : null;
+          }
+        }
       }
 
       const snapshot = await loadScopeSnapshot(ctx.db, {
         poolScope: chCtx.poolScope,
+        allowedGametypes: chCtx.allowedGametypes,
+        gametypeFilter,
         regionFilter,
         allowedRegions: chCtx.allowedRegions,
         lockedMappool: chCtx.effectiveLockedMappool,
@@ -322,19 +381,6 @@ export async function handleTextMessage(
     }
 
     if (parsed.type === "expire") {
-      const linkRows = await ctx.db
-        .select({ steamId: discordLinks.steamId })
-        .from(discordLinks)
-        .where(eq(discordLinks.discordUserId, message.author.id))
-        .limit(1);
-      if (!linkRows[0]) {
-        await message.reply({
-          content: `Link your Steam account first via ${ctx.env.publicSiteUrl}/profile and \`/link\`.`,
-          allowedMentions: NO_MENTIONS,
-        });
-        return;
-      }
-
       const minutes = Number.parseInt(parsed.args, 10);
       if (
         !Number.isSafeInteger(minutes) ||

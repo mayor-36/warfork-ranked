@@ -335,7 +335,10 @@ export async function handleWhoamiCommand(
         value:
           queueRows.length > 0
             ? queueRows
-                .map((q) => `• ${formatQueueLabel(q.region, q.mappoolSlug)}`)
+                .map(
+                  (q) =>
+                    `• ${formatQueueLabel(q.region, q.mappoolSlug, q.gametype)}`,
+                )
                 .join("\n")
             : "_Not currently queued._",
         inline: false,

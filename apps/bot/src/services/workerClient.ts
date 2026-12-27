@@ -1,8 +1,10 @@
 import type {
   BotInternalCeremonialDmProvisionInput,
+  BotInternalCommunityProbe,
   BotInternalCompetitionProvisionInput,
   BotInternalProvision,
   BotInternalReroll,
+  UnrankedPickupGametype,
 } from "@warfork-ranked/shared";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 
@@ -31,6 +33,29 @@ export interface BotCeremonialDmProvisionResponse extends BotProvisionResponse {
   mapSlug: string | null;
 }
 
+export interface ProbedCommunityServerInfo {
+  id: number;
+  gametype: UnrankedPickupGametype;
+  host: string;
+  udpPort: number;
+  connectAddress: string;
+  locationLabel: string;
+  password: string | null;
+  isOnline: boolean;
+  hostname: string | null;
+  mapName: string | null;
+  clients: number | null;
+  maxPlayers: number | null;
+  activePlayers: number | null;
+  latencyMs: number | null;
+}
+
+export interface BotCommunityProbeResponse {
+  ok: boolean;
+  servers: ProbedCommunityServerInfo[];
+  warning?: string;
+}
+
 export interface WorkerBotClient {
   provisionServer(payload: BotInternalProvision): Promise<BotProvisionResponse>;
   rerollServer(payload: BotInternalReroll): Promise<BotProvisionResponse>;
@@ -40,6 +65,9 @@ export interface WorkerBotClient {
   provisionCeremonialDm?(
     payload: BotInternalCeremonialDmProvisionInput,
   ): Promise<BotCeremonialDmProvisionResponse>;
+  probeCommunityServers?(
+    payload: BotInternalCommunityProbe,
+  ): Promise<BotCommunityProbeResponse>;
 }
 
 export interface WorkerBotClientOptions {
@@ -121,6 +149,61 @@ function normalizeCeremonialDmResponse(
       typeof obj.mapSlug === "string" && obj.mapSlug.trim().length > 0
         ? obj.mapSlug.trim()
         : null,
+  };
+}
+
+function normalizeCommunityProbeResponse(
+  raw: unknown,
+): BotCommunityProbeResponse {
+  if (!raw || typeof raw !== "object") {
+    return {
+      ok: false,
+      servers: [],
+      warning: "Invalid response from worker community server probe API.",
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawServers = Array.isArray(obj.servers) ? obj.servers : [];
+  const servers: ProbedCommunityServerInfo[] = [];
+  for (const item of rawServers) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const s = item as Record<string, unknown>;
+    if (
+      typeof s.id === "number" &&
+      (s.gametype === "unranked-duel" || s.gametype === "unranked-bomb") &&
+      typeof s.host === "string" &&
+      typeof s.udpPort === "number" &&
+      typeof s.connectAddress === "string" &&
+      typeof s.locationLabel === "string"
+    ) {
+      servers.push({
+        id: s.id,
+        gametype: s.gametype,
+        host: s.host,
+        udpPort: s.udpPort,
+        connectAddress: s.connectAddress,
+        locationLabel: s.locationLabel,
+        password: typeof s.password === "string" ? s.password : null,
+        isOnline: s.isOnline === true,
+        hostname: typeof s.hostname === "string" ? s.hostname : null,
+        mapName: typeof s.mapName === "string" ? s.mapName : null,
+        clients: typeof s.clients === "number" ? s.clients : null,
+        maxPlayers: typeof s.maxPlayers === "number" ? s.maxPlayers : null,
+        activePlayers:
+          typeof s.activePlayers === "number" ? s.activePlayers : null,
+        latencyMs: typeof s.latencyMs === "number" ? s.latencyMs : null,
+      });
+    }
+  }
+
+  return {
+    ok: obj.ok === true,
+    servers,
+    ...(typeof obj.warning === "string" && obj.warning.trim().length > 0
+      ? { warning: obj.warning.trim() }
+      : {}),
   };
 }
 
@@ -242,6 +325,20 @@ export function createWorkerBotClient(
         };
       }
       return normalizeCeremonialDmResponse(res.body);
+    },
+    probeCommunityServers: async (payload) => {
+      const res = await postRawJson(
+        "/api/bot-internal/community-servers/probe",
+        payload,
+      );
+      if (!res.ok) {
+        return {
+          ok: false,
+          servers: [],
+          warning: res.warning,
+        };
+      }
+      return normalizeCommunityProbeResponse(res.body);
     },
   };
 }

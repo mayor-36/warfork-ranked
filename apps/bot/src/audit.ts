@@ -41,7 +41,10 @@ function sanitizeObject(
   return out;
 }
 
-export type BotAuditTargetType = "pickup_mappool" | "pickup_match";
+export type BotAuditTargetType =
+  | "pickup_mappool"
+  | "pickup_match"
+  | "pickup_community_server";
 
 export async function writeBotAuditLog(
   db: Pick<Database, "insert">,

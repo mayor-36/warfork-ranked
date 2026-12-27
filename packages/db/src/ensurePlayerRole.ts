@@ -117,6 +117,14 @@ export async function ensurePlayerWebRole(
           END IF;
         END LOOP;
 
+        -- Explicit defense-in-depth revocation of community server passwords
+        IF to_regclass('public.pickup_community_servers') IS NOT NULL THEN
+          EXECUTE format(
+            'REVOKE ALL ON TABLE public.pickup_community_servers FROM %I',
+            v_user
+          );
+        END IF;
+
         -- Column-level SELECT restrictions matching warfork_web (exclude staff-only & secret columns)
         IF to_regclass('public.servers') IS NOT NULL THEN
           EXECUTE format('REVOKE SELECT ON TABLE public.servers FROM %I', v_user);
