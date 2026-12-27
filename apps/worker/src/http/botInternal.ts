@@ -6,6 +6,7 @@ import {
   isStockWfdmMap,
   normalizeMapSlug,
   sanitizeRconAnnouncementName,
+  stripWarforkColors,
   type BotInternalCeremonialDmProvision,
   type BotInternalCommunityProbe,
   type BotInternalCompetitionProvision,
@@ -25,7 +26,7 @@ import {
   type Server,
 } from "@warfork-ranked/db";
 import { executeServerRcon, isPrivateRconHost } from "../admin/rconControl.js";
-import { defaultLogger, type Logger } from "../logger.js";
+import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import {
   queryServerStatus,
   type ParsedStatusPlayer,
@@ -182,6 +183,7 @@ export interface BotInternalDeps {
   loadCommunityServersFn?: (
     gametype: UnrankedPickupGametype,
   ) => Promise<PickupCommunityServer[]>;
+  enableCommunityProbeCache?: boolean;
 }
 
 // ============================================================================
@@ -1981,6 +1983,69 @@ export async function provisionCeremonialDmServer(
   }
 }
 
+const MAX_COMMUNITY_SERVERS_TO_PROBE = 32;
+const COMMUNITY_PROBE_CACHE_TTL_MS = 3_000;
+
+const communityProbeCache = new Map<
+  UnrankedPickupGametype,
+  { expiresAtMs: number; result: BotCommunityProbeEndpointResult }
+>();
+const communityProbeInFlight = new Map<
+  UnrankedPickupGametype,
+  Promise<BotCommunityProbeEndpointResult>
+>();
+
+/** Test-only helper to clear community server probe cache and in-flight coalescing map. */
+export function resetCommunityProbeCacheForTests(): void {
+  communityProbeCache.clear();
+  communityProbeInFlight.clear();
+}
+
+function stripControlChars(value: string, replaceWithSpace: boolean): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      if (replaceWithSpace) {
+        out += " ";
+      }
+      continue;
+    }
+    out += value[i]!;
+  }
+  return out;
+}
+
+function sanitizeUdpMapName(raw: string | null): string | null {
+  if (!raw) {
+    return null;
+  }
+  const clean = stripControlChars(stripWarforkColors(raw), true)
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 48);
+  return clean.length > 0 ? clean : null;
+}
+
+function sanitizeUdpHostname(raw: string | null): string | null {
+  if (!raw) {
+    return null;
+  }
+  const clean = stripControlChars(stripWarforkColors(raw), true)
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 96);
+  return clean.length > 0 ? clean : null;
+}
+
+function clampPlayerCount(n: number | null | undefined): number | null {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) {
+    return null;
+  }
+  return Math.min(256, Math.trunc(n));
+}
+
 async function defaultLoadCommunityServers(
   db: Database,
   gametype: UnrankedPickupGametype,
@@ -2000,13 +2065,7 @@ async function defaultLoadCommunityServers(
     );
 }
 
-/**
- * Probes active DB-managed community servers for an unranked pickup gametype
- * in parallel using read-only UDP `getstatus`. Never accepts arbitrary host or
- * port targets from HTTP callers; re-validates every DB row against strict
- * public IPv4 / non-private SSRF checks before sending any UDP packet.
- */
-export async function probeCommunityServers(
+async function executeCommunityServersProbe(
   payload: BotInternalCommunityProbe,
   deps: BotInternalDeps,
 ): Promise<BotCommunityProbeEndpointResult> {
@@ -2026,7 +2085,10 @@ export async function probeCommunityServers(
     );
   }
 
-  const rows = await loadServers(payload.gametype);
+  const rows = (await loadServers(payload.gametype)).slice(
+    0,
+    MAX_COMMUNITY_SERVERS_TO_PROBE,
+  );
 
   const probed = await Promise.all(
     rows.map(async (row): Promise<ProbedCommunityServerInfo> => {
@@ -2061,24 +2123,42 @@ export async function probeCommunityServers(
         return base;
       }
 
-      const result = await queryFn(host, row.udpPort, BOT_UDP_PROBE_TIMEOUT_MS);
+      let result: UdpServerQueryResult;
+      try {
+        result = await queryFn(host, row.udpPort, BOT_UDP_PROBE_TIMEOUT_MS);
+      } catch (err: unknown) {
+        logger.warn("bot_internal_community_probe_error", {
+          serverId: row.id,
+          gametype: payload.gametype,
+          error: serializeError(err),
+        });
+        return base;
+      }
+
       if (!result.isOnline) {
         return base;
       }
 
-      const activePlayers = result.status.players.filter(
-        (p) => !isSpectatorPlayer(p),
-      ).length;
+      const activePlayers = clampPlayerCount(
+        result.status.players.filter((p) => !isSpectatorPlayer(p)).length,
+      );
 
       return {
         ...base,
         isOnline: true,
-        hostname: result.status.hostnameClean ?? result.status.hostnameRaw,
-        mapName: result.status.mapName,
-        clients: result.status.clients,
-        maxPlayers: result.status.maxPlayers,
+        hostname: sanitizeUdpHostname(
+          result.status.hostnameClean ?? result.status.hostnameRaw,
+        ),
+        mapName: sanitizeUdpMapName(result.status.mapName),
+        clients: clampPlayerCount(result.status.clients),
+        maxPlayers: clampPlayerCount(result.status.maxPlayers),
         activePlayers,
-        latencyMs: result.latencyMs,
+        latencyMs:
+          typeof result.latencyMs === "number" &&
+          Number.isFinite(result.latencyMs) &&
+          result.latencyMs >= 0
+            ? Math.trunc(result.latencyMs)
+            : null,
       };
     }),
   );
@@ -2090,4 +2170,53 @@ export async function probeCommunityServers(
       servers: probed,
     },
   };
+}
+
+/**
+ * Probes active DB-managed community servers for an unranked pickup gametype
+ * in parallel using read-only UDP `getstatus`. Never accepts arbitrary host or
+ * port targets from HTTP callers; re-validates every DB row against strict
+ * public IPv4 / non-private SSRF checks before sending any UDP packet.
+ */
+export async function probeCommunityServers(
+  payload: BotInternalCommunityProbe,
+  deps: BotInternalDeps,
+): Promise<BotCommunityProbeEndpointResult> {
+  const useCache =
+    deps.enableCommunityProbeCache === true ||
+    (!deps.loadCommunityServersFn && !deps.queryServerStatusFn);
+
+  if (!useCache) {
+    return executeCommunityServersProbe(payload, deps);
+  }
+
+  const nowMs = Date.now();
+  const cached = communityProbeCache.get(payload.gametype);
+  if (cached && cached.expiresAtMs > nowMs) {
+    return cached.result;
+  }
+
+  const inFlight = communityProbeInFlight.get(payload.gametype);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const promise = executeCommunityServersProbe(payload, deps)
+    .then((res) => {
+      if (res.status === 200) {
+        communityProbeCache.set(payload.gametype, {
+          expiresAtMs: Date.now() + COMMUNITY_PROBE_CACHE_TTL_MS,
+          result: res,
+        });
+      }
+      return res;
+    })
+    .finally(() => {
+      if (communityProbeInFlight.get(payload.gametype) === promise) {
+        communityProbeInFlight.delete(payload.gametype);
+      }
+    });
+
+  communityProbeInFlight.set(payload.gametype, promise);
+  return promise;
 }

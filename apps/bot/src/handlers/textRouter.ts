@@ -245,6 +245,69 @@ export function parseTextPickupCommand(
   }
 }
 
+export type ParseWhoTextArgsResult =
+  | {
+      ok: true;
+      gametypeFilter: PickupGametype | null;
+      regionFilter: string | null;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export function parseWhoTextArgs(
+  rawArgs: string,
+  allowedGametypes: readonly PickupGametype[],
+  allowedRegions: readonly string[] | null,
+): ParseWhoTextArgsResult {
+  const trimmed = rawArgs.trim();
+  if (!trimmed) {
+    return { ok: true, gametypeFilter: null, regionFilter: null };
+  }
+
+  const directRegion = normalizeRegionSlug(trimmed);
+  if (directRegion) {
+    return { ok: true, gametypeFilter: null, regionFilter: directRegion };
+  }
+
+  const parsedWho = parseQueueSpec(trimmed, {
+    allowedGametypes,
+    allowedRegions,
+  });
+  if (!parsedWho.ok) {
+    if (
+      parsedWho.code === "gametype_not_allowed" ||
+      parsedWho.code === "region_not_allowed" ||
+      parsedWho.code === "mappool_not_supported"
+    ) {
+      return { ok: false, error: parsedWho.error };
+    }
+    return {
+      ok: false,
+      error: `Unrecognized mode or region "${sanitizeEchoInput(trimmed, 32)}".`,
+    };
+  }
+
+  // !who accepts mode and/or region filters only — reject arbitrary words treated as mappools
+  if (parsedWho.spec.mappoolSlug !== null) {
+    return {
+      ok: false,
+      error: `Unrecognized mode or region "${sanitizeEchoInput(trimmed, 32)}".`,
+    };
+  }
+
+  const gametypeFilter = parsedWho.spec.gametype;
+  let regionFilter: string | null = null;
+  if (gametypeFilter === "duel") {
+    const tokens = trimmed.toLowerCase().split(/\s+/);
+    const maybeReg = tokens.find((t) => normalizeRegionSlug(t) !== null);
+    regionFilter = maybeReg ? normalizeRegionSlug(maybeReg) : null;
+  }
+
+  return { ok: true, gametypeFilter, regionFilter };
+}
+
 export async function handleTextMessage(
   message: Message,
   ctx: BotRuntimeContext,
@@ -328,33 +391,20 @@ export async function handleTextMessage(
         message.guildId,
         message.channelId,
       );
-      let regionFilter: string | null = null;
-      let gametypeFilter: PickupGametype | null = null;
-      if (parsed.args) {
-        const directRegion = normalizeRegionSlug(parsed.args);
-        if (directRegion) {
-          regionFilter = directRegion;
-        } else {
-          const parsedWho = parseQueueSpec(parsed.args, {
-            allowedGametypes: chCtx.allowedGametypes,
-            allowedRegions: chCtx.allowedRegions,
-          });
-          if (!parsedWho.ok) {
-            await message.reply({
-              content: `Unrecognized mode or region "${sanitizeEchoInput(parsed.args, 32)}".`,
-              allowedMentions: NO_MENTIONS,
-            });
-            return;
-          }
-          gametypeFilter = parsedWho.spec.gametype;
-          if (parsedWho.spec.gametype === "duel") {
-            const tokens = parsed.args.trim().toLowerCase().split(/\s+/);
-            const maybeReg = tokens.find((t) => normalizeRegionSlug(t) !== null);
-            regionFilter = maybeReg ? normalizeRegionSlug(maybeReg) : null;
-          }
-        }
+      const parsedWho = parseWhoTextArgs(
+        parsed.args,
+        chCtx.allowedGametypes,
+        chCtx.allowedRegions,
+      );
+      if (!parsedWho.ok) {
+        await message.reply({
+          content: parsedWho.error,
+          allowedMentions: NO_MENTIONS,
+        });
+        return;
       }
 
+      const { gametypeFilter, regionFilter } = parsedWho;
       const snapshot = await loadScopeSnapshot(ctx.db, {
         poolScope: chCtx.poolScope,
         allowedGametypes: chCtx.allowedGametypes,
@@ -363,15 +413,23 @@ export async function handleTextMessage(
         allowedRegions: chCtx.allowedRegions,
         lockedMappool: chCtx.effectiveLockedMappool,
       });
+      const showDuelMappoolLock = gametypeFilter
+        ? gametypeFilter === "duel"
+        : chCtx.allowedGametypes.includes("duel");
       const embed = buildWhoEmbed({
         scopeLabel: chCtx.scopeLabel,
+        gametypeFilter,
         regionFilter,
         buckets: snapshot.buckets,
         activeMatches: snapshot.activeMatches,
-        lockedMappool: chCtx.effectiveLockedMappool,
-        lockedMappoolDisplayName: chCtx.lockedMappoolDisplayName,
-        configuredLockedMappool: chCtx.configuredLockedMappool,
-        lockedMappoolFallback: chCtx.lockedMappoolFallback,
+        ...(showDuelMappoolLock
+          ? {
+              lockedMappool: chCtx.effectiveLockedMappool,
+              lockedMappoolDisplayName: chCtx.lockedMappoolDisplayName,
+              configuredLockedMappool: chCtx.configuredLockedMappool,
+              lockedMappoolFallback: chCtx.lockedMappoolFallback,
+            }
+          : {}),
       });
       await message.reply({
         embeds: [embed],

@@ -1,5 +1,6 @@
 import type { Client, TextBasedChannel } from "discord.js";
 import type { Database, PickupOriginChannel } from "@warfork-ranked/db";
+import { escapeDiscordMarkdown } from "@warfork-ranked/shared";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
 import { buildMatchEndedEdit, formatQueueLabel } from "./embeds.js";
 import {
@@ -41,35 +42,37 @@ export async function updateOriginMessages(
   noticeContent?: string,
   mentionUserIds: readonly string[] = [],
 ): Promise<void> {
-  for (const origin of originChannels) {
-    try {
-      const channel = await client.channels
-        .fetch(origin.channelId)
-        .catch(() => null);
-      if (!isSendableTextChannel(channel)) {
-        continue;
-      }
-      if (origin.messageId) {
-        try {
-          const msg = await channel.messages.fetch(origin.messageId);
-          await msg.edit(editPayload);
-        } catch {
-          // Message may have been deleted
+  await Promise.allSettled(
+    originChannels.map(async (origin) => {
+      try {
+        const channel = await client.channels
+          .fetch(origin.channelId)
+          .catch(() => null);
+        if (!isSendableTextChannel(channel)) {
+          return;
         }
+        if (origin.messageId) {
+          try {
+            const msg = await channel.messages.fetch(origin.messageId);
+            await msg.edit(editPayload);
+          } catch {
+            // Message may have been deleted
+          }
+        }
+        if (noticeContent) {
+          await channel.send({
+            content: noticeContent,
+            allowedMentions: {
+              parse: [],
+              users: [...mentionUserIds],
+            },
+          });
+        }
+      } catch {
+        // Best-effort per channel
       }
-      if (noticeContent) {
-        await channel.send({
-          content: noticeContent,
-          allowedMentions: {
-            parse: [],
-            users: [...mentionUserIds],
-          },
-        });
-      }
-    } catch {
-      // Best-effort per channel
-    }
-  }
+    }),
+  );
 }
 
 export class PickupSweeper {
@@ -131,7 +134,7 @@ export class PickupSweeper {
                 ? `${droppedMentions} did not ready up in time and was removed from queue (no cooldown).`
                 : "Check-in timed out.",
               restoredMentions
-                ? `${restoredMentions} was returned to the **${label}** queue.`
+                ? `${restoredMentions} was returned to the **${escapeDiscordMarkdown(label)}** queue.`
                 : "",
             ]
               .filter(Boolean)

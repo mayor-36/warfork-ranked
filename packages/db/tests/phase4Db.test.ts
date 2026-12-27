@@ -7,6 +7,7 @@ import {
   ensureBotRole,
   ensurePlayerWebRole,
   ensureReadOnlyWebRole,
+  ensureWorkerRole,
   pickupQueueEntries,
   runMigrations,
   servers,
@@ -30,6 +31,7 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
   let playerPool: Pool;
   let adminPool: Pool;
   let botPool: Pool;
+  let workerPool: Pool;
 
   const STEAM_1 = "76561198200000001";
   const DISCORD_1 = "323456789012345678";
@@ -57,6 +59,11 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
       databaseUrl: TEST_DATABASE_URL,
       botUser: "warfork_bot",
       botPassword: "test_bot_password_123",
+    });
+    await ensureWorkerRole({
+      databaseUrl: TEST_DATABASE_URL,
+      workerUser: "warfork_worker",
+      workerPassword: "test_worker_password_123",
     });
 
     const ownerClient = createDb(TEST_DATABASE_URL);
@@ -91,6 +98,13 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
         "test_bot_password_123",
       ),
     });
+    workerPool = new Pool({
+      connectionString: buildRoleUrl(
+        TEST_DATABASE_URL,
+        "warfork_worker",
+        "test_worker_password_123",
+      ),
+    });
 
     await ownerDb
       .insert(servers)
@@ -113,6 +127,7 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
       playerPool?.end(),
       adminPool?.end(),
       botPool?.end(),
+      workerPool?.end(),
       ownerPool?.end(),
     ]);
   });
@@ -201,7 +216,7 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
       ).rejects.toThrow(/permission denied/i);
     }
 
-    // 3. warfork_admin: CRUD on pickup_mappools allowed
+    // 3. warfork_admin: CRUD on pickup_mappools and pickup_community_servers allowed
     await expect(
       adminPool.query(
         "INSERT INTO pickup_mappools (slug, display_name, map_slugs) VALUES ('admintest', 'Admin Cup', ARRAY['wfdm12']) ON CONFLICT (slug) DO UPDATE SET display_name = 'Admin Cup 2'",
@@ -210,6 +225,26 @@ describePg("Phase 4 PostgreSQL schema & four-tier role isolation", () => {
     await expect(
       adminPool.query("DELETE FROM pickup_mappools WHERE slug = 'admintest'"),
     ).resolves.toBeDefined();
+    await expect(
+      adminPool.query(
+        "INSERT INTO pickup_community_servers (gametype, host, udp_port, location_label, sort_order) VALUES ('unranked-duel', '5.78.129.99', 44499, 'Test', 99)",
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      adminPool.query(
+        "DELETE FROM pickup_community_servers WHERE host = '5.78.129.99' AND udp_port = 44499",
+      ),
+    ).resolves.toBeDefined();
+
+    // 3b. warfork_worker: SELECT on pickup_community_servers allowed, INSERT denied
+    await expect(
+      workerPool.query("SELECT id, host, udp_port FROM pickup_community_servers LIMIT 1"),
+    ).resolves.toBeDefined();
+    await expect(
+      workerPool.query(
+        "INSERT INTO pickup_community_servers (gametype, host, udp_port, location_label) VALUES ('unranked-duel', '5.78.129.98', 44498, 'Denied')",
+      ),
+    ).rejects.toThrow(/permission denied/i);
 
     // 4. warfork_bot: allowed reads, bot CRUD, audit INSERT; denied sensitive tables & worker writes
     await expect(

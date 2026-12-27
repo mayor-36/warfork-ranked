@@ -33,7 +33,7 @@ import {
   type PickupGametype,
 } from "@warfork-ranked/shared";
 import { writeBotAuditLog } from "../audit.js";
-import { isSteamIdBanned } from "./playerContext.js";
+import { getActiveBannedSteamIds, isSteamIdBanned } from "./playerContext.js";
 import type {
   BotProvisionResponse,
   WorkerBotClient,
@@ -853,8 +853,92 @@ async function tryMatchOrInsertInLockedTx(
     };
   }
 
-  // Collect up to (requiredPlayers - 1) oldest valid waiting players
+  // Collect up to (requiredPlayers - 1) oldest valid waiting players.
+  // Batch ban & active-pickup checks in parallel before looping to avoid N+1
+  // queries while holding GLOBAL_MATCHMAKING_LOCK_KEY.
+  const candidateDiscordIds = Array.from(
+    new Set(
+      bucketEntries
+        .map((c) => c.discordUserId)
+        .filter((id) => id !== params.discordUserId),
+    ),
+  );
+  const candidateSteamIds = Array.from(
+    new Set(
+      bucketEntries
+        .map((c) => c.steamId)
+        .filter(
+          (id): id is string =>
+            typeof id === "string" && id.length > 0 && id !== params.steamId,
+        ),
+    ),
+  );
+
+  const [bannedSteamSet, activeFastRows, activeMatchRows] =
+    candidateDiscordIds.length > 0
+      ? await Promise.all([
+          getActiveBannedSteamIds(tx, candidateSteamIds, params.now),
+          tx
+            .select({
+              discordUserId: pickupActivePlayers.discordUserId,
+              steamId: pickupActivePlayers.steamId,
+            })
+            .from(pickupActivePlayers)
+            .where(
+              candidateSteamIds.length > 0
+                ? or(
+                    inArray(
+                      pickupActivePlayers.discordUserId,
+                      candidateDiscordIds,
+                    ),
+                    inArray(pickupActivePlayers.steamId, candidateSteamIds),
+                  )
+                : inArray(
+                    pickupActivePlayers.discordUserId,
+                    candidateDiscordIds,
+                  ),
+            ),
+          tx
+            .select({
+              discordUserId: pickupMatchPlayers.discordUserId,
+              steamId: pickupMatchPlayers.steamId,
+            })
+            .from(pickupMatchPlayers)
+            .innerJoin(
+              pickupMatches,
+              eq(pickupMatchPlayers.pickupMatchId, pickupMatches.id),
+            )
+            .where(
+              and(
+                inArray(pickupMatches.status, ["check_in", "active"]),
+                candidateSteamIds.length > 0
+                  ? or(
+                      inArray(
+                        pickupMatchPlayers.discordUserId,
+                        candidateDiscordIds,
+                      ),
+                      inArray(pickupMatchPlayers.steamId, candidateSteamIds),
+                    )
+                  : inArray(
+                      pickupMatchPlayers.discordUserId,
+                      candidateDiscordIds,
+                    ),
+              ),
+            ),
+        ])
+      : [new Set<string>(), [], []];
+
+  const activeDiscordSet = new Set<string>();
+  const activeSteamSet = new Set<string>();
+  for (const row of [...activeFastRows, ...activeMatchRows]) {
+    activeDiscordSet.add(row.discordUserId);
+    if (row.steamId) {
+      activeSteamSet.add(row.steamId);
+    }
+  }
+
   const selectedWaiting: Array<(typeof bucketEntries)[number]> = [];
+  const staleDiscordIdsToPrune: string[] = [];
   const seenDiscordIds = new Set<string>([params.discordUserId]);
   const seenSteamIds = new Set<string>(
     params.steamId ? [params.steamId] : [],
@@ -867,24 +951,15 @@ async function tryMatchOrInsertInLockedTx(
     if (candidate.steamId !== null && seenSteamIds.has(candidate.steamId)) {
       continue;
     }
-    if (
-      candidate.steamId !== null &&
-      (await isSteamIdBanned(tx, candidate.steamId, params.now))
-    ) {
-      await tx
-        .delete(pickupQueueEntries)
-        .where(eq(pickupQueueEntries.discordUserId, candidate.discordUserId));
+    if (candidate.steamId !== null && bannedSteamSet.has(candidate.steamId)) {
+      staleDiscordIdsToPrune.push(candidate.discordUserId);
       continue;
     }
-    const candidateActiveId = await findActivePickupIdForPlayer(
-      tx,
-      candidate.discordUserId,
-      candidate.steamId,
-    );
-    if (candidateActiveId !== null) {
-      await tx
-        .delete(pickupQueueEntries)
-        .where(eq(pickupQueueEntries.discordUserId, candidate.discordUserId));
+    if (
+      activeDiscordSet.has(candidate.discordUserId) ||
+      (candidate.steamId !== null && activeSteamSet.has(candidate.steamId))
+    ) {
+      staleDiscordIdsToPrune.push(candidate.discordUserId);
       continue;
     }
     seenDiscordIds.add(candidate.discordUserId);
@@ -895,6 +970,17 @@ async function tryMatchOrInsertInLockedTx(
     if (selectedWaiting.length >= requiredPlayers - 1) {
       break;
     }
+  }
+
+  if (staleDiscordIdsToPrune.length > 0) {
+    await tx
+      .delete(pickupQueueEntries)
+      .where(
+        inArray(
+          pickupQueueEntries.discordUserId,
+          Array.from(new Set(staleDiscordIdsToPrune)),
+        ),
+      );
   }
 
   if (selectedWaiting.length < requiredPlayers - 1) {
@@ -1560,7 +1646,11 @@ export async function confirmCheckInReady(
       .select()
       .from(pickupMatchPlayers)
       .where(eq(pickupMatchPlayers.pickupMatchId, pickupId))
-      .orderBy(asc(pickupMatchPlayers.teamIndex));
+      .orderBy(
+        asc(pickupMatchPlayers.teamIndex),
+        asc(pickupMatchPlayers.queueJoinedAt),
+        asc(pickupMatchPlayers.discordUserId),
+      );
 
     const self = playerRows.find((p) => p.discordUserId === discordUserId);
     if (!self) {
@@ -1704,7 +1794,11 @@ export async function cancelCheckIn(
       .select()
       .from(pickupMatchPlayers)
       .where(eq(pickupMatchPlayers.pickupMatchId, pickupId))
-      .orderBy(asc(pickupMatchPlayers.teamIndex));
+      .orderBy(
+        asc(pickupMatchPlayers.teamIndex),
+        asc(pickupMatchPlayers.queueJoinedAt),
+        asc(pickupMatchPlayers.discordUserId),
+      );
 
     if (
       options.decliningDiscordUserId &&
@@ -2123,7 +2217,11 @@ export async function toggleMapRerollVote(
       .select()
       .from(pickupMatchPlayers)
       .where(eq(pickupMatchPlayers.pickupMatchId, pickupId))
-      .orderBy(asc(pickupMatchPlayers.teamIndex));
+      .orderBy(
+        asc(pickupMatchPlayers.teamIndex),
+        asc(pickupMatchPlayers.queueJoinedAt),
+        asc(pickupMatchPlayers.discordUserId),
+      );
 
     const self = playerRows.find((p) => p.discordUserId === discordUserId);
     if (!self) {
@@ -2333,7 +2431,11 @@ export async function voteCancelPickup(
       .select()
       .from(pickupMatchPlayers)
       .where(eq(pickupMatchPlayers.pickupMatchId, targetPickupId))
-      .orderBy(asc(pickupMatchPlayers.teamIndex));
+      .orderBy(
+        asc(pickupMatchPlayers.teamIndex),
+        asc(pickupMatchPlayers.queueJoinedAt),
+        asc(pickupMatchPlayers.discordUserId),
+      );
 
     const self = playerRows.find(
       (p) => p.discordUserId === params.discordUserId,
@@ -2434,7 +2536,11 @@ export async function forceCancelPickup(
       .select()
       .from(pickupMatchPlayers)
       .where(eq(pickupMatchPlayers.pickupMatchId, params.pickupId))
-      .orderBy(asc(pickupMatchPlayers.teamIndex));
+      .orderBy(
+        asc(pickupMatchPlayers.teamIndex),
+        asc(pickupMatchPlayers.queueJoinedAt),
+        asc(pickupMatchPlayers.discordUserId),
+      );
 
     const [updatedPickup] = await tx
       .update(pickupMatches)
@@ -2631,7 +2737,11 @@ export async function sweepExpiredPickups(
       .select()
       .from(pickupMatchPlayers)
       .where(eq(pickupMatchPlayers.pickupMatchId, pickup.id))
-      .orderBy(asc(pickupMatchPlayers.teamIndex));
+      .orderBy(
+        asc(pickupMatchPlayers.teamIndex),
+        asc(pickupMatchPlayers.queueJoinedAt),
+        asc(pickupMatchPlayers.discordUserId),
+      );
     expiredActivePickups.push({ pickup, players: pRows });
   }
 

@@ -5,6 +5,7 @@ import {
   handleTextMessage,
   invalidateChannelConfigCache,
   parseTextPickupCommand,
+  parseWhoTextArgs,
 } from "../src/handlers/textRouter.js";
 
 describe("parseTextPickupCommand (PUBobot2-safe text router)", () => {
@@ -179,6 +180,42 @@ describe("parseTextPickupCommand (PUBobot2-safe text router)", () => {
     // Still ignores space after + or -
     expect(parseTextPickupCommand("+ bomb anyone?", defaultCfg)).toBeNull();
     expect(parseTextPickupCommand("- bomb later", defaultCfg)).toBeNull();
+  });
+
+  it("validates !who text arguments strictly without treating arbitrary words as mappools", () => {
+    const allModes = ["duel", "unranked-duel", "unranked-bomb"] as const;
+
+    expect(parseWhoTextArgs("", allModes, null)).toEqual({
+      ok: true,
+      gametypeFilter: null,
+      regionFilter: null,
+    });
+    expect(parseWhoTextArgs("eu", allModes, null)).toEqual({
+      ok: true,
+      gametypeFilter: null,
+      regionFilter: "eu-west",
+    });
+    expect(parseWhoTextArgs("bomb", allModes, null)).toEqual({
+      ok: true,
+      gametypeFilter: "unranked-bomb",
+      regionFilter: null,
+    });
+    expect(parseWhoTextArgs("duel na", allModes, null)).toEqual({
+      ok: true,
+      gametypeFilter: "duel",
+      regionFilter: "na-east",
+    });
+
+    // Arbitrary words must NOT be accepted as mappool slugs
+    const bogus = parseWhoTextArgs("banana", allModes, null);
+    expect(bogus.ok).toBe(false);
+
+    // Disallowed mode in single-mode channel returns a clear mode-not-allowed error
+    const disallowed = parseWhoTextArgs("duel", ["unranked-bomb"], null);
+    expect(disallowed.ok).toBe(false);
+    if (!disallowed.ok) {
+      expect(disallowed.error).toContain("not enabled in this channel");
+    }
   });
 });
 

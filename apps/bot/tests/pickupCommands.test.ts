@@ -10,6 +10,8 @@ const mockState = vi.hoisted(() => ({
   resolveChannelContext: vi.fn(),
   joinQueue: vi.fn(),
   removeFromQueue: vi.fn(),
+  updateUserExpireMinutes: vi.fn(),
+  updateUserAutoReady: vi.fn(),
   resolvePlayerContexts: vi.fn(),
   resolvePlayerRegionPreferences: vi.fn(),
 }));
@@ -23,6 +25,8 @@ vi.mock("../src/services/pickupEngine.js", async () => {
     resolveChannelContext: mockState.resolveChannelContext,
     joinQueue: mockState.joinQueue,
     removeFromQueue: mockState.removeFromQueue,
+    updateUserExpireMinutes: mockState.updateUserExpireMinutes,
+    updateUserAutoReady: mockState.updateUserAutoReady,
   };
 });
 
@@ -42,9 +46,18 @@ import {
   executeJoinQueueAction,
   executeRemoveQueueAction,
   handleAddCommand,
+  handleAutoReadyCommand,
+  handleExpireCommand,
+  handlePickupButtonInteraction,
   handleRemoveCommand,
+  handleWhoCommand,
+  resetUnrankedRefreshCooldownsForTests,
 } from "../src/handlers/pickupCommands.js";
-import { BANNED_PLAYER_NOTICE } from "../src/services/playerContext.js";
+import {
+  BANNED_PLAYER_NOTICE,
+  clearSlurContextCache,
+} from "../src/services/playerContext.js";
+import type { ButtonInteraction } from "discord.js";
 
 function createMockDb(linkRow: { steamId: string; discordUsername: string } | null) {
   return {
@@ -444,6 +457,200 @@ describe("Pickup commands: public slash replies & region default fallback", () =
         region: "any",
         mappoolSlug: null,
         discordDisplayName: "UnlinkedPlayer",
+      }),
+    );
+  });
+
+  it("allows unlinked users to run /expire and /auto_ready and rejects /who unranked + region", async () => {
+    mockState.updateUserExpireMinutes.mockResolvedValue({
+      expireMinutes: 90,
+      updatedQueues: 1,
+    });
+    mockState.updateUserAutoReady.mockResolvedValue(undefined);
+
+    const ctx = createMockCtx(null);
+
+    const expireCall = createMockSlashInteraction({ commandName: "expire" });
+    (expireCall.interaction.options as unknown as { getInteger: ReturnType<typeof vi.fn> }).getInteger = vi.fn(() => 90);
+    await handleExpireCommand(expireCall.interaction, ctx);
+    expect(mockState.updateUserExpireMinutes).toHaveBeenCalledWith(ctx.db, "user_1", 90);
+    expect(expireCall.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("90 minutes"),
+      }),
+    );
+
+    const autoReadyCall = createMockSlashInteraction({ commandName: "auto_ready" });
+    (autoReadyCall.interaction.options as unknown as { getBoolean: ReturnType<typeof vi.fn> }).getBoolean = vi.fn(() => true);
+    await handleAutoReadyCommand(autoReadyCall.interaction, ctx);
+    expect(mockState.updateUserAutoReady).toHaveBeenCalledWith(ctx.db, "user_1", true);
+
+    const whoCall = createMockSlashInteraction({
+      commandName: "who",
+      region: "eu",
+    });
+    (whoCall.interaction.options.getString as ReturnType<typeof vi.fn>).mockImplementation(
+      (name: string) => {
+        if (name === "gametype") return "unranked-bomb";
+        if (name === "region") return "eu";
+        return null;
+      },
+    );
+    await handleWhoCommand(whoCall.interaction, ctx);
+    expect(whoCall.reply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("region-agnostic"),
+        flags: MessageFlags.Ephemeral,
+      }),
+    );
+  });
+
+  it("enforces synchronous cooldown, cross-channel guard, DB fallback, and edit-failure notice on Refresh Server Status button", async () => {
+    resetUnrankedRefreshCooldownsForTests();
+    clearSlurContextCache();
+
+    const pickupRow = {
+      id: 77,
+      poolScope: "global",
+      gametype: "unranked-bomb",
+      teamCount: 2,
+      playersPerTeam: 3,
+      region: "any",
+      mappoolSlug: null,
+      status: "completed",
+      pickedMapSlug: null,
+      excludedMapSlugs: [],
+      rerollCount: 0,
+      serverId: null,
+      matchId: null,
+      checkInExpiresAt: null,
+      startedAt: new Date(),
+      completedAt: new Date(),
+      resultDeliveredAt: null,
+      expiresAt: null,
+      cancelReason: null,
+      originChannelsJson: [{ serverId: "guild_1", channelId: "chan_ok", messageId: "m1" }],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    let selectCount = 0;
+    const db = {
+      select: vi.fn(() => ({
+        from: vi.fn(() => {
+          selectCount += 1;
+          const idx = selectCount;
+          const fallbackRows = [
+            {
+              id: 1,
+              gametype: "unranked-bomb",
+              host: "5.78.129.42",
+              udpPort: 44405,
+              locationLabel: "US West",
+              password: "itkpickup",
+              sortOrder: 1,
+              isActive: true,
+            },
+          ];
+          return Object.assign(Promise.resolve([]), {
+            where: vi.fn(() =>
+              Object.assign(Promise.resolve([]), {
+                limit: vi.fn(async () => (idx === 1 ? [pickupRow] : [])),
+                orderBy: vi.fn(async () =>
+                  idx === 2
+                    ? [
+                        {
+                          discordUserId: "u1",
+                          discordDisplayName: "Alice",
+                          teamIndex: 0,
+                        },
+                      ]
+                    : fallbackRows,
+                ),
+              }),
+            ),
+          });
+        }),
+      })),
+    };
+
+    const probeCommunityServers = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      return { ok: false, servers: [], warning: "worker down" };
+    });
+
+    const ctx = {
+      db,
+      env: {
+        publicSiteUrl: "https://warforkranked.com",
+        r2PublicBaseUrl: null,
+        adminOwnerSteamIds: new Set<string>(),
+      },
+      workerClient: {
+        probeCommunityServers,
+      },
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      stickyPanels: { scheduleRefreshForScopes: vi.fn(async () => {}) },
+    } as unknown as BotRuntimeContext;
+
+    const makeButton = (channelId: string, editShouldFail = false) => {
+      const reply = vi.fn(async () => {});
+      const deferReply = vi.fn(async () => {});
+      const editReply = vi.fn(async () => {});
+      const msgEdit = vi.fn(async () => {
+        if (editShouldFail) throw new Error("Missing Access");
+      });
+      const interaction = {
+        customId: "wfr:unranked:refresh_servers:77",
+        channelId,
+        guildId: "guild_1",
+        user: { id: "u1", username: "Alice" },
+        message: { edit: msgEdit },
+        reply,
+        deferReply,
+        editReply,
+      } as unknown as ButtonInteraction;
+      return { interaction, reply, deferReply, editReply, msgEdit };
+    };
+
+    // 1. Wrong channel is rejected and does NOT consume cooldown
+    const wrongChan = makeButton("chan_wrong");
+    await handlePickupButtonInteraction(wrongChan.interaction, ctx);
+    expect(wrongChan.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("does not belong to this channel"),
+      }),
+    );
+
+    // 2. Two simultaneous clicks on valid channel -> second is immediately rate-limited (no stampede)
+    selectCount = 0;
+    const c1 = makeButton("chan_ok");
+    const c2 = makeButton("chan_ok");
+    await Promise.all([
+      handlePickupButtonInteraction(c1.interaction, ctx),
+      handlePickupButtonInteraction(c2.interaction, ctx),
+    ]);
+    expect(probeCommunityServers).toHaveBeenCalledTimes(1);
+    expect(c2.reply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("just refreshed"),
+        flags: MessageFlags.Ephemeral,
+      }),
+    );
+    expect(c1.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("temporarily unavailable"),
+      }),
+    );
+
+    // 3. Edit failure returns warning instead of claiming success
+    resetUnrankedRefreshCooldownsForTests();
+    selectCount = 0;
+    const cFail = makeButton("chan_ok", true);
+    await handlePickupButtonInteraction(cFail.interaction, ctx);
+    expect(cFail.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("could not be updated"),
       }),
     );
   });

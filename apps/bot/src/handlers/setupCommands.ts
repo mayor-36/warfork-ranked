@@ -410,12 +410,22 @@ export async function handleSetupCommand(
       await ctx.stickyPanels.refreshChannelPanel(interaction.channelId);
     }
 
-    const mappoolSummary =
-      finalLockedMappool === null
+    const hasRankedDuel = finalAllowedGametypes.includes("duel");
+    const mappoolSummary = !hasRankedDuel
+      ? "_N/A (Ranked Duel disabled)_"
+      : finalLockedMappool === null
         ? "Unlocked (Default + all active cup/custom pools)"
         : finalLockedMappool === "default"
           ? "Locked to **default** (Warfork Ranked Active Duel Pool)"
           : `Locked to ${lockedMappoolDisplay ?? `\`${escapeDiscordMarkdown(finalLockedMappool)}\``}`;
+
+    const regionsSummary = !hasRankedDuel
+      ? "_N/A (Ranked Duel disabled)_"
+      : `**${
+          finalAllowedRegions && finalAllowedRegions.length > 0
+            ? finalAllowedRegions.map((r) => getRegionLabel(r)).join(", ")
+            : "All enabled"
+        }**`;
 
     await interaction.editReply({
       content: [
@@ -423,11 +433,7 @@ export async function handleSetupCommand(
         `• Mode: **${mode}**`,
         `• Queue Scope: **${finalScope}**`,
         `• Allowed Pickup Modes: **${finalAllowedGametypes.map(formatGametypeName).join(", ")}**`,
-        `• Allowed Regions (Ranked Duel): **${
-          finalAllowedRegions && finalAllowedRegions.length > 0
-            ? finalAllowedRegions.map((r) => getRegionLabel(r)).join(", ")
-            : "All enabled"
-        }**`,
+        `• Allowed Regions (Ranked Duel): ${regionsSummary}`,
         `• Mappool Lock (Ranked Duel): ${mappoolSummary}`,
         `• Text Commands: **${finalTextCommands ? `Enabled (prefix \`${finalPrefix}\`, shorthand ${finalShorthand ? "on" : "off"})` : "Disabled (PUBobot2-safe)"}**`,
         `• Live Sticky Queue Panel: **${finalStickyPanel ? "Enabled" : "Disabled"}**`,

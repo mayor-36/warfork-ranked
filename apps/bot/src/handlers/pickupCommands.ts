@@ -94,6 +94,23 @@ export function resetUnrankedRefreshCooldownsForTests(): void {
   unrankedRefreshLastAt.clear();
 }
 
+function pruneExpiredRefreshCooldowns(nowMs: number): void {
+  if (unrankedRefreshLastAt.size <= 500) {
+    return;
+  }
+  for (const [id, ts] of unrankedRefreshLastAt.entries()) {
+    if (nowMs - ts >= UNRANKED_REFRESH_COOLDOWN_MS) {
+      unrankedRefreshLastAt.delete(id);
+    }
+  }
+  if (unrankedRefreshLastAt.size > 2_000) {
+    const oldestKey = unrankedRefreshLastAt.keys().next().value;
+    if (oldestKey !== undefined) {
+      unrankedRefreshLastAt.delete(oldestKey);
+    }
+  }
+}
+
 function extractInteractionUserNameInput(
   interaction: Pick<ChatInputCommandInteraction | ButtonInteraction, "user" | "member">,
 ): DiscordUserNameInput {
@@ -267,29 +284,31 @@ export async function postCheckInMessages(
     displayNamesByDiscordId,
   });
 
-  for (const origin of pickup.originChannelsJson) {
-    try {
-      const channel = await ctx.client.channels
-        .fetch(origin.channelId)
-        .catch(() => null);
-      if (isSendableChannel(channel)) {
-        const sent = await channel.send(payload);
-        // Merge each messageId immediately under FOR UPDATE so a fast Ready click cannot overwrite it
-        await mergeOriginChannelMessageIds(
-          ctx.db,
-          pickup.id,
-          [{ channelId: origin.channelId, messageId: sent.id }],
-          { expectedStatuses: ["check_in"] },
-        );
+  await Promise.allSettled(
+    pickup.originChannelsJson.map(async (origin) => {
+      try {
+        const channel = await ctx.client.channels
+          .fetch(origin.channelId)
+          .catch(() => null);
+        if (isSendableChannel(channel)) {
+          const sent = await channel.send(payload);
+          // Merge each messageId immediately under FOR UPDATE so a fast Ready click cannot overwrite it
+          await mergeOriginChannelMessageIds(
+            ctx.db,
+            pickup.id,
+            [{ channelId: origin.channelId, messageId: sent.id }],
+            { expectedStatuses: ["check_in"] },
+          );
+        }
+      } catch (err: unknown) {
+        ctx.logger.warn("checkin_post_failed", {
+          pickupId: pickup.id,
+          channelId: origin.channelId,
+          error: serializeError(err),
+        });
       }
-    } catch (err: unknown) {
-      ctx.logger.warn("checkin_post_failed", {
-        pickupId: pickup.id,
-        channelId: origin.channelId,
-        error: serializeError(err),
-      });
-    }
-  }
+    }),
+  );
 
   return { playerContexts, displayNamesByDiscordId };
 }
@@ -328,26 +347,29 @@ export async function editCheckInMessages(
   const originChannels =
     latestRows[0]?.originChannelsJson ?? pickup.originChannelsJson;
 
-  for (const origin of originChannels) {
-    if (!origin.messageId) {
-      continue;
-    }
-    try {
-      const channel = await ctx.client.channels
-        .fetch(origin.channelId)
-        .catch(() => null);
-      if (isSendableChannel(channel)) {
-        const msg = await channel.messages.fetch(origin.messageId);
-        await msg.edit({
-          embeds: payload.embeds,
-          components: payload.components,
-          allowedMentions: NO_MENTIONS,
-        });
+  await Promise.allSettled(
+    originChannels.map(async (origin) => {
+      if (!origin.messageId) {
+        return;
       }
-    } catch {
-      // Ignore deleted messages
-    }
-  }
+      try {
+        const channel = await ctx.client.channels
+          .fetch(origin.channelId)
+          .catch(() => null);
+        if (isSendableChannel(channel)) {
+          const msg = await channel.messages.fetch(origin.messageId);
+          await msg.edit({
+            content: payload.content ?? "",
+            embeds: payload.embeds,
+            components: payload.components,
+            allowedMentions: NO_MENTIONS,
+          });
+        }
+      } catch {
+        // Ignore deleted messages
+      }
+    }),
+  );
 }
 
 export async function announceUnrankedPop(
@@ -381,47 +403,50 @@ export async function announceUnrankedPop(
   });
 
   const sentUpdates: Array<{ channelId: string; messageId: string }> = [];
-  for (const origin of originChannels) {
-    try {
-      const channel = await ctx.client.channels
-        .fetch(origin.channelId)
-        .catch(() => null);
-      if (isSendableChannel(channel)) {
-        if (origin.messageId) {
-          try {
-            const oldMsg = await channel.messages.fetch(origin.messageId);
-            await oldMsg.edit({
-              embeds: payload.embeds,
-              components: payload.components,
-              allowedMentions: NO_MENTIONS,
-            });
-            await channel.send({
-              content: payload.content,
-              allowedMentions: payload.allowedMentions,
-            });
-            sentUpdates.push({
-              channelId: origin.channelId,
-              messageId: origin.messageId,
-            });
-            continue;
-          } catch {
-            // Fall through to send fresh pop message
+  await Promise.allSettled(
+    originChannels.map(async (origin) => {
+      try {
+        const channel = await ctx.client.channels
+          .fetch(origin.channelId)
+          .catch(() => null);
+        if (isSendableChannel(channel)) {
+          if (origin.messageId) {
+            try {
+              const oldMsg = await channel.messages.fetch(origin.messageId);
+              await oldMsg.edit({
+                content: "",
+                embeds: payload.embeds,
+                components: payload.components,
+                allowedMentions: NO_MENTIONS,
+              });
+              await channel.send({
+                content: payload.content,
+                allowedMentions: payload.allowedMentions,
+              });
+              sentUpdates.push({
+                channelId: origin.channelId,
+                messageId: origin.messageId,
+              });
+              return;
+            } catch {
+              // Fall through to send fresh pop message
+            }
           }
+          const sent = await channel.send(payload);
+          sentUpdates.push({
+            channelId: origin.channelId,
+            messageId: sent.id,
+          });
         }
-        const sent = await channel.send(payload);
-        sentUpdates.push({
+      } catch (err: unknown) {
+        ctx.logger.warn("unranked_pop_post_failed", {
+          pickupId: pickup.id,
           channelId: origin.channelId,
-          messageId: sent.id,
+          error: serializeError(err),
         });
       }
-    } catch (err: unknown) {
-      ctx.logger.warn("unranked_pop_post_failed", {
-        pickupId: pickup.id,
-        channelId: origin.channelId,
-        error: serializeError(err),
-      });
-    }
-  }
+    }),
+  );
 
   if (sentUpdates.length > 0) {
     await mergeOriginChannelMessageIds(ctx.db, pickup.id, sentUpdates);
@@ -513,49 +538,52 @@ export async function provisionAndAnnounceMatchStart(
   });
 
   const sentUpdates: Array<{ channelId: string; messageId: string }> = [];
-  for (const origin of originChannels) {
-    try {
-      const channel = await ctx.client.channels
-        .fetch(origin.channelId)
-        .catch(() => null);
-      if (isSendableChannel(channel)) {
-        // Clear old check-in message buttons if we transitioned from check_in
-        if (origin.messageId) {
-          try {
-            const oldMsg = await channel.messages.fetch(origin.messageId);
-            await oldMsg.edit({
-              embeds: payload.embeds,
-              components: payload.components,
-              allowedMentions: { parse: [] },
-            });
-            // Send a fresh ping so players get notified of match start
-            await channel.send({
-              content: payload.content,
-              allowedMentions: payload.allowedMentions,
-            });
-            sentUpdates.push({
-              channelId: origin.channelId,
-              messageId: origin.messageId,
-            });
-            continue;
-          } catch {
-            // Fall through and send a fresh match embed
+  await Promise.allSettled(
+    originChannels.map(async (origin) => {
+      try {
+        const channel = await ctx.client.channels
+          .fetch(origin.channelId)
+          .catch(() => null);
+        if (isSendableChannel(channel)) {
+          // Clear old check-in message buttons and ping text if we transitioned from check_in
+          if (origin.messageId) {
+            try {
+              const oldMsg = await channel.messages.fetch(origin.messageId);
+              await oldMsg.edit({
+                content: "",
+                embeds: payload.embeds,
+                components: payload.components,
+                allowedMentions: { parse: [] },
+              });
+              // Send a fresh ping so players get notified of match start
+              await channel.send({
+                content: payload.content,
+                allowedMentions: payload.allowedMentions,
+              });
+              sentUpdates.push({
+                channelId: origin.channelId,
+                messageId: origin.messageId,
+              });
+              return;
+            } catch {
+              // Fall through and send a fresh match embed
+            }
           }
+          const sent = await channel.send(payload);
+          sentUpdates.push({
+            channelId: origin.channelId,
+            messageId: sent.id,
+          });
         }
-        const sent = await channel.send(payload);
-        sentUpdates.push({
+      } catch (err: unknown) {
+        ctx.logger.warn("match_start_post_failed", {
+          pickupId: params.pickup.id,
           channelId: origin.channelId,
-          messageId: sent.id,
+          error: serializeError(err),
         });
       }
-    } catch (err: unknown) {
-      ctx.logger.warn("match_start_post_failed", {
-        pickupId: params.pickup.id,
-        channelId: origin.channelId,
-        error: serializeError(err),
-      });
-    }
-  }
+    }),
+  );
 
   if (sentUpdates.length > 0) {
     await mergeOriginChannelMessageIds(ctx.db, params.pickup.id, sentUpdates);
@@ -619,22 +647,24 @@ async function editActiveMatchEmbeds(
     allowedMentions: { parse: [] },
   };
 
-  for (const origin of params.pickup.originChannelsJson) {
-    if (!origin.messageId) {
-      continue;
-    }
-    try {
-      const channel = await ctx.client.channels
-        .fetch(origin.channelId)
-        .catch(() => null);
-      if (isSendableChannel(channel)) {
-        const msg = await channel.messages.fetch(origin.messageId);
-        await msg.edit(editPayload);
+  await Promise.allSettled(
+    params.pickup.originChannelsJson.map(async (origin) => {
+      if (!origin.messageId) {
+        return;
       }
-    } catch {
-      // Ignore deleted messages
-    }
-  }
+      try {
+        const channel = await ctx.client.channels
+          .fetch(origin.channelId)
+          .catch(() => null);
+        if (isSendableChannel(channel)) {
+          const msg = await channel.messages.fetch(origin.messageId);
+          await msg.edit(editPayload);
+        }
+      } catch {
+        // Ignore deleted messages
+      }
+    }),
+  );
 }
 
 function hasExplicitDefaultPoolToken(rawInput: string): boolean {
@@ -1109,6 +1139,15 @@ export async function handleWhoCommand(
     return;
   }
 
+  if (gametypeFilter && isUnrankedGametype(gametypeFilter) && regionFilter) {
+    await interaction.reply({
+      content: `**${formatQueueLabel("any", null, gametypeFilter)}** is region-agnostic — omit the \`region\` filter.`,
+      flags: MessageFlags.Ephemeral,
+      allowedMentions: NO_MENTIONS,
+    });
+    return;
+  }
+
   await interaction.deferReply();
 
   const chCtx = await resolveChannelContext(
@@ -1126,15 +1165,24 @@ export async function handleWhoCommand(
     lockedMappool: chCtx.effectiveLockedMappool,
   });
 
+  const showDuelMappoolLock = gametypeFilter
+    ? gametypeFilter === "duel"
+    : chCtx.allowedGametypes.includes("duel");
+
   const embed = buildWhoEmbed({
     scopeLabel: chCtx.scopeLabel,
+    gametypeFilter,
     regionFilter,
     buckets: snapshot.buckets,
     activeMatches: snapshot.activeMatches,
-    lockedMappool: chCtx.effectiveLockedMappool,
-    lockedMappoolDisplayName: chCtx.lockedMappoolDisplayName,
-    configuredLockedMappool: chCtx.configuredLockedMappool,
-    lockedMappoolFallback: chCtx.lockedMappoolFallback,
+    ...(showDuelMappoolLock
+      ? {
+          lockedMappool: chCtx.effectiveLockedMappool,
+          lockedMappoolDisplayName: chCtx.lockedMappoolDisplayName,
+          configuredLockedMappool: chCtx.configuredLockedMappool,
+          lockedMappoolFallback: chCtx.lockedMappoolFallback,
+        }
+      : {}),
   });
 
   await interaction.editReply({
@@ -1216,7 +1264,7 @@ export async function executeCancelAction(
       res.reason === "check_in_declined"
         ? `<@${params.discordUserId}> declined check-in (no cooldown).${
             res.restoredPlayers && res.restoredPlayers.length > 0
-              ? ` ${res.restoredPlayers.map((p) => `<@${p.discordUserId}>`).join(", ")} returned to **${label}**.`
+              ? ` ${res.restoredPlayers.map((p) => `<@${p.discordUserId}>`).join(", ")} returned to **${escapeDiscordMarkdown(label)}**.`
               : ""
           }`
         : "Both players mutually agreed to cancel this pickup match.";
@@ -1373,14 +1421,17 @@ export async function handlePickupButtonInteraction(
     }
 
     const nowMs = Date.now();
-    const lastRefreshed = unrankedRefreshLastAt.get(pickupId);
+    pruneExpiredRefreshCooldowns(nowMs);
+    const previousLastAt = unrankedRefreshLastAt.get(pickupId);
     if (
-      lastRefreshed !== undefined &&
-      nowMs - lastRefreshed < UNRANKED_REFRESH_COOLDOWN_MS
+      previousLastAt !== undefined &&
+      nowMs - previousLastAt < UNRANKED_REFRESH_COOLDOWN_MS
     ) {
       const remainingSec = Math.max(
         1,
-        Math.ceil((UNRANKED_REFRESH_COOLDOWN_MS - (nowMs - lastRefreshed)) / 1000),
+        Math.ceil(
+          (UNRANKED_REFRESH_COOLDOWN_MS - (nowMs - previousLastAt)) / 1000,
+        ),
       );
       await interaction.reply({
         content: `⏳ Server status was just refreshed. Try again in **${remainingSec}s**.`,
@@ -1389,6 +1440,19 @@ export async function handlePickupButtonInteraction(
       });
       return;
     }
+
+    // Claim cooldown synchronously before any await to prevent concurrent-click stampedes
+    unrankedRefreshLastAt.set(pickupId, nowMs);
+    const rollbackCooldown = () => {
+      if (unrankedRefreshLastAt.get(pickupId) !== nowMs) {
+        return;
+      }
+      if (previousLastAt === undefined) {
+        unrankedRefreshLastAt.delete(pickupId);
+      } else {
+        unrankedRefreshLastAt.set(pickupId, previousLastAt);
+      }
+    };
 
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
@@ -1399,6 +1463,7 @@ export async function handlePickupButtonInteraction(
       .limit(1);
     const pickup = pickupRows[0];
     if (!pickup || !isUnrankedGametype(pickup.gametype)) {
+      rollbackCooldown();
       await interaction.editReply({
         content: `Unranked Pickup #${pickupId} was not found.`,
         allowedMentions: NO_MENTIONS,
@@ -1406,19 +1471,29 @@ export async function handlePickupButtonInteraction(
       return;
     }
 
-    if (unrankedRefreshLastAt.size > 2_000) {
-      const oldestKey = unrankedRefreshLastAt.keys().next().value;
-      if (oldestKey !== undefined) {
-        unrankedRefreshLastAt.delete(oldestKey);
-      }
+    if (
+      pickup.originChannelsJson.length > 0 &&
+      !pickup.originChannelsJson.some(
+        (o) => o.channelId === interaction.channelId,
+      )
+    ) {
+      rollbackCooldown();
+      await interaction.editReply({
+        content: "This refresh button does not belong to this channel.",
+        allowedMentions: NO_MENTIONS,
+      });
+      return;
     }
-    unrankedRefreshLastAt.set(pickupId, Date.now());
 
     const playerRows = await ctx.db
       .select()
       .from(pickupMatchPlayers)
       .where(eq(pickupMatchPlayers.pickupMatchId, pickupId))
-      .orderBy(asc(pickupMatchPlayers.teamIndex));
+      .orderBy(
+        asc(pickupMatchPlayers.teamIndex),
+        asc(pickupMatchPlayers.queueJoinedAt),
+        asc(pickupMatchPlayers.discordUserId),
+      );
 
     const [{ servers: probedServers, statusUnavailable }, displayNamesByDiscordId] =
       await Promise.all([
@@ -1435,6 +1510,7 @@ export async function handlePickupButtonInteraction(
       includePings: false,
     });
 
+    let editSucceeded = true;
     try {
       await interaction.message.edit({
         embeds: payload.embeds,
@@ -1442,6 +1518,7 @@ export async function handlePickupButtonInteraction(
         allowedMentions: NO_MENTIONS,
       });
     } catch (err: unknown) {
+      editSucceeded = false;
       ctx.logger.warn("unranked_refresh_edit_failed", {
         pickupId,
         error: serializeError(err),
@@ -1449,9 +1526,11 @@ export async function handlePickupButtonInteraction(
     }
 
     await interaction.editReply({
-      content: statusUnavailable
-        ? "⚠️ Live server status is temporarily unavailable — showing configured addresses."
-        : "✅ Refreshed live community server status.",
+      content: !editSucceeded
+        ? "⚠️ Live server status was probed, but the message could not be updated."
+        : statusUnavailable
+          ? "⚠️ Live server status is temporarily unavailable — showing configured addresses."
+          : "✅ Refreshed live community server status.",
       allowedMentions: NO_MENTIONS,
     });
     return;
@@ -1547,7 +1626,7 @@ export async function handlePickupButtonInteraction(
         .map((p) => `<@${p.discordUserId}>`)
         .join(", ");
       const detail = `<@${interaction.user.id}> declined check-in (no cooldown).${
-        restored ? ` ${restored} returned to **${label}**.` : ""
+        restored ? ` ${restored} returned to **${escapeDiscordMarkdown(label)}**.` : ""
       }`;
 
       await updateOriginMessages(
@@ -1734,7 +1813,11 @@ export async function handlePickupButtonInteraction(
         .select()
         .from(pickupMatchPlayers)
         .where(eq(pickupMatchPlayers.pickupMatchId, pickupId))
-        .orderBy(asc(pickupMatchPlayers.teamIndex));
+        .orderBy(
+          asc(pickupMatchPlayers.teamIndex),
+          asc(pickupMatchPlayers.queueJoinedAt),
+          asc(pickupMatchPlayers.discordUserId),
+        );
 
       if (!playerRows.some((p) => p.discordUserId === interaction.user.id)) {
         await interaction.editReply({

@@ -1068,42 +1068,51 @@ export const pickupMappools = pgTable(
 );
 
 // 33. discord_server_configs (Phase 4/4B per-Discord-server defaults & /promote config)
-export const discordServerConfigs = pgTable("discord_server_configs", {
-  discordServerId: varchar("discord_server_id", { length: 32 }).primaryKey(),
-  defaultScope: text("default_scope").notNull().default("global"),
-  defaultRegion: text("default_region"),
-  promoteRoleId: varchar("promote_role_id", { length: 32 }),
-  promoteCooldownSec: integer("promote_cooldown_sec").notNull().default(900),
-  lastPromotedAt: timestamp("last_promoted_at", { withTimezone: true }),
-  unrankedDuelPromoteRoleId: varchar("unranked_duel_promote_role_id", {
-    length: 32,
-  }),
-  unrankedDuelPromoteCooldownSec: integer(
-    "unranked_duel_promote_cooldown_sec",
-  )
-    .notNull()
-    .default(900),
-  unrankedDuelLastPromotedAt: timestamp("unranked_duel_last_promoted_at", {
-    withTimezone: true,
-  }),
-  unrankedBombPromoteRoleId: varchar("unranked_bomb_promote_role_id", {
-    length: 32,
-  }),
-  unrankedBombPromoteCooldownSec: integer(
-    "unranked_bomb_promote_cooldown_sec",
-  )
-    .notNull()
-    .default(900),
-  unrankedBombLastPromotedAt: timestamp("unranked_bomb_last_promoted_at", {
-    withTimezone: true,
-  }),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const discordServerConfigs = pgTable(
+  "discord_server_configs",
+  {
+    discordServerId: varchar("discord_server_id", { length: 32 }).primaryKey(),
+    defaultScope: text("default_scope").notNull().default("global"),
+    defaultRegion: text("default_region"),
+    promoteRoleId: varchar("promote_role_id", { length: 32 }),
+    promoteCooldownSec: integer("promote_cooldown_sec").notNull().default(900),
+    lastPromotedAt: timestamp("last_promoted_at", { withTimezone: true }),
+    unrankedDuelPromoteRoleId: varchar("unranked_duel_promote_role_id", {
+      length: 32,
+    }),
+    unrankedDuelPromoteCooldownSec: integer(
+      "unranked_duel_promote_cooldown_sec",
+    )
+      .notNull()
+      .default(900),
+    unrankedDuelLastPromotedAt: timestamp("unranked_duel_last_promoted_at", {
+      withTimezone: true,
+    }),
+    unrankedBombPromoteRoleId: varchar("unranked_bomb_promote_role_id", {
+      length: 32,
+    }),
+    unrankedBombPromoteCooldownSec: integer(
+      "unranked_bomb_promote_cooldown_sec",
+    )
+      .notNull()
+      .default(900),
+    unrankedBombLastPromotedAt: timestamp("unranked_bomb_last_promoted_at", {
+      withTimezone: true,
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      "discord_server_configs_unranked_cooldown_chk",
+      sql`${table.unrankedDuelPromoteCooldownSec} BETWEEN 300 AND 3600 AND ${table.unrankedBombPromoteCooldownSec} BETWEEN 300 AND 3600`,
+    ),
+  ],
+);
 
 // 34. discord_channel_configs (Phase 4/4B registered pickup & Ranked Match Feed channels)
 export const discordChannelConfigs = pgTable(
@@ -1142,6 +1151,10 @@ export const discordChannelConfigs = pgTable(
     check(
       "discord_channel_configs_allowed_gametypes_nonempty_chk",
       sql`cardinality(${table.allowedGametypes}) >= 1`,
+    ),
+    check(
+      "discord_channel_configs_allowed_gametypes_valid_chk",
+      sql`${table.allowedGametypes} <@ ARRAY['duel', 'unranked-duel', 'unranked-bomb']::text[]`,
     ),
   ],
 );
@@ -1185,6 +1198,10 @@ export const pickupCommunityServers = pgTable(
     check(
       "pickup_community_servers_port_chk",
       sql`${table.udpPort} BETWEEN 1024 AND 65535`,
+    ),
+    check(
+      "pickup_community_servers_sort_order_chk",
+      sql`${table.sortOrder} BETWEEN 0 AND 999`,
     ),
   ],
 );

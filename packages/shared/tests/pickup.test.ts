@@ -536,20 +536,42 @@ describe("Phase 4B unranked pickup modes, parser & community server schemas", ()
   });
 
   it("validates public IPv4 addresses, ports, and safe passwords for community servers", () => {
-    expect(isPublicIpv4Address("5.78.129.42")).toBe(true);
-    expect(isPublicIpv4Address("188.245.187.0")).toBe(true);
-    expect(isPublicIpv4Address("10.0.0.1")).toBe(false);
-    expect(isPublicIpv4Address("172.16.0.1")).toBe(false);
-    expect(isPublicIpv4Address("192.168.1.1")).toBe(false);
-    expect(isPublicIpv4Address("127.0.0.1")).toBe(false);
-    expect(isPublicIpv4Address("169.254.169.254")).toBe(false);
-    expect(isPublicIpv4Address("100.64.0.1")).toBe(false);
-    expect(isPublicIpv4Address("224.0.0.1")).toBe(false);
-    expect(isPublicIpv4Address("240.0.0.1")).toBe(false);
-    expect(isPublicIpv4Address("0.0.0.0")).toBe(false);
-    expect(isPublicIpv4Address("010.1.2.3")).toBe(false);
-    expect(isPublicIpv4Address("example.com")).toBe(false);
-    expect(isPublicIpv4Address("::1")).toBe(false);
+    // All 7 seeded community servers must pass
+    for (const ip of [
+      "5.78.129.42",
+      "216.14.112.200",
+      "5.161.254.251",
+      "192.155.95.81",
+      "23.92.20.245",
+      "188.245.187.0",
+      "5.223.52.165",
+    ]) {
+      expect(isPublicIpv4Address(ip)).toBe(true);
+    }
+
+    // Private, loopback, link-local, CGNAT, RFC 6890 special-purpose, multicast, reserved, hostnames, IPv6
+    for (const badIp of [
+      "10.0.0.1",
+      "172.16.0.1",
+      "192.168.1.1",
+      "127.0.0.1",
+      "169.254.169.254",
+      "100.64.0.1",
+      "192.0.0.1",
+      "192.0.2.1",
+      "192.88.99.1",
+      "198.18.0.1",
+      "198.51.100.1",
+      "203.0.113.1",
+      "224.0.0.1",
+      "240.0.0.1",
+      "0.0.0.0",
+      "010.1.2.3",
+      "example.com",
+      "::1",
+    ]) {
+      expect(isPublicIpv4Address(badIp)).toBe(false);
+    }
 
     const valid = pickupCommunityServerUpsertSchema.safeParse({
       gametype: "unranked-bomb",
@@ -577,15 +599,24 @@ describe("Phase 4B unranked pickup modes, parser & community server schemas", ()
         locationLabel: "US West",
       }).success,
     ).toBe(false);
-    expect(
-      pickupCommunityServerUpsertSchema.safeParse({
-        gametype: "unranked-duel",
-        host: "5.78.129.42",
-        udpPort: 44405,
-        locationLabel: "US West",
-        password: "bad;quit",
-      }).success,
-    ).toBe(false);
+    for (const badPw of [
+      "bad;quit",
+      "bad`tick",
+      "bad'quote",
+      "bad<tag>",
+      "bad%20pw",
+      "has space",
+    ]) {
+      expect(
+        pickupCommunityServerUpsertSchema.safeParse({
+          gametype: "unranked-duel",
+          host: "5.78.129.42",
+          udpPort: 44405,
+          locationLabel: "US West",
+          password: badPw,
+        }).success,
+      ).toBe(false);
+    }
 
     expect(
       botInternalCommunityProbeSchema.safeParse({ gametype: "unranked-bomb" })

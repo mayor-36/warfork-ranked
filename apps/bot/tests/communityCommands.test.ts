@@ -9,9 +9,11 @@ import {
 } from "@warfork-ranked/db";
 import {
   claimPromoteCooldown,
+  executePromoteAction,
   executeTopAction,
   formatTopRankTag,
 } from "../src/handlers/communityCommands.js";
+import { BANNED_PLAYER_NOTICE } from "../src/services/playerContext.js";
 import type { BotRuntimeContext } from "../src/handlers/context.js";
 import { aggregateHeadToHead } from "../src/services/h2h.js";
 import { createWebApiClient } from "../src/services/webClient.js";
@@ -435,5 +437,173 @@ describePg("Promote cooldown & @everyone guard PostgreSQL integration", () => {
       new Date(t0.getTime() + 601_000),
     );
     expect(third.ok).toBe(true);
+
+    // Unranked Bomb falls back to default Ranked Duel role when unrankedBombPromoteRoleId is unset
+    const fallbackBomb = await claimPromoteCooldown(db, GUILD_PROMOTE, {
+      gametype: "unranked-bomb",
+      now: new Date(t0.getTime() + 610_000),
+    });
+    expect(fallbackBomb.ok).toBe(false);
+    if (!fallbackBomb.ok) {
+      expect(fallbackBomb.code).toBe("on_cooldown");
+    }
+
+    // Configure independent Unranked Bomb role -> succeeds immediately with its own cooldown
+    const ROLE_BOMB = "820000000000000088";
+    await db
+      .update(discordServerConfigs)
+      .set({
+        unrankedBombPromoteRoleId: ROLE_BOMB,
+        unrankedBombPromoteCooldownSec: 300,
+        unrankedBombLastPromotedAt: null,
+      })
+      .where(eq(discordServerConfigs.discordServerId, GUILD_PROMOTE));
+
+    const bombOk = await claimPromoteCooldown(db, GUILD_PROMOTE, {
+      gametype: "unranked-bomb",
+      now: new Date(t0.getTime() + 610_000),
+    });
+    expect(bombOk).toEqual({
+      ok: true,
+      roleId: ROLE_BOMB,
+      cooldownSec: 300,
+    });
+  });
+});
+
+describe("Phase 4B unranked /promote (unlinked participation & banned linked rejection)", () => {
+  it("allows unlinked users to promote Unranked Bomb with Discord display names and rejects banned linked users", async () => {
+    // 1. Unlinked user in an unranked-bomb channel
+    let callIdx = 0;
+    const mockDbUnlinked = {
+      select: vi.fn(() => ({
+        from: vi.fn(() => {
+          callIdx += 1;
+          const idx = callIdx;
+          return Object.assign(Promise.resolve([]), {
+            where: vi.fn(() =>
+              Object.assign(
+                Promise.resolve(
+                  idx === 4
+                    ? [
+                        {
+                          steamId: null,
+                          discordUserId: "u1",
+                          discordDisplayName: "Alice",
+                        },
+                      ]
+                    : [],
+                ),
+                {
+                  limit: vi.fn(async () => {
+                    if (idx === 1) {
+                      return [
+                        {
+                          channelId: "ch_bomb",
+                          discordServerId: "g_1",
+                          mode: "pickup",
+                          queueScope: "global",
+                          allowedGametypes: ["unranked-bomb"],
+                          allowedRegions: null,
+                          lockedMappool: null,
+                        },
+                      ];
+                    }
+                    if (idx === 2) {
+                      return [
+                        {
+                          discordServerId: "g_1",
+                          defaultScope: "global",
+                          defaultRegion: null,
+                          promoteRoleId: "role_default",
+                          promoteCooldownSec: 900,
+                          lastPromotedAt: null,
+                          unrankedDuelPromoteRoleId: null,
+                          unrankedDuelPromoteCooldownSec: 900,
+                          unrankedDuelLastPromotedAt: null,
+                          unrankedBombPromoteRoleId: "role_bomb",
+                          unrankedBombPromoteCooldownSec: 300,
+                          unrankedBombLastPromotedAt: null,
+                        },
+                      ];
+                    }
+                    if (idx === 3) return []; // discordLinks -> unlinked!
+                    return [
+                      {
+                        promoteRoleId: "role_default",
+                        promoteCooldownSec: 900,
+                        lastPromotedAt: null,
+                        unrankedDuelPromoteRoleId: null,
+                        unrankedDuelPromoteCooldownSec: 900,
+                        unrankedDuelLastPromotedAt: null,
+                        unrankedBombPromoteRoleId: "role_bomb",
+                        unrankedBombPromoteCooldownSec: 300,
+                        unrankedBombLastPromotedAt: null,
+                      },
+                    ];
+                  }),
+                },
+              ),
+            ),
+          });
+        }),
+      })),
+      update: vi.fn(() => ({
+        set: vi.fn(() => ({
+          where: vi.fn(() => ({
+            returning: vi.fn(async () => [
+              { roleId: "role_bomb", cooldownSec: 300 },
+            ]),
+          })),
+        })),
+      })),
+    } as unknown as Database;
+
+    const ctx = {
+      db: mockDbUnlinked,
+      env: { publicSiteUrl: "https://warforkranked.com" },
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as BotRuntimeContext;
+
+    const res = await executePromoteAction(ctx, {
+      discordUserId: "unlinked_1",
+      guildId: "g_1",
+      channelId: "ch_bomb",
+      rawQueueInput: "",
+    });
+    expect(res.ephemeral).toBeUndefined();
+    expect(res.content).toContain("<@&role_bomb>");
+    expect(res.content).toContain("Unranked Bomb");
+    expect(res.allowedMentions).toEqual({ parse: [], roles: ["role_bomb"] });
+
+    // 2. Banned linked user is rejected with BANNED_PLAYER_NOTICE
+    let bannedCallIdx = 0;
+    const mockDbBanned = {
+      select: vi.fn(() => ({
+        from: vi.fn(() => ({
+          where: vi.fn(() => ({
+            limit: vi.fn(async () => {
+              bannedCallIdx += 1;
+              if (bannedCallIdx === 1) return []; // channelConfig
+              if (bannedCallIdx === 2) return []; // serverConfig
+              if (bannedCallIdx === 3) return [{ steamId: "76561198999999999" }]; // discordLinks
+              return [{ id: 1 }]; // playerBans active
+            }),
+          })),
+        })),
+      })),
+    } as unknown as Database;
+
+    const bannedRes = await executePromoteAction(
+      { ...ctx, db: mockDbBanned } as BotRuntimeContext,
+      {
+        discordUserId: "banned_discord",
+        guildId: "g_1",
+        channelId: "ch_bomb",
+        rawQueueInput: "bomb",
+      },
+    );
+    expect(bannedRes.ephemeral).toBe(true);
+    expect(bannedRes.content).toBe(BANNED_PLAYER_NOTICE);
   });
 });

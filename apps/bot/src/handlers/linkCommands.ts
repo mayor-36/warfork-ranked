@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, gt, inArray } from "drizzle-orm";
 import {
   EmbedBuilder,
   MessageFlags,
@@ -282,7 +282,12 @@ export async function handleWhoamiCommand(
       ctx.db
         .select()
         .from(pickupQueueEntries)
-        .where(eq(pickupQueueEntries.discordUserId, interaction.user.id)),
+        .where(
+          and(
+            eq(pickupQueueEntries.discordUserId, interaction.user.id),
+            gt(pickupQueueEntries.expiresAt, new Date()),
+          ),
+        ),
     ]);
 
   const playerCtx = contexts.get(link.steamId);

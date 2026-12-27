@@ -10,9 +10,11 @@ import {
 import {
   defaultLoadActiveReservedServerIds,
   isAllowedBotSourceIp,
+  probeCommunityServers,
   provisionCupMatchServer,
   provisionPickupServer,
   resetBotServerLeasesForTests,
+  resetCommunityProbeCacheForTests,
   verifyBotInternalToken,
   type BotCandidateServer,
 } from "../src/http/botInternal.js";
@@ -1205,5 +1207,121 @@ describe("Shared pickup/cup server reservations & /api/bot-internal/competitions
     } finally {
       await stopInternalApiServer(srv);
     }
+  });
+
+  it("probeCommunityServers sanitizes untrusted UDP metadata, isolates thrown errors, and coalesces cached probes", async () => {
+    resetCommunityProbeCacheForTests();
+    const now = new Date();
+    let probeCalls = 0;
+
+    const loadCommunityServersFn = async (
+      gametype: "unranked-duel" | "unranked-bomb",
+    ) => [
+      {
+        id: 10,
+        gametype,
+        host: "5.78.129.42",
+        udpPort: 44405,
+        locationLabel: "US West",
+        password: "itkpickup",
+        sortOrder: 1,
+        isActive: true,
+        createdBySteamId: null,
+        updatedBySteamId: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 11,
+        gametype,
+        host: "192.155.95.81",
+        udpPort: 44400,
+        locationLabel: "US East",
+        password: null,
+        sortOrder: 2,
+        isActive: true,
+        createdBySteamId: null,
+        updatedBySteamId: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ];
+
+    const queryServerStatusFn = async (
+      host: string,
+    ): Promise<UdpServerQueryResult> => {
+      probeCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      if (host === "192.155.95.81") {
+        throw new Error("simulated unexpected socket throw");
+      }
+      return {
+        isOnline: true,
+        latencyMs: 19.7,
+        status: {
+          info: {},
+          hostnameRaw: "^1Evil\nHost\x07Name",
+          hostnameClean: "Evil\nHost\x07Name",
+          mapName: "^2wfbdm1`\n[Click](https://evil.example)",
+          gametype: "bomb",
+          maxPlayers: 999999,
+          clients: 5000,
+          players: [{ score: 1, ping: 20, rawName: "P1", cleanName: "P1", team: 1 }],
+        },
+      };
+    };
+
+    // Two simultaneous calls with cache enabled must coalesce into 1 probe wave (2 server calls total)
+    const [r1, r2] = await Promise.all([
+      probeCommunityServers(
+        { gametype: "unranked-bomb" },
+        {
+          loadCommunityServersFn,
+          queryServerStatusFn,
+          enableCommunityProbeCache: true,
+        },
+      ),
+      probeCommunityServers(
+        { gametype: "unranked-bomb" },
+        {
+          loadCommunityServersFn,
+          queryServerStatusFn,
+          enableCommunityProbeCache: true,
+        },
+      ),
+    ]);
+
+    expect(probeCalls).toBe(2);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    if (r1.status === 200) {
+      expect(r1.body.servers[0]).toMatchObject({
+        id: 10,
+        isOnline: true,
+        hostname: "Evil Host Name",
+        clients: 256,
+        maxPlayers: 256,
+        activePlayers: 1,
+        latencyMs: 19,
+      });
+      expect(r1.body.servers[0]?.mapName).not.toContain("`");
+      expect(r1.body.servers[0]?.mapName).not.toContain("\n");
+      expect(r1.body.servers[0]?.mapName).not.toContain("^2");
+      // Throwing server returns offline cleanly instead of 500
+      expect(r1.body.servers[1]?.isOnline).toBe(false);
+    }
+
+    // Immediate subsequent call hits 3s TTL cache -> still 2 total probe calls
+    const r3 = await probeCommunityServers(
+      { gametype: "unranked-bomb" },
+      {
+        loadCommunityServersFn,
+        queryServerStatusFn,
+        enableCommunityProbeCache: true,
+      },
+    );
+    expect(r3.status).toBe(200);
+    expect(probeCalls).toBe(2);
+    resetCommunityProbeCacheForTests();
   });
 });

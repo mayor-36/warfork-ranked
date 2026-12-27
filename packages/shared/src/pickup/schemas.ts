@@ -292,7 +292,7 @@ export function isPublicIpv4Address(rawHost: string): boolean {
     octets.push(n);
   }
 
-  const [a, b] = octets as [number, number, number, number];
+  const [a, b, c] = octets as [number, number, number, number];
   // 0.0.0.0/8 (unspecified)
   if (a === 0) return false;
   // 10.0.0.0/8 (RFC1918)
@@ -305,15 +305,40 @@ export function isPublicIpv4Address(rawHost: string): boolean {
   if (a === 169 && b === 254) return false;
   // 172.16.0.0/12 (RFC1918)
   if (a === 172 && b >= 16 && b <= 31) return false;
+  // 192.0.0.0/24 (IETF Protocol Assignments)
+  if (a === 192 && b === 0 && c === 0) return false;
+  // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 0 && c === 2) return false;
+  // 192.88.99.0/24 (6to4 Relay Anycast)
+  if (a === 192 && b === 88 && c === 99) return false;
   // 192.168.0.0/16 (RFC1918)
   if (a === 192 && b === 168) return false;
+  // 198.18.0.0/15 (Benchmarking)
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 198 && b === 51 && c === 100) return false;
+  // 203.0.113.0/24 (TEST-NET-3)
+  if (a === 203 && b === 0 && c === 113) return false;
   // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved / broadcast)
   if (a >= 224) return false;
 
   return true;
 }
 
-const DISALLOWED_PASSWORD_CHARS = new Set([";", '"', "$", "\\", "/", "?", "#"]);
+const DISALLOWED_PASSWORD_CHARS = new Set([
+  ";",
+  '"',
+  "'",
+  "`",
+  "$",
+  "\\",
+  "/",
+  "?",
+  "#",
+  "<",
+  ">",
+  "%",
+]);
 
 /**
  * Validates a community server join password: 1..64 printable ASCII characters
@@ -366,7 +391,7 @@ export const pickupCommunityServerUpsertSchema = z
       .max(64, "Password must be at most 64 characters")
       .refine(
         isSafeCommunityServerPassword,
-        'Password must be printable ASCII without spaces or ; " $ \\ / ? # characters',
+        'Password must be printable ASCII without spaces or ; " \' ` $ \\ / ? # < > % characters',
       )
       .nullable()
       .default(null),

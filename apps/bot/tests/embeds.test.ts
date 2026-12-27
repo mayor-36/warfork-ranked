@@ -3,9 +3,11 @@ import type { APIEmbed } from "discord.js";
 import type { PickupMatch, PickupMatchPlayer } from "@warfork-ranked/db";
 import {
   buildCheckInMessage,
+  buildMatchEndedEdit,
   buildMatchStartedMessage,
   buildStickyPanelMessage,
   buildUnrankedPoppedMessage,
+  buildWhoEmbed,
   formatQueueLabel,
 } from "../src/services/embeds.js";
 import type { ProbedCommunityServerInfo } from "../src/services/workerClient.js";
@@ -377,5 +379,90 @@ describe("Discord embed builders & mention safety", () => {
     const checkInEmbed = toJson<APIEmbed>(checkIn.embeds?.[0]);
     expect(checkInEmbed.title).toContain("4/6 Ready");
     expect(checkInEmbed.description).not.toContain("1540");
+  });
+
+  it("neutralizes untrusted UDP mapName backtick/markdown injection and enforces Discord embed size limits for 25+ servers", () => {
+    const players = [
+      makePlayer(0, "u1", null, { discordDisplayName: "Alice" }),
+      makePlayer(0, "u2", null, { discordDisplayName: "Bob" }),
+    ];
+
+    const maliciousServers: ProbedCommunityServerInfo[] = Array.from(
+      { length: 28 },
+      (_, idx) => ({
+        id: idx + 1,
+        gametype: "unranked-duel",
+        host: "5.78.129.42",
+        udpPort: 44405 + idx,
+        connectAddress: `5.78.129.42:${44405 + idx}`,
+        locationLabel: `Region ${idx + 1}`,
+        password: "itkpickup",
+        isOnline: true,
+        hostname: "Server",
+        mapName:
+          idx === 0
+            ? "^1wfdm1`\n[Click](https://evil.example)"
+            : "wfdm12",
+        clients: 9999,
+        maxPlayers: 9999,
+        activePlayers: 2,
+        latencyMs: 15,
+      }),
+    );
+
+    const msg = buildUnrankedPoppedMessage({
+      pickup: makePickup({
+        gametype: "unranked-duel",
+        region: "any",
+        mappoolSlug: null,
+        status: "completed",
+      }),
+      players,
+      displayNamesByDiscordId: new Map([
+        ["u1", "Alice"],
+        ["u2", "Bob"],
+      ]),
+      servers: maliciousServers,
+    });
+
+    const embedJson = toJson<APIEmbed>(msg.embeds?.[0]);
+    const fields = embedJson.fields ?? [];
+    expect(fields.length).toBeLessThanOrEqual(20);
+    const totalFieldChars = fields.reduce((sum, f) => sum + f.value.length, 0);
+    expect(totalFieldChars).toBeLessThanOrEqual(5500);
+    for (const f of fields) {
+      expect(f.value.length).toBeLessThanOrEqual(1024);
+    }
+
+    const firstField = fields[0]?.value ?? "";
+    expect(firstField).not.toContain("wfdm1`\n");
+    expect(firstField).not.toContain("^1");
+    expect(firstField).toContain("256/256");
+    const lastField = fields[fields.length - 1]?.value ?? "";
+    expect(lastField).toContain("more server(s) configured");
+  });
+
+  it("clears stale check-in content in buildMatchEndedEdit and formats gametypeFilter in buildWhoEmbed", () => {
+    const ended = buildMatchEndedEdit({
+      pickup: makePickup({ gametype: "unranked-bomb", region: "any", mappoolSlug: null }),
+      headline: "Check-In Timed Out",
+      detail: "Timed out.",
+    });
+    expect(ended.content).toBe("");
+
+    const whoUnranked = buildWhoEmbed({
+      scopeLabel: "global",
+      gametypeFilter: "unranked-bomb",
+      regionFilter: null,
+      buckets: [],
+      activeMatches: [],
+      lockedMappool: "wintercup",
+      lockedMappoolDisplayName: "Winter Cup",
+      configuredLockedMappool: "wintercup",
+      lockedMappoolFallback: true,
+    }).toJSON();
+    expect(whoUnranked.title).toContain("Unranked Bomb");
+    expect(whoUnranked.title).not.toContain("Winter Cup");
+    expect(whoUnranked.footer).toBeUndefined();
   });
 });

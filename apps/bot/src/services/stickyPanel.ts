@@ -186,7 +186,11 @@ export async function loadScopeSnapshot(
           .select()
           .from(pickupMatchPlayers)
           .where(inArray(pickupMatchPlayers.pickupMatchId, matchIds))
-          .orderBy(asc(pickupMatchPlayers.teamIndex))
+          .orderBy(
+            asc(pickupMatchPlayers.teamIndex),
+            asc(pickupMatchPlayers.queueJoinedAt),
+            asc(pickupMatchPlayers.discordUserId),
+          )
       : Promise.resolve([]),
     serverIds.length > 0
       ? db

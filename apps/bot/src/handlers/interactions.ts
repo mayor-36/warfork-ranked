@@ -62,6 +62,13 @@ import {
   handlePickupStaffCommand,
 } from "./staffCommands.js";
 
+const PICKUP_AUTOCOMPLETE_COMMANDS = new Set([
+  "add",
+  "remove",
+  "who",
+  "promote",
+]);
+
 async function handleAutocomplete(
   interaction: AutocompleteInteraction,
   ctx: BotRuntimeContext,
@@ -86,6 +93,13 @@ async function handleAutocomplete(
         interaction.guildId,
         interaction.channelId,
       );
+      if (
+        PICKUP_AUTOCOMPLETE_COMMANDS.has(interaction.commandName) &&
+        !chCtx.allowedGametypes.includes("duel")
+      ) {
+        await interaction.respond([]);
+        return;
+      }
       if (chCtx.allowedRegions && chCtx.allowedRegions.length > 0) {
         regions = chCtx.allowedRegions;
       }
@@ -164,6 +178,13 @@ async function handleAutocomplete(
         interaction.guildId,
         interaction.channelId,
       );
+      if (
+        PICKUP_AUTOCOMPLETE_COMMANDS.has(interaction.commandName) &&
+        !chCtx.allowedGametypes.includes("duel")
+      ) {
+        await interaction.respond([]);
+        return;
+      }
       lockedMappool = chCtx.effectiveLockedMappool;
     }
 

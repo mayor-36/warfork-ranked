@@ -16,6 +16,7 @@ import {
   getRegionLabel,
   isSupportedPickupGametype,
   isUnrankedGametype,
+  stripWarforkColors,
   type PickupGametype,
 } from "@warfork-ranked/shared";
 import type { BotEnv } from "../env.js";
@@ -138,23 +139,68 @@ export function buildCheckInMessage(params: {
 }
 
 const MAX_EMBED_FIELD_CHARS = 1000;
+const MAX_TOTAL_SERVER_FIELD_CHARS = 4500;
+const MAX_SERVER_FIELDS = 20;
+
+function stripUnsafeInlineChars(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      continue;
+    }
+    const ch = value[i]!;
+    if (ch === "`") {
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function sanitizeCommunityMapName(raw: string | null): string | null {
+  if (!raw) {
+    return null;
+  }
+  const clean = stripUnsafeInlineChars(stripWarforkColors(raw))
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 48);
+  return clean.length > 0 ? clean : null;
+}
+
+function sanitizeCommunityPassword(raw: string | null): string | null {
+  if (!raw) {
+    return null;
+  }
+  const clean = stripUnsafeInlineChars(raw).trim().slice(0, 64);
+  return clean.length > 0 ? clean : null;
+}
 
 function formatCommunityServerBlock(server: ProbedCommunityServerInfo): string {
   const safeLocation = escapeDiscordMarkdown(server.locationLabel);
+  const safeMap = sanitizeCommunityMapName(server.mapName);
+  const safeClients = Math.min(
+    256,
+    Math.max(0, Math.trunc(server.clients ?? server.activePlayers ?? 0)),
+  );
+  const safeMaxPlayers = Math.min(
+    256,
+    Math.max(0, Math.trunc(server.maxPlayers ?? 0)),
+  );
   const statusLine = server.isOnline
-    ? `🟢 **${safeLocation}** — ${server.clients ?? server.activePlayers ?? 0}/${server.maxPlayers ?? 0}${
-        server.mapName
-          ? ` · map \`${server.mapName}\``
-          : ""
+    ? `🟢 **${safeLocation}** — ${safeClients}/${safeMaxPlayers}${
+        safeMap ? ` · map \`${safeMap}\`` : ""
       }`
     : `🔴 **${safeLocation}** — Status unavailable`;
 
-  if (server.password) {
+  const safePassword = sanitizeCommunityPassword(server.password);
+  if (safePassword) {
     return [
       statusLine,
-      `Password: \`${server.password}\``,
-      `Console: \`/password ${server.password}; connect ${server.connectAddress}\``,
-      `Steam: steam://connect/${server.connectAddress}/${server.password}`,
+      `Password: \`${safePassword}\``,
+      `Console: \`/password ${safePassword}; connect ${server.connectAddress}\``,
+      `Steam: steam://connect/${server.connectAddress}/${safePassword}`,
     ].join("\n");
   }
 
@@ -165,22 +211,63 @@ function formatCommunityServerBlock(server: ProbedCommunityServerInfo): string {
   ].join("\n");
 }
 
-function chunkServerBlocks(blocks: readonly string[]): string[] {
+function chunkServerBlocks(blocks: readonly string[]): {
+  chunks: string[];
+  omittedCount: number;
+} {
   const chunks: string[] = [];
   let current = "";
-  for (const block of blocks) {
+  let totalChars = 0;
+  let includedCount = 0;
+
+  for (const rawBlock of blocks) {
+    const block = rawBlock.slice(0, MAX_EMBED_FIELD_CHARS);
     const candidate = current ? `${current}\n\n${block}` : block;
-    if (candidate.length > MAX_EMBED_FIELD_CHARS && current.length > 0) {
-      chunks.push(current);
-      current = block.slice(0, MAX_EMBED_FIELD_CHARS);
-    } else {
+    if (candidate.length <= MAX_EMBED_FIELD_CHARS) {
+      const addedLen = current ? block.length + 2 : block.length;
+      if (totalChars + addedLen > MAX_TOTAL_SERVER_FIELD_CHARS) {
+        break;
+      }
       current = candidate;
+      totalChars += addedLen;
+      includedCount += 1;
+    } else {
+      if (current.length > 0) {
+        if (chunks.length + 1 >= MAX_SERVER_FIELDS) {
+          break;
+        }
+        chunks.push(current);
+      }
+      if (
+        chunks.length >= MAX_SERVER_FIELDS ||
+        totalChars + block.length > MAX_TOTAL_SERVER_FIELD_CHARS
+      ) {
+        current = "";
+        break;
+      }
+      current = block;
+      totalChars += block.length;
+      includedCount += 1;
     }
   }
-  if (current.length > 0) {
+
+  if (current.length > 0 && chunks.length < MAX_SERVER_FIELDS) {
     chunks.push(current);
   }
-  return chunks;
+
+  const omittedCount = Math.max(0, blocks.length - includedCount);
+  if (omittedCount > 0 && chunks.length > 0) {
+    const note = `\n\n_… and ${omittedCount} more server(s) configured._`;
+    const lastIdx = chunks.length - 1;
+    const last = chunks[lastIdx]!;
+    if (last.length + note.length <= 1024) {
+      chunks[lastIdx] = `${last}${note}`;
+    } else if (chunks.length < MAX_SERVER_FIELDS) {
+      chunks.push(`_… and ${omittedCount} more server(s) configured._`);
+    }
+  }
+
+  return { chunks, omittedCount };
 }
 
 export function buildUnrankedPoppedMessage(params: {
@@ -233,7 +320,7 @@ export function buildUnrankedPoppedMessage(params: {
     });
   } else {
     const blocks = params.servers.map(formatCommunityServerBlock);
-    const chunks = chunkServerBlocks(blocks);
+    const { chunks } = chunkServerBlocks(blocks);
     chunks.forEach((chunk, index) => {
       embed.addFields({
         name: index === 0 ? "Available Servers" : "Available Servers (cont.)",
@@ -407,6 +494,7 @@ export function buildMatchEndedEdit(params: {
     .setTimestamp();
 
   return {
+    content: "",
     embeds: [embed],
     components: [],
     allowedMentions: { parse: [] },
@@ -690,6 +778,7 @@ export function buildStickyPanelMessage(params: {
 
 export function buildWhoEmbed(params: {
   scopeLabel: "global" | "private";
+  gametypeFilter?: PickupGametype | null;
   regionFilter: string | null;
   buckets: readonly StickyQueueBucketView[];
   activeMatches: readonly StickyActiveMatchView[];
@@ -698,10 +787,21 @@ export function buildWhoEmbed(params: {
   configuredLockedMappool?: string | null;
   lockedMappoolFallback?: boolean;
 }): EmbedBuilder {
-  const titleSuffix = params.regionFilter
+  const gametypeSuffix = params.gametypeFilter
+    ? ` — ${
+        params.gametypeFilter === "unranked-duel"
+          ? "Unranked Duel"
+          : params.gametypeFilter === "unranked-bomb"
+            ? "Unranked Bomb"
+            : "Ranked Duel"
+      }`
+    : "";
+  const regionSuffix = params.regionFilter
     ? ` — ${getRegionLabel(params.regionFilter)}`
     : "";
-  const lockedMappool = params.lockedMappool ?? null;
+  const showLock =
+    !params.gametypeFilter || !isUnrankedGametype(params.gametypeFilter);
+  const lockedMappool = showLock ? (params.lockedMappool ?? null) : null;
   const lockSuffix =
     lockedMappool === "default"
       ? " · Default Pool"
@@ -713,11 +813,11 @@ export function buildWhoEmbed(params: {
     .setTitle(
       `Active Pickups (${
         params.scopeLabel === "private" ? "Private Pool" : "Global Pool"
-      }${lockSuffix})${titleSuffix}`.slice(0, 256),
+      }${lockSuffix})${gametypeSuffix}${regionSuffix}`.slice(0, 256),
     )
     .setTimestamp();
 
-  if (params.lockedMappoolFallback && params.configuredLockedMappool) {
+  if (showLock && params.lockedMappoolFallback && params.configuredLockedMappool) {
     embed.setFooter({
       text: `Locked pool "${params.configuredLockedMappool}" is inactive — showing Default Pool`,
     });

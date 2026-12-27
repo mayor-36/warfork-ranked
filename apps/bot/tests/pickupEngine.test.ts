@@ -5,10 +5,12 @@ import {
   createDb,
   discordLinks,
   maps,
+  pickupActivePlayers,
   pickupMappools,
   pickupMatches,
   pickupQueueEntries,
   pickupUserPrefs,
+  playerBans,
   runMigrations,
   seedDatabase,
   type Database,
@@ -21,6 +23,7 @@ import {
   forceCancelPickup,
   FRESH_READY_WINDOW_MS,
   joinQueue,
+  normalizeChannelAllowedGametypes,
   selectNextRerollMap,
   sweepExpiredPickups,
   toggleMapRerollVote,
@@ -34,7 +37,11 @@ import {
   resetLinkRateLimitForTests,
 } from "../src/handlers/linkCommands.js";
 import { createJsonLogger, serializeError } from "../src/logger.js";
-import { resolveBotPlayerNames } from "../src/services/playerContext.js";
+import {
+  captureDiscordDisplayName,
+  resolveBotPlayerNames,
+  sanitizeDiscordDisplayNameSync,
+} from "../src/services/playerContext.js";
 
 describe("Pickup engine pure state machine helpers", () => {
   it("evaluates Smart Ready Check freshness (<=2m) and /auto_ready", () => {
@@ -249,6 +256,56 @@ describe("Pickup engine pure state machine helpers", () => {
     expect(blocked.allowed).toBe(false);
     clearLinkFailures(uid);
     expect(checkLinkRateLimit(uid, t0 + 7000).allowed).toBe(true);
+  });
+
+  it("enforces cross-guild display name privacy, slur sanitization, and allowed_gametypes normalization (Phase 4B)", () => {
+    // Global scope must never leak guild-specific nickname
+    expect(
+      captureDiscordDisplayName({
+        scopeLabel: "global",
+        username: "alice_user",
+        globalName: "Alice Global",
+        memberDisplayName: "Secret Guild Nick",
+      }),
+    ).toBe("Alice Global");
+
+    // Private scope prefers guild-specific nickname
+    expect(
+      captureDiscordDisplayName({
+        scopeLabel: "private",
+        username: "alice_user",
+        globalName: "Alice Global",
+        memberDisplayName: "Guild Nick",
+      }),
+    ).toBe("Guild Nick");
+
+    // Slur filtering + markdown escaping on Discord display names
+    const slurCtx = {
+      rules: [
+        {
+          id: 1,
+          term: "badword",
+          normalizedTerm: "badword",
+          matchMode: "substring" as const,
+          category: "custom",
+          isActive: true,
+        },
+      ],
+      allowlist: [],
+    };
+    expect(sanitizeDiscordDisplayNameSync("my_badword_nick", slurCtx).displayName).toBe(
+      "[Redacted]",
+    );
+    expect(
+      sanitizeDiscordDisplayNameSync("*Star_Player*", slurCtx).escapedDisplayName,
+    ).toBe("\\*Star\\_Player\\*");
+
+    // allowed_gametypes normalization defaults to ['duel'] and dedupes invalid values
+    expect(normalizeChannelAllowedGametypes(null)).toEqual(["duel"]);
+    expect(normalizeChannelAllowedGametypes([])).toEqual(["duel"]);
+    expect(
+      normalizeChannelAllowedGametypes(["unranked-bomb", "invalid", "unranked-bomb"]),
+    ).toEqual(["unranked-bomb"]);
   });
 });
 
@@ -734,6 +791,210 @@ describePg("Pickup engine PostgreSQL integration", () => {
       await db
         .delete(discordLinks)
         .where(eq(discordLinks.discordUserId, DISCORD_C))
+        .catch(() => {});
+    }
+  });
+
+  it("supports Phase 4B 2p Unranked Duel & 6p Unranked Bomb fills, mixed unlinked/linked/banned players, check-in restoration, and immediate completion with zero active locks", async () => {
+    const UNLINKED = [
+      "710000000000000001",
+      "710000000000000002",
+      "710000000000000003",
+      "710000000000000004",
+      "710000000000000005",
+    ] as const;
+    const DISCORD_BANNED = "710000000000000099";
+    const STEAM_BANNED = "76561198300000098";
+    const allTestDiscords = [...UNLINKED, DISCORD_A, DISCORD_B, DISCORD_BANNED];
+    const createdMatchIds: number[] = [];
+
+    await db
+      .insert(discordLinks)
+      .values({
+        steamId: STEAM_BANNED,
+        discordUserId: DISCORD_BANNED,
+        discordUsername: "BannedUser",
+      })
+      .onConflictDoNothing();
+    await db
+      .insert(playerBans)
+      .values({
+        steamId: STEAM_BANNED,
+        reason: "Phase 4B test ban",
+        createdBySteamId: STEAM_STAFF,
+      })
+      .onConflictDoNothing();
+
+    try {
+      const t0 = new Date("2026-12-27T10:00:00Z");
+
+      // Banned linked user is rejected even for unranked modes
+      const bannedJoin = await joinQueue(db, {
+        discordUserId: DISCORD_BANNED,
+        guildId: GUILD_1,
+        channelId: CHANNEL_1,
+        poolScope: "global",
+        gametype: "unranked-duel",
+        region: "any",
+        mappoolSlug: null,
+        discordDisplayName: "BannedUser",
+        now: t0,
+      });
+      expect(bannedJoin).toEqual({ ok: false, code: "banned" });
+
+      // 2p Unranked Duel immediate pop with 2 unlinked users -> status='completed', 0 pickup_active_players
+      const ud1 = await joinQueue(db, {
+        discordUserId: UNLINKED[0],
+        guildId: GUILD_1,
+        channelId: CHANNEL_1,
+        poolScope: "global",
+        gametype: "unranked-duel",
+        region: "any",
+        mappoolSlug: null,
+        discordDisplayName: "Unlinked1",
+        now: t0,
+      });
+      expect(ud1.ok && ud1.outcome === "queued" && ud1.requiredPlayers === 2).toBe(true);
+
+      const ud2 = await joinQueue(db, {
+        discordUserId: UNLINKED[1],
+        guildId: GUILD_1,
+        channelId: CHANNEL_2,
+        poolScope: "global",
+        gametype: "unranked-duel",
+        region: "any",
+        mappoolSlug: null,
+        discordDisplayName: "Unlinked2",
+        now: new Date(t0.getTime() + 10_000),
+      });
+      expect(ud2.ok && ud2.outcome === "unranked_popped").toBe(true);
+      if (ud2.ok && ud2.outcome === "unranked_popped") {
+        createdMatchIds.push(ud2.pickup.id);
+        expect(ud2.pickup.status).toBe("completed");
+        const activeLocks = await db
+          .select()
+          .from(pickupActivePlayers)
+          .where(eq(pickupActivePlayers.pickupMatchId, ud2.pickup.id));
+        expect(activeLocks).toHaveLength(0);
+      }
+
+      // 6p Unranked Bomb: 5 unlinked + 1 linked (who is also in Ranked Duel EU) -> stale waiting triggers 60s check-in
+      await updateUserAutoReady(db, DISCORD_A, false);
+      await joinQueue(db, {
+        discordUserId: DISCORD_A,
+        guildId: GUILD_1,
+        channelId: CHANNEL_1,
+        poolScope: "global",
+        gametype: "duel",
+        region: "eu-west",
+        mappoolSlug: null,
+        now: t0,
+      });
+      await joinQueue(db, {
+        discordUserId: DISCORD_A,
+        guildId: GUILD_1,
+        channelId: CHANNEL_1,
+        poolScope: "global",
+        gametype: "unranked-bomb",
+        region: "any",
+        mappoolSlug: null,
+        discordDisplayName: "LinkedA",
+        now: t0,
+      });
+      for (let i = 0; i < 4; i++) {
+        const q = await joinQueue(db, {
+          discordUserId: UNLINKED[i]!,
+          guildId: GUILD_1,
+          channelId: CHANNEL_1,
+          poolScope: "global",
+          gametype: "unranked-bomb",
+          region: "any",
+          mappoolSlug: null,
+          discordDisplayName: `BombP${i + 1}`,
+          now: new Date(t0.getTime() + 3 * 60_000),
+        });
+        expect(q.ok && q.outcome === "queued" && q.requiredPlayers === 6).toBe(true);
+      }
+
+      // 6th player joins at t0 + 3m -> DISCORD_A is stale (>2m), so check_in triggers
+      const tPop = new Date(t0.getTime() + 3 * 60_000 + 5_000);
+      const bombCheckIn = await joinQueue(db, {
+        discordUserId: UNLINKED[4],
+        guildId: GUILD_1,
+        channelId: CHANNEL_2,
+        poolScope: "global",
+        gametype: "unranked-bomb",
+        region: "any",
+        mappoolSlug: null,
+        discordDisplayName: "BombP5",
+        now: tPop,
+      });
+      expect(bombCheckIn.ok && bombCheckIn.outcome === "check_in").toBe(true);
+      if (!bombCheckIn.ok || bombCheckIn.outcome !== "check_in") return;
+      createdMatchIds.push(bombCheckIn.pickup.id);
+
+      // Decline by UNLINKED[4] restores DISCORD_A to BOTH Ranked Duel EU and Unranked Bomb
+      const declined = await cancelCheckIn(db, bombCheckIn.pickup.id, {
+        reason: "check_in_declined",
+        decliningDiscordUserId: UNLINKED[4],
+        now: new Date(tPop.getTime() + 5_000),
+      });
+      expect(declined.ok).toBe(true);
+      const restoredAQueues = await db
+        .select()
+        .from(pickupQueueEntries)
+        .where(eq(pickupQueueEntries.discordUserId, DISCORD_A));
+      expect(restoredAQueues.map((r) => r.gametype).sort()).toEqual([
+        "duel",
+        "unranked-bomb",
+      ]);
+
+      // UNLINKED[4] rejoins immediately (0 cooldown) & DISCORD_A confirms Ready -> unranked_popped & 0 active locks
+      const bombCheckIn2 = await joinQueue(db, {
+        discordUserId: UNLINKED[4],
+        guildId: GUILD_1,
+        channelId: CHANNEL_2,
+        poolScope: "global",
+        gametype: "unranked-bomb",
+        region: "any",
+        mappoolSlug: null,
+        discordDisplayName: "BombP5",
+        now: new Date(tPop.getTime() + 10_000),
+      });
+      expect(bombCheckIn2.ok && bombCheckIn2.outcome === "check_in").toBe(true);
+      if (!bombCheckIn2.ok || bombCheckIn2.outcome !== "check_in") return;
+      createdMatchIds.push(bombCheckIn2.pickup.id);
+
+      const readyRes = await confirmCheckInReady(db, bombCheckIn2.pickup.id, DISCORD_A, {
+        now: new Date(tPop.getTime() + 15_000),
+      });
+      expect(readyRes.ok && readyRes.outcome === "unranked_popped").toBe(true);
+      if (readyRes.ok && readyRes.outcome === "unranked_popped") {
+        expect(readyRes.pickup.status).toBe("completed");
+        const remainingLocks = await db
+          .select()
+          .from(pickupActivePlayers)
+          .where(eq(pickupActivePlayers.pickupMatchId, readyRes.pickup.id));
+        expect(remainingLocks).toHaveLength(0);
+      }
+    } finally {
+      if (createdMatchIds.length > 0) {
+        await db
+          .delete(pickupMatches)
+          .where(inArray(pickupMatches.id, createdMatchIds))
+          .catch(() => {});
+      }
+      await db
+        .delete(pickupQueueEntries)
+        .where(inArray(pickupQueueEntries.discordUserId, allTestDiscords))
+        .catch(() => {});
+      await db
+        .delete(playerBans)
+        .where(eq(playerBans.steamId, STEAM_BANNED))
+        .catch(() => {});
+      await db
+        .delete(discordLinks)
+        .where(eq(discordLinks.discordUserId, DISCORD_BANNED))
         .catch(() => {});
     }
   });

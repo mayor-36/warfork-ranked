@@ -547,6 +547,22 @@ export async function handlePickupServerCommand(
       return `• **#${r.id}** [\`${r.gametype}\`] **${escapeDiscordMarkdown(r.locationLabel)}** — \`${r.host}:${r.udpPort}\`${pw} (order ${r.sortOrder}, ${status})`;
     });
 
+    const visibleLines: string[] = [];
+    let descLen = 0;
+    for (const line of lines) {
+      const added = visibleLines.length > 0 ? line.length + 1 : line.length;
+      if (descLen + added > 4000) {
+        break;
+      }
+      visibleLines.push(line);
+      descLen += added;
+    }
+    const omitted = lines.length - visibleLines.length;
+    const description =
+      omitted > 0
+        ? `${visibleLines.join("\n")}\n_… and ${omitted} more server(s)_`
+        : visibleLines.join("\n");
+
     const embed = new EmbedBuilder()
       .setColor(0x3b82f6)
       .setTitle(
@@ -554,7 +570,7 @@ export async function handlePickupServerCommand(
           ? `Community Pickup Servers (${modeFilter})`
           : "Community Pickup Servers",
       )
-      .setDescription(lines.join("\n").slice(0, 4096))
+      .setDescription(description)
       .setFooter({ text: `${rows.length} server(s)` })
       .setTimestamp();
 
