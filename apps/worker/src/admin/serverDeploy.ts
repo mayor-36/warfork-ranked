@@ -470,7 +470,8 @@ export async function deployServerAssets(
     if (params.runFsRestart && !server.rconPasswordEnc) {
       const reqPath = posix.join(basePath, "ranked", "fs_restart.req");
       const reqBuf = Buffer.from(`FS_RESTART ${Date.now()}\n`, "utf8");
-      await uploadBufferVerified(client, reqPath, reqBuf);
+      await client.mkdir(posix.dirname(reqPath), true);
+      await client.put(reqBuf, reqPath);
       fsRestartQueued = true;
     }
   } finally {
