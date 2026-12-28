@@ -187,6 +187,9 @@ if (Astro.request.method === "POST") {
       const normalizedTarget = normalizeNameForComparison(
         data.preferredNameClean,
       );
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`profile_name:${normalizedTarget}`}))`,
+      );
       const conflictingProfile = await tx
         .select({ steamId: playerProfiles.steamId })
         .from(playerProfiles)

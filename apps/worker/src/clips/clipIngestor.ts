@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import {
   CLIP_JOB_PRIORITIES,
   CLIP_PUBLIC_PREVIEW_MAX_BYTES,
@@ -256,13 +256,24 @@ export async function ingestClipsForMatch(
         ? reclassified.players[reclassified.userEntNum]?.steamId
         : undefined;
 
+    const isSpectatorBookmark =
+      bookmark.targetClientNum !== null &&
+      bookmark.targetClientNum !== undefined &&
+      bookmark.clientNum !== null &&
+      bookmark.clientNum !== undefined &&
+      bookmark.targetClientNum !== bookmark.clientNum;
+
     const povSteamId = isValidSteamId64(bookmark.targetSteamId)
       ? bookmark.targetSteamId
-      : isValidSteamId64(bookmark.steamId)
-        ? bookmark.steamId
-        : isValidSteamId64(demoPlayerSteamId)
+      : isSpectatorBookmark
+        ? isValidSteamId64(demoPlayerSteamId)
           ? demoPlayerSteamId
-          : null;
+          : null
+        : isValidSteamId64(bookmark.steamId)
+          ? bookmark.steamId
+          : isValidSteamId64(demoPlayerSteamId)
+            ? demoPlayerSteamId
+            : null;
 
     if (!povSteamId) {
       logger.warn("clip_ingest_unresolvable_pov_skipped", {
@@ -452,6 +463,13 @@ export async function ingestClipsForMatchById(
   }
 
   if (!Array.isArray(match.clips) || match.clips.length === 0) {
+    if (match.clipsProcessedAt === null) {
+      const now = options.now ?? (() => new Date());
+      await db
+        .update(matches)
+        .set({ clipsProcessedAt: now() })
+        .where(eq(matches.id, match.id));
+    }
     return null;
   }
 
@@ -526,7 +544,25 @@ export async function sweepPendingMatchClips(
     };
   }
 
-  const candidateMatches = await db
+  const activeBackoffIds: number[] = [];
+  for (const [id, state] of sweepBackoffByMatchId.entries()) {
+    if (state.retryAfterMs <= nowMs) {
+      sweepBackoffByMatchId.delete(id);
+    } else {
+      activeBackoffIds.push(id);
+    }
+  }
+
+  const whereClauses = [
+    sql`jsonb_array_length(${matches.clips}) > 0`,
+    isNotNull(matches.demoR2Key),
+    isNull(matches.clipsProcessedAt),
+  ];
+  if (activeBackoffIds.length > 0) {
+    whereClauses.push(notInArray(matches.id, activeBackoffIds));
+  }
+
+  const pendingMatches = await db
     .select({
       id: matches.id,
       mapName: matches.mapName,
@@ -537,22 +573,9 @@ export async function sweepPendingMatchClips(
       clipsProcessedAt: matches.clipsProcessedAt,
     })
     .from(matches)
-    .where(
-      and(
-        sql`jsonb_array_length(${matches.clips}) > 0`,
-        isNotNull(matches.demoR2Key),
-        isNull(matches.clipsProcessedAt),
-      ),
-    )
+    .where(and(...whereClauses))
     .orderBy(asc(matches.endedAt))
-    .limit(Math.max(limit * 5, 50));
-
-  const pendingMatches = candidateMatches
-    .filter((m) => {
-      const state = sweepBackoffByMatchId.get(m.id);
-      return !state || state.retryAfterMs <= nowMs;
-    })
-    .slice(0, limit);
+    .limit(limit);
 
   let matchesProcessed = 0;
   let clipsInserted = 0;

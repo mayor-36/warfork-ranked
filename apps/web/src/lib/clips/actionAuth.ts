@@ -139,11 +139,16 @@ export async function requirePlayerClipContext(
     clip !== null &&
     (clip.creatorSteamId === viewer.steamId ||
       clip.povSteamId === viewer.steamId);
+  const blockedByPovPrivacy =
+    clip !== null &&
+    clip.povProfileHidden &&
+    viewer.steamId !== clip.povSteamId;
   const visibleToViewer =
     clip !== null &&
     (viewer.isAdmin ||
-      isClipPubliclyVisible(clip) ||
-      (isOwnerOrPov && !clip.isHidden));
+      (!clip.matchHidden &&
+        !blockedByPovPrivacy &&
+        (isClipPubliclyVisible(clip) || (isOwnerOrPov && !clip.isHidden))));
 
   if (!clip || !visibleToViewer) {
     return {

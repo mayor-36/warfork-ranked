@@ -555,8 +555,8 @@ void GT_SpawnGametype()
 {
     // --- WARFORK RANKED HOOK START ---
     WF_Ranked_OnSpawnGametype();
-    WF_Ranked_Series_OnSpawnGametype();
     WF_Ranked_Mappools_OnSpawnGametype();
+    WF_Ranked_Series_OnSpawnGametype();
     WF_Ranked_Veto_OnSpawnGametype();
     // --- WARFORK RANKED HOOK END ---
 }

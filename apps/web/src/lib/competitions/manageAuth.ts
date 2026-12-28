@@ -3,16 +3,15 @@ import { and, eq, inArray } from "drizzle-orm";
 import {
   competitionSlugSchema,
   hasPermission,
-  resolveEffectiveRole,
   type CompetitionStatus,
 } from "@warfork-ranked/shared";
 import {
-  adminUsers,
   competitionAdmins,
   competitionHostPermissions,
   competitions,
   type Database,
 } from "@warfork-ranked/db";
+import { getActivePlayerBan } from "../playerProfileHelpers.js";
 import {
   getSessionCookieName,
   parseCookies,
@@ -218,40 +217,8 @@ export async function resolveCompetitionManagerSession(
     const playerDb = getPlayerDb();
     const playerSession = await resolvePlayerSession(playerDb, request, env);
     if (playerSession) {
-      const adminDb = getAdminDb();
-      const userRows = await adminDb
-        .select({
-          role: adminUsers.role,
-          label: adminUsers.label,
-          isActive: adminUsers.isActive,
-        })
-        .from(adminUsers)
-        .where(eq(adminUsers.steamId, playerSession.steamId))
-        .limit(1);
-      const userRow = userRows[0] ?? null;
-      const effectiveRole = resolveEffectiveRole(
-        playerSession.steamId,
-        userRow,
-        env.adminOwnerSteamIds,
-      );
-      if (effectiveRole && hasPermission(effectiveRole, "competitions:manage")) {
-        return {
-          mode: "staff",
-          db: adminDb,
-          adminSession: {
-            steamId: playerSession.steamId,
-            role: effectiveRole,
-            label: userRow?.label ?? null,
-            csrfToken: playerSession.csrfToken,
-            tokenHash: playerSession.tokenHash,
-            expiresAt: playerSession.expiresAt,
-          },
-          actorSteamId: playerSession.steamId,
-          csrfToken: playerSession.csrfToken,
-          env,
-        };
-      }
-
+      // Never elevate a 7-day player_sessions cookie into warfork_admin staff mode (S4-02);
+      // staff privileges strictly require an active, unexpired admin_sessions cookie above.
       return {
         mode: "player",
         db: playerDb,
@@ -270,6 +237,7 @@ export async function resolveViewerManageableCupIds(
   request: Request,
   compIds: readonly number[],
   env: WebEnv = getWebEnv(),
+  existingPlayerSession?: AuthenticatedPlayerSession | null,
 ): Promise<{ isStaff: boolean; manageableIds: Set<number> }> {
   if (compIds.length === 0) {
     return { isStaff: false, manageableIds: new Set() };
@@ -278,17 +246,28 @@ export async function resolveViewerManageableCupIds(
   const cookies = parseCookies(request.headers.get("cookie"));
   const adminCookieName = getSessionCookieName(env.publicSiteUrl);
   const maybeHasAdminCookie = Boolean(cookies[adminCookieName]);
-  if (!maybeHasAdminCookie && !hasPlayerSessionCookie(request, env)) {
-    return { isStaff: false, manageableIds: new Set() };
+
+  if (maybeHasAdminCookie) {
+    const adminDb = getAdminDb();
+    const adminSession = await resolveAdminSession(adminDb, request, env);
+    if (adminSession && hasPermission(adminSession.role, "competitions:manage")) {
+      return { isStaff: true, manageableIds: new Set(compIds) };
+    }
   }
 
-  const access = await resolveCompetitionManagerSession(request, env);
-  if (!access) {
-    return { isStaff: false, manageableIds: new Set() };
+  let playerSteamId: string | null = existingPlayerSession?.steamId ?? null;
+  if (
+    playerSteamId === null &&
+    existingPlayerSession === undefined &&
+    hasPlayerSessionCookie(request, env)
+  ) {
+    const playerDb = getPlayerDb();
+    const playerSession = await resolvePlayerSession(playerDb, request, env);
+    playerSteamId = playerSession?.steamId ?? null;
   }
 
-  if (access.mode === "staff") {
-    return { isStaff: true, manageableIds: new Set(compIds) };
+  if (!playerSteamId) {
+    return { isStaff: false, manageableIds: new Set() };
   }
 
   const db = getDb();
@@ -299,7 +278,7 @@ export async function resolveViewerManageableCupIds(
       .where(
         and(
           inArray(competitions.id, [...compIds]),
-          eq(competitions.createdBySteamId, access.actorSteamId),
+          eq(competitions.createdBySteamId, playerSteamId),
         ),
       ),
     db
@@ -308,7 +287,7 @@ export async function resolveViewerManageableCupIds(
       .where(
         and(
           inArray(competitionAdmins.competitionId, [...compIds]),
-          eq(competitionAdmins.steamId, access.actorSteamId),
+          eq(competitionAdmins.steamId, playerSteamId),
         ),
       ),
   ]);
@@ -364,6 +343,17 @@ export async function authorizeHostConsole(
       access,
       hostPermission: null,
       canCreateCup: true,
+    };
+  }
+
+  // Block actively banned players from accessing the organizer console (S4-06)
+  const activeBan = await getActivePlayerBan(getDb(), access.actorSteamId);
+  if (activeBan) {
+    return {
+      ok: false,
+      status: 403,
+      reason: MANAGE_ERROR_MESSAGES.forbidden,
+      access,
     };
   }
 
@@ -495,6 +485,18 @@ export async function authorizeCompetitionManage(
     };
   }
 
+  if (access.mode === "player") {
+    const activeBan = await getActivePlayerBan(getDb(), access.actorSteamId);
+    if (activeBan) {
+      return {
+        ok: false,
+        status: 403,
+        reason: MANAGE_ERROR_MESSAGES.forbidden,
+        access,
+      };
+    }
+  }
+
   const lookup = await runAsCompetitionManager(access, async (tx) => {
     const compRows = await tx
       .select({
@@ -584,7 +586,6 @@ export function redirectManage(
   if (params.tab) qs.set("tab", params.tab);
   if (params.notice) qs.set("notice", params.notice);
   if (params.error) qs.set("error", params.error);
-  if (params.detail) qs.set("detail", params.detail.slice(0, 240));
   const suffix = qs.toString();
   return redirectWithStatus(suffix ? `${path}?${suffix}` : path, {});
 }

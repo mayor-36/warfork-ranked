@@ -51,6 +51,8 @@ const BUNDLES = [
       "progs/gametypes/dm_ranked.gtd",
       "progs/gametypes/dm_ranked.as",
       "progs/gametypes/ranked/ranked_dm_logger.as",
+      "progs/gametypes/ranked/ranked_dm_mod_bridge.as",
+      "progs/gametypes/ranked/ranked_moderation.as",
     ],
   },
 ];

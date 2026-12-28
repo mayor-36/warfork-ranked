@@ -243,20 +243,46 @@ export async function touchJobHeartbeat(
   db: Database,
   jobId: number,
   now: Date = new Date(),
-): Promise<void> {
-  await db
+  expectedAttempts?: number,
+): Promise<boolean> {
+  const whereClause =
+    expectedAttempts !== undefined
+      ? and(
+          eq(clipRenderJobs.id, jobId),
+          eq(clipRenderJobs.status, "running"),
+          eq(clipRenderJobs.attempts, expectedAttempts),
+        )
+      : and(eq(clipRenderJobs.id, jobId), eq(clipRenderJobs.status, "running"));
+
+  const updated = await db
     .update(clipRenderJobs)
     .set({ workerHeartbeatAt: now })
-    .where(and(eq(clipRenderJobs.id, jobId), eq(clipRenderJobs.status, "running")));
+    .where(whereClause)
+    .returning({ id: clipRenderJobs.id });
+  return updated.length > 0;
 }
 
 export async function completeRenderJob(
   db: Database,
-  job: Pick<ClaimedRenderJob, "id" | "jobKind" | "clipId" | "exportId">,
+  job: Pick<ClaimedRenderJob, "id" | "jobKind" | "clipId" | "exportId"> & {
+    attempts?: number;
+  },
   artifacts: CompletedRenderArtifacts,
   now: Date = new Date(),
 ): Promise<boolean> {
   return db.transaction(async (tx) => {
+    const whereClause =
+      job.attempts !== undefined
+        ? and(
+            eq(clipRenderJobs.id, job.id),
+            eq(clipRenderJobs.status, "running"),
+            eq(clipRenderJobs.attempts, job.attempts),
+          )
+        : and(
+            eq(clipRenderJobs.id, job.id),
+            eq(clipRenderJobs.status, "running"),
+          );
+
     const updated = await tx
       .update(clipRenderJobs)
       .set({
@@ -267,9 +293,7 @@ export async function completeRenderJob(
         workerHeartbeatAt: now,
         finishedAt: now,
       })
-      .where(
-        and(eq(clipRenderJobs.id, job.id), eq(clipRenderJobs.status, "running")),
-      )
+      .where(whereClause)
       .returning({ id: clipRenderJobs.id });
 
     if (updated.length === 0) {
@@ -312,12 +336,26 @@ export async function completeRenderJob(
 
 export async function failRenderJob(
   db: Database,
-  job: Pick<ClaimedRenderJob, "id" | "jobKind" | "clipId" | "exportId">,
+  job: Pick<ClaimedRenderJob, "id" | "jobKind" | "clipId" | "exportId"> & {
+    attempts?: number;
+  },
   errorMessage: string,
   now: Date = new Date(),
 ): Promise<boolean> {
   const truncated = errorMessage.slice(0, 2000);
   return db.transaction(async (tx) => {
+    const whereClause =
+      job.attempts !== undefined
+        ? and(
+            eq(clipRenderJobs.id, job.id),
+            eq(clipRenderJobs.status, "running"),
+            eq(clipRenderJobs.attempts, job.attempts),
+          )
+        : and(
+            eq(clipRenderJobs.id, job.id),
+            eq(clipRenderJobs.status, "running"),
+          );
+
     const updated = await tx
       .update(clipRenderJobs)
       .set({
@@ -327,9 +365,7 @@ export async function failRenderJob(
         workerHeartbeatAt: now,
         finishedAt: now,
       })
-      .where(
-        and(eq(clipRenderJobs.id, job.id), eq(clipRenderJobs.status, "running")),
-      )
+      .where(whereClause)
       .returning({ id: clipRenderJobs.id });
 
     if (updated.length === 0) {

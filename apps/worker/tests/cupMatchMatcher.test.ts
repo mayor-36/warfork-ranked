@@ -787,7 +787,7 @@ describe("matchIngestedMatchToCups transactional progression", () => {
       player1SteamId: P1,
       player1Seed: 1,
       player2SteamId: P3,
-      readyAt: now,
+      readyAt: new Date("2026-12-25T18:15:00Z"),
     });
     const events = mock.notifyCalls.map((n) => JSON.parse(n.payload));
     expect(events).toEqual([
@@ -1108,6 +1108,8 @@ describe("reconcilePendingCupMatches", () => {
                 where: async () => [
                   {
                     cupMatchId: 42,
+                    player1SteamId: P1,
+                    player2SteamId: P2,
                     anchorAt: new Date("2026-12-25T18:00:00Z"),
                   },
                 ],

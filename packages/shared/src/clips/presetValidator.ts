@@ -50,6 +50,7 @@ const ALLOWED_CVAR_PATTERNS = [
 
 const DENYLISTED_CVARS = new Set([
   "gl_driver",
+  "gl_extensions",
   "gl_finish",
   "r_multithreading",
   "r_samples",
@@ -60,13 +61,25 @@ const DENYLISTED_CVARS = new Set([
   "r_portalmaps_maxtexsize",
   "r_screenshot_fmtstr",
   "r_screenshot_format",
+  "r_subdivisions",
+  "r_lodbias",
+  "r_maxfps",
+  "r_swapinterval",
   "cg_autoaction_demo",
   "cg_autoaction_screenshot",
+  "cg_autoaction_spectator",
   "cg_autoaction_stats",
 ]);
 
-const HUD_NAME_CVARS = new Set(["cg_clienthud", "cg_spechud"]);
-const BOUNDED_VOLUME_CVARS = new Set(["s_volume", "s_musicvolume"]);
+const STRICT_DECIMAL_REGEX = /^\d+(?:\.\d+)?$/;
+const BOUNDED_NUMERIC_CVARS: Readonly<Record<string, { min: number; max: number; integer?: boolean; label: string }>> = {
+  s_volume: { min: 0, max: 2, label: "Volume cvar" },
+  s_musicvolume: { min: 0, max: 2, label: "Volume cvar" },
+  fov: { min: 60, max: 140, label: "FOV cvar" },
+  zoomfov: { min: 10, max: 120, label: "Zoom FOV cvar" },
+  hand: { min: 0, max: 2, integer: true, label: "Hand cvar" },
+  r_gamma: { min: 0.5, max: 3, label: "Gamma cvar" },
+};
 
 const FORBIDDEN_COMMANDS = new Set([
   "exec",
@@ -350,28 +363,33 @@ export function validateClipRenderPresetCfg(
       continue;
     }
 
-    if (/[\r\n\\]/.test(valueToken)) {
+    if (/[\r\n\\]/.test(valueToken) || valueToken.includes("..") || valueToken.includes("/")) {
       errors.push({
         line: lineNum,
-        message: `Value for "${cvarToken}" contains forbidden escape or line-break characters`,
+        message: `Value for "${cvarToken}" contains forbidden path separator, traversal, or escape characters`,
       });
       continue;
     }
 
-    if (HUD_NAME_CVARS.has(cvarLower) && (valueToken.includes("..") || valueToken.includes("/"))) {
-      errors.push({
-        line: lineNum,
-        message: `HUD cvar "${cvarToken}" must not contain path separators or traversal`,
-      });
-      continue;
-    }
-
-    if (BOUNDED_VOLUME_CVARS.has(cvarLower)) {
-      const vol = Number(valueToken);
-      if (!Number.isFinite(vol) || vol < 0 || vol > 2) {
+    const numericRule = BOUNDED_NUMERIC_CVARS[cvarLower];
+    if (numericRule) {
+      if (!STRICT_DECIMAL_REGEX.test(valueToken)) {
         errors.push({
           line: lineNum,
-          message: `Volume cvar "${cvarToken}" must be a number between 0 and 2`,
+          message: `${numericRule.label} "${cvarToken}" must be a valid decimal number between ${numericRule.min} and ${numericRule.max}`,
+        });
+        continue;
+      }
+      const numVal = Number(valueToken);
+      if (
+        !Number.isFinite(numVal) ||
+        numVal < numericRule.min ||
+        numVal > numericRule.max ||
+        (numericRule.integer && !Number.isInteger(numVal))
+      ) {
+        errors.push({
+          line: lineNum,
+          message: `${numericRule.label} "${cvarToken}" must be a number between ${numericRule.min} and ${numericRule.max}`,
         });
         continue;
       }
@@ -436,7 +454,7 @@ export const clipRenderPresetUpsertSchema = z
     isActive: z.boolean().default(true),
   })
   .strict()
-  .superRefine((data, ctx) => {
+  .transform((data, ctx) => {
     const validated = validateClipRenderPresetCfg(data.cfgContent);
     if (!validated.ok) {
       for (const err of validated.errors.slice(0, 5)) {
@@ -446,13 +464,11 @@ export const clipRenderPresetUpsertSchema = z
           message: `Line ${err.line}: ${err.message}`,
         });
       }
+      return z.NEVER;
     }
-  })
-  .transform((data) => {
-    const validated = validateClipRenderPresetCfg(data.cfgContent);
     return {
       ...data,
-      cfgContent: validated.ok ? validated.normalizedCfg : data.cfgContent,
+      cfgContent: validated.normalizedCfg,
     };
   });
 

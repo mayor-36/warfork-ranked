@@ -35,16 +35,20 @@
   });
 
   // 2. Destructive action confirmation: <form data-confirm="..."> or <button data-confirm="...">
-  document.addEventListener("submit", (event) => {
-    const form = event.target;
-    if (!(form instanceof HTMLFormElement)) return;
-    const submitter = event.submitter instanceof HTMLElement ? event.submitter : null;
-    const message =
-      submitter?.getAttribute("data-confirm") ?? form.getAttribute("data-confirm");
-    if (message && !window.confirm(message)) {
-      event.preventDefault();
-    }
-  });
+  if (!window.__wfConfirmBound) {
+    window.__wfConfirmBound = true;
+    document.addEventListener("submit", (event) => {
+      if (event.defaultPrevented) return;
+      const form = event.target;
+      if (!(form instanceof HTMLFormElement)) return;
+      const submitter = event.submitter instanceof HTMLElement ? event.submitter : null;
+      const message =
+        submitter?.getAttribute("data-confirm") ?? form.getAttribute("data-confirm");
+      if (message && !window.confirm(message)) {
+        event.preventDefault();
+      }
+    });
+  }
 
   // 3. Mode switcher tabs on /admin/servers/connect
   document.addEventListener("click", (event) => {

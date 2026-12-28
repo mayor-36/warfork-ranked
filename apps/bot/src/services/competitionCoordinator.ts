@@ -1737,7 +1737,11 @@ export class CompetitionCoordinator {
         );
 
       for (const comp of checkInCups) {
-        await this.notifyCheckInOpened(comp.id);
+        await this.handleEvent({
+          competitionType: "cup",
+          eventType: "check_in_opened",
+          competitionId: comp.id,
+        });
       }
 
       // 1b. Ceremonial DM start reminders for cups in `ceremonial_dm`
@@ -1762,7 +1766,44 @@ export class CompetitionCoordinator {
         );
 
       for (const row of pendingDmStarts) {
-        await this.notifyCeremonialDmStarted(row.competitionId);
+        await this.handleEvent({
+          competitionType: "cup",
+          eventType: "ceremonial_dm_started",
+          competitionId: row.competitionId,
+        });
+      }
+
+      // 1c. Ceremonial DM completed notifications catch-up (S7-04)
+      const pendingDmCompletions = await this.db
+        .selectDistinct({ competitionId: cupCeremonialDm.competitionId })
+        .from(cupCeremonialDm)
+        .innerJoin(
+          competitions,
+          eq(cupCeremonialDm.competitionId, competitions.id),
+        )
+        .innerJoin(
+          competitionDiscordChannels,
+          eq(competitionDiscordChannels.competitionId, competitions.id),
+        )
+        .where(
+          and(
+            eq(competitions.type, "cup"),
+            eq(cupCeremonialDm.status, "completed"),
+            sql`NOT EXISTS (
+              SELECT 1 FROM competition_event_deliveries d
+              WHERE d.competition_id = ${competitions.id}
+                AND d.event_key = ('ceremonial_dm_completed:' || ${competitions.id}::text)
+                AND d.channel_id = ${competitionDiscordChannels.channelId}
+            )`,
+          ),
+        );
+
+      for (const row of pendingDmCompletions) {
+        await this.handleEvent({
+          competitionType: "cup",
+          eventType: "ceremonial_dm_completed",
+          competitionId: row.competitionId,
+        });
       }
 
       // 2. Match-ready notifications (auto-provision + channel pings + DMs)
@@ -1786,7 +1827,12 @@ export class CompetitionCoordinator {
         .orderBy(asc(cupMatches.id));
 
       for (const row of pendingReady) {
-        await this.notifyMatchReady(row.competitionId, row.cupMatchId);
+        await this.handleEvent({
+          competitionType: "cup",
+          eventType: "match_ready",
+          competitionId: row.competitionId,
+          cupMatchId: row.cupMatchId,
+        });
       }
 
       // 3. Match result notifications
@@ -1807,7 +1853,12 @@ export class CompetitionCoordinator {
         .orderBy(asc(cupMatches.id));
 
       for (const row of pendingResults) {
-        await this.notifyMatchCompleted(row.competitionId, row.cupMatchId);
+        await this.handleEvent({
+          competitionType: "cup",
+          eventType: "match_completed",
+          competitionId: row.competitionId,
+          cupMatchId: row.cupMatchId,
+        });
       }
 
       // 4. Champion podium notifications for completed cups with undelivered bound channels
@@ -1833,7 +1884,11 @@ export class CompetitionCoordinator {
         );
 
       for (const row of pendingPodiums) {
-        await this.notifyCompetitionCompleted(row.id);
+        await this.handleEvent({
+          competitionType: "cup",
+          eventType: "competition_completed",
+          competitionId: row.id,
+        });
       }
     } catch (err: unknown) {
       this.logger.error("competition_sweeper_error", {
@@ -2058,6 +2113,22 @@ export class CompetitionCoordinator {
       serverInfo = provRes.server;
       mapSlug = provRes.mapSlug;
       serverWarning = provRes.warning ?? null;
+      // CB-G3-01: If the HTTP call timed out after Worker already committed server_id in PG,
+      // re-read cup_matches.server_id so the Match-Ready card still shows the live server address.
+      if (!serverInfo) {
+        const refreshed = await this.db
+          .select({ serverId: cupMatches.serverId })
+          .from(cupMatches)
+          .where(eq(cupMatches.id, match.id))
+          .limit(1);
+        const claimedServerId = refreshed[0]?.serverId ?? null;
+        if (claimedServerId !== null) {
+          serverInfo = await loadServerInfoById(this.db, claimedServerId);
+          if (serverInfo) {
+            serverWarning = null;
+          }
+        }
+      }
     }
 
     const eventKey = `match_ready:${match.id}`;
@@ -2262,6 +2333,20 @@ export class CompetitionCoordinator {
       }
       serverInfo = provRes.server;
       serverWarning = provRes.warning ?? null;
+      if (!serverInfo) {
+        const refreshed = await this.db
+          .select({ serverId: cupCeremonialDm.serverId })
+          .from(cupCeremonialDm)
+          .where(eq(cupCeremonialDm.competitionId, comp.id))
+          .limit(1);
+        const claimedServerId = refreshed[0]?.serverId ?? null;
+        if (claimedServerId !== null) {
+          serverInfo = await loadServerInfoById(this.db, claimedServerId);
+          if (serverInfo) {
+            serverWarning = null;
+          }
+        }
+      }
     }
 
     const [channelIds, checkedInRows] = await Promise.all([

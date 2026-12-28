@@ -348,82 +348,91 @@ if (Astro.request.method === "POST") {
       if (!Number.isSafeInteger(clipId) || clipId <= 0) {
         throw new Error("Invalid clip ID.");
       }
-      const rows = await writeAuth.db
-        .select({
-          id: clips.id,
-          startSec: clips.startSec,
-          endSec: clips.endSec,
-        })
-        .from(clips)
-        .where(eq(clips.id, clipId))
-        .limit(1);
-      const clip = rows[0];
-      if (!clip) {
-        throw new Error(`Clip #${clipId} not found.`);
-      }
+      const rerenderResult = await writeAuth.db.transaction(async (tx) => {
+        const rows = await tx
+          .select({
+            id: clips.id,
+            startSec: clips.startSec,
+            endSec: clips.endSec,
+          })
+          .from(clips)
+          .where(eq(clips.id, clipId))
+          .for("update")
+          .limit(1);
+        const clip = rows[0];
+        if (!clip) {
+          throw new Error(`Clip #${clipId} not found.`);
+        }
 
-      const defaultPresetRows = await writeAuth.db
-        .select({ id: clipRenderPresets.id })
-        .from(clipRenderPresets)
-        .where(
-          and(
-            eq(clipRenderPresets.isDefault, true),
-            eq(clipRenderPresets.isActive, true),
-          ),
-        )
-        .limit(1);
+        const defaultPresetRows = await tx
+          .select({ id: clipRenderPresets.id })
+          .from(clipRenderPresets)
+          .where(
+            and(
+              eq(clipRenderPresets.isDefault, true),
+              eq(clipRenderPresets.isActive, true),
+            ),
+          )
+          .limit(1);
 
-      const existingActive = await writeAuth.db
-        .select({ id: clipRenderJobs.id })
-        .from(clipRenderJobs)
-        .where(
-          and(
-            eq(clipRenderJobs.clipId, clip.id),
-            eq(clipRenderJobs.jobKind, "public_preview"),
-            inArray(clipRenderJobs.status, ["queued", "running"]),
-          ),
-        )
-        .limit(1);
-      if (existingActive.length > 0) {
+        const existingActive = await tx
+          .select({ id: clipRenderJobs.id })
+          .from(clipRenderJobs)
+          .where(
+            and(
+              eq(clipRenderJobs.clipId, clip.id),
+              eq(clipRenderJobs.jobKind, "public_preview"),
+              inArray(clipRenderJobs.status, ["queued", "running"]),
+            ),
+          )
+          .limit(1);
+        if (existingActive.length > 0) {
+          return { alreadyActiveJobId: existingActive[0]!.id, jobId: null };
+        }
+
+        const [job] = await tx
+          .insert(clipRenderJobs)
+          .values({
+            jobKind: "public_preview",
+            clipId: clip.id,
+            presetId: defaultPresetRows[0]?.id ?? null,
+            tier: "720p60",
+            codec: "h264",
+            targetMaxBytes: CLIP_PUBLIC_PREVIEW_MAX_BYTES,
+            startSec: clip.startSec,
+            endSec: clip.endSec,
+            priority: CLIP_JOB_PRIORITIES.publicPreview,
+            status: "queued",
+            requestedBySteamId: writeAuth.session.steamId,
+          })
+          .returning({ id: clipRenderJobs.id });
+
+        await tx
+          .update(clips)
+          .set({ previewStatus: "queued", lastError: null, updatedAt: now })
+          .where(eq(clips.id, clip.id));
+
+        await writeAuditLog(tx, {
+          actorSteamId: writeAuth.session.steamId,
+          actorRole: writeAuth.session.role,
+          action: "clip.rerender",
+          targetType: "clip",
+          targetId: String(clip.id),
+          payload: { jobId: job?.id },
+          ipAddress: ip,
+        });
+
+        return { alreadyActiveJobId: null, jobId: job?.id ?? null };
+      });
+
+      if (rerenderResult.alreadyActiveJobId !== null) {
         return redirectWithStatus("/admin/clips?tab=queue", {
-          notice: `Clip #${clip.id} already has an active public preview job (#${existingActive[0]!.id}).`,
+          notice: `Clip #${clipId} already has an active public preview job (#${rerenderResult.alreadyActiveJobId}).`,
         });
       }
 
-      const [job] = await writeAuth.db
-        .insert(clipRenderJobs)
-        .values({
-          jobKind: "public_preview",
-          clipId: clip.id,
-          presetId: defaultPresetRows[0]?.id ?? null,
-          tier: "720p60",
-          codec: "h264",
-          targetMaxBytes: CLIP_PUBLIC_PREVIEW_MAX_BYTES,
-          startSec: clip.startSec,
-          endSec: clip.endSec,
-          priority: CLIP_JOB_PRIORITIES.publicPreview,
-          status: "queued",
-          requestedBySteamId: writeAuth.session.steamId,
-        })
-        .returning({ id: clipRenderJobs.id });
-
-      await writeAuth.db
-        .update(clips)
-        .set({ previewStatus: "queued", lastError: null, updatedAt: now })
-        .where(eq(clips.id, clip.id));
-
-      await writeAuditLog(writeAuth.db, {
-        actorSteamId: writeAuth.session.steamId,
-        actorRole: writeAuth.session.role,
-        action: "clip.rerender",
-        targetType: "clip",
-        targetId: String(clip.id),
-        payload: { jobId: job?.id },
-        ipAddress: ip,
-      });
-
       return redirectWithStatus("/admin/clips?tab=queue", {
-        notice: `Queued priority re-render job #${job?.id} for clip #${clip.id}.`,
+        notice: `Queued priority re-render job #${rerenderResult.jobId} for clip #${clipId}.`,
       });
     }
 

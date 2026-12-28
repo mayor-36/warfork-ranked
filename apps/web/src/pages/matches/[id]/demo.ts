@@ -155,6 +155,7 @@ export const GET: APIRoute = async ({ params, request }) => {
 
   if (!upstream.ok || (!isHead && !upstream.body)) {
     request.signal.removeEventListener("abort", onClientAbort);
+    await upstream.body?.cancel().catch(() => {});
     return new Response(
       isHead
         ? null

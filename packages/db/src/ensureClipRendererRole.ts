@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { createPool } from "./client.js";
 import { validatePgRoleName } from "./ensureReadOnlyRole.js";
 import { isMainModule, loadWorkspaceEnv } from "./env.js";
@@ -52,9 +53,10 @@ export async function ensureClipRendererRole(
   }
 
   const pool = createPool(options.databaseUrl, { statement_timeout: 30_000 });
-  const client = await pool.connect();
+  let client: PoolClient | undefined;
 
   try {
+    client = await pool.connect();
     await client.query("BEGIN");
     await client.query(
       "SELECT set_config('warfork.cr_user', $1, true), set_config('warfork.cr_pass', $2, true)",
@@ -92,6 +94,10 @@ export async function ensureClipRendererRole(
         EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
+        EXECUTE format(
+          'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I',
+          v_user
+        );
 
         -- Render queue & artifact state updates
         FOREACH tbl IN ARRAY ARRAY[
@@ -109,14 +115,16 @@ export async function ensureClipRendererRole(
           END IF;
         END LOOP;
 
-        -- Read-only render presets, persistent asset metadata, and competition context
+        -- Read-only render presets, persistent asset metadata, slur rules (S8-10), and competition context
         FOREACH tbl IN ARRAY ARRAY[
           'clip_render_presets',
           'clip_hud_assets',
           'maps',
           'competitions',
           'cup_matches',
-          'cup_match_games'
+          'cup_match_games',
+          'slur_rules',
+          'slur_allowlist'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
@@ -197,10 +205,12 @@ export async function ensureClipRendererRole(
     );
     return { status: "configured", role };
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
     throw err;
   } finally {
-    client.release();
+    client?.release();
     await pool.end();
   }
 }

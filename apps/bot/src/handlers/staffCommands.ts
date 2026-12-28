@@ -214,44 +214,54 @@ export async function handleMappoolCommand(
       return;
     }
 
-    const created = await ctx.db.transaction(async (tx) => {
-      const existing = await tx
-        .select({ id: pickupMappools.id })
-        .from(pickupMappools)
-        .where(eq(pickupMappools.slug, parsed.slug))
-        .limit(1);
-      if (existing.length > 0) {
-        return { duplicate: true as const };
+    let created: { duplicate: true } | { duplicate: false };
+    try {
+      created = await ctx.db.transaction(async (tx) => {
+        const existing = await tx
+          .select({ id: pickupMappools.id })
+          .from(pickupMappools)
+          .where(eq(pickupMappools.slug, parsed.slug))
+          .limit(1);
+        if (existing.length > 0) {
+          return { duplicate: true as const };
+        }
+
+        const now = new Date();
+        await tx.insert(pickupMappools).values({
+          slug: parsed.slug,
+          displayName: parsed.displayName,
+          gametype: parsed.gametype,
+          mapSlugs: parsed.mapSlugs,
+          isActive: parsed.isActive,
+          createdBySteamId: auth.steamId,
+          updatedBySteamId: auth.steamId,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        await writeBotAuditLog(tx, {
+          actorSteamId: auth.steamId,
+          actorRole: auth.role,
+          action: "mappool.create",
+          targetType: "pickup_mappool",
+          targetId: parsed.slug,
+          payload: {
+            ...parsed,
+            source: "discord",
+            discordUserId: interaction.user.id,
+          },
+        });
+
+        return { duplicate: false as const };
+      });
+    } catch (err: unknown) {
+      const rec = err as { code?: unknown; cause?: { code?: unknown } };
+      if (rec?.code === "23505" || rec?.cause?.code === "23505") {
+        created = { duplicate: true };
+      } else {
+        throw err;
       }
-
-      const now = new Date();
-      await tx.insert(pickupMappools).values({
-        slug: parsed.slug,
-        displayName: parsed.displayName,
-        gametype: parsed.gametype,
-        mapSlugs: parsed.mapSlugs,
-        isActive: parsed.isActive,
-        createdBySteamId: auth.steamId,
-        updatedBySteamId: auth.steamId,
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      await writeBotAuditLog(tx, {
-        actorSteamId: auth.steamId,
-        actorRole: auth.role,
-        action: "mappool.create",
-        targetType: "pickup_mappool",
-        targetId: parsed.slug,
-        payload: {
-          ...parsed,
-          source: "discord",
-          discordUserId: interaction.user.id,
-        },
-      });
-
-      return { duplicate: false as const };
-    });
+    }
 
     if (created.duplicate) {
       await interaction.editReply({
@@ -365,10 +375,28 @@ export async function handleMappoolCommand(
         return null;
       }
 
-      const removedEntries = await tx
-        .delete(pickupQueueEntries)
-        .where(eq(pickupQueueEntries.mappoolSlug, slug))
-        .returning({ poolScope: pickupQueueEntries.poolScope });
+      const activeCompUsingSlug = await tx
+        .select({ id: competitions.id })
+        .from(competitions)
+        .where(
+          and(
+            eq(competitions.slug, slug),
+            eq(competitions.gametype, "duel"),
+            inArray(
+              competitions.status,
+              [...ACTIVE_COMPETITION_MAPPOOL_STATUSES],
+            ),
+          ),
+        )
+        .limit(1);
+
+      const removedEntries =
+        activeCompUsingSlug.length > 0
+          ? []
+          : await tx
+              .delete(pickupQueueEntries)
+              .where(eq(pickupQueueEntries.mappoolSlug, slug))
+              .returning({ poolScope: pickupQueueEntries.poolScope });
 
       await writeBotAuditLog(tx, {
         actorSteamId: auth.steamId,

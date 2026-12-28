@@ -25,7 +25,7 @@ Unlike regional OpenSkill ladders, XP:
 ## Complete XP Reward Table (21 Sources · 8 Categories)
 
 | Category | Source | Condition | XP Awarded |
-| :--- | :--- | :--- | :--- |
+| --- | --- | --- | --- |
 | **Matches** | Duel Played | Complete a ranked non-hidden Duel (non-forfeiter) | `+30` |
 | **Matches** | Duel Won | Win the ranked Duel | `+15` |
 | **Frags** | Frags | Per frag scored (`max(0, frags)`, uncapped) | `+2 / frag` |
@@ -62,7 +62,7 @@ For L >= 100:       31,310 XP per level (flat continuous step)
 ```
 
 | Level | XP to Next Level (`L -> L+1`) | Cumulative Total XP | Approx. Ranked Duels (~85 XP avg) |
-| :--- | :--- | :--- | :--- |
+| --- | --- | --- | --- |
 | **1** | `250` | `0` | 0 |
 | **2** | `260` | `250` | ~3 |
 | **10** | `390` | `2,760` | ~25–30 |

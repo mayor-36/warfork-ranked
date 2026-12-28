@@ -47,6 +47,7 @@ int g_wfSeriesMapIndex = 0;
 
 int64 g_wfSeriesLastCheckTime = 0;
 int64 g_wfSeriesEmptySinceTime = -1;
+int64 g_wfSeriesMissingSinceTime = -1;
 bool g_wfSeriesMatchRecorded = false;
 int64 g_wfSeriesNextMapLoadTime = -1;
 String g_wfSeriesNextMapTarget = "";
@@ -169,9 +170,21 @@ void WF_Series_SaveState()
 
 void WF_Series_ClearState()
 {
+    if ( g_wfSeriesCupMatchId > 0 )
+    {
+        Cvar lastDoneCvar( "wf_ranked_last_completed_cup_match_id", "0", 0 );
+        lastDoneCvar.set( "" + g_wfSeriesCupMatchId );
+    }
     WF_Series_ResetMemory();
+    g_wfSeriesMissingSinceTime = -1;
     gametype.hasChallengersQueue = true;
     G_WriteFile( WF_RANKED_SERIES_STATE_FILE, "NONE\n" );
+    if ( !g_wfActiveMappoolSlug.empty() )
+    {
+        int poolIdx = WF_Mappools_FindIndex( g_wfActiveMappoolSlug );
+        if ( poolIdx >= 0 )
+            WF_Mappools_ApplyPool( poolIdx, false );
+    }
 }
 
 void WF_Series_LoadState()
@@ -629,11 +642,30 @@ void WF_Ranked_Series_OnThink()
         g_wfSeriesEmptySinceTime = -1;
     }
 
-    if ( int64( levelTime ) > WF_RANKED_SERIES_RECONNECT_GRACE_MS && ( !hasA || !hasB ) )
+    // S9-04: Track monotonic absence duration instead of total map levelTime,
+    // and never expire the series mid-PLAYTIME before WF_Ranked_Series_OnMatchEnd() records it.
+    if ( match.getState() >= MATCH_STATE_PLAYTIME )
     {
-        WF_Ranked_PrintChunked( null,
-            "^3[SERIES]^7 Series participant absent after 120s reconnect grace; returning to Bo1.\n" );
-        WF_Series_ClearState();
+        g_wfSeriesMissingSinceTime = -1;
+        return;
+    }
+
+    if ( !hasA || !hasB )
+    {
+        if ( g_wfSeriesMissingSinceTime < 0 )
+        {
+            g_wfSeriesMissingSinceTime = nowMono;
+        }
+        else if ( nowMono - g_wfSeriesMissingSinceTime >= WF_RANKED_SERIES_RECONNECT_GRACE_MS )
+        {
+            WF_Ranked_PrintChunked( null,
+                "^3[SERIES]^7 Series participant absent after 120s reconnect grace; returning to Bo1.\n" );
+            WF_Series_ClearState();
+        }
+    }
+    else
+    {
+        g_wfSeriesMissingSinceTime = -1;
     }
 }
 

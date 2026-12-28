@@ -60,7 +60,41 @@ export async function verifySteamCallback(
   fetchFn: typeof fetch = fetch,
   expectedState?: string,
 ): Promise<SteamCallbackVerifyResult> {
-  const mode = searchParams.get("openid.mode");
+  // Reject HTTP Parameter Pollution (S3-01): any duplicate openid.* or state parameter
+  // could cause searchParams.get() (first value) to diverge from check_authentication (last value).
+  const singleOpenIdParams = new Map<string, string>();
+  let stateCount = 0;
+  for (const [key, value] of searchParams.entries()) {
+    if (key === "state") {
+      stateCount++;
+      if (stateCount > 1) {
+        return {
+          ok: false,
+          reason: "Duplicate state parameter in Steam OpenID callback.",
+        };
+      }
+      continue;
+    }
+    if (key.startsWith("openid.")) {
+      if (singleOpenIdParams.has(key)) {
+        return {
+          ok: false,
+          reason: `Duplicate OpenID parameter "${key}" in Steam callback.`,
+        };
+      }
+      singleOpenIdParams.set(key, value);
+    }
+  }
+
+  const ns = singleOpenIdParams.get("openid.ns");
+  if (ns !== STEAM_OPENID_NS) {
+    return {
+      ok: false,
+      reason: "Invalid openid.ns.",
+    };
+  }
+
+  const mode = singleOpenIdParams.get("openid.mode");
   if (mode !== "id_res") {
     return {
       ok: false,
@@ -68,7 +102,7 @@ export async function verifySteamCallback(
     };
   }
 
-  const opEndpoint = searchParams.get("openid.op_endpoint");
+  const opEndpoint = singleOpenIdParams.get("openid.op_endpoint");
   if (opEndpoint !== STEAM_OPENID_ENDPOINT) {
     return {
       ok: false,
@@ -76,7 +110,8 @@ export async function verifySteamCallback(
     };
   }
 
-  const responseNonce = searchParams.get("openid.response_nonce")?.trim() ?? "";
+  const responseNonce =
+    singleOpenIdParams.get("openid.response_nonce")?.trim() ?? "";
   if (!responseNonce) {
     return {
       ok: false,
@@ -84,7 +119,7 @@ export async function verifySteamCallback(
     };
   }
 
-  const signedRaw = searchParams.get("openid.signed") ?? "";
+  const signedRaw = singleOpenIdParams.get("openid.signed") ?? "";
   const signedFields = new Set(
     signedRaw
       .split(",")
@@ -101,7 +136,7 @@ export async function verifySteamCallback(
   }
 
   const expectedReturnTo = `${new URL(publicSiteUrl).origin}/auth/steam/callback`;
-  const returnTo = searchParams.get("openid.return_to") ?? "";
+  const returnTo = singleOpenIdParams.get("openid.return_to") ?? "";
   let parsedReturnTo: URL;
   try {
     parsedReturnTo = new URL(returnTo);
@@ -119,8 +154,8 @@ export async function verifySteamCallback(
   }
 
   if (expectedState !== undefined) {
-    const signedState = parsedReturnTo.searchParams.get("state") ?? "";
-    if (!safeEqualStrings(expectedState, signedState)) {
+    const signedStates = parsedReturnTo.searchParams.getAll("state");
+    if (signedStates.length !== 1 || !safeEqualStrings(expectedState, signedStates[0] ?? "")) {
       return {
         ok: false,
         reason: "openid.return_to state nonce mismatch.",
@@ -128,8 +163,8 @@ export async function verifySteamCallback(
     }
   }
 
-  const claimedId = searchParams.get("openid.claimed_id") ?? "";
-  const identity = searchParams.get("openid.identity") ?? "";
+  const claimedId = singleOpenIdParams.get("openid.claimed_id") ?? "";
+  const identity = singleOpenIdParams.get("openid.identity") ?? "";
   if (claimedId !== identity) {
     return {
       ok: false,
@@ -146,12 +181,10 @@ export async function verifySteamCallback(
   }
   const steamId = match[1];
 
-  // Build check_authentication POST payload using all openid.* params received
+  // Build check_authentication POST payload strictly from the validated single-value map
   const verifyParams = new URLSearchParams();
-  for (const [key, value] of searchParams.entries()) {
-    if (key.startsWith("openid.")) {
-      verifyParams.set(key, value);
-    }
+  for (const [key, value] of singleOpenIdParams.entries()) {
+    verifyParams.set(key, value);
   }
   verifyParams.set("openid.mode", "check_authentication");
 

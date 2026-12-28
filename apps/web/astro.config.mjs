@@ -37,6 +37,9 @@ function buildAllowedDomains() {
 
 export default defineConfig({
   output: "server",
+  markdown: {
+    syntaxHighlight: false,
+  },
   // Origin/Referer + per-session CSRF token checks are enforced in middleware & admin handlers
   // anchored strictly to PUBLIC_SITE_URL rather than forwarded Host headers.
   // `allowedDomains` validates Host / X-Forwarded-Host so Astro resolves `clientAddress`

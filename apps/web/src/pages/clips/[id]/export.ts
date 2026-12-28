@@ -7,7 +7,8 @@ import {
   clipRenderJobs,
   clipRenderPresets,
 } from "@warfork-ranked/db";
-import { withPlayerScope } from "../../../lib/db.js";
+import { getDb, withPlayerScope } from "../../../lib/db.js";
+import { getActivePlayerBan } from "../../../lib/playerProfileHelpers.js";
 import { formString } from "../../../lib/admin/pageHelpers.js";
 import {
   clipRedirect,
@@ -31,6 +32,15 @@ export const POST: APIRoute = async (context) => {
   }
   const { viewer, clip, playerDb, player, formData } = auth.ctx;
 
+  if (!viewer.isAdmin) {
+    const activeBan = await getActivePlayerBan(getDb(), player.steamId);
+    if (activeBan) {
+      return clipRedirect(clip.id, {
+        error: "banned",
+      });
+    }
+  }
+
   const permRows = await withPlayerScope(playerDb, player.steamId, (tx) =>
     tx
       .select({
@@ -47,7 +57,7 @@ export const POST: APIRoute = async (context) => {
   const allowedTiers = getAllowedExportTiers(viewer, clip, permission);
   if (allowedTiers.length === 0) {
     return clipRedirect(clip.id, {
-      error: "You are not allowed to export this clip.",
+      error: "export_forbidden",
     });
   }
 
@@ -57,12 +67,12 @@ export const POST: APIRoute = async (context) => {
     presetId: presetRaw ? Number.parseInt(presetRaw, 10) : null,
   });
   if (!parsedRequest.success) {
-    return clipRedirect(clip.id, { error: "Invalid export request." });
+    return clipRedirect(clip.id, { error: "invalid_export" });
   }
   const { tier, presetId: requestedPresetId } = parsedRequest.data;
   if (!allowedTiers.includes(tier)) {
     return clipRedirect(clip.id, {
-      error: `You are not allowed to export ${tier}.`,
+      error: "export_tier_forbidden",
     });
   }
 
@@ -79,7 +89,7 @@ export const POST: APIRoute = async (context) => {
       )
       .limit(1);
     if (!presetRows[0]) {
-      return clipRedirect(clip.id, { error: "Selected preset is not available." });
+      return clipRedirect(clip.id, { error: "preset_unavailable" });
     }
     presetId = presetRows[0].id;
   } else {
@@ -93,7 +103,7 @@ export const POST: APIRoute = async (context) => {
     const end = parseClipTimeInput(formString(formData, "endTime"));
     if (start === null || end === null) {
       return clipRedirect(clip.id, {
-        error: "Enter times as seconds or M:SS.s.",
+        error: "invalid_time",
       });
     }
     const timing = normalizeClipTiming({
@@ -102,7 +112,7 @@ export const POST: APIRoute = async (context) => {
       demoDurationSec: clip.demoDurationSec,
     });
     if (!timing.ok) {
-      return clipRedirect(clip.id, { error: timing.error });
+      return clipRedirect(clip.id, { error: "invalid_time" });
     }
     startSec = timing.startSec;
     endSec = timing.endSec;
@@ -175,10 +185,10 @@ export const POST: APIRoute = async (context) => {
   });
 
   if (!txResult.ok) {
-    return clipRedirect(clip.id, { error: txResult.error });
+    return clipRedirect(clip.id, { error: "export_quota" });
   }
 
   return clipRedirect(clip.id, {
-    notice: `HEVC ${tier} export queued (#${txResult.exportId}).`,
+    notice: "export_queued",
   });
 };

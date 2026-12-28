@@ -37,12 +37,6 @@ export async function startBot(): Promise<void> {
     });
   });
 
-  process.on("uncaughtException", (err) => {
-    defaultLogger.error("uncaught_exception", {
-      error: serializeError(err),
-    });
-  });
-
   const dbConn = createDb(env.databaseUrl);
   const client = new Client({
     intents: [
@@ -187,12 +181,16 @@ export async function startBot(): Promise<void> {
   });
 
   let shuttingDown = false;
-  const shutdown = async (signal: string) => {
+  const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
-    defaultLogger.info("discord_bot_shutting_down", { signal });
+    defaultLogger.info("discord_bot_shutting_down", { signal, exitCode });
+    const forceExitTimer = setTimeout(() => {
+      process.exit(exitCode || 1);
+    }, 5_000);
+    forceExitTimer.unref?.();
     if (healthTimer) {
       clearInterval(healthTimer);
       healthTimer = null;
@@ -203,11 +201,18 @@ export async function startBot(): Promise<void> {
     stickyPanels.shutdown();
     client.destroy();
     await dbConn.close().catch(() => {});
-    process.exit(0);
+    process.exit(exitCode);
   };
 
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("uncaughtException", (err) => {
+    defaultLogger.error("uncaught_exception", {
+      error: serializeError(err),
+    });
+    void shutdown("uncaughtException", 1);
+  });
+
+  process.on("SIGINT", () => void shutdown("SIGINT", 0));
+  process.on("SIGTERM", () => void shutdown("SIGTERM", 0));
 
   await client.login(env.discordBotToken);
 }

@@ -10,6 +10,8 @@ generic/spawnpoints.as;
 generic/awards.as;
 
 ranked/ranked_dm_logger.as;
+ranked/ranked_dm_mod_bridge.as;
+ranked/ranked_moderation.as;
 dm_ranked.as;
 
 legacy/quake1.as;

@@ -41,6 +41,7 @@ import {
 export const BOT_UDP_PROBE_TIMEOUT_MS = 2_000;
 export const MIN_BOT_INTERNAL_TOKEN_LENGTH = 32;
 const BOT_RCON_TIMEOUT_MS = 2_500;
+const BOT_RCON_NONCRITICAL_TIMEOUT_MS = 1_500;
 const MAX_RCON_SAY_LENGTH = 180;
 const SERVER_LEASE_TTL_MS = 30_000;
 
@@ -1565,7 +1566,7 @@ export async function provisionCupMatchServer(
       {
         rconEncKey: deps.rconEncKey,
         allowPublicRcon: deps.allowPublicRcon ?? false,
-        timeoutMs: BOT_RCON_TIMEOUT_MS,
+        timeoutMs: BOT_RCON_NONCRITICAL_TIMEOUT_MS,
       },
     );
 
@@ -1591,7 +1592,7 @@ export async function provisionCupMatchServer(
       {
         rconEncKey: deps.rconEncKey,
         allowPublicRcon: deps.allowPublicRcon ?? false,
-        timeoutMs: BOT_RCON_TIMEOUT_MS,
+        timeoutMs: BOT_RCON_NONCRITICAL_TIMEOUT_MS,
       },
     );
 

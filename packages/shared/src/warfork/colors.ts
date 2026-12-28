@@ -97,7 +97,8 @@ export function resolveCleanPlayerName(
 }
 
 /**
- * Renders a Warfork color-coded string as safe HTML.
+ * Renders a Warfork color-coded string as safe, CSP-compliant HTML using
+ * `.wf-c-0`..`.wf-c-9` CSS classes instead of inline `style=` attributes.
  * Escapes HTML entities (&, <, >, ", ') BEFORE wrapping color spans.
  */
 export function renderWarforkColorsHtml(raw: string): string {
@@ -107,8 +108,8 @@ export function renderWarforkColorsHtml(raw: string): string {
       if (colorCode === null) {
         return escaped;
       }
-      const hex = WARFORK_COLOR_MAP[colorCode] ?? WARFORK_COLOR_MAP["7"] ?? "#D8DCE2";
-      return `<span style="color: ${hex}">${escaped}</span>`;
+      const safeCode = isColorDigit(colorCode) ? colorCode : "7";
+      return `<span class="wf-c-${safeCode}">${escaped}</span>`;
     })
     .join("");
 }

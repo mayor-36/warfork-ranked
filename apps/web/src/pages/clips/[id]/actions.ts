@@ -22,7 +22,8 @@ import {
   normalizeClipTiming,
   parseClipTimeInput,
 } from "../../../lib/clips/timing.js";
-import { getAdminDb, withPlayerScope } from "../../../lib/db.js";
+import { getAdminDb, getDb, withPlayerScope } from "../../../lib/db.js";
+import { getActivePlayerBan } from "../../../lib/playerProfileHelpers.js";
 
 const MAX_TIMING_EDITS_PER_CLIP_HOUR = 6;
 
@@ -46,14 +47,22 @@ export const POST: APIRoute = async (context) => {
   if (action === "update_timing") {
     if (!canEditClipTiming(viewer, clip)) {
       return clipRedirect(clip.id, {
-        error: "You are not allowed to edit this clip.",
+        error: "edit_forbidden",
       });
+    }
+    if (!viewer.isAdmin) {
+      const activeBan = await getActivePlayerBan(getDb(), player.steamId);
+      if (activeBan) {
+        return clipRedirect(clip.id, {
+          error: "banned",
+        });
+      }
     }
     const start = parseClipTimeInput(formString(formData, "startTime"));
     const end = parseClipTimeInput(formString(formData, "endTime"));
     if (start === null || end === null) {
       return clipRedirect(clip.id, {
-        error: "Enter times as seconds or M:SS.s.",
+        error: "invalid_time",
       });
     }
     const timing = normalizeClipTiming({
@@ -62,7 +71,7 @@ export const POST: APIRoute = async (context) => {
       demoDurationSec: clip.demoDurationSec,
     });
     if (!timing.ok) {
-      return clipRedirect(clip.id, { error: timing.error });
+      return clipRedirect(clip.id, { error: "invalid_time" });
     }
 
     const presetId = await getDefaultPresetId(playerDb);
@@ -87,8 +96,7 @@ export const POST: APIRoute = async (context) => {
         if (runningRows.length > 0) {
           return {
             ok: false as const,
-            error:
-              "This clip is currently rendering. Wait for the active render to finish before queuing another timing edit.",
+            error: "currently_rendering",
           };
         }
 
@@ -105,8 +113,7 @@ export const POST: APIRoute = async (context) => {
         if ((recentRows[0]?.n ?? 0) >= MAX_TIMING_EDITS_PER_CLIP_HOUR) {
           return {
             ok: false as const,
-            error:
-              "Hourly re-render limit reached for this clip. Please try again later.",
+            error: "hourly_limit",
           };
         }
       }
@@ -155,13 +162,37 @@ export const POST: APIRoute = async (context) => {
       return clipRedirect(clip.id, { error: editResult.error });
     }
 
-    return clipRedirect(clip.id, { notice: "Re-render queued." });
+    if (viewer.isAdmin && !isOwnerOrPov) {
+      const adminDb = getAdminDb();
+      const adminSession = await resolveAdminSession(
+        adminDb,
+        context.request,
+        auth.ctx.env,
+      );
+      if (adminSession) {
+        await writeAuditLog(adminDb, {
+          actorSteamId: adminSession.steamId,
+          actorRole: adminSession.role,
+          action: "clip.update_timing",
+          targetType: "clip",
+          targetId: String(clip.id),
+          payload: {
+            source: "public_clip_page",
+            startSec: timing.startSec,
+            endSec: timing.endSec,
+          },
+          ipAddress: getAdminClientIp(context, auth.ctx.env),
+        });
+      }
+    }
+
+    return clipRedirect(clip.id, { notice: "rerender_queued" });
   }
 
   if (action === "hide") {
     if (!canHideClip(viewer, clip)) {
       return clipRedirect(clip.id, {
-        error: "You are not allowed to hide this clip.",
+        error: "hide_forbidden",
       });
     }
     const now = new Date();
@@ -212,7 +243,7 @@ export const POST: APIRoute = async (context) => {
       }
     }
 
-    return redirectWithStatus("/clips", { notice: "Clip hidden." });
+    return redirectWithStatus("/clips", { notice: "clip_hidden" });
   }
 
   return new Response("Unknown action.", { status: 400 });

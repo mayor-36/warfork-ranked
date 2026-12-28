@@ -1969,6 +1969,28 @@ export async function applyCupMatchResultOp(
   const input = parsed.data;
   const now = new Date();
 
+  if (comp.status !== "in_progress" && comp.status !== "completed") {
+    return { ok: false, code: "invalid_transition" };
+  }
+
+  // Lock parent competition row and all bracket matches in deterministic order FOR UPDATE (S4-04)
+  const lockedCompRes = await tx.execute(
+    sql`SELECT id, status FROM competitions WHERE id = ${comp.id} FOR UPDATE`,
+  );
+  const lockedCompRow = (
+    lockedCompRes as { rows?: Array<{ id?: number; status?: string }> }
+  )?.rows?.[0];
+  if (
+    lockedCompRow &&
+    lockedCompRow.status !== "in_progress" &&
+    lockedCompRow.status !== "completed"
+  ) {
+    return { ok: false, code: "invalid_transition" };
+  }
+  await tx.execute(
+    sql`SELECT id FROM cup_matches WHERE competition_id = ${comp.id} ORDER BY id ASC FOR UPDATE`,
+  );
+
   const allMatches = await tx
     .select()
     .from(cupMatches)
@@ -2056,7 +2078,7 @@ export async function applyCupMatchResultOp(
         endedAt: matches.endedAt,
       })
       .from(matches)
-      .where(eq(matches.id, input.matchId))
+      .where(and(eq(matches.id, input.matchId), eq(matches.isHidden, false)))
       .limit(1);
     const linked = matchRows[0];
     if (!linked || linked.gametype !== "duel" || linked.winnerTeam === null) {
@@ -2152,26 +2174,27 @@ export async function applyCupMatchResultOp(
     }
   }
 
-  // Persist cup_match_games changes
+  // Persist cup_match_games changes (batched multi-row insert for manual_score, S4-10)
   if (input.mode === "manual_score") {
     await tx.delete(cupMatchGames).where(eq(cupMatchGames.cupMatchId, target.id));
-    let gameNum = 1;
-    for (const g of nextGames) {
-      await tx.insert(cupMatchGames).values({
-        cupMatchId: target.id,
-        competitionId: comp.id,
-        gameNumber: gameNum++,
-        matchId: null,
-        mapName: g.mapName ?? null,
-        player1Score: g.player1Score ?? null,
-        player2Score: g.player2Score ?? null,
-        winnerSteamId: g.winnerSteamId!,
-        forfeit: Boolean(g.forfeit),
-        source: "manual_score",
-        recordedBySteamId: actorSteamId,
-        playedAt: g.playedAt ?? now,
-        createdAt: now,
-      });
+    if (nextGames.length > 0) {
+      await tx.insert(cupMatchGames).values(
+        nextGames.map((g, idx) => ({
+          cupMatchId: target.id,
+          competitionId: comp.id,
+          gameNumber: idx + 1,
+          matchId: null,
+          mapName: g.mapName ?? null,
+          player1Score: g.player1Score ?? null,
+          player2Score: g.player2Score ?? null,
+          winnerSteamId: g.winnerSteamId!,
+          forfeit: Boolean(g.forfeit),
+          source: "manual_score",
+          recordedBySteamId: actorSteamId,
+          playedAt: g.playedAt ?? now,
+          createdAt: now,
+        })),
+      );
     }
   } else if (input.mode === "link_match") {
     const g = nextGames[0]!;
@@ -2257,9 +2280,15 @@ export async function applyCupMatchResultOp(
       }
     }
     if (resetIds.length > 0) {
-      await tx
-        .delete(cupMatchGames)
-        .where(inArray(cupMatchGames.cupMatchId, resetIds));
+      await Promise.all([
+        tx
+          .delete(cupMatchGames)
+          .where(inArray(cupMatchGames.cupMatchId, resetIds)),
+        // Also clear stale map vetoes on cascade-reset downstream matches (S4-04)
+        tx
+          .delete(cupMatchVetoes)
+          .where(inArray(cupMatchVetoes.cupMatchId, resetIds)),
+      ]);
     }
 
     if (comp.status === "completed") {
@@ -2498,8 +2527,22 @@ export async function resetMatchVetoOp(
   compId: number,
   cupMatchId: number,
 ): Promise<OpResult> {
+  const lockedCompRes = await tx.execute(
+    sql`SELECT status FROM competitions WHERE id = ${compId} FOR SHARE`,
+  );
+  const lockedCompStatus = (
+    lockedCompRes as { rows?: Array<{ status?: string }> }
+  )?.rows?.[0]?.status;
+  if (lockedCompStatus && lockedCompStatus !== "in_progress") {
+    return { ok: false, code: "invalid_transition" };
+  }
+
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_veto:${cupMatchId}`}))`,
+  );
+
   const matchRows = await tx
-    .select({ id: cupMatches.id })
+    .select({ id: cupMatches.id, status: cupMatches.status })
     .from(cupMatches)
     .where(
       and(
@@ -2508,8 +2551,12 @@ export async function resetMatchVetoOp(
       ),
     )
     .limit(1);
-  if (matchRows.length === 0) {
+  const match = matchRows[0];
+  if (!match) {
     return { ok: false, code: "match_not_found" };
+  }
+  if (match.status === "completed") {
+    return { ok: false, code: "invalid_transition" };
   }
 
   await tx
@@ -2526,7 +2573,7 @@ export async function resetMatchVetoOp(
 
 export async function overrideMatchVetoOp(
   tx: ManageDb,
-  comp: { id: number; mappoolSlugs: string[] },
+  comp: { id: number; mappoolSlugs: string[]; status?: string },
   settings: { vetoMode: CupVetoMode },
   cupMatchId: number,
   rawPickedMaps: readonly string[],
@@ -2534,10 +2581,28 @@ export async function overrideMatchVetoOp(
   if (settings.vetoMode === "none") {
     return { ok: false, code: "veto_not_enabled" };
   }
+  if (comp.status && comp.status !== "in_progress") {
+    return { ok: false, code: "invalid_transition" };
+  }
+
+  const lockedCompRes = await tx.execute(
+    sql`SELECT status FROM competitions WHERE id = ${comp.id} FOR SHARE`,
+  );
+  const lockedCompStatus = (
+    lockedCompRes as { rows?: Array<{ status?: string }> }
+  )?.rows?.[0]?.status;
+  if (lockedCompStatus && lockedCompStatus !== "in_progress") {
+    return { ok: false, code: "invalid_transition" };
+  }
+
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_veto:${cupMatchId}`}))`,
+  );
 
   const matchRows = await tx
     .select({
       id: cupMatches.id,
+      status: cupMatches.status,
       bestOf: cupMatches.bestOf,
       player1MapAdvantage: cupMatches.player1MapAdvantage,
     })
@@ -2552,6 +2617,9 @@ export async function overrideMatchVetoOp(
   const match = matchRows[0];
   if (!match) {
     return { ok: false, code: "match_not_found" };
+  }
+  if (match.status === "completed") {
+    return { ok: false, code: "invalid_transition" };
   }
 
   const maxMaps = getMaxMapsForMatch(
@@ -2698,6 +2766,16 @@ export async function requestMatchServerProvisionOp(
   compId: number,
   cupMatchId: number,
 ): Promise<OpResult> {
+  const lockedCompRes = await tx.execute(
+    sql`SELECT status FROM competitions WHERE id = ${compId} FOR SHARE`,
+  );
+  const lockedCompStatus = (
+    lockedCompRes as { rows?: Array<{ status?: string }> }
+  )?.rows?.[0]?.status;
+  if (lockedCompStatus && lockedCompStatus !== "in_progress") {
+    return { ok: false, code: "invalid_transition" };
+  }
+
   const rows = await tx
     .select({
       id: cupMatches.id,
@@ -2795,7 +2873,7 @@ export async function enqueueCupVodRenderOp(
   const demoRows = await tx
     .select({ id: matches.id, demoR2Key: matches.demoR2Key })
     .from(matches)
-    .where(inArray(matches.id, linkedIds));
+    .where(and(inArray(matches.id, linkedIds), eq(matches.isHidden, false)));
   const demoIdSet = new Set(
     demoRows.filter((d) => Boolean(d.demoR2Key)).map((d) => d.id),
   );

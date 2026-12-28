@@ -28,6 +28,7 @@ import {
 } from "@warfork-ranked/db";
 import {
   DEFAULT_SEASON_ID,
+  RATING_REPLAY_ADVISORY_LOCK_KEY,
   resolveDuelOutcome,
   type ApplyDuelRatingResult,
   type DbTransaction,
@@ -605,13 +606,16 @@ export async function recalculateAchievementsTx(
     );
   }
 
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(74291043)`);
+  await tx.execute(sql`SET LOCAL statement_timeout = '120000'`);
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,
+  );
   await tx.delete(playerAchievements);
 
   const registeredMapRows = await tx
     .select({ slug: maps.slug })
     .from(maps)
-    .where(sql`${gametype} = ANY(${maps.gametypes})`);
+    .where(and(eq(maps.isActive, true), sql`${gametype} = ANY(${maps.gametypes})`));
 
   const rankedMatchesWhere = and(
     eq(matches.isRanked, true),

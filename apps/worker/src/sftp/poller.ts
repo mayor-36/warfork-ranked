@@ -1,7 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
-import { gunzipSync } from "node:zlib";
+import { Writable } from "node:stream";
+import { createGunzip, gunzipSync } from "node:zlib";
 import SftpClient from "ssh2-sftp-client";
 import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import {
@@ -100,7 +101,7 @@ export interface SftpClientLike {
   connect(config: SftpConnectConfig): Promise<unknown>;
   list(remoteDirPath: string): Promise<SftpFileEntry[]>;
   exists(remotePath: string): Promise<false | string>;
-  get(remoteFilePath: string): Promise<Buffer | Uint8Array | string>;
+  get(remoteFilePath: string, maxBytes?: number): Promise<Buffer | Uint8Array | string>;
   mkdir(remoteDirPath: string, recursive?: boolean): Promise<unknown>;
   rename(fromPath: string, toPath: string): Promise<unknown>;
   end(): Promise<unknown>;
@@ -526,7 +527,54 @@ export function createSsh2SftpClient(): SftpClientLike {
       }));
     },
     exists: (remotePath) => client.exists(remotePath),
-    get: (remoteFilePath) => client.get(remoteFilePath),
+    get: (remoteFilePath, maxBytes) => {
+      if (maxBytes === undefined) {
+        return client.get(remoteFilePath);
+      }
+      return new Promise<Buffer>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let limitErr: Error | null = null;
+        let settled = false;
+        const finishResolve = (buf: Buffer): void => {
+          if (settled) return;
+          settled = true;
+          resolve(buf);
+        };
+        const finishReject = (err: unknown): void => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        };
+        const sink = new Writable({
+          write(chunk, _encoding, callback) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += buf.byteLength;
+            if (total > maxBytes) {
+              limitErr = new Error(
+                `Remote file "${remoteFilePath}" exceeds max size of ${maxBytes} bytes`,
+              );
+              callback(limitErr);
+              return;
+            }
+            chunks.push(buf);
+            callback();
+          },
+        });
+        client
+          .get(remoteFilePath, sink)
+          .then(() => {
+            if (limitErr) {
+              finishReject(limitErr);
+            } else {
+              finishResolve(Buffer.concat(chunks, total));
+            }
+          })
+          .catch((err) => {
+            finishReject(limitErr ?? err);
+          });
+      });
+    },
     mkdir: (remoteDirPath, recursive = true) =>
       client.mkdir(remoteDirPath, recursive),
     rename: (fromPath, toPath) => client.rename(fromPath, toPath),
@@ -635,6 +683,44 @@ export function isDemoBufferComplete(demoBuffer: Buffer): boolean {
     }
   }
   return true;
+}
+
+/**
+ * Async streaming version of `isDemoBufferComplete` that avoids blocking the
+ * Node.js event loop while validating large gzip-compressed `.wfdz22` demos.
+ */
+export async function isDemoBufferCompleteAsync(
+  demoBuffer: Buffer,
+): Promise<boolean> {
+  if (demoBuffer.byteLength === 0) {
+    return false;
+  }
+  if (demoBuffer[0] !== 0x1f) {
+    return true;
+  }
+  if (demoBuffer.byteLength < 18 || demoBuffer[1] !== 0x8b) {
+    return false;
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let outputBytes = 0;
+    const gunzip = createGunzip();
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    gunzip.on("data", (chunk: Buffer) => {
+      outputBytes += chunk.byteLength;
+      if (outputBytes > MAX_DEMO_DECOMPRESSED_BYTES) {
+        gunzip.destroy();
+        finish(false);
+      }
+    });
+    gunzip.on("error", () => finish(false));
+    gunzip.on("end", () => finish(true));
+    gunzip.end(demoBuffer);
+  });
 }
 
 function extractMatchUuidFromFilename(filename: string): string {
@@ -1340,9 +1426,32 @@ export async function pollServerSftp(
         }
 
         const remoteDemoPath = posix.join(demosDir, matchedDemo.filename);
-        const rawDemo = await withOpTimeout("get", getTimeoutMs, () =>
-          client.get(remoteDemoPath),
-        );
+        let rawDemo: Buffer | Uint8Array | string;
+        try {
+          rawDemo = await withOpTimeout("get", getTimeoutMs, () =>
+            client.get(remoteDemoPath, MAX_DEMO_BYTES),
+          );
+        } catch (getErr: unknown) {
+          if (
+            getErr instanceof Error &&
+            getErr.message.includes("exceeds max size")
+          ) {
+            logger.error("sftp_demo_oversized_skipping_upload", {
+              serverSlug: server.slug,
+              filename,
+              demoFilename: matchedDemo.filename,
+              maxBytes: MAX_DEMO_BYTES,
+            });
+            return {
+              r2Key: null,
+              demoBuffer: null,
+              demoSizeBytes: null,
+              oversized: true,
+              incompleteGzip: false,
+            };
+          }
+          throw getErr;
+        }
         const demoBuffer = toBuffer(rawDemo);
 
         if (demoBuffer.byteLength > MAX_DEMO_BYTES) {
@@ -1362,7 +1471,7 @@ export async function pollServerSftp(
           };
         }
 
-        if (!isDemoBufferComplete(demoBuffer)) {
+        if (!(await isDemoBufferCompleteAsync(demoBuffer))) {
           return {
             r2Key: null,
             demoBuffer: null,
@@ -1488,9 +1597,29 @@ export async function pollServerSftp(
         }
 
         const remoteJsonPath = posix.join(matchlogsDir, filename);
-        const rawBytes = await withOpTimeout("get", getTimeoutMs, () =>
-          client.get(remoteJsonPath),
-        );
+        let rawBytes: Buffer | Uint8Array | string;
+        try {
+          rawBytes = await withOpTimeout("get", getTimeoutMs, () =>
+            client.get(remoteJsonPath, MAX_MATCHLOG_BYTES),
+          );
+        } catch (getErr: unknown) {
+          if (
+            getErr instanceof Error &&
+            getErr.message.includes("exceeds max size")
+          ) {
+            invalid += 1;
+            logger.error("sftp_invalid_match_log", {
+              serverSlug: server.slug,
+              filename,
+              stage: "size_limit",
+              maxBytes: MAX_MATCHLOG_BYTES,
+            });
+            await quarantineRejectedFile(filename, "oversized_json_payload");
+            failureCounts.delete(filename);
+            continue;
+          }
+          throw getErr;
+        }
         const rawBuffer = toBuffer(rawBytes);
         if (rawBuffer.byteLength > MAX_MATCHLOG_BYTES) {
           invalid += 1;
@@ -1707,20 +1836,46 @@ export async function pollServerSftp(
               matchedDemo,
             );
             if (uploaded.incompleteGzip) {
-              deferred += 1;
-              logger.info("sftp_demo_incomplete_gzip_deferring", {
-                serverSlug: server.slug,
-                filename,
-                matchUuid: parsedMatch.matchUuid,
-                demoFilename: matchedDemo.filename,
-              });
-              continue;
+              const demoRefMs =
+                matchedDemo.mtimeMs ?? Date.parse(parsedMatch.endedAt);
+              const demoAgeMs = Number.isFinite(demoRefMs)
+                ? now() - demoRefMs
+                : 0;
+              const gzipKey = `gzip:${filename}`;
+              const gzipRetries = (failureCounts.get(gzipKey) ?? 0) + 1;
+              failureCounts.set(gzipKey, gzipRetries);
+              const graceExceeded =
+                missingDemoGraceMs > 0 && demoAgeMs >= missingDemoGraceMs * 4;
+              if (gzipRetries >= maxProcessingRetries && graceExceeded) {
+                failureCounts.delete(gzipKey);
+                demoOversized = true;
+                resolvedDemoFilename = null;
+                resolvedDemoSizeBytes = null;
+                logger.warn("sftp_demo_corrupt_gzip_giving_up", {
+                  serverSlug: server.slug,
+                  filename,
+                  matchUuid: parsedMatch.matchUuid,
+                  demoFilename: matchedDemo.filename,
+                  retries: gzipRetries,
+                });
+              } else {
+                deferred += 1;
+                logger.info("sftp_demo_incomplete_gzip_deferring", {
+                  serverSlug: server.slug,
+                  filename,
+                  matchUuid: parsedMatch.matchUuid,
+                  demoFilename: matchedDemo.filename,
+                  retries: gzipRetries,
+                });
+                continue;
+              }
             }
+            failureCounts.delete(`gzip:${filename}`);
             demoR2Key = uploaded.r2Key;
             uploadedDemoR2KeyForCleanup = uploaded.r2Key;
             uploadedDemoBuffer = uploaded.demoBuffer;
             resolvedDemoSizeBytes = uploaded.demoSizeBytes;
-            demoOversized = uploaded.oversized;
+            demoOversized = demoOversized || uploaded.oversized;
             if (demoOversized) {
               resolvedDemoFilename = null;
               resolvedDemoSizeBytes = null;
@@ -1830,12 +1985,23 @@ export async function pollServerSftp(
           demoR2Key,
           logger,
         });
-        uploadedDemoR2KeyForCleanup = null;
+        if (ingestResult.status === "ingested") {
+          uploadedDemoR2KeyForCleanup = null;
+        }
 
         if (
           ingestResult.status === "skipped_bot" ||
           ingestResult.status === "skipped_non_standard_timelimit"
         ) {
+          if (
+            uploadedDemoR2KeyForCleanup !== null &&
+            options.r2Uploader.deleteObject
+          ) {
+            await options.r2Uploader
+              .deleteObject(uploadedDemoR2KeyForCleanup)
+              .catch(() => {});
+            uploadedDemoR2KeyForCleanup = null;
+          }
           if (ingestResult.status === "skipped_bot") {
             skippedBots += 1;
           }
@@ -1923,6 +2089,7 @@ export async function pollServerSftp(
                 },
                 server.id,
               );
+              uploadedDemoR2KeyForCleanup = null;
               logger.info("sftp_match_demo_backfilled_on_duplicate", {
                 serverSlug: server.slug,
                 filename,

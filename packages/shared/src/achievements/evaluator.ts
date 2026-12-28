@@ -201,6 +201,7 @@ export function evaluatePlayerMatchAchievements(
 
   if (
     ctx.won &&
+    !ctx.forfeit &&
     p.frags >= 1 &&
     weaponsWithDamage.length >= 1 &&
     weaponsWithDamage.length <= 2
@@ -237,7 +238,7 @@ export function evaluatePlayerMatchAchievements(
     );
   }
 
-  if (ctx.won && oppMh === 0 && oppRa === 0 && myMajor >= 1) {
+  if (ctx.won && !ctx.forfeit && oppMh === 0 && oppRa === 0 && myMajor >= 1) {
     add(
       "starvation_diet",
       `Won with opponent at 0 MH & 0 RA (you: ${myMh} MH, ${myRa} RA)`,
@@ -251,7 +252,7 @@ export function evaluatePlayerMatchAchievements(
     });
   }
 
-  if (ctx.won && myMh < oppMh && myRa < oppRa) {
+  if (ctx.won && !ctx.forfeit && myMh < oppMh && myRa < oppRa) {
     add(
       "scrapper",
       `Won despite ${myMh}-${oppMh} MH and ${myRa}-${oppRa} RA`,
@@ -266,21 +267,21 @@ export function evaluatePlayerMatchAchievements(
   }
 
   // --- Clutch, Dominance & Grit ---
-  if (ctx.won && p.deaths === 0 && p.suicides === 0) {
+  if (ctx.won && !ctx.forfeit && p.deaths === 0 && p.suicides === 0) {
     add("untouchable", `Zero deaths in ${p.score}-${opp.score} win`, {
       score: p.score,
       oppScore: opp.score,
     });
   }
 
-  if (ctx.won && opp.score <= 0) {
+  if (ctx.won && !ctx.forfeit && opp.score <= 0) {
     add("clean_sweep", `Shutout ${p.score} to ${opp.score}`, {
       score: p.score,
       oppScore: opp.score,
     });
   }
 
-  if (ctx.won && p.score - opp.score === 1) {
+  if (ctx.won && !ctx.forfeit && p.score - opp.score === 1) {
     add("photo_finish", `Won by 1 frag (${p.score}-${opp.score})`, {
       score: p.score,
       oppScore: opp.score,
@@ -303,7 +304,7 @@ export function evaluatePlayerMatchAchievements(
     );
   }
 
-  if (ctx.won && p.damageGiven < opp.damageGiven) {
+  if (ctx.won && !ctx.forfeit && p.damageGiven < opp.damageGiven) {
     add(
       "glass_cannon",
       `Won with ${p.damageGiven} dmg vs opponent's ${opp.damageGiven}`,

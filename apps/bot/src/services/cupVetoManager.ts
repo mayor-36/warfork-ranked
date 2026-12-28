@@ -664,6 +664,20 @@ export async function startDiscordVeto(
       sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_veto:${match.id}`}))`,
     );
 
+    const lockedMatchRows = await tx
+      .select({ status: cupMatches.status })
+      .from(cupMatches)
+      .where(eq(cupMatches.id, match.id))
+      .for("update")
+      .limit(1);
+    const lockedMatchStatus = lockedMatchRows[0]?.status;
+    if (
+      lockedMatchStatus !== "ready" &&
+      lockedMatchStatus !== "in_progress"
+    ) {
+      return { kind: "match_not_open" as const };
+    }
+
     const existingRows = await tx
       .select()
       .from(cupMatchVetoes)
@@ -755,6 +769,7 @@ export async function startDiscordVeto(
           completedAt: isVetoComplete(state) ? now : null,
           updatedAt: now,
         },
+        setWhere: eq(cupMatchVetoes.status, "pending"),
       });
 
     return {
@@ -764,6 +779,13 @@ export async function startDiscordVeto(
       cardMessageId,
     };
   });
+
+  if (txOutcome.kind === "match_not_open") {
+    return {
+      ok: false,
+      replyText: `Match \`${sanitizeInlineCode(match.matchKey)}\` is no longer open for map veto.`,
+    };
+  }
 
   if (txOutcome.kind === "locked_ingame") {
     return {
@@ -939,6 +961,20 @@ export async function submitDiscordVetoAction(
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_veto:${params.cupMatchId}`}))`,
     );
+
+    const lockedMatchRows = await tx
+      .select({ status: cupMatches.status })
+      .from(cupMatches)
+      .where(eq(cupMatches.id, params.cupMatchId))
+      .for("update")
+      .limit(1);
+    const lockedMatchStatus = lockedMatchRows[0]?.status;
+    if (
+      lockedMatchStatus !== "ready" &&
+      lockedMatchStatus !== "in_progress"
+    ) {
+      return { kind: "already_completed" as const };
+    }
 
     const vetoRows = await tx
       .select()
@@ -1373,7 +1409,12 @@ export async function executeCupVetoReset(
       })
       .where(eq(cupMatchVetoes.cupMatchId, match.id));
 
-    return { existed: true as const };
+    return {
+      existed: true as const,
+      discordChannelId: existing.discordChannelId,
+      discordMessageId: existing.discordMessageId,
+      priorThreadId: existing.discordThreadId,
+    };
   });
 
   if (!resetResult.existed) {
@@ -1381,6 +1422,66 @@ export async function executeCupVetoReset(
       ok: true,
       replyText: `No veto record exists yet for \`${sanitizeInlineCode(match.matchKey)}\` — players can start a fresh veto right away.`,
     };
+  }
+
+  // S7-03: Re-render the parent Match-Ready card so Start Discord Veto / Provision Server buttons are re-enabled
+  if (
+    resetResult.discordChannelId &&
+    resetResult.discordMessageId &&
+    match.player1SteamId &&
+    match.player2SteamId
+  ) {
+    try {
+      const settingsRows = await ctx.db
+        .select({
+          vetoMode: cupSettings.vetoMode,
+          vetoVenue: cupSettings.vetoVenue,
+        })
+        .from(cupSettings)
+        .where(eq(cupSettings.competitionId, comp.id))
+        .limit(1);
+      const settings = settingsRows[0];
+      if (settings && settings.vetoMode !== "none") {
+        const playersBySteamId = await loadVetoPlayersMap(
+          ctx.db,
+          [match.player1SteamId, match.player2SteamId],
+          comp.regions[0],
+        );
+        await updateParentMatchReadyCard({
+          ctx,
+          competition: comp,
+          cupMatch: match,
+          vetoMode: settings.vetoMode as CupVetoMode,
+          vetoVenue: (settings.vetoVenue ?? "either") as CupVetoVenue,
+          vetoState: {
+            status: "pending",
+            venue: null,
+            pickedMaps: [],
+            bannedMaps: [],
+            discordThreadId: null,
+          },
+          playersBySteamId,
+          channelId: resetResult.discordChannelId,
+          messageId: resetResult.discordMessageId,
+        });
+      }
+    } catch (cardErr: unknown) {
+      ctx.logger.warn("cup_veto_reset_card_restore_failed", {
+        cupMatchId: match.id,
+        error: serializeError(cardErr),
+      });
+    }
+  }
+
+  if (resetResult.priorThreadId) {
+    try {
+      const thread = await ctx.client.channels.fetch(resetResult.priorThreadId);
+      if (thread && "setArchived" in thread && typeof thread.setArchived === "function") {
+        await (thread as { setArchived: (archived: boolean) => Promise<unknown> }).setArchived(true);
+      }
+    } catch {
+      // Best-effort archive of superseded veto thread
+    }
   }
 
   return {

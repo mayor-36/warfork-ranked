@@ -88,7 +88,7 @@ async function buildClipFilterPredicates(
     const q = filters.player.trim();
     if (STEAM_ID_64_REGEX.test(q)) {
       preds.push(eq(clips.povSteamId, q));
-    } else if (q.length > 0) {
+    } else if (q.length >= 2) {
       const pattern = `%${escapeLikePattern(q)}%`;
       const modCtx = searchModCtx ?? (await loadPublicModerationContext(db, []));
       const [candidateProfiles, candidatePovNames] = await Promise.all([
@@ -99,14 +99,16 @@ async function buildClipFilterPredicates(
             preferredNameClean: playerProfiles.preferredNameClean,
           })
           .from(playerProfiles)
-          .where(ilike(playerProfiles.preferredNameClean, pattern)),
+          .where(ilike(playerProfiles.preferredNameClean, pattern))
+          .limit(500),
         db
           .selectDistinct({
             povNameRaw: clips.povNameRaw,
             povNameClean: clips.povNameClean,
           })
           .from(clips)
-          .where(ilike(clips.povNameClean, pattern)),
+          .where(ilike(clips.povNameClean, pattern))
+          .limit(500),
       ]);
 
       const validPreferredSteamIds = candidateProfiles
@@ -491,6 +493,7 @@ export function isClipVisibleToViewer(
     viewer &&
     !clip.isHidden &&
     !clip.matchHidden &&
+    !(clip.povProfileHidden && viewer.steamId !== clip.povSteamId) &&
     (clip.creatorSteamId === viewer.steamId ||
       clip.povSteamId === viewer.steamId)
   ) {

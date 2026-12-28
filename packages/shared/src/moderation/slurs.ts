@@ -77,6 +77,7 @@ const ZERO_WIDTH_CODE_POINTS = new Set<number>([
   0x206d,
   0x206e,
   0x206f,
+  0x2800, // braille pattern blank
   0x3164, // hangul filler
   0xfe00, // variation selectors
   0xfe01,
@@ -103,7 +104,12 @@ function stripZeroWidth(input: string): string {
   let out = "";
   for (const ch of input) {
     const code = ch.codePointAt(0);
-    if (code !== undefined && !ZERO_WIDTH_CODE_POINTS.has(code)) {
+    if (
+      code !== undefined &&
+      !ZERO_WIDTH_CODE_POINTS.has(code) &&
+      !(code >= 0xe0000 && code <= 0xe007f) &&
+      !(code >= 0xe0100 && code <= 0xe01ef)
+    ) {
       out += ch;
     }
   }
@@ -665,6 +671,9 @@ export function containsSubstringStretched(
     if (haystack[start] !== firstCh) {
       continue;
     }
+    if (start > 0 && haystack[start - 1] === firstCh) {
+      continue;
+    }
 
     let hi = start;
     let ni = 0;
@@ -744,17 +753,21 @@ function matchesTokenWildcardCore(tok: string, needle: string): boolean {
   for (let pi = 0; pi < pLen; pi++) {
     nxt.fill(-1);
     const pch = cpat[pi]!;
-    for (let ni = 0; ni <= nLen; ni++) {
-      const best = cur[ni]!;
-      if (best < 0) continue;
-
-      if (pch === "*") {
-        for (let nextNi = ni + 1; nextNi <= nLen; nextNi++) {
-          if (best > nxt[nextNi]!) {
-            nxt[nextNi] = best;
-          }
+    if (pch === "*") {
+      let runningMax = -1;
+      for (let ni = 0; ni < nLen; ni++) {
+        const best = cur[ni]!;
+        if (best > runningMax) {
+          runningMax = best;
         }
-      } else {
+        if (runningMax >= 0 && runningMax > nxt[ni + 1]!) {
+          nxt[ni + 1] = runningMax;
+        }
+      }
+    } else {
+      for (let ni = 0; ni <= nLen; ni++) {
+        const best = cur[ni]!;
+        if (best < 0) continue;
         if (ni < nLen && needle[ni] === pch) {
           if (best + 1 > nxt[ni + 1]!) {
             nxt[ni + 1] = best + 1;
@@ -818,21 +831,12 @@ export function matchesTokenWildcard(rawTok: string, needle: string): boolean {
  * `rawHaystack`, requiring literal start & end, at least one `*` consumed
  * inside the match, and `lit >= 4 && lit * 3 >= needle.length * 2`.
  */
-export function containsSubstringWildcard(
-  rawHaystack: string,
+function containsSubstringWildcardWindow(
+  cpat: string,
   needle: string,
 ): boolean {
-  const nLen = needle.length;
-  if (nLen < 5 || rawHaystack.length < 5 || !rawHaystack.includes("*")) {
-    return false;
-  }
-
-  const cpat = collapseStars(rawHaystack);
   const pLen = cpat.length;
-  if (pLen > 256 || nLen > 80) {
-    return false;
-  }
-
+  const nLen = needle.length;
   const firstCh = needle[0]!;
   const lastCh = needle[nLen - 1]!;
   let noStar = new Int32Array(nLen + 1);
@@ -842,6 +846,9 @@ export function containsSubstringWildcard(
 
   for (let start = 0; start < pLen; start++) {
     if (cpat[start] !== firstCh) {
+      continue;
+    }
+    if (start > 0 && cpat[start - 1] === firstCh) {
       continue;
     }
     if (pLen - start < 4) {
@@ -859,14 +866,15 @@ export function containsSubstringWildcard(
       let anyReachable = false;
 
       if (pch === "*") {
+        let runningMax = -1;
         for (let ni = 1; ni < nLen; ni++) {
           const best = Math.max(noStar[ni]!, withStar[ni]!);
-          if (best < 0) continue;
-          for (let nextNi = ni + 1; nextNi <= nLen; nextNi++) {
-            if (best > nextWithStar[nextNi]!) {
-              nextWithStar[nextNi] = best;
-              anyReachable = true;
-            }
+          if (best > runningMax) {
+            runningMax = best;
+          }
+          if (runningMax >= 0 && runningMax > nextWithStar[ni + 1]!) {
+            nextWithStar[ni + 1] = runningMax;
+            anyReachable = true;
           }
         }
       } else {
@@ -928,6 +936,40 @@ export function containsSubstringWildcard(
     }
   }
 
+  return false;
+}
+
+export function containsSubstringWildcard(
+  rawHaystack: string,
+  needle: string,
+): boolean {
+  const nLen = needle.length;
+  if (nLen < 5 || rawHaystack.length < 5 || !rawHaystack.includes("*")) {
+    return false;
+  }
+
+  const cpat = collapseStars(rawHaystack);
+  const pLen = cpat.length;
+  if (nLen > 80) {
+    return false;
+  }
+  if (pLen <= 256) {
+    return containsSubstringWildcardWindow(cpat, needle);
+  }
+  // For longer strings, scan bounded overlapping windows around '*' positions (capped at 4096 chars)
+  const bounded = pLen > 4096 ? cpat.slice(0, 4096) : cpat;
+  const radius = Math.min(128, nLen * 2 + 16);
+  let lastWindowEnd = -1;
+  for (let i = 0; i < bounded.length; i++) {
+    if (bounded[i] !== "*") continue;
+    const winStart = Math.max(0, i - radius);
+    const winEnd = Math.min(bounded.length, i + radius);
+    if (winEnd <= lastWindowEnd) continue;
+    lastWindowEnd = winEnd;
+    if (containsSubstringWildcardWindow(bounded.slice(winStart, winEnd), needle)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1166,20 +1208,21 @@ function evaluateVariant(
       }
 
       // Intra-word punctuation collapse for word rules (e.g. "f.a.g", "f.ag", "k-y-s", "g.o d.i.e")
+      // Mask only allowlisted subtokens instead of dropping the whole chunk (prevents allowlist poisoning).
       const wsChunks = variantText.split(/\s+/).filter(Boolean);
       const wsCollapsedTokens: string[] = [];
       for (const chunk of wsChunks) {
         const subTokens = tokenizeAlnum(chunk);
         if (subTokens.length === 0) continue;
-        let hasAllow = false;
-        for (const st of subTokens) {
-          if (allowSet.has(st) || allowCollapsedSet.has(st)) {
-            hasAllow = true;
-            break;
-          }
+        const fullJoined = subTokens.join("");
+        if (allowSet.has(fullJoined) || allowCollapsedSet.has(fullJoined)) {
+          continue;
         }
-        if (hasAllow) continue;
-        const joined = subTokens.join("");
+        const filtered = subTokens.filter(
+          (st) => !allowSet.has(st) && !allowCollapsedSet.has(st),
+        );
+        if (filtered.length === 0) continue;
+        const joined = filtered.join("");
         if (allowSet.has(joined) || allowCollapsedSet.has(joined)) continue;
         wsCollapsedTokens.push(joined);
       }
@@ -1240,20 +1283,17 @@ function evaluateVariant(
   }
 
   // Intra-word punctuation collapse preserving '*' (e.g. "n.*.g.g.e.r" -> "n*gger", "f.*.g" -> "f*g")
+  // Mask only allowlisted subtokens instead of dropping the whole chunk.
   const wsCollapsedWTokens: string[] = [];
   for (const chunk of variantText.split(/\s+/).filter(Boolean)) {
-    const alnumSubs = tokenizeAlnum(chunk);
-    let hasAllow = false;
-    for (const st of alnumSubs) {
-      if (allowSet.has(st) || allowCollapsedSet.has(st)) {
-        hasAllow = true;
-        break;
-      }
-    }
-    if (hasAllow) continue;
     const wSubs = tokenizeWildcard(chunk);
     if (wSubs.length === 0) continue;
-    const joined = wSubs.join("");
+    const filteredW = wSubs.filter((wt) => {
+      const cand = getAllowCandidateToken(wt, true);
+      return !(cand !== null && (allowSet.has(cand) || allowCollapsedSet.has(cand)));
+    });
+    if (filteredW.length === 0) continue;
+    const joined = filteredW.join("");
     const trimmed = trimOuterStars(joined);
     if (
       trimmed.length > 0 &&
@@ -1394,15 +1434,49 @@ function maskAllowlistedInCaseBase(
   return out;
 }
 
+interface CompiledAllowlist {
+  allowSet: Set<string>;
+  allowCollapsedSet: Set<string>;
+  length: number;
+}
+
+const compiledAllowlistCache = new WeakMap<readonly string[], CompiledAllowlist>();
+
+function getCompiledAllowlist(allowlist: readonly string[]): CompiledAllowlist {
+  const cached = compiledAllowlistCache.get(allowlist);
+  if (cached && cached.length === allowlist.length) {
+    return cached;
+  }
+  const allowSet = new Set<string>();
+  const allowCollapsedSet = new Set<string>();
+  for (const entry of allowlist) {
+    const norm = normalizeAllowlistTerm(entry);
+    if (norm) {
+      allowSet.add(norm);
+      allowCollapsedSet.add(norm.replaceAll(" ", ""));
+    }
+  }
+  const compiled: CompiledAllowlist = {
+    allowSet,
+    allowCollapsedSet,
+    length: allowlist.length,
+  };
+  compiledAllowlistCache.set(allowlist, compiled);
+  return compiled;
+}
+
+const MAX_SLUR_INPUT_CHARS = 4096;
+
 /**
  * Evaluates arbitrary Warfork player name or chat text against active slur
  * rules and allowlist exceptions.
  */
 export function matchSlurText(
-  raw: string,
+  rawInput: string,
   rules: readonly SlurRuleLike[],
   allowlist: readonly string[] = [],
 ): SlurMatchResult {
+  const raw = rawInput.length > MAX_SLUR_INPUT_CHARS ? rawInput.slice(0, MAX_SLUR_INPUT_CHARS) : rawInput;
   const hasBidiRlo = raw.includes("\u202e");
   const caseBase = normalizeCensorSymbols(preprocessCasePreserving(raw));
   const base = caseBase.toLowerCase();
@@ -1421,15 +1495,7 @@ export function matchSlurText(
     };
   }
 
-  const allowSet = new Set<string>();
-  const allowCollapsedSet = new Set<string>();
-  for (const entry of allowlist) {
-    const norm = normalizeAllowlistTerm(entry);
-    if (norm) {
-      allowSet.add(norm);
-      allowCollapsedSet.add(norm.replaceAll(" ", ""));
-    }
-  }
+  const { allowSet, allowCollapsedSet } = getCompiledAllowlist(allowlist);
 
   const allowlistHits = new Set<string>();
 

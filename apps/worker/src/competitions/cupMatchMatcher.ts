@@ -736,6 +736,9 @@ export async function matchIngestedMatchToCups(
           } else {
             const becameReady =
               targetRow.status !== "ready" && update.status === "ready";
+            const readyAtValue = new Date(
+              Math.min(now.getTime(), duel.endedAt.getTime()),
+            );
             await tx
               .update(cupMatches)
               .set({
@@ -747,7 +750,7 @@ export async function matchIngestedMatchToCups(
                 winnerSteamId: update.winnerSteamId,
                 loserSteamId: update.loserSteamId,
                 ...(update.status === "bye" ? { serverId: null } : {}),
-                ...(becameReady ? { readyAt: now } : {}),
+                ...(becameReady ? { readyAt: readyAtValue } : {}),
                 updatedAt: now,
               })
               .where(eq(cupMatches.id, targetRow.id));
@@ -876,6 +879,8 @@ export async function reconcilePendingCupMatches(
   const openMatches = await db
     .select({
       cupMatchId: cupMatches.id,
+      player1SteamId: cupMatches.player1SteamId,
+      player2SteamId: cupMatches.player2SteamId,
       anchorAt: sql<Date | null>`COALESCE(${cupMatches.readyAt}, ${competitions.startedAt})`,
     })
     .from(cupMatches)
@@ -900,7 +905,10 @@ export async function reconcilePendingCupMatches(
   }
 
   let earliestAnchorMs: number | null = null;
+  const openSteamIds = new Set<string>();
   for (const row of openMatches) {
+    if (row.player1SteamId) openSteamIds.add(row.player1SteamId);
+    if (row.player2SteamId) openSteamIds.add(row.player2SteamId);
     if (!row.anchorAt) {
       continue;
     }
@@ -914,7 +922,7 @@ export async function reconcilePendingCupMatches(
     }
   }
 
-  if (earliestAnchorMs === null) {
+  if (earliestAnchorMs === null || openSteamIds.size < 2) {
     return {
       openMatchesCount: openMatches.length,
       scannedMatchesCount: 0,
@@ -924,6 +932,7 @@ export async function reconcilePendingCupMatches(
   }
 
   const cutoff = new Date(earliestAnchorMs - CUP_MATCH_START_GRACE_MS);
+  const openSteamIdList = [...openSteamIds];
 
   const unattachedMatches = await db
     .select({ id: matches.id })
@@ -937,6 +946,15 @@ export async function reconcilePendingCupMatches(
         sql`${matches.winnerTeam} IS NOT NULL`,
         sql`COALESCE(${matches.unrankedReason}, '') NOT IN ('bot_present', 'admin_voided')`,
         sql`${matches.startedAt} >= ${cutoff}`,
+        sql`EXISTS (
+          SELECT 1
+          FROM match_participants mp
+          WHERE mp.match_id = ${matches.id}
+            AND mp.steam_id = ANY(ARRAY[${sql.join(
+              openSteamIdList.map((sid) => sql`${sid}`),
+              sql`, `,
+            )}]::varchar[])
+        )`,
       ),
     )
     .orderBy(asc(matches.startedAt), asc(matches.id))

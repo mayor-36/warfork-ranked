@@ -166,6 +166,14 @@ export async function expireOldClipExports(
   for (const row of expiredRows) {
     try {
       if (row.r2Key) {
+        if (!row.r2Key.startsWith("clips/exports/")) {
+          errors += 1;
+          logger.error("clip_export_expiry_unexpected_key_prefix", {
+            exportId: row.id,
+            r2Key: row.r2Key,
+          });
+          continue;
+        }
         if (!options.r2Uploader.enabled) {
           continue;
         }
@@ -365,7 +373,8 @@ export async function prunePublicClipsForR2Budget(
     .where(
       and(eq(clips.previewStatus, "ready"), isNotNull(clips.previewR2Key)),
     )
-    .orderBy(asc(clips.createdAt), asc(clips.id));
+    .orderBy(asc(clips.createdAt), asc(clips.id))
+    .limit(200);
 
   let currentBytes = totalBytesBefore;
   let prunedCount = 0;
@@ -380,19 +389,16 @@ export async function prunePublicClipsForR2Budget(
     if (!key) {
       continue;
     }
+    if (!key.startsWith("clips/public/")) {
+      errors += 1;
+      logger.error("clip_r2_budget_prune_unexpected_key_prefix", {
+        clipId: clip.id,
+        previewR2Key: key,
+      });
+      continue;
+    }
 
     try {
-      try {
-        await options.r2Uploader.deleteObject(key);
-      } catch (err: unknown) {
-        if (!isS3NotFoundError(err)) {
-          throw err;
-        }
-      }
-
-      const existedInListing = sizeByKey.has(key);
-      const objectSize = sizeByKey.get(key) ?? 0;
-
       const updated = await db
         .update(clips)
         .set({
@@ -410,9 +416,22 @@ export async function prunePublicClipsForR2Budget(
         )
         .returning({ id: clips.id });
 
-      if (updated.length > 0) {
-        prunedCount += 1;
+      if (updated.length === 0) {
+        continue;
       }
+
+      try {
+        await options.r2Uploader.deleteObject(key);
+      } catch (err: unknown) {
+        if (!isS3NotFoundError(err)) {
+          throw err;
+        }
+      }
+
+      const existedInListing = sizeByKey.has(key);
+      const objectSize = sizeByKey.get(key) ?? 0;
+
+      prunedCount += 1;
       if (existedInListing) {
         currentBytes = Math.max(0, currentBytes - objectSize);
         breakdownBytes.public_clips = Math.max(
@@ -596,46 +615,53 @@ export async function recoverStaleRenderJobs(
   for (const job of staleJobs) {
     if (job.attempts < maxAttempts) {
       const msg = "Worker heartbeat timed out; requeued automatically.";
-      const updated = await db
-        .update(clipRenderJobs)
-        .set({
-          status: "queued",
-          workerHeartbeatAt: null,
-          startedAt: null,
-          progressPct: 0,
-          stageText: "requeued_after_stale_heartbeat",
-          errorText: msg,
-        })
-        .where(
-          and(
-            eq(clipRenderJobs.id, job.id),
-            eq(clipRenderJobs.status, "running"),
-            sql`COALESCE(${clipRenderJobs.workerHeartbeatAt}, ${clipRenderJobs.startedAt}, ${clipRenderJobs.createdAt}) < ${cutoff}`,
-          ),
-        )
-        .returning({ id: clipRenderJobs.id });
-
-      if (updated.length === 0) {
-        continue;
-      }
-
-      if (job.jobKind === "public_preview") {
-        await db
-          .update(clips)
-          .set({ previewStatus: "queued", updatedAt: now })
-          .where(
-            and(eq(clips.id, job.clipId), eq(clips.previewStatus, "rendering")),
-          );
-      } else if (job.exportId !== null) {
-        await db
-          .update(clipExports)
-          .set({ status: "queued" })
+      const requeued = await db.transaction(async (tx) => {
+        const updated = await tx
+          .update(clipRenderJobs)
+          .set({
+            status: "queued",
+            workerHeartbeatAt: null,
+            startedAt: null,
+            progressPct: 0,
+            stageText: "requeued_after_stale_heartbeat",
+            errorText: msg,
+          })
           .where(
             and(
-              eq(clipExports.id, job.exportId),
-              eq(clipExports.status, "rendering"),
+              eq(clipRenderJobs.id, job.id),
+              eq(clipRenderJobs.status, "running"),
+              sql`COALESCE(${clipRenderJobs.workerHeartbeatAt}, ${clipRenderJobs.startedAt}, ${clipRenderJobs.createdAt}) < ${cutoff}`,
             ),
-          );
+          )
+          .returning({ id: clipRenderJobs.id });
+
+        if (updated.length === 0) {
+          return false;
+        }
+
+        if (job.jobKind === "public_preview") {
+          await tx
+            .update(clips)
+            .set({ previewStatus: "queued", updatedAt: now })
+            .where(
+              and(eq(clips.id, job.clipId), eq(clips.previewStatus, "rendering")),
+            );
+        } else if (job.exportId !== null) {
+          await tx
+            .update(clipExports)
+            .set({ status: "queued" })
+            .where(
+              and(
+                eq(clipExports.id, job.exportId),
+                eq(clipExports.status, "rendering"),
+              ),
+            );
+        }
+        return true;
+      });
+
+      if (!requeued) {
+        continue;
       }
 
       requeuedCount += 1;

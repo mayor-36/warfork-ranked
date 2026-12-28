@@ -17,6 +17,8 @@ import {
   playerModeration,
   playerProfiles,
   players,
+  slurAllowlist,
+  slurRules,
   type Database,
 } from "@warfork-ranked/db";
 import {
@@ -132,36 +134,68 @@ async function resolveVodPlayerNames(
 
   // Strictly select only the columns granted to `warfork_clip_renderer`
   // in packages/db/src/ensureClipRendererRole.ts.
-  const [playerRows, profileRows, moderationRows] = await Promise.all([
-    db
-      .select({
-        steamId: players.steamId,
-        latestName: players.latestName,
-        latestNameRaw: players.latestNameRaw,
-      })
-      .from(players)
-      .where(inArray(players.steamId, uniqueIds)),
-    db
-      .select({
-        steamId: playerProfiles.steamId,
-        preferredNameClean: playerProfiles.preferredNameClean,
-        preferredNameRaw: playerProfiles.preferredNameRaw,
-      })
-      .from(playerProfiles)
-      .where(inArray(playerProfiles.steamId, uniqueIds)),
-    db
-      .select({
-        steamId: playerModeration.steamId,
-        obscureName: playerModeration.obscureName,
-        displayNameOverride: playerModeration.displayNameOverride,
-      })
-      .from(playerModeration)
-      .where(inArray(playerModeration.steamId, uniqueIds)),
-  ]);
+  const [playerRows, profileRows, moderationRows, slurRuleRows, slurAllowRows] =
+    await Promise.all([
+      db
+        .select({
+          steamId: players.steamId,
+          latestName: players.latestName,
+          latestNameRaw: players.latestNameRaw,
+        })
+        .from(players)
+        .where(inArray(players.steamId, uniqueIds)),
+      db
+        .select({
+          steamId: playerProfiles.steamId,
+          preferredNameClean: playerProfiles.preferredNameClean,
+          preferredNameRaw: playerProfiles.preferredNameRaw,
+        })
+        .from(playerProfiles)
+        .where(inArray(playerProfiles.steamId, uniqueIds)),
+      db
+        .select({
+          steamId: playerModeration.steamId,
+          obscureName: playerModeration.obscureName,
+          displayNameOverride: playerModeration.displayNameOverride,
+        })
+        .from(playerModeration)
+        .where(inArray(playerModeration.steamId, uniqueIds)),
+      Promise.resolve()
+        .then(() =>
+          db
+            .select({
+              id: slurRules.id,
+              normalizedTerm: slurRules.normalizedTerm,
+              matchMode: slurRules.matchMode,
+            })
+            .from(slurRules)
+            .where(eq(slurRules.isActive, true)),
+        )
+        .catch(() => []),
+      Promise.resolve()
+        .then(() =>
+          db
+            .select({ normalizedTerm: slurAllowlist.normalizedTerm })
+            .from(slurAllowlist),
+        )
+        .catch(() => []),
+    ]);
 
   const playerById = new Map(playerRows.map((row) => [row.steamId, row]));
   const profileById = new Map(profileRows.map((row) => [row.steamId, row]));
   const modById = new Map(moderationRows.map((row) => [row.steamId, row]));
+  const activeSlurRules = Array.isArray(slurRuleRows)
+    ? slurRuleRows.map((r) => ({
+        id: r.id,
+        normalizedTerm: r.normalizedTerm,
+        matchMode: (r.matchMode === "word" ? "word" : "substring") as
+          | "word"
+          | "substring",
+      }))
+    : [];
+  const activeSlurAllowlist = Array.isArray(slurAllowRows)
+    ? slurAllowRows.map((r) => r.normalizedTerm)
+    : [];
 
   for (const steamId of uniqueIds) {
     const p = playerById.get(steamId);
@@ -178,8 +212,8 @@ async function resolveVodPlayerNames(
             displayNameOverride: mod.displayNameOverride,
           }
         : null,
-      // `warfork_clip_renderer` intentionally has no grant on slur_rules.
-      slurRules: [],
+      slurRules: activeSlurRules,
+      slurAllowlist: activeSlurAllowlist,
     });
     resolved.set(steamId, display.nameClean);
   }
@@ -458,11 +492,23 @@ export async function touchCupVodHeartbeat(
   db: Database,
   vodId: number,
   now: Date = new Date(),
-): Promise<void> {
-  await db
+  expectedAttempts?: number,
+): Promise<boolean> {
+  const whereClause =
+    expectedAttempts !== undefined
+      ? and(
+          eq(cupVods.id, vodId),
+          eq(cupVods.status, "rendering"),
+          eq(cupVods.attempts, expectedAttempts),
+        )
+      : and(eq(cupVods.id, vodId), eq(cupVods.status, "rendering"));
+
+  const updated = await db
     .update(cupVods)
     .set({ workerHeartbeatAt: now })
-    .where(and(eq(cupVods.id, vodId), eq(cupVods.status, "rendering")));
+    .where(whereClause)
+    .returning({ id: cupVods.id });
+  return updated.length > 0;
 }
 
 export async function completeCupVodJob(
@@ -470,7 +516,17 @@ export async function completeCupVodJob(
   vodId: number,
   artifacts: CompletedCupVodArtifacts,
   now: Date = new Date(),
+  expectedAttempts?: number,
 ): Promise<boolean> {
+  const whereClause =
+    expectedAttempts !== undefined
+      ? and(
+          eq(cupVods.id, vodId),
+          eq(cupVods.status, "rendering"),
+          eq(cupVods.attempts, expectedAttempts),
+        )
+      : and(eq(cupVods.id, vodId), eq(cupVods.status, "rendering"));
+
   const updated = await db
     .update(cupVods)
     .set({
@@ -486,7 +542,7 @@ export async function completeCupVodJob(
       durationSec: artifacts.durationSec,
       chaptersJson: artifacts.chapters,
     })
-    .where(and(eq(cupVods.id, vodId), eq(cupVods.status, "rendering")))
+    .where(whereClause)
     .returning({ id: cupVods.id });
 
   return updated.length > 0;
@@ -497,8 +553,18 @@ export async function failCupVodJob(
   vodId: number,
   errorMessage: string,
   now: Date = new Date(),
+  expectedAttempts?: number,
 ): Promise<boolean> {
   const truncated = errorMessage.slice(0, 2000);
+  const whereClause =
+    expectedAttempts !== undefined
+      ? and(
+          eq(cupVods.id, vodId),
+          eq(cupVods.status, "rendering"),
+          eq(cupVods.attempts, expectedAttempts),
+        )
+      : and(eq(cupVods.id, vodId), eq(cupVods.status, "rendering"));
+
   const updated = await db
     .update(cupVods)
     .set({
@@ -508,7 +574,7 @@ export async function failCupVodJob(
       workerHeartbeatAt: now,
       completedAt: now,
     })
-    .where(and(eq(cupVods.id, vodId), eq(cupVods.status, "rendering")))
+    .where(whereClause)
     .returning({ id: cupVods.id });
 
   return updated.length > 0;

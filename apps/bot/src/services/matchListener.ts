@@ -119,6 +119,7 @@ export class MatchIngestListener {
   private stopped = true;
   private sweepInFlight = false;
   private readonly inFlightMatches = new Set<number>();
+  private readonly deliveredPickupChannels = new Set<string>();
 
   constructor(
     private readonly db: Database,
@@ -196,6 +197,8 @@ export class MatchIngestListener {
       connectionString,
       keepAlive: true,
       keepAliveInitialDelayMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+      query_timeout: 10_000,
     });
     this.pgClient = client;
 
@@ -273,9 +276,23 @@ export class MatchIngestListener {
 
     try {
       await client.connect();
+      if (this.stopped) {
+        if (this.pgClient === client) {
+          this.pgClient = null;
+        }
+        await client.end().catch(() => {});
+        return;
+      }
       await client.query(`LISTEN ${MATCH_INGESTED_NOTIFY_CHANNEL}`);
       await client.query(`LISTEN ${PICKUP_QUEUE_CHANGED_NOTIFY_CHANNEL}`);
       await client.query(`LISTEN ${COMPETITION_EVENT_NOTIFY_CHANNEL}`);
+      if (this.stopped) {
+        if (this.pgClient === client) {
+          this.pgClient = null;
+        }
+        await client.end().catch(() => {});
+        return;
+      }
       this.reconnectDelayMs = INITIAL_RECONNECT_MS;
       this.logger.info("match_listener_connected", {
         channels: [
@@ -399,14 +416,27 @@ export class MatchIngestListener {
         );
         let allHandled = true;
         for (const channelId of uniqueChannelIds) {
+          const deliveryKey = `${pickupToDeliver.id}:${channelId}`;
+          if (this.deliveredPickupChannels.has(deliveryKey)) {
+            continue;
+          }
           try {
             const channel = await this.discordClient.channels.fetch(channelId);
             if (isSendableChannel(channel)) {
               await channel.send(resultMsg);
             }
+            this.deliveredPickupChannels.add(deliveryKey);
+            if (this.deliveredPickupChannels.size > 2_000) {
+              const oldest = this.deliveredPickupChannels.values().next().value;
+              if (oldest !== undefined) {
+                this.deliveredPickupChannels.delete(oldest);
+              }
+            }
           } catch (err: unknown) {
             if (!isPermanentDiscordError(err)) {
               allHandled = false;
+            } else {
+              this.deliveredPickupChannels.add(deliveryKey);
             }
             this.logger.warn("pickup_result_post_failed", {
               pickupId: pickupToDeliver.id,

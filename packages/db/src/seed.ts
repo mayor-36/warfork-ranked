@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   DEFAULT_CLIP_RENDER_PRESET_CFG,
   DEFAULT_CLIP_RENDER_PRESET_DESCRIPTION,
@@ -113,86 +113,95 @@ function isPlaceholderHost(host: string | undefined | null): boolean {
 
 export async function seedDatabase(databaseUrl?: string): Promise<void> {
   loadWorkspaceEnv();
-  const { db, close } = createDb(databaseUrl);
+  const { db, close } = createDb(databaseUrl, { statement_timeout: 30_000 });
 
   try {
-    // Normalize any legacy "EU" server region rows idempotently
-    await db
-      .update(servers)
-      .set({ region: "eu-west" })
-      .where(eq(servers.region, "EU"));
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL statement_timeout = '30000'`);
 
-    const primaryServer = getPrimaryServerSeed();
+      // Normalize any legacy "EU" server region rows idempotently
+      await tx
+        .update(servers)
+        .set({ region: "eu-west" })
+        .where(eq(servers.region, "EU"));
 
-    await db
-      .insert(servers)
-      .values(primaryServer)
-      .onConflictDoNothing({ target: servers.slug });
+      const primaryServer = getPrimaryServerSeed();
 
-    const isProduction =
-      (process.env.NODE_ENV ?? "").trim().toLowerCase() === "production";
-    if (!isProduction && isPlaceholderHost(process.env.GAME_SERVER_HOST)) {
-      await db
+      await tx
         .insert(servers)
-        .values(FIXTURE_NA_EAST_SERVER)
+        .values(primaryServer)
         .onConflictDoNothing({ target: servers.slug });
-    }
 
-    await db
-      .insert(maps)
-      .values([...STOCK_DUEL_MAPS])
-      .onConflictDoNothing({ target: maps.slug });
+      const isProduction =
+        (process.env.NODE_ENV ?? "").trim().toLowerCase() === "production";
+      if (!isProduction && isPlaceholderHost(process.env.GAME_SERVER_HOST)) {
+        await tx
+          .insert(servers)
+          .values(FIXTURE_NA_EAST_SERVER)
+          .onConflictDoNothing({ target: servers.slug });
+      }
 
-    // Idempotently seed default slur rules & allowlist (never overwriting admin edits)
-    const defaultRules = decodeDefaultSlurRules();
-    if (defaultRules.length > 0) {
-      await db
-        .insert(slurRules)
-        .values(
-          defaultRules.map((rule) => ({
-            term: rule.term,
-            normalizedTerm: rule.normalizedTerm,
-            category: rule.category,
-            matchMode: rule.matchMode,
-            isActive: true,
-            isSeeded: true,
-          })),
-        )
-        .onConflictDoNothing({
-          target: [slurRules.normalizedTerm, slurRules.matchMode],
-        });
-    }
+      await tx
+        .insert(maps)
+        .values([...STOCK_DUEL_MAPS])
+        .onConflictDoNothing({ target: maps.slug });
 
-    const defaultAllowlist = decodeDefaultSlurAllowlist();
-    if (defaultAllowlist.length > 0) {
-      await db
-        .insert(slurAllowlist)
-        .values(
-          defaultAllowlist.map((entry) => ({
-            term: entry.term,
-            normalizedTerm: entry.normalizedTerm,
-            note: entry.note,
-          })),
-        )
-        .onConflictDoNothing({
-          target: slurAllowlist.normalizedTerm,
-        });
-    }
+      // Idempotently seed default slur rules & allowlist (never overwriting admin edits)
+      const defaultRules = decodeDefaultSlurRules();
+      if (defaultRules.length > 0) {
+        await tx
+          .insert(slurRules)
+          .values(
+            defaultRules.map((rule) => ({
+              term: rule.term,
+              normalizedTerm: rule.normalizedTerm,
+              category: rule.category,
+              matchMode: rule.matchMode,
+              isActive: true,
+              isSeeded: true,
+            })),
+          )
+          .onConflictDoNothing({
+            target: [slurRules.normalizedTerm, slurRules.matchMode],
+          });
+      }
 
-    // Idempotently seed default Phase 5 clip render preset (never overwriting admin edits)
-    await db
-      .insert(clipRenderPresets)
-      .values({
-        slug: DEFAULT_CLIP_RENDER_PRESET_SLUG,
-        name: DEFAULT_CLIP_RENDER_PRESET_NAME,
-        description: DEFAULT_CLIP_RENDER_PRESET_DESCRIPTION,
-        cfgContent: DEFAULT_CLIP_RENDER_PRESET_CFG,
-        isDefault: true,
-        isActive: true,
-      })
-      .onConflictDoNothing({
-        target: clipRenderPresets.slug,
-      });
+      const defaultAllowlist = decodeDefaultSlurAllowlist();
+      if (defaultAllowlist.length > 0) {
+        await tx
+          .insert(slurAllowlist)
+          .values(
+            defaultAllowlist.map((entry) => ({
+              term: entry.term,
+              normalizedTerm: entry.normalizedTerm,
+              note: entry.note,
+            })),
+          )
+          .onConflictDoNothing({
+            target: slurAllowlist.normalizedTerm,
+          });
+      }
+
+      // Idempotently seed default Phase 5 clip render preset without colliding with
+      // clip_render_presets_single_default_uidx when admins replaced/deleted the built-in default.
+      const existingDefault = await tx
+        .select({ id: clipRenderPresets.id })
+        .from(clipRenderPresets)
+        .where(eq(clipRenderPresets.isDefault, true))
+        .limit(1);
+
+      await tx
+        .insert(clipRenderPresets)
+        .values({
+          slug: DEFAULT_CLIP_RENDER_PRESET_SLUG,
+          name: DEFAULT_CLIP_RENDER_PRESET_NAME,
+          description: DEFAULT_CLIP_RENDER_PRESET_DESCRIPTION,
+          cfgContent: DEFAULT_CLIP_RENDER_PRESET_CFG,
+          isDefault: existingDefault.length === 0,
+          isActive: true,
+        })
+        .onConflictDoNothing();
+    });
   } finally {
     await close();
   }

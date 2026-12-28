@@ -447,6 +447,15 @@ export function createR2Uploader(
       maxBytes: number = DEFAULT_R2_MAX_DOWNLOAD_BYTES,
     ): Promise<Buffer> {
       const normalizedKey = key.replace(/^\/+/, "");
+      if (
+        !normalizedKey ||
+        normalizedKey.includes("..") ||
+        normalizedKey.includes("\\") ||
+        // eslint-disable-next-line no-control-regex
+        /[\x00-\x1f\x7f]/.test(normalizedKey)
+      ) {
+        throw new Error(`Invalid R2 object key "${key}".`);
+      }
       const res = (await s3Client.send(
         new GetObjectCommand({
           Bucket: bucketName,
@@ -456,15 +465,31 @@ export function createR2Uploader(
       )) as {
         ContentLength?: number;
         Body?: {
+          destroy?: () => void;
+          cancel?: () => Promise<unknown>;
           transformToByteArray?: () => Promise<Uint8Array>;
           [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
         };
+      };
+
+      const closeBody = async () => {
+        if (!res.Body) return;
+        try {
+          if (typeof res.Body.destroy === "function") {
+            res.Body.destroy();
+          } else if (typeof res.Body.cancel === "function") {
+            await res.Body.cancel().catch(() => {});
+          }
+        } catch {
+          // best-effort cleanup
+        }
       };
 
       if (
         typeof res.ContentLength === "number" &&
         res.ContentLength > maxBytes
       ) {
+        await closeBody();
         throw new Error(
           `R2 object "${normalizedKey}" exceeds max download size (${res.ContentLength} > ${maxBytes} bytes).`,
         );
@@ -472,6 +497,28 @@ export function createR2Uploader(
 
       if (!res.Body) {
         throw new Error(`R2 object "${normalizedKey}" returned an empty body.`);
+      }
+      // Prefer streaming AsyncIterable to enforce maxBytes incrementally without unbounded RAM (S5-06)
+      if (typeof res.Body[Symbol.asyncIterator] === "function") {
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        try {
+          for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
+            const bufChunk = Buffer.from(chunk);
+            totalBytes += bufChunk.byteLength;
+            if (totalBytes > maxBytes) {
+              await closeBody();
+              throw new Error(
+                `R2 object "${normalizedKey}" exceeds max download size (> ${maxBytes} bytes).`,
+              );
+            }
+            chunks.push(bufChunk);
+          }
+          return Buffer.concat(chunks);
+        } catch (err) {
+          await closeBody();
+          throw err;
+        }
       }
       if (typeof res.Body.transformToByteArray === "function") {
         const bytes = await res.Body.transformToByteArray();
@@ -482,19 +529,7 @@ export function createR2Uploader(
         }
         return Buffer.from(bytes);
       }
-      const chunks: Buffer[] = [];
-      let totalBytes = 0;
-      for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
-        const bufChunk = Buffer.from(chunk);
-        totalBytes += bufChunk.byteLength;
-        if (totalBytes > maxBytes) {
-          throw new Error(
-            `R2 object "${normalizedKey}" exceeds max download size (> ${maxBytes} bytes).`,
-          );
-        }
-        chunks.push(bufChunk);
-      }
-      return Buffer.concat(chunks);
+      throw new Error(`R2 object "${normalizedKey}" body is not readable.`);
     },
     async listObjects(prefix: string): Promise<R2ObjectSummary[]> {
       const normalizedPrefix = prefix.replace(/^\/+/, "");

@@ -3,6 +3,7 @@ import { and, desc, eq, gte, ilike, lte } from "drizzle-orm";
 import { adminAuditLogs } from "@warfork-ranked/db";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
+import { AUDIT_TARGET_TYPES } from "../../../lib/admin/audit.js";
 import { requireAdminAuth } from "../../../lib/admin/session.js";
 import {
   escapeLikePattern,
@@ -112,26 +113,7 @@ const logRows = auth.ok
               class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
             >
               <option value="">All</option>
-              {[
-                "auth",
-                "map",
-                "pickup_mappool",
-                "pickup_match",
-                "match",
-                "match_flag",
-                "player",
-                "slur_rule",
-                "slur_allowlist",
-                "clip",
-                "clip_permission",
-                "clip_preset",
-                "clip_hud_asset",
-                "clip_job",
-                "server",
-                "rating",
-                "job",
-                "admin_user",
-              ].map(
+              {AUDIT_TARGET_TYPES.map(
                 (t) => (
                   <option value={t} selected={t === targetTypeFilter}>
                     {t}

@@ -170,9 +170,14 @@ export function nextPowerOfTwo(count: number): number {
  * E.g. size 16 -> [1, 16, 8, 9, 4, 13, 5, 12, 2, 15, 7, 10, 3, 14, 6, 11].
  */
 export function buildBracketSeedOrder(bracketSize: number): number[] {
-  if (bracketSize < 2 || (bracketSize & (bracketSize - 1)) !== 0) {
+  if (
+    !Number.isInteger(bracketSize) ||
+    bracketSize < 2 ||
+    bracketSize > 1024 ||
+    (bracketSize & (bracketSize - 1)) !== 0
+  ) {
     throw new Error(
-      `bracketSize must be a power of 2 >= 2 (got ${bracketSize})`,
+      `bracketSize must be a power of 2 integer between 2 and 1024 (got ${bracketSize})`,
     );
   }
   let order = [1, 2];

@@ -27,6 +27,7 @@ import {
   queueInputNeedsDefaultRegion,
   sanitizeEchoInput,
   STEAM_ID_64_REGEX,
+  stripWarforkColors,
   type PickupGametype,
 } from "@warfork-ranked/shared";
 import {
@@ -440,6 +441,7 @@ export async function executeLastGamesAction(
       titleSuffix = ` — ${safeName}`;
     } else if (
       resolved.code === "mention_not_linked" ||
+      resolved.code === "query_too_short" ||
       STEAM_ID_64_REGEX.test(trimmedRaw) ||
       DISCORD_MENTION_REGEX.test(trimmedRaw)
     ) {
@@ -734,7 +736,13 @@ export async function executeServersAction(
     const snap = srv.snapshot;
     const online = snap?.isOnline === true;
     const dot = online ? "🟢" : "🔴";
-    const mapText = snap?.mapName ? `\`${snap.mapName}\`` : "offline";
+    const safeMapName = snap?.mapName
+      ? stripWarforkColors(snap.mapName)
+          // eslint-disable-next-line no-control-regex
+          .replace(/[`\r\n\x00-\x1f\x7f]/g, "")
+          .trim()
+      : "";
+    const mapText = safeMapName ? `\`${safeMapName}\`` : "offline";
     let countText = "offline";
     if (online && snap) {
       const activePlayers = snap.players.filter(
@@ -813,7 +821,10 @@ export async function executeMapsAction(
     const embed = new EmbedBuilder()
       .setColor(COLOR_BRAND)
       .setTitle(
-        `${titlePrefix}: ${escapeDiscordMarkdown(displayName)} (\`${poolSlug}\`)`,
+        `${titlePrefix}: ${escapeDiscordMarkdown(displayName)} (\`${poolSlug}\`)`.slice(
+          0,
+          256,
+        ),
       )
       .setDescription(mapLines.join("\n").slice(0, 4096))
       .setFooter({

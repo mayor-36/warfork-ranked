@@ -642,6 +642,7 @@ describe("/cup bind, unbind, provision, and retry_server authorization", () => {
     ]);
     const noPerms = new PermissionsBitField([]);
 
+    // S7-01: /cup bind ALWAYS requires Discord ManageChannels in the target guild
     expect(
       (
         await authorizeCupBindUnbind(db, {
@@ -649,6 +650,33 @@ describe("/cup bind, unbind, provision, and retry_server authorization", () => {
           competition: comp,
           memberPermissions: noPerms,
           ownerSteamIds: new Set(),
+          action: "bind",
+        })
+      ).ok,
+    ).toBe(false);
+
+    // Creator/co-admin/staff WITH ManageChannels can bind (including drafts)
+    expect(
+      (
+        await authorizeCupBindUnbind(db, {
+          discordUserId: "d_creator",
+          competition: { ...comp, status: "draft" },
+          memberPermissions: managePerms,
+          ownerSteamIds: new Set(),
+          action: "bind",
+        })
+      ).ok,
+    ).toBe(true);
+
+    // Creator, co-admins, and staff can still unbind without ManageChannels
+    expect(
+      (
+        await authorizeCupBindUnbind(db, {
+          discordUserId: "d_creator",
+          competition: comp,
+          memberPermissions: noPerms,
+          ownerSteamIds: new Set(),
+          action: "unbind",
         })
       ).ok,
     ).toBe(true);
@@ -660,6 +688,7 @@ describe("/cup bind, unbind, provision, and retry_server authorization", () => {
           competition: comp,
           memberPermissions: noPerms,
           ownerSteamIds: new Set(),
+          action: "unbind",
         })
       ).ok,
     ).toBe(true);
@@ -671,6 +700,7 @@ describe("/cup bind, unbind, provision, and retry_server authorization", () => {
           competition: comp,
           memberPermissions: noPerms,
           ownerSteamIds: new Set(),
+          action: "unbind",
         })
       ).ok,
     ).toBe(true);

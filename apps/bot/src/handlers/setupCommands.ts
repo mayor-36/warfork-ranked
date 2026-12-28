@@ -465,7 +465,10 @@ export async function handleSetupCommand(
 
     let nextMode: "pickup" | "feed" | "both";
     if (feedRegions.length === 0) {
-      nextMode = existing?.mode === "both" ? "pickup" : "feed";
+      nextMode =
+        existing?.mode === "both" || existing?.mode === "pickup"
+          ? "pickup"
+          : "feed";
     } else if (!existing) {
       nextMode = "feed";
     } else if (existing.mode === "pickup" || existing.mode === "both") {

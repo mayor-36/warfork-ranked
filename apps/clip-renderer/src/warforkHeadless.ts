@@ -629,6 +629,10 @@ export async function killChildProcess(proc: ChildProcess | null): Promise<void>
   if (proc.exitCode === null && proc.signalCode === null) {
     try {
       proc.kill("SIGKILL");
+      await Promise.race([
+        new Promise<void>((resolve) => proc.once("exit", () => resolve())),
+        delay(2_000),
+      ]);
     } catch {
       // ignore
     }
@@ -678,11 +682,20 @@ async function startXvfb(
     ],
     { env: buildSanitizedChildEnv(), stdio: "ignore" },
   );
+  let spawnErr: Error | null = null;
+  proc.once("error", (err) => {
+    spawnErr = err;
+  });
 
   // Wait deterministically for the X11 Unix socket to appear (up to 5s)
   const socketPath = `/tmp/.X11-unix/X${displayNum}`;
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
+    if (spawnErr) {
+      throw new Error(
+        `Xvfb (${display}) failed to spawn: ${(spawnErr as Error).message}`,
+      );
+    }
     if (proc.exitCode !== null) {
       throw new Error(
         `Xvfb (${display}) exited immediately with code ${proc.exitCode}.`,
@@ -735,11 +748,20 @@ async function startIsolatedPulseAudio(
       stdio: "ignore",
     },
   );
+  let spawnErr: Error | null = null;
+  proc.once("error", (err) => {
+    spawnErr = err;
+  });
 
   // Wait until pactl can talk to our isolated PulseAudio server
   const deadline = Date.now() + 8000;
   let ready = false;
   while (Date.now() < deadline) {
+    if (spawnErr) {
+      throw new Error(
+        `pulseaudio failed to spawn: ${(spawnErr as Error).message}`,
+      );
+    }
     if (proc.exitCode !== null) {
       throw new Error(`pulseaudio exited early with code ${proc.exitCode}.`);
     }
@@ -879,15 +901,16 @@ class HeadlessWarforkSession {
     this.tailer = new ConsoleLogTailer(this.consoleLogPath, {
       pollIntervalMs: 100,
       onLine: (entry) => {
-        if (/Demo completed/i.test(entry.cleanLine)) {
+        const trimmed = entry.cleanLine.trim();
+        if (/^Demo completed\.?$/i.test(trimmed)) {
           this.demoCompleted = true;
         }
-        const fpsMatch = entry.cleanLine.match(
-          /cl_demoavi_fps value has been adjusted to ([0-9.]+)/i,
+        const fpsMatch = trimmed.match(
+          /^cl_demoavi_fps value has been adjusted to (\d+(?:\.\d+)?)$/i,
         );
-        if (fpsMatch?.[1]) {
+        if (fpsMatch?.[1] && this.adjustedDemoAviFps === null) {
           const parsed = Number.parseFloat(fpsMatch[1]);
-          if (Number.isFinite(parsed) && parsed > 0) {
+          if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 240) {
             this.adjustedDemoAviFps = parsed;
           }
         }
@@ -1537,6 +1560,12 @@ export async function captureHeadlessClip(
       });
 
       finalAudioPath = join(input.scratchDir, "audio_pass.wav");
+      if (input.deadlineMs !== undefined && Date.now() >= input.deadlineMs) {
+        throw new Error(
+          "Watchdog deadline already elapsed before Pass B audio capture.",
+        );
+      }
+
       const audioRecStartMs = Date.now();
       audioRecProc = spawn(
         ffmpegPath,
@@ -1560,8 +1589,17 @@ export async function captureHeadlessClip(
           stdio: "ignore",
         },
       );
+      let audioRecSpawnErr: Error | null = null;
+      audioRecProc.once("error", (err) => {
+        audioRecSpawnErr = err;
+      });
 
       await delay(150);
+      if (audioRecSpawnErr) {
+        throw new Error(
+          `Pass B ffmpeg audio recorder failed to spawn: ${(audioRecSpawnErr as Error).message}`,
+        );
+      }
       await session.jumpTo(jumpSec, 0);
       const jumpDoneMs = Date.now();
       const audioPreJumpSec = Math.max(0, (jumpDoneMs - audioRecStartMs) / 1000);
@@ -1573,6 +1611,11 @@ export async function captureHeadlessClip(
           ? Math.min(input.deadlineMs, Date.now() + waitMs)
           : Date.now() + waitMs;
       while (Date.now() < audioDeadline && !session.demoCompleted) {
+        if (audioRecSpawnErr) {
+          throw new Error(
+            `Pass B ffmpeg audio recorder error: ${(audioRecSpawnErr as Error).message}`,
+          );
+        }
         if (session.hasExited) {
           throw new Error(
             `Pass B warfork.x86_64 exited unexpectedly during audio capture (${session.exitReason}).`,
@@ -1584,6 +1627,15 @@ export async function captureHeadlessClip(
           );
         }
         await delay(200);
+      }
+      if (
+        input.deadlineMs !== undefined &&
+        Date.now() >= input.deadlineMs &&
+        !session.demoCompleted
+      ) {
+        throw new Error(
+          "Watchdog deadline exceeded during Pass B audio capture.",
+        );
       }
 
       // Send SIGINT so FFmpeg flushes and finalizes the WAV RIFF header cleanly

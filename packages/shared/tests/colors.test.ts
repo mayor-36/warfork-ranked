@@ -19,14 +19,14 @@ describe("Warfork color utilities", () => {
 
     const html = renderWarforkColorsHtml(raw);
     expect(html).toBe(
-      `<span style="color: ${WARFORK_COLOR_MAP["1"]}">ESCAPE</span><span style="color: ${WARFORK_COLOR_MAP["7"]}"> twinks</span>`,
+      `<span class="wf-c-1">ESCAPE</span><span class="wf-c-7"> twinks</span>`,
     );
   });
 
   it("remaps ^0 (black) to #788290 for dark-grey legibility", () => {
     const html = renderWarforkColorsHtml("^0Shadow^7Runner");
     expect(WARFORK_COLOR_MAP["0"]).toBe("#788290");
-    expect(html).toContain('<span style="color: #788290">Shadow</span>');
+    expect(html).toContain('<span class="wf-c-0">Shadow</span>');
     expect(stripWarforkColors("^0Shadow^7Runner")).toBe("ShadowRunner");
   });
 
@@ -51,7 +51,7 @@ describe("Warfork color utilities", () => {
     expect(html).not.toContain("<script>");
     expect(html).not.toContain("</script>");
     expect(html).toBe(
-      `<span style="color: ${WARFORK_COLOR_MAP["1"]}">&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;</span>`,
+      `<span class="wf-c-1">&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;</span>`,
     );
 
     const attrInjection = `^2' onmouseover='alert(1)&"`;

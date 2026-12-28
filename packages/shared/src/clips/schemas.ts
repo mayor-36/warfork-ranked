@@ -161,8 +161,8 @@ export type ClipPermissionUpsert = z.output<typeof clipPermissionUpsertSchema>;
 
 export const clipTimingUpdateSchema = z
   .object({
-    startSec: z.number().finite().nonnegative(),
-    endSec: z.number().finite().positive(),
+    startSec: z.number().finite().nonnegative().max(86_400),
+    endSec: z.number().finite().positive().max(86_400),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -189,8 +189,8 @@ export const clipExportRequestSchema = z
   .object({
     tier: z.enum(CLIP_EXPORT_TIERS),
     presetId: z.number().int().positive().nullable().optional(),
-    startSec: z.number().finite().nonnegative().optional(),
-    endSec: z.number().finite().positive().optional(),
+    startSec: z.number().finite().nonnegative().max(86_400).optional(),
+    endSec: z.number().finite().positive().max(86_400).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {

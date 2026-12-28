@@ -57,6 +57,46 @@ const KIT_FILES = [
     mode: 0o644,
   },
   {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_series.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_series.as",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_mappools.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_mappools.as",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_veto.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_veto.as",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "dm_ranked.gt"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/dm_ranked.gt",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "dm_ranked.gtd"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/dm_ranked.gtd",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "dm_ranked.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/dm_ranked.as",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_dm_logger.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_dm_logger.as",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_dm_mod_bridge.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_dm_mod_bridge.as",
+    mode: 0o644,
+  },
+  {
     src: path.join(repoRoot, "sidecar", "warfork_ranked_sidecar.py"),
     dest: "warfork-ranked-community-kit/sidecar/warfork_ranked_sidecar.py",
     mode: 0o755,
@@ -163,7 +203,29 @@ function buildTarArchive(entries) {
   return Buffer.concat(chunks);
 }
 
+function assertGtReferencesPackaged() {
+  const destSet = new Set(KIT_FILES.map((item) => item.dest));
+  const gtDir = path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes");
+  for (const gtFile of ["duel_ranked.gt", "dm_ranked.gt"]) {
+    const gtPath = path.join(gtDir, gtFile);
+    const content = readFileSync(gtPath, "utf8");
+    const refs = content
+      .split(/\r?\n/)
+      .map((line) => line.replace(/;.*$/, "").trim())
+      .filter((line) => line.startsWith("ranked/") && line.endsWith(".as"));
+    for (const ref of refs) {
+      const expectedDest = `warfork-ranked-community-kit/progs/gametypes/${ref}`;
+      if (!destSet.has(expectedDest)) {
+        throw new Error(
+          `Community kit is missing ${ref} referenced by ${gtFile} (expected ${expectedDest})`,
+        );
+      }
+    }
+  }
+}
+
 function main() {
+  assertGtReferencesPackaged();
   const entries = [];
   for (const item of KIT_FILES) {
     if (!existsSync(item.src)) {

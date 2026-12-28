@@ -10,7 +10,8 @@ import {
   type CupVodTier,
   type ParsedDemo,
 } from "@warfork-ranked/shared";
-import type { Database } from "@warfork-ranked/db";
+import { eq } from "drizzle-orm";
+import { matches, type Database } from "@warfork-ranked/db";
 import { syncPersistentAssetsFromDb } from "./assets.js";
 import {
   computeCupVodWatchdogTimeoutMs,
@@ -493,23 +494,44 @@ export function buildTitleCardFfmpegArgs(input: CupVodTitleCardInput): string[] 
       ? `fontfile='${escapeDrawtextPath(input.fontFile)}':`
       : "";
 
-  const line1 = escapeDrawtextValue(input.competitionTitle);
-  const line2 = escapeDrawtextValue(
+  const textFiles = (
+    input as CupVodTitleCardInput & {
+      textFiles?: {
+        line1: string;
+        line2: string;
+        line3: string;
+        line4: string;
+      };
+    }
+  ).textFiles;
+
+  const lineExpr = (
+    raw: string,
+    filePath: string | undefined,
+  ): string =>
+    filePath
+      ? `expansion=none:textfile='${escapeDrawtextPath(filePath)}'`
+      : `expansion=none:text='${escapeDrawtextValue(raw)}'`;
+
+  const line1Part = lineExpr(input.competitionTitle, textFiles?.line1);
+  const line2Part = lineExpr(
     `${input.stageLabel} - Game ${input.gameNumber} of Bo${input.bestOf}`,
+    textFiles?.line2,
   );
-  const line3 = escapeDrawtextValue(`Map: ${input.mapName}`);
-  const line4 = escapeDrawtextValue(
+  const line3Part = lineExpr(`Map: ${input.mapName}`, textFiles?.line3);
+  const line4Part = lineExpr(
     `${input.player1Name} vs ${input.player2Name}`,
+    textFiles?.line4,
   );
 
   const barW = Math.round(spec.width * 0.62);
   const barH = px(4);
   const vf = [
     `drawbox=x=(w-${barW})/2:y=h/2-${px(12)}:w=${barW}:h=${barH}:color=#38bdf8@0.9:t=fill`,
-    `drawtext=${fontPart}text='${line1}':expansion=none:fontcolor=#38bdf8:fontsize=${px(34)}:x=(w-text_w)/2:y=h/2-${px(130)}`,
-    `drawtext=${fontPart}text='${line2}':expansion=none:fontcolor=#f8fafc:fontsize=${px(46)}:x=(w-text_w)/2:y=h/2-${px(74)}`,
-    `drawtext=${fontPart}text='${line3}':expansion=none:fontcolor=#cbd5e1:fontsize=${px(36)}:x=(w-text_w)/2:y=h/2+${px(24)}`,
-    `drawtext=${fontPart}text='${line4}':expansion=none:fontcolor=#ffffff:fontsize=${px(44)}:x=(w-text_w)/2:y=h/2+${px(82)}`,
+    `drawtext=${fontPart}${line1Part}:fontcolor=#38bdf8:fontsize=${px(34)}:x=(w-text_w)/2:y=h/2-${px(130)}`,
+    `drawtext=${fontPart}${line2Part}:fontcolor=#f8fafc:fontsize=${px(46)}:x=(w-text_w)/2:y=h/2-${px(74)}`,
+    `drawtext=${fontPart}${line3Part}:fontcolor=#cbd5e1:fontsize=${px(36)}:x=(w-text_w)/2:y=h/2+${px(24)}`,
+    `drawtext=${fontPart}${line4Part}:fontcolor=#ffffff:fontsize=${px(44)}:x=(w-text_w)/2:y=h/2+${px(82)}`,
     "format=yuv420p",
     "setsar=1",
   ].join(",");
@@ -663,7 +685,7 @@ async function measureConcatAudioLoudness(
       "-i",
       concatListPath,
       "-af",
-      "ebur128=peak=true",
+      "ebur128=peak=true:framelog=verbose",
       "-vn",
       "-sn",
       "-dn",
@@ -775,9 +797,42 @@ export async function executeCupVodJob(
       let pov: CupVodPovResolution;
 
       try {
-        const demoBytes = await deps.r2Client.downloadObject(
-          sourceMatch.demoR2Key,
-        );
+        // CB-G3-02: Refresh matches.demo_r2_key immediately before downloading so
+        // concurrent worker demoPrivacySyncLoop migrations don't cause NoSuchKey.
+        const freshKeyRows = await deps.db
+          .select({ demoR2Key: matches.demoR2Key })
+          .from(matches)
+          .where(eq(matches.id, sourceMatch.id))
+          .limit(1)
+          .catch(() => []);
+        let activeDemoKey = freshKeyRows[0]?.demoR2Key ?? sourceMatch.demoR2Key;
+        let demoBytes: Buffer;
+        try {
+          demoBytes = await deps.r2Client.downloadObject(activeDemoKey);
+        } catch (dlErr: unknown) {
+          const e = dlErr as {
+            name?: string;
+            Code?: string;
+            code?: string;
+            $metadata?: { httpStatusCode?: number };
+          };
+          const isNotFound =
+            e?.name === "NoSuchKey" ||
+            e?.Code === "NoSuchKey" ||
+            e?.code === "NoSuchKey" ||
+            e?.$metadata?.httpStatusCode === 404;
+          if (!isNotFound) throw dlErr;
+          const retryRows = await deps.db
+            .select({ demoR2Key: matches.demoR2Key })
+            .from(matches)
+            .where(eq(matches.id, sourceMatch.id))
+            .limit(1)
+            .catch(() => []);
+          const retryKey = retryRows[0]?.demoR2Key;
+          if (!retryKey || retryKey === activeDemoKey) throw dlErr;
+          activeDemoKey = retryKey;
+          demoBytes = await deps.r2Client.downloadObject(activeDemoKey);
+        }
         await writeFile(localDemoPath, demoBytes);
         parsed = parseDemoEvents(demoBytes);
 
@@ -833,6 +888,28 @@ export async function executeCupVodJob(
           `rendering_title_card_map_${mapIdx + 1}`,
         );
         const cardPath = join(segmentsDir, `card_m${String(mapIdx).padStart(2, "0")}.mp4`);
+        const l1Path = join(mapScratchDir, `card_m${String(mapIdx).padStart(2, "0")}_l1.txt`);
+        const l2Path = join(mapScratchDir, `card_m${String(mapIdx).padStart(2, "0")}_l2.txt`);
+        const l3Path = join(mapScratchDir, `card_m${String(mapIdx).padStart(2, "0")}_l3.txt`);
+        const l4Path = join(mapScratchDir, `card_m${String(mapIdx).padStart(2, "0")}_l4.txt`);
+        await Promise.all([
+          writeFile(l1Path, sanitizeCardLine(vod.competition.title), "utf8"),
+          writeFile(
+            l2Path,
+            sanitizeCardLine(
+              `${vod.cupMatch.stageLabel} - Game ${sourceMatch.gameNumber} of Bo${vod.cupMatch.bestOf}`,
+            ),
+            "utf8",
+          ),
+          writeFile(l3Path, sanitizeCardLine(`Map: ${resolvedMapName}`), "utf8"),
+          writeFile(
+            l4Path,
+            sanitizeCardLine(
+              `${vod.cupMatch.player1Name} vs ${vod.cupMatch.player2Name}`,
+            ),
+            "utf8",
+          ),
+        ]);
         const cardArgs = buildTitleCardFfmpegArgs({
           competitionTitle: vod.competition.title,
           stageLabel: vod.cupMatch.stageLabel,
@@ -846,6 +923,14 @@ export async function executeCupVodJob(
           durationSec: CUP_VOD_TITLE_CARD_DURATION_SEC,
           fontFile,
           outputPath: cardPath,
+          textFiles: {
+            line1: l1Path,
+            line2: l2Path,
+            line3: l3Path,
+            line4: l4Path,
+          },
+        } as CupVodTitleCardInput & {
+          textFiles: { line1: string; line2: string; line3: string; line4: string };
         });
         await execFn(deps.env.ffmpegPath, cardArgs, {
           timeout: remainingTimeoutMs(`title card map ${mapIdx + 1}`, 60_000),

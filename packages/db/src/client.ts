@@ -11,9 +11,24 @@ export interface DbConnection {
   close: () => Promise<void>;
 }
 
+export interface CreatePoolOptions extends Omit<PoolConfig, "connectionString"> {
+  onError?: (err: Error) => void;
+}
+
+function resolveDefaultPoolMax(): number {
+  const raw = process.env.PG_POOL_MAX?.trim();
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isInteger(parsed) && parsed >= 2 && parsed <= 30) {
+      return parsed;
+    }
+  }
+  return 10;
+}
+
 export function createPool(
   databaseUrl?: string,
-  options?: Omit<PoolConfig, "connectionString">,
+  options?: CreatePoolOptions,
 ): Pool {
   const connectionString = databaseUrl ?? process.env.DATABASE_URL;
   if (!connectionString) {
@@ -21,19 +36,38 @@ export function createPool(
       "DATABASE_URL is not set. Pass a connection string to createDb() or set the DATABASE_URL environment variable.",
     );
   }
-  return new Pool({
+  const { onError, ...poolOptions } = options ?? {};
+  const effectiveStatementTimeout =
+    typeof poolOptions.statement_timeout === "number" &&
+    Number.isFinite(poolOptions.statement_timeout) &&
+    poolOptions.statement_timeout > 0
+      ? poolOptions.statement_timeout
+      : 5_000;
+  const pool = new Pool({
     connectionString,
-    max: 15,
+    max: resolveDefaultPoolMax(),
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,
-    statement_timeout: 5_000,
-    ...options,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
+    statement_timeout: effectiveStatementTimeout,
+    idle_in_transaction_session_timeout: 15_000,
+    query_timeout: effectiveStatementTimeout + 5_000,
+    ...poolOptions,
   });
+  pool.on("error", (err: Error) => {
+    if (onError) {
+      onError(err);
+    } else {
+      console.error("[db] Unexpected idle PostgreSQL client error:", err.message);
+    }
+  });
+  return pool;
 }
 
 export function createDb(
   databaseUrl?: string,
-  options?: Omit<PoolConfig, "connectionString">,
+  options?: CreatePoolOptions,
 ): DbConnection {
   const pool = createPool(databaseUrl, options);
   const db = drizzle(pool, { schema });

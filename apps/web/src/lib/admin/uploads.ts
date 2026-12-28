@@ -70,17 +70,17 @@ export function validateThumbnailUpload(
 
 const MAX_ZIP_ENTRIES = 2048;
 const MAX_ZIP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024; // 256 MB
-const FORBIDDEN_HUD_PK3_EXTENSIONS = new Set([
-  ".cfg",
-  ".as",
-  ".gt",
-  ".gtd",
-  ".so",
-  ".dll",
-  ".exe",
-  ".sh",
-  ".bat",
-  ".cmd",
+const ALLOWED_HUD_PK3_EXTENSIONS = new Set([
+  ".hud",
+  ".png",
+  ".tga",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".ttf",
+  ".otf",
+  ".shader",
+  ".txt",
 ]);
 
 interface ZipCentralEntry {
@@ -89,30 +89,53 @@ interface ZipCentralEntry {
 }
 
 function parseZipCentralDirectory(buffer: Buffer): ZipCentralEntry[] {
-  // Locate End of Central Directory (EOCD) signature 0x06054b50 from end of buffer
+  if (buffer.byteLength < 22) {
+    throw new Error("Invalid ZIP/PK3 archive: file too small.");
+  }
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from end of buffer,
+  // verifying that eocdOffset + 22 + commentLen === buffer.byteLength (prevents trailing EOCD spoofing).
   const minEocdOffset = Math.max(0, buffer.byteLength - 65_557);
   let eocdOffset = -1;
   for (let i = buffer.byteLength - 22; i >= minEocdOffset; i--) {
     if (buffer.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
+      const commentLen = buffer.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === buffer.byteLength) {
+        eocdOffset = i;
+        break;
+      }
     }
   }
   if (eocdOffset < 0) {
-    throw new Error("Invalid ZIP/PK3 archive: missing End of Central Directory.");
+    throw new Error("Invalid ZIP/PK3 archive: missing valid End of Central Directory.");
   }
 
+  const diskNumber = buffer.readUInt16LE(eocdOffset + 4);
+  const cdStartDisk = buffer.readUInt16LE(eocdOffset + 6);
+  const entriesOnDisk = buffer.readUInt16LE(eocdOffset + 8);
   const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
   const cdSize = buffer.readUInt32LE(eocdOffset + 12);
   const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+
+  if (
+    diskNumber !== 0 ||
+    cdStartDisk !== 0 ||
+    entriesOnDisk !== totalEntries ||
+    totalEntries === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff
+  ) {
+    throw new Error(
+      "Invalid ZIP/PK3 archive: multi-disk or ZIP64 archives are not supported.",
+    );
+  }
 
   if (totalEntries > MAX_ZIP_ENTRIES) {
     throw new Error(
       `ZIP/PK3 archive has too many entries (${totalEntries} > ${MAX_ZIP_ENTRIES}).`,
     );
   }
-  if (cdOffset + cdSize > buffer.byteLength) {
-    throw new Error("Invalid ZIP/PK3 archive: central directory out of bounds.");
+  if (cdOffset + cdSize !== eocdOffset) {
+    throw new Error("Invalid ZIP/PK3 archive: central directory bounds mismatch.");
   }
 
   const entries: ZipCentralEntry[] = [];
@@ -120,24 +143,35 @@ function parseZipCentralDirectory(buffer: Buffer): ZipCentralEntry[] {
   let totalUncompressed = 0;
 
   for (let idx = 0; idx < totalEntries; idx++) {
-    if (cursor + 46 > buffer.byteLength) {
+    if (cursor + 46 > eocdOffset) {
       throw new Error("Invalid ZIP/PK3 archive: truncated central directory entry.");
     }
     if (buffer.readUInt32LE(cursor) !== 0x02014b50) {
       throw new Error("Invalid ZIP/PK3 archive: corrupt central directory signature.");
     }
+    const compressedSize = buffer.readUInt32LE(cursor + 20);
     const uncompressedSize = buffer.readUInt32LE(cursor + 24);
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff) {
+      throw new Error("Invalid ZIP/PK3 archive: ZIP64 entry sizes are not supported.");
+    }
+    const externalAttr = buffer.readUInt32LE(cursor + 38);
+    const posixFileType = (externalAttr >>> 16) & 0o170000;
+    if (posixFileType === 0o120000) {
+      throw new Error("Invalid ZIP/PK3 archive: symbolic link entries are not allowed.");
+    }
+
     const nameLen = buffer.readUInt16LE(cursor + 28);
     const extraLen = buffer.readUInt16LE(cursor + 30);
     const commentLen = buffer.readUInt16LE(cursor + 32);
     const headerEnd = cursor + 46 + nameLen + extraLen + commentLen;
-    if (headerEnd > buffer.byteLength) {
-      throw new Error("Invalid ZIP/PK3 archive: entry extends past end of file.");
+    if (headerEnd > eocdOffset) {
+      throw new Error("Invalid ZIP/PK3 archive: entry extends past central directory.");
     }
 
     const name = buffer.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
     if (
-      name.includes("\0") ||
+      // eslint-disable-next-line no-control-regex
+      /[\x00-\x1f\x7f]/.test(name) ||
       name.startsWith("/") ||
       name.startsWith("\\") ||
       /^[A-Za-z]:/.test(name) ||
@@ -157,13 +191,17 @@ function parseZipCentralDirectory(buffer: Buffer): ZipCentralEntry[] {
     cursor = headerEnd;
   }
 
+  if (cursor !== cdOffset + cdSize) {
+    throw new Error("Invalid ZIP/PK3 archive: trailing bytes in central directory.");
+  }
+
   return entries;
 }
 
 export function validatePk3Upload(
   filename: string,
   buffer: Buffer,
-): { safeFilename: string; buffer: Buffer } {
+): { safeFilename: string; buffer: Buffer; entries: ZipCentralEntry[] } {
   if (buffer.byteLength === 0) {
     throw new Error(".pk3 archive is empty.");
   }
@@ -197,9 +235,9 @@ export function validatePk3Upload(
     throw new Error("Uploaded .pk3 file is not a valid ZIP/PK3 archive.");
   }
 
-  parseZipCentralDirectory(buffer);
+  const entries = parseZipCentralDirectory(buffer);
 
-  return { safeFilename, buffer };
+  return { safeFilename, buffer, entries };
 }
 
 export function validateHudPk3Upload(
@@ -207,21 +245,20 @@ export function validateHudPk3Upload(
   buffer: Buffer,
 ): { safeFilename: string; buffer: Buffer } {
   const validated = validatePk3Upload(filename, buffer);
-  const entries = parseZipCentralDirectory(validated.buffer);
-  for (const entry of entries) {
-    if (entry.name.endsWith("/")) {
+  for (const entry of validated.entries) {
+    if (entry.name.endsWith("/") && entry.uncompressedSize === 0) {
       continue;
     }
     const lower = entry.name.toLowerCase();
     const dotIdx = lower.lastIndexOf(".");
     const ext = dotIdx >= 0 ? lower.slice(dotIdx) : "";
-    if (FORBIDDEN_HUD_PK3_EXTENSIONS.has(ext)) {
+    if (!ALLOWED_HUD_PK3_EXTENSIONS.has(ext)) {
       throw new Error(
-        `HUD .pk3 archive contains forbidden file "${entry.name}" (${ext} files are not allowed in HUD packs).`,
+        `HUD .pk3 archive contains forbidden file "${entry.name}" (only safe HUD asset extensions are allowed).`,
       );
     }
   }
-  return validated;
+  return { safeFilename: validated.safeFilename, buffer: validated.buffer };
 }
 
 export function validateDemoUpload(

@@ -260,6 +260,7 @@ describe("Worker admin_jobs RBAC re-verification", () => {
         errorText: null,
         createdAt: new Date(),
         startedAt: new Date(),
+        workerHeartbeatAt: null,
         finishedAt: null,
       };
 
@@ -305,6 +306,7 @@ describe("Worker admin_jobs RBAC re-verification", () => {
         errorText: null,
         createdAt: new Date(),
         startedAt: new Date(),
+        workerHeartbeatAt: null,
         finishedAt: null,
       };
 
@@ -623,6 +625,7 @@ describe("Staged upload cleanup, orphan reaper & archived server auth", () => {
         errorText: null,
         createdAt: new Date(),
         startedAt: new Date(),
+        workerHeartbeatAt: null,
         finishedAt: null,
       };
 

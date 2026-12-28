@@ -1,9 +1,11 @@
 import { z } from "zod";
 import {
+  MAX_MATCH_WALL_CLOCK_SECONDS,
   matchLogSchema,
   steamId64Schema,
   type MatchLog,
 } from "../schemas/matchLog.js";
+import { REQUIRED_RANKED_DUEL_TIMELIMIT_SECONDS } from "../rating/openskill.js";
 import {
   COMPETITION_POOL_SLUG_REGEX,
   CUP_CEREMONIAL_DM_MAX_TIME_LIMIT,
@@ -164,6 +166,12 @@ export const manualMatchEntrySchema = z
         path: ["endedAt"],
         message: "endedAt must be strictly after startedAt",
       });
+    } else if (endMs - startMs > MAX_MATCH_WALL_CLOCK_SECONDS * 1000) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["endedAt"],
+        message: `endedAt - startedAt must be at most ${MAX_MATCH_WALL_CLOCK_SECONDS} seconds`,
+      });
     }
     if (data.forfeit && data.forfeitWinnerTeam === null) {
       ctx.addIssue({
@@ -234,8 +242,8 @@ export function synthesizeManualMatchLog(
     startedAt: new Date(startMs).toISOString(),
     endedAt: new Date(endMs).toISOString(),
     durationSeconds,
-    timeLimitSeconds: Math.min(86_400, Math.max(600, durationSeconds)),
-    overtimeSeconds: Math.max(0, durationSeconds - 600),
+    timeLimitSeconds: REQUIRED_RANKED_DUEL_TIMELIMIT_SECONDS,
+    overtimeSeconds: Math.max(0, durationSeconds - REQUIRED_RANKED_DUEL_TIMELIMIT_SECONDS),
     forfeit: input.forfeit,
     forfeitWinnerTeam: input.forfeit ? input.forfeitWinnerTeam : null,
     demoFilename: null,
@@ -450,23 +458,38 @@ const optionalModerationNoteSchema = z
   .optional()
   .transform((v) => (!v || v.length === 0 ? null : v));
 
+const optionalIsoDatetimeSchema = z
+  .string()
+  .trim()
+  .nullable()
+  .optional()
+  .transform((v) => (!v || v.length === 0 ? null : v))
+  .refine(
+    (v) => v === null || z.string().datetime({ offset: true }).safeParse(v).success,
+    "expiresAt must be a valid ISO-8601 datetime with timezone offset",
+  );
+
 export const playerBanCreateSchema = z
   .object({
     steamId: steamId64Schema,
     durationPreset: z.enum(BAN_DURATION_PRESETS).default("permanent"),
-    expiresAt: z
-      .string()
-      .trim()
-      .nullable()
-      .optional()
-      .transform((v) => (!v || v.length === 0 ? null : v)),
+    expiresAt: optionalIsoDatetimeSchema,
     hideProfile: z.boolean().default(false),
     obscureName: z.boolean().default(false),
     displayNameOverride: optionalDisplayNameOverrideSchema,
     reason: optionalModerationNoteSchema,
     adminNote: optionalModerationNoteSchema,
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.durationPreset === "custom" && data.expiresAt === null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["expiresAt"],
+        message: "expiresAt is required when durationPreset is custom",
+      });
+    }
+  });
 
 export type PlayerBanCreateInput = z.input<typeof playerBanCreateSchema>;
 export type PlayerBanCreate = z.output<typeof playerBanCreateSchema>;
@@ -474,12 +497,7 @@ export type PlayerBanCreate = z.output<typeof playerBanCreateSchema>;
 export const playerBanUpdateSchema = z
   .object({
     banId: z.number().int().positive(),
-    expiresAt: z
-      .string()
-      .trim()
-      .nullable()
-      .optional()
-      .transform((v) => (!v || v.length === 0 ? null : v)),
+    expiresAt: optionalIsoDatetimeSchema,
     hideProfile: z.boolean().default(false),
     reason: optionalModerationNoteSchema,
     adminNote: optionalModerationNoteSchema,

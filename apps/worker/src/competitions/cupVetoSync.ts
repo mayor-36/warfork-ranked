@@ -476,13 +476,19 @@ export async function processInternalVetoEvent(
     ]);
     if (
       !actorSet.has(match.player1SteamId) ||
-      !actorSet.has(match.player2SteamId)
+      !actorSet.has(match.player2SteamId) ||
+      event.coinTossWinnerSteamId !== event.firstActorSteamId
     ) {
       return {
         status: 422,
-        body: { error: "Veto actors do not match cup match participants." },
+        body: { error: "Veto actors or coin toss winner do not match cup match participants." },
       };
     }
+
+    // Serialize with Discord bot veto mutations on the same match (S6-02)
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_veto:${match.id}`}))`,
+    );
 
     const existingVetoRows = await tx
       .select({

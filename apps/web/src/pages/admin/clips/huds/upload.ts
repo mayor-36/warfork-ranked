@@ -17,6 +17,7 @@ import {
 } from "../../../../lib/admin/uploads.js";
 
 const MAX_HUD_TEXT_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_HUD_UPLOAD_REQUEST_BYTES = 128 * 1024 * 1024;
 
 export const POST: APIRoute = async (context) => {
   const auth = await requireAdminAuth(context, "clips:assets");
@@ -28,6 +29,10 @@ export const POST: APIRoute = async (context) => {
   let stagedName: string | null = null;
 
   try {
+    const contentLength = Number(context.request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_HUD_UPLOAD_REQUEST_BYTES) {
+      throw new Error("Upload request exceeds 128 MB maximum size.");
+    }
     const formData = await context.request.formData();
     assertValidFormCsrf(auth.session, formData);
 
@@ -78,30 +83,34 @@ export const POST: APIRoute = async (context) => {
       );
     }
 
-    const [job] = await auth.db
-      .insert(adminJobs)
-      .values({
-        type: "asset.upload_hud",
-        status: "pending",
-        requestedBySteamId: auth.session.steamId,
-        paramsJson: {
-          hudFilename: rawName,
-          hudStagedFile: stagedName,
-        },
-      })
-      .returning({ id: adminJobs.id });
+    const job = await auth.db.transaction(async (tx) => {
+      const [inserted] = await tx
+        .insert(adminJobs)
+        .values({
+          type: "asset.upload_hud",
+          status: "pending",
+          requestedBySteamId: auth.session.steamId,
+          paramsJson: {
+            hudFilename: rawName,
+            hudStagedFile: stagedName,
+          },
+        })
+        .returning({ id: adminJobs.id });
 
-    await writeAuditLog(auth.db, {
-      actorSteamId: auth.session.steamId,
-      actorRole: auth.session.role,
-      action: "clip_hud.upload",
-      targetType: "clip_hud_asset",
-      targetId: rawName,
-      payload: {
-        jobId: job?.id,
-        sizeBytes: buf.byteLength,
-      },
-      ipAddress: getAdminClientIp(context, auth.env),
+      await writeAuditLog(tx, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "clip_hud.upload",
+        targetType: "clip_hud_asset",
+        targetId: rawName,
+        payload: {
+          jobId: inserted?.id,
+          sizeBytes: buf.byteLength,
+        },
+        ipAddress: getAdminClientIp(context, auth.env),
+      });
+
+      return inserted;
     });
 
     return redirectWithStatus(returnPath, {

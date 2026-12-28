@@ -779,6 +779,7 @@ export async function reconcileCompletedCupXp(
       and(
         eq(competitions.status, "completed"),
         eq(competitions.type, "cup"),
+        sql`NOT EXISTS (SELECT 1 FROM xp_events xe WHERE xe.competition_id = ${competitions.id})`,
       ),
     )
     .orderBy(
@@ -853,6 +854,7 @@ export async function recalculateXpTx(
     );
   }
 
+  await tx.execute(sql`SET LOCAL statement_timeout = '120000'`);
   await tx.execute(
     sql`SELECT pg_advisory_xact_lock(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,
   );
@@ -985,13 +987,17 @@ export async function recalculateXpTx(
   const achievementsByMatchSteam = new Map<string, string[]>();
   const unlinkedAchievements: typeof achievementRows = [];
   for (const row of achievementRows) {
-    if (row.matchId !== null && rankedMatchIdSet.has(row.matchId)) {
-      const key = `${row.matchId}:${row.steamId}`;
-      const list = achievementsByMatchSteam.get(key);
-      if (list) {
-        list.push(row.achievementId);
-      } else {
-        achievementsByMatchSteam.set(key, [row.achievementId]);
+    if (row.matchId !== null) {
+      // Only award XP for achievements linked to eligible ranked non-hidden matches (CB-G3-03);
+      // skip achievements whose non-null matchId was hidden/voided instead of treating them as unlinked.
+      if (rankedMatchIdSet.has(row.matchId)) {
+        const key = `${row.matchId}:${row.steamId}`;
+        const list = achievementsByMatchSteam.get(key);
+        if (list) {
+          list.push(row.achievementId);
+        } else {
+          achievementsByMatchSteam.set(key, [row.achievementId]);
+        }
       }
     } else {
       unlinkedAchievements.push(row);

@@ -3,6 +3,7 @@ import { stat } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
@@ -47,6 +48,7 @@ export interface ClipR2Client {
     filePath: string,
     options: UploadFileOptions,
   ): Promise<{ key: string; sizeBytes: number }>;
+  deleteObject?(key: string): Promise<void>;
   listObjects(prefix: string): Promise<R2ObjectSummary[]>;
 }
 
@@ -56,7 +58,11 @@ const R2_UPLOAD_TIMEOUT_MS = 300_000;
 
 export interface S3ClientLike {
   send(
-    command: PutObjectCommand | GetObjectCommand | ListObjectsV2Command,
+    command:
+      | PutObjectCommand
+      | GetObjectCommand
+      | ListObjectsV2Command
+      | DeleteObjectCommand,
     options?: { abortSignal?: AbortSignal },
   ): Promise<unknown>;
 }
@@ -157,6 +163,9 @@ export function createClipR2Client(
       },
       async uploadFile(key: string): Promise<{ key: string; sizeBytes: number }> {
         throw new Error(`R2 is not configured; cannot upload "${key}".`);
+      },
+      async deleteObject(): Promise<void> {
+        return;
       },
       async listObjects(): Promise<R2ObjectSummary[]> {
         return [];
@@ -287,22 +296,26 @@ export function createClipR2Client(
       const normalizedKey = key.replace(/^\/+/, "");
       const st = await stat(filePath);
       const stream = createReadStream(filePath);
-      await s3Client.send(
-        new PutObjectCommand({
-          Bucket: bucketName,
-          Key: normalizedKey,
-          Body: stream,
-          ContentLength: st.size,
-          ContentType: uploadOptions.contentType,
-          ...(uploadOptions.cacheControl
-            ? { CacheControl: uploadOptions.cacheControl }
-            : {}),
-          ...(uploadOptions.contentDisposition
-            ? { ContentDisposition: uploadOptions.contentDisposition }
-            : {}),
-        }),
-        { abortSignal: AbortSignal.timeout(R2_UPLOAD_TIMEOUT_MS) },
-      );
+      try {
+        await s3Client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: normalizedKey,
+            Body: stream,
+            ContentLength: st.size,
+            ContentType: uploadOptions.contentType,
+            ...(uploadOptions.cacheControl
+              ? { CacheControl: uploadOptions.cacheControl }
+              : {}),
+            ...(uploadOptions.contentDisposition
+              ? { ContentDisposition: uploadOptions.contentDisposition }
+              : {}),
+          }),
+          { abortSignal: AbortSignal.timeout(R2_UPLOAD_TIMEOUT_MS) },
+        );
+      } finally {
+        stream.destroy();
+      }
       logger.info("r2_clip_object_uploaded", {
         bucket: bucketName,
         key: normalizedKey,
@@ -310,6 +323,16 @@ export function createClipR2Client(
         contentType: uploadOptions.contentType,
       });
       return { key: normalizedKey, sizeBytes: st.size };
+    },
+    async deleteObject(key: string): Promise<void> {
+      const normalizedKey = key.replace(/^\/+/, "");
+      await s3Client.send(
+        new DeleteObjectCommand({
+          Bucket: bucketName,
+          Key: normalizedKey,
+        }),
+        { abortSignal: AbortSignal.timeout(R2_META_TIMEOUT_MS) },
+      );
     },
     async listObjects(prefix: string): Promise<R2ObjectSummary[]> {
       const normalizedPrefix = prefix.replace(/^\/+/, "");

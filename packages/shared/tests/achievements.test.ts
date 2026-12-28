@@ -191,7 +191,7 @@ describe("Achievement catalog & evaluator", () => {
     expect(specIds.has("up_close_and_personal")).toBe(true);
     expect(specIds.has("minimalist")).toBe(true);
 
-    // Forfeit matches are eligible for these achievements too
+    // Forfeit matches still allow weapon mastery, but block full-match dominance/shutout achievements (S1-02)
     const forfeitIds = evalIds(
       baseContext({
         forfeit: true,
@@ -202,10 +202,18 @@ describe("Achievement catalog & evaluator", () => {
             eb: { shots: 10, hits: 9, damage: 675 },
           },
         },
+        opponent: {
+          ...base.opponent,
+          score: 0,
+          items: { megaHealth: 0, redArmor: 0 },
+        },
       }),
     );
     expect(forfeitIds.has("electrobolt_surgeon")).toBe(true);
-    expect(forfeitIds.has("untouchable")).toBe(true);
+    expect(forfeitIds.has("untouchable")).toBe(false);
+    expect(forfeitIds.has("clean_sweep")).toBe(false);
+    expect(forfeitIds.has("starvation_diet")).toBe(false);
+    expect(forfeitIds.has("minimalist")).toBe(false);
   });
 
   it("evaluates item control and clutch achievements", () => {

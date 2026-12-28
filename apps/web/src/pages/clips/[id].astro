@@ -65,8 +65,33 @@ if (!clip || !visible) {
 }
 
 const siteUrl = new URL(env.publicSiteUrl).origin;
-const notice = Astro.url.searchParams.get("notice");
-const errorMsg = Astro.url.searchParams.get("error");
+const CLIP_DETAIL_NOTICES: Readonly<Record<string, string>> = {
+  rerender_queued: "Re-render queued.",
+  export_queued: "HEVC export queued.",
+};
+const CLIP_DETAIL_ERRORS: Readonly<Record<string, string>> = {
+  edit_forbidden: "You are not allowed to edit this clip.",
+  hide_forbidden: "You are not allowed to hide this clip.",
+  export_forbidden: "You are not allowed to export this clip.",
+  export_tier_forbidden: "You are not allowed to export that quality tier.",
+  banned: "Banned accounts cannot edit or export clips.",
+  invalid_time: "Enter times as seconds or M:SS.s (1 to 60 seconds within demo bounds).",
+  invalid_export: "Invalid export request.",
+  preset_unavailable: "Selected preset is not available.",
+  currently_rendering: "This clip is currently rendering. Wait for the active render to finish before queuing another timing edit.",
+  hourly_limit: "Hourly re-render limit reached for this clip. Please try again later.",
+  export_quota: "Export quota limit reached. Please try again later.",
+};
+const rawNotice = Astro.url.searchParams.get("notice");
+const rawError = Astro.url.searchParams.get("error");
+const notice =
+  rawNotice && Object.prototype.hasOwnProperty.call(CLIP_DETAIL_NOTICES, rawNotice)
+    ? CLIP_DETAIL_NOTICES[rawNotice]
+    : null;
+const errorMsg =
+  rawError && Object.prototype.hasOwnProperty.call(CLIP_DETAIL_ERRORS, rawError)
+    ? CLIP_DETAIL_ERRORS[rawError]
+    : null;
 
 let permission: {
   allowedExportTiers: string[];

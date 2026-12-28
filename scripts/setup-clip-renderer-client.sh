@@ -52,6 +52,11 @@ EOF
   esac
 done
 
+if [[ -z "$CLIENT_DIR" || "$CLIENT_DIR" == "/" || "$CLIENT_DIR" == "/opt" || "$CLIENT_DIR" == "/home" || "$CLIENT_DIR" == "/var" ]]; then
+  echo "ERROR: Refusing unsafe --client-dir value: '$CLIENT_DIR'" >&2
+  exit 1
+fi
+
 echo "[1/4] Provisioning directories..."
 mkdir -p "$CLIENT_DIR/basewf/huds" "$ASSETS_DIR/huds" "$SCRATCH_DIR"
 chown -R 1000:1000 "$ASSETS_DIR" "$SCRATCH_DIR"
@@ -60,6 +65,7 @@ if [[ "$SKIP_CLIENT" != "true" ]]; then
   if [[ -n "$FROM_SSH" ]]; then
     echo "[2/4] Syncing Linux Warfork client from $FROM_SSH into $CLIENT_DIR..."
     rsync -av --delete \
+      --exclude 'basewf/*.cfg' \
       --exclude 'basewf/dedicated_autoexec*.cfg*' \
       --exclude 'basewf/matchlogs/' \
       --exclude 'basewf/demos/' \
@@ -103,8 +109,8 @@ if [[ -n "$HUD_DIR" ]]; then
     exit 1
   fi
   echo "[3/4] Copying custom HUD .pk3 / .hud assets from $HUD_DIR..."
-  find "$HUD_DIR" -maxdepth 1 -type f -iname '*.pk3' -exec cp -v {} "$ASSETS_DIR/" \;
-  find "$HUD_DIR" -maxdepth 1 -type f -iname '*.hud' -exec cp -v {} "$ASSETS_DIR/huds/" \;
+  find "$HUD_DIR" -maxdepth 1 -type f -iname '*.pk3' -exec cp -v -- {} "$ASSETS_DIR/" \;
+  find "$HUD_DIR" -maxdepth 1 -type f -iname '*.hud' -exec cp -v -- {} "$ASSETS_DIR/huds/" \;
   chown -R 1000:1000 "$ASSETS_DIR"
 else
   echo "[3/4] No --hud-dir provided; skipping local HUD copy."

@@ -34,6 +34,10 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		respond 404
 	}
 
+	handle /api/internal/health {
+		respond 404
+	}
+
 	handle /api/internal/* {
 		request_body {
 			max_size 256KB
@@ -45,7 +49,7 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		reverse_proxy worker:4322
 	}
 
-	@admin_uploads path /admin/maps/upload /admin/matches/import /admin/clips/huds/upload
+	@admin_uploads path /admin/maps/upload /admin/maps/upload/ /admin/clips/huds/upload /admin/clips/huds/upload/
 	handle @admin_uploads {
 		request_body {
 			max_size 128MB
@@ -53,6 +57,18 @@ https://{$PUBLIC_SITE_DOMAIN} {
 
 		@disallowed_upload_methods not method GET HEAD POST
 		respond @disallowed_upload_methods "Method Not Allowed" 405
+
+		reverse_proxy web:4321
+	}
+
+	@admin_match_import path /admin/matches/import /admin/matches/import/
+	handle @admin_match_import {
+		request_body {
+			max_size 52MB
+		}
+
+		@disallowed_import_methods not method GET HEAD POST
+		respond @disallowed_import_methods "Method Not Allowed" 405
 
 		reverse_proxy web:4321
 	}

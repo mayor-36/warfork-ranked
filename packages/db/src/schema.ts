@@ -490,6 +490,7 @@ export const adminJobs = pgTable(
       .notNull()
       .defaultNow(),
     startedAt: timestamp("started_at", { withTimezone: true }),
+    workerHeartbeatAt: timestamp("worker_heartbeat_at", { withTimezone: true }),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
   },
   (table) => [
@@ -958,7 +959,7 @@ export const playerProfiles = pgTable(
     ),
     check(
       "player_profiles_default_region_chk",
-      sql`${table.defaultRegion} IS NULL OR ${table.defaultRegion} IN ('eu-west', 'eu-east', 'na-west', 'na-central', 'na-east')`,
+      sql`${table.defaultRegion} IS NULL OR ${table.defaultRegion} ~ '^[a-z0-9][a-z0-9-]{1,31}$'`,
     ),
   ],
 );

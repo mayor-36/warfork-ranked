@@ -148,6 +148,49 @@ describe("Steam OpenID 2.0", () => {
       ).ok,
     ).toBe(false);
 
+    // Duplicate OpenID parameter pollution (S3-01) must be rejected before calling Steam
+    const pollutedClaim = new URLSearchParams(baseParams);
+    pollutedClaim.append(
+      "openid.claimed_id",
+      "https://steamcommunity.com/openid/id/76561198999999999",
+    );
+    const pollutedRes = await verifySteamCallback(
+      pollutedClaim,
+      "https://warforkranked.com",
+      validFetch,
+      "nonce1234567890abcdef",
+    );
+    expect(pollutedRes.ok).toBe(false);
+
+    // Duplicate state query param must be rejected
+    const dupState = new URLSearchParams(baseParams);
+    dupState.append("state", "nonce1234567890abcdef");
+    dupState.append("state", "evil");
+    expect(
+      (
+        await verifySteamCallback(
+          dupState,
+          "https://warforkranked.com",
+          validFetch,
+          "nonce1234567890abcdef",
+        )
+      ).ok,
+    ).toBe(false);
+
+    // Invalid openid.ns must be rejected
+    const badNs = new URLSearchParams(baseParams);
+    badNs.set("openid.ns", "http://evil.example/ns");
+    expect(
+      (
+        await verifySteamCallback(
+          badNs,
+          "https://warforkranked.com",
+          validFetch,
+          "nonce1234567890abcdef",
+        )
+      ).ok,
+    ).toBe(false);
+
     // Steam returns is_valid:false
     const invalidFetch = vi.fn(async () => {
       return new Response("ns:http://specs.openid.net/auth/2.0\nis_valid:false\n", {

@@ -917,7 +917,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
     // Server provision triggers pg_notify
     const provDb = makeScriptedDb([[{ id: 10, status: "ready", player1SteamId: P1, player2SteamId: P2 }]]);
     expect(await requestMatchServerProvisionOp(provDb.db, 1, 10)).toEqual({ ok: true });
-    expect(provDb.executedSql).toHaveLength(1);
+    expect(provDb.executedSql.length).toBeGreaterThanOrEqual(2);
 
     // VOD enqueue enforces per-competition cap = 1 and global cap = 2
     const compCapDb = makeScriptedDb([
@@ -1246,7 +1246,7 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       },
     });
     expect(okOverrideDb.inserts).toHaveLength(1);
-    expect(okOverrideDb.executedSql).toHaveLength(1); // pg_notify veto_completed
+    expect(okOverrideDb.executedSql.length).toBeGreaterThanOrEqual(3); // FOR SHARE + advisory lock + pg_notify veto_completed
   });
 
   it("groups ranked pool, stock wfdm maps, and other server-installed maps by region without duplicates", () => {
@@ -1412,8 +1412,8 @@ describe("Chunk 6: cupManageOps unit tests", () => {
     expect(badPoolRes).toMatchObject({ ok: false, code: "invalid_map" });
   });
 
-  it("elevates site staff logged in via Steam player session and allows co-admins onto Host Console", async () => {
-    // Site staff with only Steam player session (no admin cookie)
+  it("requires an active admin_sessions cookie for staff mode (S4-02) and allows co-admins onto Host Console", async () => {
+    // Site staff with ONLY Steam player session (no admin_sessions cookie) must NOT elevate to staff mode
     authMockState.hasPlayerCookie = true;
     authMockState.playerSession = {
       steamId: STAFF_ID,
@@ -1421,12 +1421,32 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       tokenHash: "ph",
       expiresAt: new Date(Date.now() + 60_000),
     };
-    authMockState.adminDb = makeScriptedDb([
-      [{ role: "operator", label: "Site Admin", isActive: true }],
+    authMockState.adminSession = null;
+    authMockState.playerDb = makeScriptedDb([
+      [], // active ban check
+      [], // no host permission row
+      [], // no co-admin rows
+      [], // no created competitions
     ]).db;
 
-    const staffHostRes = await authorizeHostConsole({
+    const noAdminCookieRes = await authorizeHostConsole({
       request: new Request(`${SITE}/competitions/manage`),
+    });
+    expect(noAdminCookieRes.ok).toBe(false);
+
+    // Site staff WITH active admin_sessions cookie gets staff mode
+    authMockState.adminSession = {
+      steamId: STAFF_ID,
+      role: "operator",
+      label: "Site Admin",
+      csrfToken: "admin-staff-csrf",
+      tokenHash: "ah",
+      expiresAt: new Date(Date.now() + 60_000),
+    };
+    const staffHostRes = await authorizeHostConsole({
+      request: new Request(`${SITE}/competitions/manage`, {
+        headers: { cookie: `__Host-wf_session=${"a".repeat(64)}` },
+      }),
     });
     expect(staffHostRes.ok).toBe(true);
     if (staffHostRes.ok) {
@@ -1435,12 +1455,13 @@ describe("Chunk 6: cupManageOps unit tests", () => {
       expect(
         verifyManageFormCsrf(
           staffHostRes.access,
-          makeFormData({ _csrf: "player-staff-csrf" }),
+          makeFormData({ _csrf: "admin-staff-csrf" }),
         ),
       ).toBe(true);
     }
 
     // Co-admin without competition_host_permissions can still open Host Console with canCreateCup: false
+    authMockState.adminSession = null;
     authMockState.playerSession = {
       steamId: COADMIN_ID,
       csrfToken: "coadmin-csrf",

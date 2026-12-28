@@ -360,17 +360,32 @@ export async function matchIngestedDmToCups(
     matchKind: "primary" | "fallback";
   }> = [];
 
+  const candidateCompIds = candidates.map((c) => c.competitionId);
+  const allRegRows = await db
+    .select({
+      competitionId: cupRegistrations.competitionId,
+      steamId: cupRegistrations.steamId,
+    })
+    .from(cupRegistrations)
+    .where(
+      and(
+        inArray(cupRegistrations.competitionId, candidateCompIds),
+        eq(cupRegistrations.status, "checked_in"),
+      ),
+    );
+  const checkedInByComp = new Map<number, Set<string>>();
+  for (const reg of allRegRows) {
+    let set = checkedInByComp.get(reg.competitionId);
+    if (!set) {
+      set = new Set<string>();
+      checkedInByComp.set(reg.competitionId, set);
+    }
+    set.add(reg.steamId);
+  }
+
   for (const candidate of candidates) {
-    const regRows = await db
-      .select({ steamId: cupRegistrations.steamId })
-      .from(cupRegistrations)
-      .where(
-        and(
-          eq(cupRegistrations.competitionId, candidate.competitionId),
-          eq(cupRegistrations.status, "checked_in"),
-        ),
-      );
-    const checkedInSet = new Set(regRows.map((r) => r.steamId));
+    const checkedInSet =
+      checkedInByComp.get(candidate.competitionId) ?? new Set<string>();
     const check = evaluateCupDmCandidate(candidate, dm, checkedInSet);
     if (check.eligible) {
       evaluated.push({ candidate, matchKind: check.matchKind });
@@ -478,10 +493,13 @@ export async function matchIngestedDmToCups(
       const now = nowFn();
       const ranked = rankDmParticipants(recheck.matchedPlayers);
 
-      for (const entry of ranked) {
-        await tx
-          .insert(cupCeremonialDmResults)
-          .values({
+      await tx
+        .delete(cupCeremonialDmResults)
+        .where(eq(cupCeremonialDmResults.competitionId, comp.id));
+
+      if (ranked.length > 0) {
+        await tx.insert(cupCeremonialDmResults).values(
+          ranked.map((entry) => ({
             competitionId: comp.id,
             steamId: entry.steamId,
             placement: entry.placement,
@@ -492,35 +510,28 @@ export async function matchIngestedDmToCups(
             damageGiven: entry.damageGiven,
             source: "auto_pulled",
             updatedAt: now,
-          })
-          .onConflictDoUpdate({
-            target: [
-              cupCeremonialDmResults.competitionId,
-              cupCeremonialDmResults.steamId,
-            ],
-            set: {
-              placement: entry.placement,
-              score: entry.score,
-              frags: entry.frags,
-              deaths: entry.deaths,
-              suicides: entry.suicides,
-              damageGiven: entry.damageGiven,
-              source: "auto_pulled",
-              updatedAt: now,
-            },
-          });
+          })),
+        );
       }
 
-      await tx
-        .update(cupCeremonialDm)
-        .set({
-          status: "completed",
-          matchId: dm.matchId,
-          serverId: null,
-          completedAt: dm.endedAt,
-          updatedAt: now,
-        })
-        .where(eq(cupCeremonialDm.competitionId, comp.id));
+      try {
+        await tx
+          .update(cupCeremonialDm)
+          .set({
+            status: "completed",
+            matchId: dm.matchId,
+            serverId: null,
+            completedAt: dm.endedAt,
+            updatedAt: now,
+          })
+          .where(eq(cupCeremonialDm.competitionId, comp.id));
+      } catch (updateErr: unknown) {
+        const rec = updateErr as { code?: unknown; cause?: { code?: unknown } };
+        if (rec?.code === "23505" || rec?.cause?.code === "23505") {
+          return { kind: "already_attached" as const };
+        }
+        throw updateErr;
+      }
 
       const event: CeremonialDmCompletedNotifyPayload = {
         competitionType: "cup",

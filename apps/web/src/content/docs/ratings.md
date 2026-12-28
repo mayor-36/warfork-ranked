@@ -51,7 +51,7 @@ Separating `display_rating` from `σ` prevents new players from gaining display 
 Typical reference points on this scale:
 
 | Player Profile | `μ` | `σ` | Display Rating |
-| :--- | :--- | :--- | :--- |
+| --- | --- | --- | --- |
 | Brand-new player (provisional) | `25.0` | `8.33` | `1500` |
 | Developing player | `15.0` | `2.50` | `1100` |
 | Settled average player | `25.0` | `2.50` | `1500` |

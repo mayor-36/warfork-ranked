@@ -130,6 +130,54 @@ function cachedContainsSlur(
   return matched;
 }
 
+import { TtlCache } from "../ttlCache.js";
+
+const SLUR_RULES_CACHE_TTL_MS = 15_000;
+type SlurRulesCacheEntry = {
+  ruleRows: Array<{ id: number; normalizedTerm: string; matchMode: string }>;
+  allowRows: Array<{ normalizedTerm: string }>;
+};
+const slurRulesCacheByDb = new WeakMap<object, TtlCache<SlurRulesCacheEntry>>();
+
+export function clearModerationRulesCache(db?: Database): void {
+  if (db) {
+    slurRulesCacheByDb.delete(db);
+  }
+}
+
+async function loadCachedSlurRulesAndAllowlist(db: Database) {
+  let cache = slurRulesCacheByDb.get(db);
+  if (!cache) {
+    cache = new TtlCache<SlurRulesCacheEntry>({
+      ttlMs: SLUR_RULES_CACHE_TTL_MS,
+      maxEntries: 2,
+    });
+    slurRulesCacheByDb.set(db, cache);
+  }
+  const cached = cache.get("active");
+  if (cached) {
+    return cached;
+  }
+  const [ruleRows, allowRows] = await Promise.all([
+    db
+      .select({
+        id: slurRules.id,
+        normalizedTerm: slurRules.normalizedTerm,
+        matchMode: slurRules.matchMode,
+      })
+      .from(slurRules)
+      .where(eq(slurRules.isActive, true)),
+    db
+      .select({
+        normalizedTerm: slurAllowlist.normalizedTerm,
+      })
+      .from(slurAllowlist),
+  ]);
+  const entry = { ruleRows, allowRows };
+  cache.set("active", entry);
+  return entry;
+}
+
 /**
  * Loads active slur rules, allowlist entries, and strictly public-safe
  * moderation/ban metadata for the given SteamIDs. Never selects private
@@ -147,20 +195,8 @@ export async function loadPublicModerationContext(
     ),
   ];
 
-  const [ruleRows, allowRows, modRows, banRows, profileRows] = await Promise.all([
-    db
-      .select({
-        id: slurRules.id,
-        normalizedTerm: slurRules.normalizedTerm,
-        matchMode: slurRules.matchMode,
-      })
-      .from(slurRules)
-      .where(eq(slurRules.isActive, true)),
-    db
-      .select({
-        normalizedTerm: slurAllowlist.normalizedTerm,
-      })
-      .from(slurAllowlist),
+  const [{ ruleRows, allowRows }, modRows, banRows, profileRows] = await Promise.all([
+    loadCachedSlurRulesAndAllowlist(db),
     uniqueSteamIds.length > 0
       ? db
           .select({
@@ -303,4 +339,30 @@ export async function loadPublicModerationContext(
       return cachedContainsSlur(slurSignature, text, rules, allowlist);
     },
   };
+}
+
+export async function getActivePlayerBan(
+  db: Database,
+  steamId: string,
+): Promise<PublicActiveBanInfo | null> {
+  const trimmed = steamId.trim();
+  if (!trimmed) return null;
+  const rows = await db
+    .select({
+      hideProfile: playerBans.hideProfile,
+      expiresAt: playerBans.expiresAt,
+    })
+    .from(playerBans)
+    .where(
+      and(
+        eq(playerBans.steamId, trimmed),
+        isNull(playerBans.revokedAt),
+        or(isNull(playerBans.expiresAt), sql`${playerBans.expiresAt} > NOW()`),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  return row
+    ? { hideProfile: row.hideProfile, expiresAt: row.expiresAt }
+    : null;
 }

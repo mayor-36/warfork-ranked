@@ -63,6 +63,8 @@ describe("expireOldClipExports", () => {
           },
         }),
       }),
+      transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> =>
+        fn(db),
     } as unknown as Database;
 
     const r2Uploader = {
@@ -140,23 +142,25 @@ describe("prunePublicClipsForR2Budget", () => {
       select: () => ({
         from: () => ({
           where: () => ({
-            orderBy: async () => [
-              {
-                id: 1,
-                previewR2Key: "clips/public/2026/12/clip_1_v1.mp4",
-                previewSizeBytes: 400_000_000,
-              },
-              {
-                id: 2,
-                previewR2Key: "clips/public/2026/12/clip_2_v1.mp4",
-                previewSizeBytes: 350_000_000,
-              },
-              {
-                id: 3,
-                previewR2Key: "clips/public/2026/12/clip_3_v1.mp4",
-                previewSizeBytes: 300_000_000,
-              },
-            ],
+            orderBy: () => ({
+              limit: async () => [
+                {
+                  id: 1,
+                  previewR2Key: "clips/public/2026/12/clip_1_v1.mp4",
+                  previewSizeBytes: 400_000_000,
+                },
+                {
+                  id: 2,
+                  previewR2Key: "clips/public/2026/12/clip_2_v1.mp4",
+                  previewSizeBytes: 350_000_000,
+                },
+                {
+                  id: 3,
+                  previewR2Key: "clips/public/2026/12/clip_3_v1.mp4",
+                  previewSizeBytes: 300_000_000,
+                },
+              ],
+            }),
           }),
         }),
       }),
@@ -242,6 +246,8 @@ describe("recoverStaleRenderJobs", () => {
           },
         }),
       }),
+      transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> =>
+        fn(db),
     } as unknown as Database;
 
     const res = await recoverStaleRenderJobs(db, {

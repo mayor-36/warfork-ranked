@@ -72,7 +72,7 @@ When a cup has **Map Veto** enabled (`Ban-First` or `Pick-First`), each series r
 All Warfork Ranked Duel servers support map-pool, series-lock, and standalone coin-toss map veto votes so cup and pickup matches run smoothly across map changes:
 
 | Command | Where | What It Does |
-| :--- | :--- | :--- |
+| --- | --- | --- |
 | `callvote mappool <slug>` | Chat / Console | Switches the server to a cup's (or pickup's) map pool and enforces it across map changes. Use `callvote mappool default` to return to the default pool. |
 | `mappools` | Console | Prints the currently active map pool along with all available pool slugs and maps. |
 | `callvote series <bo1\|bo3\|bo5\|bo7>` | Chat / Console | Locks the two current duelists into the Arena across map changes, disables the challenger queue, blocks spectators from joining teams, and announces the running score after each map. |
@@ -91,7 +91,7 @@ All Warfork Ranked Duel servers support map-pool, series-lock, and standalone co
 Player commands (`join`, `leave`, `checkin`) require linking your Steam account first: sign in at [/profile](/profile), copy your `WFR-XXXX-XXXX` code, and run `/link code:<WFR-XXXX-XXXX>`.
 
 | Command | Who Can Use It | Description |
-| :--- | :--- | :--- |
+| --- | --- | --- |
 | `/cup list` | Anyone | Lists upcoming, open, and live Duel cups. |
 | `/cup info <cup>` | Anyone | Shows cup details with interactive **Register**, **Withdraw**, and **Check In** buttons. |
 | `/cup join <cup>` | Linked players | Registers you for the cup (or places you on the waitlist). |

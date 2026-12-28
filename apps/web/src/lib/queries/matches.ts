@@ -614,12 +614,18 @@ export async function getAvailableMatchMaps(
     db
       .select({ slug: maps.slug, displayName: maps.displayName })
       .from(maps)
-      .where(eq(maps.isActive, true))
+      .where(and(eq(maps.isActive, true), sql`'duel' = ANY(${maps.gametypes})`))
       .orderBy(asc(maps.slug)),
     db
       .selectDistinct({ mapName: matches.mapName })
       .from(matches)
-      .where(and(eq(matches.isHidden, false), notBotMatchCondition()))
+      .where(
+        and(
+          eq(matches.gametype, "duel"),
+          eq(matches.isHidden, false),
+          notBotMatchCondition(),
+        ),
+      )
       .orderBy(asc(matches.mapName)),
   ]);
 

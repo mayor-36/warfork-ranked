@@ -18,10 +18,13 @@ import {
 } from "../../../lib/admin/pageHelpers.js";
 import { requireAdminAuth } from "../../../lib/admin/session.js";
 import {
+  MAX_DEMO_UPLOAD_BYTES,
   MAX_MATCH_JSON_BYTES,
   stageUploadBuffer,
   validateDemoUpload,
 } from "../../../lib/admin/uploads.js";
+
+const MAX_MATCH_IMPORT_REQUEST_BYTES = 52 * 1024 * 1024;
 
 export const POST: APIRoute = async (context) => {
   const auth = await requireAdminAuth(context, "matches:import");
@@ -32,6 +35,10 @@ export const POST: APIRoute = async (context) => {
   const stagedFiles: string[] = [];
 
   try {
+    const contentLength = Number(context.request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_MATCH_IMPORT_REQUEST_BYTES) {
+      throw new Error("Match import request exceeds 52 MB maximum size.");
+    }
     const formData = await context.request.formData();
     assertValidFormCsrf(auth.session, formData);
 
@@ -71,6 +78,9 @@ export const POST: APIRoute = async (context) => {
 
       const demoFile = formData.get("demo");
       if (demoFile instanceof File && demoFile.size > 0) {
+        if (demoFile.size > MAX_DEMO_UPLOAD_BYTES) {
+          throw new Error("Demo file exceeds 50 MB maximum size.");
+        }
         const demoBuf = Buffer.from(await demoFile.arrayBuffer());
         const validatedDemo = validateDemoUpload(demoFile.name, demoBuf);
         const demoStagedFile = await stageUploadBuffer(
@@ -84,29 +94,33 @@ export const POST: APIRoute = async (context) => {
         paramsJson.demoOriginalFilename = validatedDemo.safeFilename;
       }
 
-      const [job] = await auth.db
-        .insert(adminJobs)
-        .values({
-          type: "match.ingest_manual",
-          status: "pending",
-          requestedBySteamId: auth.session.steamId,
-          paramsJson,
-        })
-        .returning({ id: adminJobs.id });
+      const job = await auth.db.transaction(async (tx) => {
+        const [inserted] = await tx
+          .insert(adminJobs)
+          .values({
+            type: "match.ingest_manual",
+            status: "pending",
+            requestedBySteamId: auth.session.steamId,
+            paramsJson,
+          })
+          .returning({ id: adminJobs.id });
 
-      await writeAuditLog(auth.db, {
-        actorSteamId: auth.session.steamId,
-        actorRole: auth.session.role,
-        action: "match.import_json",
-        targetType: "match",
-        targetId: parsedPayload.matchUuid,
-        payload: {
-          jobId: job?.id,
-          serverSlug: parsedPayload.serverSlug,
-          map: parsedPayload.map,
-          hasDemo: Boolean(paramsJson.demoStagedFile),
-        },
-        ipAddress: ip,
+        await writeAuditLog(tx, {
+          actorSteamId: auth.session.steamId,
+          actorRole: auth.session.role,
+          action: "match.import_json",
+          targetType: "match",
+          targetId: parsedPayload.matchUuid,
+          payload: {
+            jobId: inserted?.id,
+            serverSlug: parsedPayload.serverSlug,
+            map: parsedPayload.map,
+            hasDemo: Boolean(paramsJson.demoStagedFile),
+          },
+          ipAddress: ip,
+        });
+
+        return inserted;
       });
 
       return redirectWithStatus("/admin/matches", {

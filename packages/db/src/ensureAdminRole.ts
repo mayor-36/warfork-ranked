@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { createPool } from "./client.js";
 import { validatePgRoleName } from "./ensureReadOnlyRole.js";
 import { isMainModule, loadWorkspaceEnv } from "./env.js";
@@ -44,9 +45,10 @@ export async function ensureAdminWebRole(
   }
 
   const pool = createPool(options.databaseUrl, { statement_timeout: 30_000 });
-  const client = await pool.connect();
+  let client: PoolClient | undefined;
 
   try {
+    client = await pool.connect();
     await client.query("BEGIN");
     await client.query(
       "SELECT set_config('warfork.adm_user', $1, true), set_config('warfork.adm_pass', $2, true)",
@@ -97,13 +99,11 @@ export async function ensureAdminWebRole(
           'servers',
           'admin_users',
           'admin_sessions',
-          'admin_audit_logs',
           'admin_jobs',
           'player_bans',
           'player_moderation',
           'slur_rules',
           'slur_allowlist',
-          'moderation_events',
           'clip_permissions',
           'clip_render_presets',
           'clip_hud_assets',
@@ -113,7 +113,6 @@ export async function ensureAdminWebRole(
           'player_sessions',
           'player_profiles',
           'match_review_flags',
-          'discord_link_tokens',
           'discord_links',
           'pickup_mappools',
           'pickup_community_servers',
@@ -121,7 +120,6 @@ export async function ensureAdminWebRole(
           'competitions',
           'competition_admins',
           'competition_discord_channels',
-          'competition_event_deliveries',
           'cup_settings',
           'cup_registrations',
           'cup_matches',
@@ -139,6 +137,14 @@ export async function ensureAdminWebRole(
             );
           END IF;
         END LOOP;
+
+        -- Append-only audit logs: SELECT + INSERT only (no UPDATE/DELETE, S2-06)
+        IF to_regclass('public.admin_audit_logs') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, INSERT ON TABLE public.admin_audit_logs TO %I',
+            v_user
+          );
+        END IF;
 
         FOREACH seq IN ARRAY ARRAY[
           'matches_id_seq',
@@ -225,10 +231,12 @@ export async function ensureAdminWebRole(
     );
     return { status: "configured", role };
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
     throw err;
   } finally {
-    client.release();
+    client?.release();
     await pool.end();
   }
 }

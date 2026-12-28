@@ -83,7 +83,6 @@ bool WF_Mappools_IsValidMapSlug( const String &in mapSlug )
         uint8 ch = mapSlug[i];
         bool ok = ( ch >= 97 && ch <= 122 )
             || ( ch >= 48 && ch <= 57 )
-            || ch == 35 // '#' (e.g. #q3dm6)
             || ch == 45 // '-'
             || ch == 95; // '_'
         if ( !ok )

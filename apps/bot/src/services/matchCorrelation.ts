@@ -22,6 +22,8 @@ import {
 } from "@warfork-ranked/shared";
 import type { BotEnv } from "../env.js";
 import {
+  loadSlurContext,
+  resolveBotPlayerNames,
   resolveMapThumbnailUrl,
   resolvePlayerContexts,
 } from "./playerContext.js";
@@ -571,6 +573,9 @@ export async function loadMatchResultView(
       })
     : new Map<string, PlayerMatchRankSummary>();
 
+  const hasUnlinked = participantRows.some((p) => !p.steamId);
+  const slurCtx = hasUnlinked ? await loadSlurContext(db) : null;
+
   const participants: MatchResultParticipantView[] = participantRows.map((p) => {
     const ctx = p.steamId ? playerContexts.get(p.steamId) : undefined;
     const hist = p.steamId ? historyBySteam.get(p.steamId) : undefined;
@@ -578,10 +583,25 @@ export async function loadMatchResultView(
       ? (rankSummaries.get(p.steamId) ?? null)
       : null;
 
+    let escapedDisplayName = ctx?.escapedDisplayName;
+    if (!escapedDisplayName) {
+      const resolved = resolveBotPlayerNames({
+        player: {
+          latestName: p.nameClean,
+          latestNameRaw: p.nameRaw,
+        },
+        profile: null,
+        moderation: null,
+        slurRules: slurCtx?.rules ?? [],
+        slurAllowlist: slurCtx?.allowlist ?? [],
+      });
+      escapedDisplayName = resolved.escapedDisplayName;
+    }
+
     return {
       steamId: p.steamId,
       teamIndex: p.teamIndex,
-      escapedDisplayName: ctx?.escapedDisplayName ?? p.nameClean,
+      escapedDisplayName,
       score: p.score,
       frags: p.frags,
       deaths: p.deaths,

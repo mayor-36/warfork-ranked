@@ -358,16 +358,20 @@ function resolveIdentity(
 ): PublicPlayerIdentity | null {
   if (!steamId) return null;
   const row = rawNamesBySteam.get(steamId);
-  const fallbackRaw = row?.latestNameRaw ?? row?.latestName ?? steamId;
-  const fallbackClean = row?.latestName ?? steamId;
-  const resolved = modCtx.resolveIdentityName(steamId, fallbackRaw, fallbackClean);
   const profile = modCtx.getProfile(steamId);
   const isObscured = modCtx.isNameObscured(steamId);
   const profileHidden = modCtx.isProfileHidden(steamId);
+  const fallbackRaw = profileHidden
+    ? "[Redacted]"
+    : (row?.latestNameRaw ?? row?.latestName ?? steamId);
+  const fallbackClean = profileHidden
+    ? "[Redacted]"
+    : (row?.latestName ?? steamId);
+  const resolved = modCtx.resolveIdentityName(steamId, fallbackRaw, fallbackClean);
   return {
     steamId,
-    nameRaw: resolved.nameRaw,
-    nameClean: resolved.nameClean,
+    nameRaw: profileHidden ? "[Redacted]" : resolved.nameRaw,
+    nameClean: profileHidden ? "[Redacted]" : resolved.nameClean,
     countryCode:
       isObscured || profileHidden
         ? null

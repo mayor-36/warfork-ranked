@@ -266,9 +266,70 @@ String WF_Ranked_JsonEscape( const String &in input )
         {
             jsonOut += "\\u00" + WF_Ranked_HexDigit( int( ch >> 4 ) ) + WF_Ranked_HexDigit( int( ch & 15 ) );
         }
-        else
+        else if ( ch == 127 )
+        {
+            jsonOut += "?";
+        }
+        else if ( ch < 128 )
         {
             jsonOut += input.substr( i, 1 );
+        }
+        else
+        {
+            // S9-07: Validate multi-byte UTF-8 sequences so invalid high bytes never
+            // stall JSON parsing in the sidecar/worker.
+            bool validUtf8 = false;
+            uint seqLen = 1;
+            if ( ch >= 0xC2 && ch <= 0xDF && i + 1 < length )
+            {
+                uint8 b1 = input[i + 1];
+                if ( ( b1 & 0xC0 ) == 0x80 )
+                {
+                    validUtf8 = true;
+                    seqLen = 2;
+                }
+            }
+            else if ( ch >= 0xE0 && ch <= 0xEF && i + 2 < length )
+            {
+                uint8 b1 = input[i + 1];
+                uint8 b2 = input[i + 2];
+                if ( ( b1 & 0xC0 ) == 0x80 && ( b2 & 0xC0 ) == 0x80 )
+                {
+                    bool overlong = ( ch == 0xE0 && b1 < 0xA0 );
+                    bool surrogate = ( ch == 0xED && b1 >= 0xA0 );
+                    if ( !overlong && !surrogate )
+                    {
+                        validUtf8 = true;
+                        seqLen = 3;
+                    }
+                }
+            }
+            else if ( ch >= 0xF0 && ch <= 0xF4 && i + 3 < length )
+            {
+                uint8 b1 = input[i + 1];
+                uint8 b2 = input[i + 2];
+                uint8 b3 = input[i + 3];
+                if ( ( b1 & 0xC0 ) == 0x80 && ( b2 & 0xC0 ) == 0x80 && ( b3 & 0xC0 ) == 0x80 )
+                {
+                    bool overlong = ( ch == 0xF0 && b1 < 0x90 );
+                    bool tooHigh = ( ch == 0xF4 && b1 >= 0x90 );
+                    if ( !overlong && !tooHigh )
+                    {
+                        validUtf8 = true;
+                        seqLen = 4;
+                    }
+                }
+            }
+
+            if ( validUtf8 )
+            {
+                jsonOut += input.substr( i, seqLen );
+                i += seqLen - 1;
+            }
+            else
+            {
+                jsonOut += "?";
+            }
         }
     }
 

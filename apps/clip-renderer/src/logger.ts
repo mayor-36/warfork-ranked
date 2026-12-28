@@ -40,11 +40,19 @@ export function serializeError(err: unknown): {
       ...(sanitizedStack ? { stack: sanitizedStack } : {}),
     };
   }
+  let raw: string;
+  if (typeof err === "string") {
+    raw = err;
+  } else {
+    try {
+      raw = JSON.stringify(err) ?? String(err);
+    } catch {
+      raw = String(err);
+    }
+  }
   return {
     name: "Error",
-    message: sanitizeErrorMessage(
-      typeof err === "string" ? err : JSON.stringify(err),
-    ),
+    message: sanitizeErrorMessage(raw),
   };
 }
 

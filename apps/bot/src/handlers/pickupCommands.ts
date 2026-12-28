@@ -30,6 +30,30 @@ import {
   type UnrankedPickupGametype,
 } from "@warfork-ranked/shared";
 import { serializeError } from "../logger.js";
+
+const pickupServerLocks = new Map<number, Promise<void>>();
+
+async function withPickupServerLock<T>(
+  pickupId: number,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = pickupServerLocks.get(pickupId) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  pickupServerLocks.set(pickupId, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (pickupServerLocks.get(pickupId) === chained) {
+      pickupServerLocks.delete(pickupId);
+    }
+  }
+}
 import {
   buildCheckInMessage,
   buildMatchEndedEdit,
@@ -1725,44 +1749,56 @@ export async function handlePickupButtonInteraction(
         return;
       }
 
-      // Mutual reroll succeeded!
-      let serverInfo = await loadServerInfoById(ctx, res.pickup.serverId);
+      // Mutual reroll succeeded! Serialize RCON + embed updates per pickupId (S7-06).
       let serverWarning: string | null = null;
-      if (res.pickup.serverId !== null) {
-        const steamIds = res.players
-          .map((p) => p.steamId)
-          .filter((s): s is string => typeof s === "string" && s.length > 0);
-        const playerContexts = await resolvePlayerContexts(ctx.db, steamIds, {
-          region: res.pickup.region,
-        });
-        const p0 = res.players[0]!;
-        const p1 = res.players[1]!;
-        const rerollRes = await ctx.workerClient.rerollServer({
-          pickupId: res.pickup.id,
-          serverId: res.pickup.serverId,
-          mapSlug: res.newMap.slug,
-          playerNames: [
-            (p0.steamId ? playerContexts.get(p0.steamId)?.rconName : undefined) ??
-              "Player 1",
-            (p1.steamId ? playerContexts.get(p1.steamId)?.rconName : undefined) ??
-              "Player 2",
-          ],
-        });
-        if (rerollRes.server) {
-          serverInfo = rerollRes.server;
+      await withPickupServerLock(res.pickup.id, async () => {
+        const freshRows = await ctx.db
+          .select()
+          .from(pickupMatches)
+          .where(eq(pickupMatches.id, res.pickup.id))
+          .limit(1);
+        const latestPickup = freshRows[0] ?? res.pickup;
+        if (latestPickup.pickedMapSlug !== res.newMap.slug) {
+          // A newer reroll already superseded this map; skip stale RCON/embed overwrite.
+          return;
         }
-        if (rerollRes.warning) {
-          serverWarning = rerollRes.warning;
+        let serverInfo = await loadServerInfoById(ctx, latestPickup.serverId);
+        if (latestPickup.serverId !== null) {
+          const steamIds = res.players
+            .map((p) => p.steamId)
+            .filter((s): s is string => typeof s === "string" && s.length > 0);
+          const playerContexts = await resolvePlayerContexts(ctx.db, steamIds, {
+            region: latestPickup.region,
+          });
+          const p0 = res.players[0]!;
+          const p1 = res.players[1]!;
+          const rerollRes = await ctx.workerClient.rerollServer({
+            pickupId: latestPickup.id,
+            serverId: latestPickup.serverId,
+            mapSlug: res.newMap.slug,
+            playerNames: [
+              (p0.steamId ? playerContexts.get(p0.steamId)?.rconName : undefined) ??
+                "Player 1",
+              (p1.steamId ? playerContexts.get(p1.steamId)?.rconName : undefined) ??
+                "Player 2",
+            ],
+          });
+          if (rerollRes.server) {
+            serverInfo = rerollRes.server;
+          }
+          if (rerollRes.warning) {
+            serverWarning = rerollRes.warning;
+          }
         }
-      }
 
-      await editActiveMatchEmbeds(ctx, {
-        pickup: res.pickup,
-        players: res.players,
-        pickedMap: res.newMap,
-        maxRerolls: res.maxRerolls,
-        server: serverInfo,
-        serverWarning,
+        await editActiveMatchEmbeds(ctx, {
+          pickup: latestPickup,
+          players: res.players,
+          pickedMap: res.newMap,
+          maxRerolls: res.maxRerolls,
+          server: serverInfo,
+          serverWarning,
+        });
       });
 
       for (const origin of res.pickup.originChannelsJson) {

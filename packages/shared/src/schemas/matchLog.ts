@@ -136,15 +136,32 @@ export const matchLogSchema = z
       .min(1)
       .max(64)
       .regex(/^[a-z0-9][a-z0-9-]{0,63}$/i, "serverSlug contains unsafe characters"),
-    gametype: z.string().min(1).max(32),
-    gametypeVariant: z.string().min(1).max(64),
+    gametype: z
+      .string()
+      .min(1)
+      .max(32)
+      .refine(
+        // eslint-disable-next-line no-control-regex
+        (val) => !/[\x00-\x1f\x7f]/.test(val),
+        "gametype contains control characters",
+      ),
+    gametypeVariant: z
+      .string()
+      .min(1)
+      .max(64)
+      .refine(
+        // eslint-disable-next-line no-control-regex
+        (val) => !/[\x00-\x1f\x7f]/.test(val),
+        "gametypeVariant contains control characters",
+      ),
     map: z
       .string()
       .min(1)
       .max(64)
       .refine(
-        (val) => !/[\0/\\]/.test(val) && !val.includes(".."),
-        "map contains unsafe path characters",
+        // eslint-disable-next-line no-control-regex
+        (val) => !/[\x00-\x1f\x7f/\\]/.test(val) && !val.includes(".."),
+        "map contains unsafe path or control characters",
       ),
     startedAt: z.string().datetime({ offset: true }),
     endedAt: z.string().datetime({ offset: true }),
@@ -159,7 +176,8 @@ export const matchLogSchema = z
       .max(255)
       .refine(
         (val) =>
-          !/[\0/\\]/.test(val) &&
+          // eslint-disable-next-line no-control-regex
+          !/[\x00-\x1f\x7f/\\]/.test(val) &&
           !val.includes("..") &&
           !val.startsWith("."),
         "demoFilename must be a safe single filename",

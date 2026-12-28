@@ -37,7 +37,9 @@ export class TtlCache<T> {
     ttlMs: number = this.defaultTtlMs,
     nowMs: number = Date.now(),
   ): void {
-    if (this.store.size >= this.maxEntries) {
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.maxEntries) {
       for (const [k, entry] of this.store) {
         if (entry.expiresAtMs <= nowMs) {
           this.store.delete(k);

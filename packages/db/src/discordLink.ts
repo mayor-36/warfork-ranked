@@ -330,8 +330,43 @@ export async function sweepExpiredDiscordLinkTokens(
 }
 
 /**
+ * Atomically unlinks a Discord account by its Discord snowflake ID (Phase 4 `/unlink`)
+ * via `SECURITY DEFINER` `bot_unlink_discord_by_discord_id()`, enforcing the global
+ * matchmaking advisory lock, active-pickup refusal, queue cleanup, unconsumed token
+ * deletion, and `pg_notify`.
+ */
+export async function botUnlinkDiscordByDiscordId(
+  db: Pick<Database, "execute">,
+  discordUserId: string,
+): Promise<ScopedDiscordUnlinkResult> {
+  const trimmed = discordUserId.trim();
+  if (!DISCORD_SNOWFLAKE_REGEX.test(trimmed)) {
+    return {
+      status: "not_linked",
+      activePickupId: null,
+      discordUserId: null,
+      discordUsername: null,
+      removedQueueCount: 0,
+      affectedScopes: [],
+    };
+  }
+  const res = await db.execute(sql`
+    SELECT
+      status,
+      active_pickup_id,
+      discord_user_id,
+      discord_username,
+      removed_queue_count,
+      affected_scopes
+    FROM public.bot_unlink_discord_by_discord_id(${trimmed})
+  `);
+  return parseScopedUnlinkRow(extractRows(res)[0]);
+}
+
+/**
  * Unlinks a Discord account by its Discord snowflake ID (Phase 4 `/unlink`).
  * Returns the unlinked `steamId` if a binding existed, or `null` otherwise.
+ * Throws if the player is currently in an active pickup.
  */
 export async function unlinkDiscordAccountByDiscordId(
   db: Database,
@@ -341,9 +376,19 @@ export async function unlinkDiscordAccountByDiscordId(
   if (!DISCORD_SNOWFLAKE_REGEX.test(trimmed)) {
     return null;
   }
-  const deleted = await db
-    .delete(discordLinks)
+  const existing = await db
+    .select({ steamId: discordLinks.steamId })
+    .from(discordLinks)
     .where(eq(discordLinks.discordUserId, trimmed))
-    .returning({ steamId: discordLinks.steamId });
-  return deleted[0]?.steamId ?? null;
+    .limit(1);
+  const result = await botUnlinkDiscordByDiscordId(db, trimmed);
+  if (result.status === "in_active_pickup") {
+    throw new Error(
+      `Cannot unlink Discord account while in active pickup #${result.activePickupId ?? "unknown"}.`,
+    );
+  }
+  if (result.status === "unlinked") {
+    return existing[0]?.steamId ?? null;
+  }
+  return null;
 }

@@ -216,9 +216,11 @@ async function authorizeLinkedCompetitionHost(
 
 /**
  * Authorizes `/cup bind` and `/cup unbind`:
- * allowed for Discord `ManageChannels`/`ManageGuild`/`Administrator` admins,
- * competition creator, co-admins, or linked Warfork Ranked staff (`competitions:manage`).
- * Draft competitions are restricted strictly to creator, co-admins, or linked staff.
+ * - `bind`: ALWAYS requires Discord `ManageChannels`/`ManageGuild`/`Administrator`
+ *   in the target guild. For draft competitions, ALSO requires creator, co-admin,
+ *   or linked Warfork Ranked staff (`competitions:manage`).
+ * - `unbind`: allowed for Discord `ManageChannels` admins (for non-draft cups)
+ *   OR the cup creator, co-admins, or linked Warfork Ranked staff.
  */
 export async function authorizeCupBindUnbind(
   db: Pick<Database, "select">,
@@ -227,17 +229,54 @@ export async function authorizeCupBindUnbind(
     competition: Pick<Competition, "id" | "createdBySteamId" | "status">;
     memberPermissions: Readonly<PermissionsBitField> | null | undefined;
     ownerSteamIds: ReadonlySet<string>;
+    action?: "bind" | "unbind";
   },
 ): Promise<CupAuthResult> {
+  const action = params.action ?? "bind";
+  const hasChannelPerm = hasDiscordManageChannelsPermission(
+    params.memberPermissions,
+  );
+
+  if (action === "bind") {
+    if (!hasChannelPerm) {
+      return {
+        ok: false,
+        error:
+          "You need Discord **Manage Channels** (or Administrator) permission in this server to bind a cup to a channel.",
+      };
+    }
+
+    const hostAuth = await authorizeLinkedCompetitionHost(db, params);
+    if (params.competition.status === "draft") {
+      if (!hostAuth.ok) {
+        return {
+          ok: false,
+          error:
+            "Draft cups can only be bound by the creator, co-admins, or linked Warfork Ranked staff with Discord Manage Channels permission.",
+        };
+      }
+      return hostAuth;
+    }
+
+    if (hostAuth.ok) {
+      return hostAuth;
+    }
+
+    const linkedSteamId = await getLinkedSteamId(db, params.discordUserId);
+    return {
+      ok: true,
+      steamId: linkedSteamId ?? "",
+      via: "discord_admin",
+    };
+  }
+
+  // unbind: allow either host/staff or guild ManageChannels admin (non-draft)
   const hostAuth = await authorizeLinkedCompetitionHost(db, params);
   if (hostAuth.ok) {
     return hostAuth;
   }
 
-  if (
-    params.competition.status !== "draft" &&
-    hasDiscordManageChannelsPermission(params.memberPermissions)
-  ) {
+  if (params.competition.status !== "draft" && hasChannelPerm) {
     const linkedSteamId = await getLinkedSteamId(db, params.discordUserId);
     return {
       ok: true,
@@ -250,8 +289,8 @@ export async function authorizeCupBindUnbind(
     ok: false,
     error:
       params.competition.status === "draft"
-        ? "Draft cups can only be bound by the creator, co-admins, or linked Warfork Ranked staff."
-        : "You must be the cup creator, a co-admin, a Discord **Manage Channels** admin, or linked Warfork Ranked staff to bind/unbind channels.",
+        ? "Draft cups can only be unbound by the creator, co-admins, or linked Warfork Ranked staff."
+        : "You must be the cup creator, a co-admin, a Discord **Manage Channels** admin, or linked Warfork Ranked staff to unbind channels.",
   };
 }
 
@@ -388,6 +427,17 @@ export async function executeCupJoin(
       sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_reg:${comp.id}`}))`,
     );
 
+    const freshCompRows = await tx
+      .select({ status: competitions.status })
+      .from(competitions)
+      .where(eq(competitions.id, comp.id))
+      .limit(1);
+    const freshStatus = freshCompRows[0]?.status;
+    if (!freshStatus) {
+      return { kind: "not_found" as const };
+    }
+    const lockedComp = { ...comp, status: freshStatus };
+
     const settingsRows = await tx
       .select({
         maxPlayers: cupSettings.maxPlayers,
@@ -402,10 +452,13 @@ export async function executeCupJoin(
     }
 
     if (settings.bracketGeneratedAt !== null) {
-      return { kind: "bracket_locked" as const, comp };
+      return { kind: "bracket_locked" as const, comp: lockedComp };
     }
-    if (comp.status !== "registration" && comp.status !== "check_in") {
-      return { kind: "closed" as const, comp };
+    if (
+      lockedComp.status !== "registration" &&
+      lockedComp.status !== "check_in"
+    ) {
+      return { kind: "closed" as const, comp: lockedComp };
     }
 
     const existingRows = await tx
@@ -554,6 +607,17 @@ export async function executeCupLeave(
       sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_reg:${comp.id}`}))`,
     );
 
+    const freshCompRows = await tx
+      .select({ status: competitions.status })
+      .from(competitions)
+      .where(eq(competitions.id, comp.id))
+      .limit(1);
+    const freshStatus = freshCompRows[0]?.status;
+    if (!freshStatus) {
+      return { kind: "not_found" as const };
+    }
+    const lockedComp = { ...comp, status: freshStatus };
+
     const settingsRows = await tx
       .select({ bracketGeneratedAt: cupSettings.bracketGeneratedAt })
       .from(cupSettings)
@@ -565,14 +629,14 @@ export async function executeCupLeave(
     }
 
     if (settings.bracketGeneratedAt !== null) {
-      return { kind: "bracket_locked" as const, comp };
+      return { kind: "bracket_locked" as const, comp: lockedComp };
     }
     if (
-      comp.status !== "registration" &&
-      comp.status !== "check_in" &&
-      comp.status !== "check_in_closed"
+      lockedComp.status !== "registration" &&
+      lockedComp.status !== "check_in" &&
+      lockedComp.status !== "check_in_closed"
     ) {
-      return { kind: "closed" as const, comp };
+      return { kind: "closed" as const, comp: lockedComp };
     }
 
     const existingRows = await tx
@@ -690,6 +754,17 @@ export async function executeCupCheckIn(
       sql`SELECT pg_advisory_xact_lock(hashtext(${`cup_reg:${comp.id}`}))`,
     );
 
+    const freshCompRows = await tx
+      .select({ status: competitions.status })
+      .from(competitions)
+      .where(eq(competitions.id, comp.id))
+      .limit(1);
+    const freshStatus = freshCompRows[0]?.status;
+    if (!freshStatus) {
+      return { kind: "not_found" as const };
+    }
+    const lockedComp = { ...comp, status: freshStatus };
+
     const settingsRows = await tx
       .select({
         checkInOpensAt: cupSettings.checkInOpensAt,
@@ -705,10 +780,10 @@ export async function executeCupCheckIn(
     }
 
     if (settings.bracketGeneratedAt !== null) {
-      return { kind: "bracket_locked" as const, comp };
+      return { kind: "bracket_locked" as const, comp: lockedComp };
     }
-    if (comp.status !== "check_in") {
-      return { kind: "window_closed" as const, comp, settings };
+    if (lockedComp.status !== "check_in") {
+      return { kind: "window_closed" as const, comp: lockedComp, settings };
     }
 
     const existingRows = await tx
@@ -831,6 +906,7 @@ export async function executeCupBind(
     competition: comp,
     memberPermissions: params.memberPermissions,
     ownerSteamIds: ctx.env.adminOwnerSteamIds,
+    action: "bind",
   });
   if (!auth.ok) {
     return {
@@ -895,6 +971,7 @@ export async function executeCupUnbind(
     competition: comp,
     memberPermissions: params.memberPermissions,
     ownerSteamIds: ctx.env.adminOwnerSteamIds,
+    action: "unbind",
   });
   if (!auth.ok) {
     return {

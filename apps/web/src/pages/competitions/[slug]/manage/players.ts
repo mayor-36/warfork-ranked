@@ -1,5 +1,6 @@
 import type { APIRoute } from "astro";
 import { desc, eq, ilike, or } from "drizzle-orm";
+import { isValidSteamId64 } from "@warfork-ranked/shared";
 import { playerProfiles, players } from "@warfork-ranked/db";
 import {
   authorizeCompetitionManage,
@@ -72,6 +73,7 @@ export const GET: APIRoute = async (context) => {
   }
 
   const qLower = q.toLowerCase();
+  const isExactSteamIdQuery = isValidSteamId64(q);
   const modCtx = await loadPublicModerationContext(
     getDb(),
     rows.map((r) => r.steamId),
@@ -87,7 +89,11 @@ export const GET: APIRoute = async (context) => {
   for (const r of rows) {
     const isObscured = modCtx.isNameObscured(r.steamId);
     const isHidden = modCtx.isProfileHidden(r.steamId);
-    if ((isObscured || isHidden) && !r.steamId.toLowerCase().includes(qLower)) {
+    // Exclude hide_profile banned accounts unless queried by exact 17-digit SteamID64 (S4-03)
+    if (isHidden && !isExactSteamIdQuery) {
+      continue;
+    }
+    if (isObscured && !isExactSteamIdQuery && !r.steamId.toLowerCase().includes(qLower)) {
       continue;
     }
     const resolved = modCtx.resolveIdentityName(
@@ -100,10 +106,17 @@ export const GET: APIRoute = async (context) => {
       r.latestNameRaw || r.latestName || r.steamId,
       r.latestName || r.steamId,
     );
+    // Prevent leaking slur-redacted names via substring search matches
+    if (
+      (resolved.isSlurRedacted || resolvedLatest.isSlurRedacted) &&
+      !r.steamId.toLowerCase().includes(qLower)
+    ) {
+      continue;
+    }
     items.push({
       steamId: r.steamId,
-      displayName: resolved.nameClean,
-      latestName: resolvedLatest.nameClean,
+      displayName: isHidden ? "[Redacted]" : resolved.nameClean,
+      latestName: isHidden ? "[Redacted]" : resolvedLatest.nameClean,
       preferredNameClean:
         isObscured || isHidden ? null : (r.preferredNameClean ?? null),
     });

@@ -22,7 +22,14 @@ const map = sanitizeSearchQuery(params.get("map"), 64);
 const player = sanitizeSearchQuery(params.get("player"), 64);
 const weapon = sanitizeSearchQuery(params.get("weapon"), 64);
 const region = sanitizeSearchQuery(params.get("region"), 32);
-const notice = params.get("notice");
+const CLIP_INDEX_NOTICES: Readonly<Record<string, string>> = {
+  clip_hidden: "Clip hidden.",
+};
+const rawNotice = params.get("notice");
+const notice =
+  rawNotice && Object.prototype.hasOwnProperty.call(CLIP_INDEX_NOTICES, rawNotice)
+    ? CLIP_INDEX_NOTICES[rawNotice]
+    : null;
 
 const db = getDb();
 const [options, result] = await Promise.all([

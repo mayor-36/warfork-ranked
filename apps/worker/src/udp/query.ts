@@ -146,7 +146,19 @@ function isSameIpAddress(a: string, b: string): boolean {
   return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
-function parseNonNegativeInt(raw: string | null, fallback: number): number {
+const MAX_PG_INT4 = 2_147_483_647;
+const MIN_PG_INT4 = -2_147_483_648;
+
+function clampInt32(value: number, min = MIN_PG_INT4, max = MAX_PG_INT4): number {
+  if (!Number.isFinite(value)) return min > 0 ? min : 0;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
+function parseNonNegativeInt(
+  raw: string | null,
+  fallback: number,
+  max = 256,
+): number {
   if (raw === null) {
     return fallback;
   }
@@ -154,7 +166,7 @@ function parseNonNegativeInt(raw: string | null, fallback: number): number {
   if (!Number.isInteger(parsed) || parsed < 0) {
     return fallback;
   }
-  return parsed;
+  return Math.min(max, parsed);
 }
 
 /**
@@ -241,9 +253,10 @@ export function parseStatusResponse(buffer: Buffer): ParsedServerStatus {
     }
 
     const boundedRawName = rawName.slice(0, MAX_UDP_PLAYER_NAME_LENGTH);
-    const score = Number.parseInt(scoreStr, 10);
-    const ping = Number.parseInt(pingStr, 10);
-    const team = teamStr !== undefined ? Number.parseInt(teamStr, 10) : null;
+    const score = clampInt32(Number.parseInt(scoreStr, 10));
+    const ping = clampInt32(Number.parseInt(pingStr, 10), 0, 9999);
+    const team =
+      teamStr !== undefined ? clampInt32(Number.parseInt(teamStr, 10), 0, 16) : null;
 
     players.push({
       score,
@@ -526,6 +539,9 @@ export async function sendRconCommand(
       if (!isSameIpAddress(rinfo.address, targetIp) || rinfo.port !== port) {
         return;
       }
+      if (msg.length > MAX_UDP_PACKET_BYTES || !hasOobPrefix(msg)) {
+        return;
+      }
       const response = parseRconResponse(msg);
       const rconError = detectRconErrorResponse(response);
       if (rconError) {
@@ -590,8 +606,11 @@ export async function pollActiveServersUdp(
     .where(and(eq(servers.isActive, true), isNull(servers.archivedAt)));
 
   const outcomes: PollUdpServerOutcome[] = [];
+  const POLL_CONCURRENCY = 8;
 
-  for (const server of activeServers) {
+  const pollOne = async (
+    server: (typeof activeServers)[number],
+  ): Promise<PollUdpServerOutcome | null> => {
     try {
       const result = await queryFn(server.host, server.udpPort, timeoutMs);
       const polledAt = now();
@@ -678,14 +697,14 @@ export async function pollActiveServersUdp(
         });
       }
 
-      outcomes.push({
+      return {
         serverId: server.id,
         slug: server.slug,
         host: server.host,
         udpPort: server.udpPort,
         polledAt,
         result,
-      });
+      };
     } catch (err: unknown) {
       logger.error("udp_server_poll_error", {
         serverId: server.id,
@@ -694,6 +713,17 @@ export async function pollActiveServersUdp(
         udpPort: server.udpPort,
         error: serializeError(err),
       });
+      return null;
+    }
+  };
+
+  for (let i = 0; i < activeServers.length; i += POLL_CONCURRENCY) {
+    const chunk = activeServers.slice(i, i + POLL_CONCURRENCY);
+    const settled = await Promise.allSettled(chunk.map((srv) => pollOne(srv)));
+    for (const item of settled) {
+      if (item.status === "fulfilled" && item.value !== null) {
+        outcomes.push(item.value);
+      }
     }
   }
 

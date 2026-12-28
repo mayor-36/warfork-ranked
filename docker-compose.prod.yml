@@ -16,8 +16,8 @@ services:
       - pg_data:/var/lib/postgresql/data
     read_only: true
     tmpfs:
-      - /tmp
-      - /var/run/postgresql
+      - /tmp:noexec,nosuid,nodev,size=32m
+      - /var/run/postgresql:noexec,nosuid,nodev,size=16m
     cap_drop:
       - ALL
     cap_add:
@@ -38,7 +38,7 @@ services:
       retries: 10
       start_period: 5s
     networks:
-      - internal
+      - backend
 
   migrate:
     build:
@@ -77,7 +77,7 @@ services:
       - "node packages/db/dist/migrate.js && node packages/db/dist/seed.js && node packages/db/dist/ensureReadOnlyRole.js && node packages/db/dist/ensureAdminRole.js && node packages/db/dist/ensurePlayerRole.js && node packages/db/dist/ensureBotRole.js && node packages/db/dist/ensureWorkerRole.js && node packages/db/dist/ensureClipRendererRole.js"
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=16m
+      - /tmp:noexec,nosuid,nodev,size=16m
     cap_drop:
       - ALL
     security_opt:
@@ -86,7 +86,7 @@ services:
     pids_limit: 64
     logging: *default-logging
     networks:
-      - internal
+      - backend
 
   web:
     build:
@@ -123,7 +123,7 @@ services:
       - admin_uploads:/var/lib/warfork-ranked/uploads
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=32m
+      - /tmp:noexec,nosuid,nodev,size=32m
     cap_drop:
       - ALL
     security_opt:
@@ -132,7 +132,8 @@ services:
     pids_limit: 128
     logging: *default-logging
     networks:
-      - internal
+      - edge
+      - backend
 
   worker:
     build:
@@ -192,16 +193,23 @@ services:
       - admin_uploads:/var/lib/warfork-ranked/uploads
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=32m
+      - /tmp:noexec,nosuid,nodev,size=32m
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.INTERNAL_API_PORT || '4322') + '/api/internal/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     mem_limit: 512m
     pids_limit: 128
     logging: *default-logging
     networks:
-      internal:
+      edge:
+      backend:
       bot_worker:
         aliases:
           - worker-bot
@@ -218,9 +226,9 @@ services:
       migrate:
         condition: service_completed_successfully
       web:
-        condition: service_started
+        condition: service_healthy
       worker:
-        condition: service_started
+        condition: service_healthy
     environment:
       NODE_ENV: production
       DATABASE_URL: postgresql://${POSTGRES_BOT_USER:-warfork_bot}:${POSTGRES_BOT_PASSWORD:?POSTGRES_BOT_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-warfork_ranked}
@@ -235,7 +243,7 @@ services:
       ADMIN_OWNER_STEAM_IDS: ${ADMIN_OWNER_STEAM_IDS:-}
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=16m
+      - /tmp:noexec,nosuid,nodev,size=16m
     cap_drop:
       - ALL
     security_opt:
@@ -244,7 +252,7 @@ services:
     pids_limit: 64
     logging: *default-logging
     networks:
-      - internal
+      - backend
       - bot_worker
 
   clip-renderer:
@@ -286,18 +294,18 @@ services:
       - no-new-privileges:true
     stop_grace_period: 30s
     healthcheck:
-      test: ["CMD-SHELL", "test -x /opt/warfork-client/warfork.x86_64 && kill -0 1"]
+      test: ["CMD-SHELL", "test -x /opt/warfork-client/warfork.x86_64 && find /tmp/clip-renderer-healthy -mmin -2 2>/dev/null | grep -q ."]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 30s
     cpus: "2.5"
     mem_limit: 3g
     pids_limit: 256
     shm_size: 512m
     logging: *default-logging
     networks:
-      - internal
+      - backend
 
   caddy:
     image: caddy:2-alpine
@@ -319,18 +327,24 @@ services:
       - caddy_config:/config
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=16m
+      - /tmp:noexec,nosuid,nodev,size=16m
     cap_drop:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2019/config/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     mem_limit: 256m
     pids_limit: 128
     logging: *default-logging
     networks:
-      - internal
+      - edge
 
   bearlytics:
     image: ghcr.io/hermanmartinus/bearlytics@sha256:06f83ae4ddd1cc6ecc87a1da4632078e3d39d9fee3521884ed62aa959f841b15
@@ -353,7 +367,7 @@ services:
       - bearlytics_data:/app/data
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=32m
+      - /tmp:noexec,nosuid,nodev,size=32m
     cap_drop:
       - ALL
     security_opt:
@@ -368,10 +382,12 @@ services:
       retries: 3
       start_period: 15s
     networks:
-      - internal
+      - edge
 
 networks:
-  internal:
+  edge:
+    driver: bridge
+  backend:
     driver: bridge
   bot_worker:
     driver: bridge

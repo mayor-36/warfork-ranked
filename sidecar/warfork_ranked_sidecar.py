@@ -711,6 +711,7 @@ class InstanceRuntime:
     last_veto_events_poll_ts: float = field(default_factory=lambda: float("-inf"))
     veto_event_retries: dict[str, RetryState] = field(default_factory=dict)
     mod_event_retry: RetryState = field(default_factory=RetryState)
+    mod_event_partial: dict[str, int] = field(default_factory=dict)
     sent_files: list[str] = field(default_factory=list)
     sent_set: set[str] = field(default_factory=set)
     retries: dict[str, RetryState] = field(default_factory=dict)
@@ -1386,21 +1387,35 @@ class SidecarRunner:
         for fpath in files:
             try:
                 if fpath.stat().st_size > MAX_MATCHLOG_BYTES:
+                    rt.mod_event_partial.pop(fpath.name, None)
                     corrupt_files.append(fpath)
                     continue
                 with open(fpath, "rb") as fh:
                     raw_evt_bytes = fh.read(MAX_MATCHLOG_BYTES + 1)
                 if len(raw_evt_bytes) > MAX_MATCHLOG_BYTES:
+                    rt.mod_event_partial.pop(fpath.name, None)
                     corrupt_files.append(fpath)
                     continue
-                parsed = json.loads(raw_evt_bytes.decode("utf-8"))
+                try:
+                    decoded = raw_evt_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    decoded = raw_evt_bytes.decode("utf-8", errors="replace")
+                parsed = json.loads(decoded)
                 if isinstance(parsed, dict):
+                    rt.mod_event_partial.pop(fpath.name, None)
                     batch_events.append(parsed)
                     valid_files.append(fpath)
                 else:
+                    rt.mod_event_partial.pop(fpath.name, None)
                     corrupt_files.append(fpath)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                corrupt_files.append(fpath)
+            except (OSError, json.JSONDecodeError):
+                # S9-08: Allow partial-write retries before quarantining
+                attempts = rt.mod_event_partial.get(fpath.name, 0) + 1
+                if attempts <= MAX_PARTIAL_JSON_RETRIES:
+                    rt.mod_event_partial[fpath.name] = attempts
+                else:
+                    rt.mod_event_partial.pop(fpath.name, None)
+                    corrupt_files.append(fpath)
 
         for bad in corrupt_files:
             self._quarantine_file(bad, rt.mod_events_dir / "rejected")
@@ -1594,13 +1609,29 @@ class SidecarRunner:
                     self._quarantine_matchlog(rt, entry, present_names, now_val)
                     continue
 
-                parsed_payload = json.loads(raw_bytes.decode("utf-8"))
+                try:
+                    decoded_text = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    # S9-07: If strict UTF-8 fails after partial-write checks, replace invalid bytes
+                    if retry is not None and retry.partial_attempts >= MAX_PARTIAL_JSON_RETRIES:
+                        decoded_text = raw_bytes.decode("utf-8", errors="replace")
+                    else:
+                        raise
+                parsed_payload = json.loads(decoded_text)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 state = retry or RetryState()
                 state.partial_attempts += 1
                 if state.partial_attempts <= MAX_PARTIAL_JSON_RETRIES:
                     state.next_retry_ts = now_val + PARTIAL_JSON_RETRY_SEC
                     rt.retries[filename] = state
+                elif state.partial_attempts >= MAX_PARTIAL_JSON_RETRIES + 5:
+                    log.error(
+                        "[%s] Quarantining permanently unreadable matchlog %s (%s)",
+                        rt.config.slug,
+                        filename,
+                        exc,
+                    )
+                    self._quarantine_matchlog(rt, entry, present_names, now_val)
                 else:
                     delay = self._schedule_backoff(rt, filename, now_val)
                     log.warning(
@@ -1672,6 +1703,9 @@ class SidecarRunner:
                     atomic_write_text(rt.ranked_dir / "match_result.dat", result_text)
                     rt.mark_sent(filename, present_names=present_names)
                     ingested_any = True
+                    # S9-06: Force-refresh cup_assignment right after match ingest so
+                    # completed cup series clear promptly before the next warmup tick.
+                    self.sync_cup_assignment(rt, force=True, now_mono=now_val)
                     log.info(
                         "[%s] Ingested match %s (ranked=%s)",
                         rt.config.slug,
@@ -1793,10 +1827,19 @@ class SidecarRunner:
         unix_val = int(time.time()) if now_unix is None else now_unix
 
         for rt in self.runtimes:
-            self.flush_moderation_events(rt, now_mono=mono_val)
-            if (mono_val - rt.last_veto_events_poll_ts) >= self.config.poll_veto_events_interval_sec:
-                self.poll_veto_events(rt, now_mono=mono_val)
-            self.poll_instance_matchlogs(rt, now_mono=mono_val, now_unix=unix_val)
+            try:
+                self.flush_moderation_events(rt, now_mono=mono_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error flushing moderation events: %s", rt.config.slug, exc)
+            try:
+                if (mono_val - rt.last_veto_events_poll_ts) >= self.config.poll_veto_events_interval_sec:
+                    self.poll_veto_events(rt, now_mono=mono_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error polling veto events: %s", rt.config.slug, exc)
+            try:
+                self.poll_instance_matchlogs(rt, now_mono=mono_val, now_unix=unix_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error polling matchlogs: %s", rt.config.slug, exc)
 
         for rt in self.runtimes:
             if self._is_sync_due(

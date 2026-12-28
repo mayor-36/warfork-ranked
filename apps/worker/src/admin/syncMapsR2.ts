@@ -39,6 +39,7 @@ export interface SyncMapsR2Result {
 export function findMatchingPk3Object(
   slug: string,
   pk3Objects: readonly R2ObjectSummary[],
+  allKnownSlugs?: ReadonlySet<string>,
 ): R2ObjectSummary | null {
   const cleanSlug = slug.trim().toLowerCase();
   if (!cleanSlug) {
@@ -55,11 +56,28 @@ export function findMatchingPk3Object(
       if (!base.endsWith(".pk3")) {
         return false;
       }
-      return (
-        base === exactDirect ||
-        base === exactPrefixed ||
-        base.startsWith(versionPrefix)
-      );
+      if (base === exactDirect || base === exactPrefixed) {
+        return true;
+      }
+      if (!base.startsWith(versionPrefix)) {
+        return false;
+      }
+      // Prevent sibling slug prefix collisions (e.g. `wfdm1` matching `map_wfdm1_pro.pk3`
+      // when `wfdm1_pro` is its own registered map slug).
+      if (allKnownSlugs) {
+        for (const other of allKnownSlugs) {
+          if (other.length > cleanSlug.length && other.startsWith(`${cleanSlug}_`)) {
+            if (
+              base === `${other}.pk3` ||
+              base === `map_${other}.pk3` ||
+              base.startsWith(`map_${other}_`)
+            ) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
     })
     .sort((a, b) => a.key.localeCompare(b.key));
 
@@ -108,16 +126,23 @@ export async function syncMapsWithR2(
   const linkedThumbnails: string[] = [];
   let unchanged = 0;
 
+  const allKnownSlugs = new Set(
+    mapRows.map((row) => row.slug.trim().toLowerCase()).filter(Boolean),
+  );
+
   for (const mapRow of mapRows) {
     const slug = mapRow.slug.trim().toLowerCase();
     const updates: Partial<typeof maps.$inferInsert> = {};
     let changed = false;
 
-    // 1. Link basewf/*.pk3 if present in R2
-    const matchedPk3 = findMatchingPk3Object(slug, pk3Objects);
+    // 1. Link basewf/*.pk3 if present in R2 (also re-sync if size changed in R2)
+    const matchedPk3 = findMatchingPk3Object(slug, pk3Objects, allKnownSlugs);
     if (
       matchedPk3 &&
-      (mapRow.pk3R2Key !== matchedPk3.key || !mapRow.pk3Sha256 || !mapRow.pk3Filename)
+      (mapRow.pk3R2Key !== matchedPk3.key ||
+        !mapRow.pk3Sha256 ||
+        !mapRow.pk3Filename ||
+        (matchedPk3.size > 0 && mapRow.pk3SizeBytes !== matchedPk3.size))
     ) {
       const body = await deps.r2Uploader.downloadObject(matchedPk3.key);
       const sha256 = createHash("sha256").update(body).digest("hex");

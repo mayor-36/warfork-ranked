@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { createPool } from "./client.js";
 import { isMainModule, loadWorkspaceEnv } from "./env.js";
 
@@ -50,9 +51,10 @@ export async function ensureReadOnlyWebRole(
   }
 
   const pool = createPool(options.databaseUrl, { statement_timeout: 30_000 });
-  const client = await pool.connect();
+  let client: PoolClient | undefined;
 
   try {
+    client = await pool.connect();
     await client.query("BEGIN");
     await client.query(
       "SELECT set_config('warfork.ro_user', $1, true), set_config('warfork.ro_pass', $2, true)",
@@ -144,22 +146,14 @@ export async function ensureReadOnlyWebRole(
           END IF;
         END LOOP;
 
-        -- Permissive SELECT RLS policies on RLS-enabled public tables
+        -- Permissive SELECT RLS policies on non-draft RLS-enabled public tables
         FOREACH tbl IN ARRAY ARRAY[
           'player_profiles',
           'clips',
-          'clip_render_jobs',
-          'competition_admins',
-          'cup_settings',
-          'cup_registrations',
-          'cup_matches',
-          'cup_match_games',
-          'cup_vods',
-          'cup_ceremonial_dm',
-          'cup_ceremonial_dm_results',
-          'cup_match_vetoes'
+          'clip_render_jobs'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_web_select', tbl);
             EXECUTE format(
               'CREATE POLICY %I ON public.%I FOR SELECT TO %I USING (true)',
@@ -171,12 +165,38 @@ export async function ensureReadOnlyWebRole(
         END LOOP;
 
         IF to_regclass('public.competitions') IS NOT NULL THEN
+          EXECUTE 'ALTER TABLE public.competitions ENABLE ROW LEVEL SECURITY';
           EXECUTE 'DROP POLICY IF EXISTS competitions_web_select ON public.competitions';
           EXECUTE format(
             'CREATE POLICY competitions_web_select ON public.competitions FOR SELECT TO %I USING (status <> ''draft'')',
             v_user
           );
         END IF;
+
+        -- Draft-guarded SELECT RLS policies on all child competition/cup tables (S2-03, G2-XB-02)
+        FOREACH tbl IN ARRAY ARRAY[
+          'competition_admins',
+          'cup_settings',
+          'cup_registrations',
+          'cup_matches',
+          'cup_match_games',
+          'cup_vods',
+          'cup_ceremonial_dm',
+          'cup_ceremonial_dm_results',
+          'cup_match_vetoes'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_web_select', tbl);
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I FOR SELECT TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND c.status <> ''draft''))',
+              tbl || '_web_select',
+              tbl,
+              v_user,
+              tbl
+            );
+          END IF;
+        END LOOP;
 
         -- Column-level SELECT restrictions for tables containing staff-only fields
         IF to_regclass('public.servers') IS NOT NULL THEN
@@ -261,10 +281,12 @@ export async function ensureReadOnlyWebRole(
     );
     return { status: "configured", role };
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
     throw err;
   } finally {
-    client.release();
+    client?.release();
     await pool.end();
   }
 }

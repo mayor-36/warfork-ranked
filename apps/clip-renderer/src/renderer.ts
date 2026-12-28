@@ -4,7 +4,8 @@ import {
   parseDemoEvents,
   type ClipExportTier,
 } from "@warfork-ranked/shared";
-import type { Database } from "@warfork-ranked/db";
+import { eq } from "drizzle-orm";
+import { matches, type Database } from "@warfork-ranked/db";
 import { syncPersistentAssetsFromDb } from "./assets.js";
 import { encodeCapturedClip, RENDER_TIER_SPECS } from "./encoder.js";
 import type { ClipRendererEnv } from "./env.js";
@@ -80,7 +81,40 @@ export async function executeRenderJob(
       logger,
     });
 
-    const demoBytes = await deps.r2Client.downloadObject(job.match.demoR2Key);
+    const freshKeyRows = await deps.db
+      .select({ demoR2Key: matches.demoR2Key })
+      .from(matches)
+      .where(eq(matches.id, job.match.id))
+      .limit(1)
+      .catch(() => []);
+    let activeDemoKey = freshKeyRows[0]?.demoR2Key ?? job.match.demoR2Key;
+    let demoBytes: Buffer;
+    try {
+      demoBytes = await deps.r2Client.downloadObject(activeDemoKey);
+    } catch (dlErr: unknown) {
+      const e = dlErr as {
+        name?: string;
+        Code?: string;
+        code?: string;
+        $metadata?: { httpStatusCode?: number };
+      };
+      const isNotFound =
+        e?.name === "NoSuchKey" ||
+        e?.Code === "NoSuchKey" ||
+        e?.code === "NoSuchKey" ||
+        e?.$metadata?.httpStatusCode === 404;
+      if (!isNotFound) throw dlErr;
+      const retryRows = await deps.db
+        .select({ demoR2Key: matches.demoR2Key })
+        .from(matches)
+        .where(eq(matches.id, job.match.id))
+        .limit(1)
+        .catch(() => []);
+      const retryKey = retryRows[0]?.demoR2Key;
+      if (!retryKey || retryKey === activeDemoKey) throw dlErr;
+      activeDemoKey = retryKey;
+      demoBytes = await deps.r2Client.downloadObject(activeDemoKey);
+    }
     const localDemoPath = join(jobScratchDir, "source.wfdz22");
     await writeFile(localDemoPath, demoBytes);
 

@@ -271,54 +271,68 @@ export async function ingestMatch(
     const winnerTeam = determineWinnerTeam(match);
 
     // 5. Upsert players & player_aliases for every human participant with valid SteamID64
-    // (never creates player rows for bots)
+    // in deterministic sorted order to prevent cross-region deadlocks (S5-09).
     const humanSteamIdSet = new Set<string>();
+    const sortedHumanParticipants: Array<{
+      steamId: string;
+      rawName: string;
+      cleanName: string;
+    }> = [];
     for (const team of match.teams) {
       for (const participant of team.players) {
         if (participant.isBot || participant.steamId === null) {
           continue;
         }
         humanSteamIdSet.add(participant.steamId);
-
-        const cleanName = resolveCleanPlayerName(participant.rawName);
-
-        await tx
-          .insert(players)
-          .values({
-            steamId: participant.steamId,
-            latestName: cleanName,
-            latestNameRaw: participant.rawName,
-            firstSeenAt: startedAt,
-            lastSeenAt: endedAt,
-          })
-          .onConflictDoUpdate({
-            target: players.steamId,
-            set: {
-              latestName: sql`CASE WHEN excluded.last_seen_at >= ${players.lastSeenAt} THEN excluded.latest_name ELSE ${players.latestName} END`,
-              latestNameRaw: sql`CASE WHEN excluded.last_seen_at >= ${players.lastSeenAt} THEN excluded.latest_name_raw ELSE ${players.latestNameRaw} END`,
-              firstSeenAt: sql`LEAST(${players.firstSeenAt}, excluded.first_seen_at)`,
-              lastSeenAt: sql`GREATEST(${players.lastSeenAt}, excluded.last_seen_at)`,
-            },
-          });
-
-        await tx
-          .insert(playerAliases)
-          .values({
-            steamId: participant.steamId,
-            name: cleanName,
-            nameRaw: participant.rawName,
-            firstUsedAt: startedAt,
-            lastUsedAt: endedAt,
-          })
-          .onConflictDoUpdate({
-            target: [playerAliases.steamId, playerAliases.nameRaw],
-            set: {
-              name: cleanName,
-              firstUsedAt: sql`LEAST(${playerAliases.firstUsedAt}, excluded.first_used_at)`,
-              lastUsedAt: sql`GREATEST(${playerAliases.lastUsedAt}, excluded.last_used_at)`,
-            },
-          });
+        sortedHumanParticipants.push({
+          steamId: participant.steamId,
+          rawName: participant.rawName,
+          cleanName: resolveCleanPlayerName(participant.rawName),
+        });
       }
+    }
+    sortedHumanParticipants.sort(
+      (a, b) =>
+        a.steamId.localeCompare(b.steamId) ||
+        a.rawName.localeCompare(b.rawName),
+    );
+    for (const participant of sortedHumanParticipants) {
+      await tx
+        .insert(players)
+        .values({
+          steamId: participant.steamId,
+          latestName: participant.cleanName,
+          latestNameRaw: participant.rawName,
+          firstSeenAt: startedAt,
+          lastSeenAt: endedAt,
+        })
+        .onConflictDoUpdate({
+          target: players.steamId,
+          set: {
+            latestName: sql`CASE WHEN excluded.last_seen_at >= ${players.lastSeenAt} THEN excluded.latest_name ELSE ${players.latestName} END`,
+            latestNameRaw: sql`CASE WHEN excluded.last_seen_at >= ${players.lastSeenAt} THEN excluded.latest_name_raw ELSE ${players.latestNameRaw} END`,
+            firstSeenAt: sql`LEAST(${players.firstSeenAt}, excluded.first_seen_at)`,
+            lastSeenAt: sql`GREATEST(${players.lastSeenAt}, excluded.last_seen_at)`,
+          },
+        });
+
+      await tx
+        .insert(playerAliases)
+        .values({
+          steamId: participant.steamId,
+          name: participant.cleanName,
+          nameRaw: participant.rawName,
+          firstUsedAt: startedAt,
+          lastUsedAt: endedAt,
+        })
+        .onConflictDoUpdate({
+          target: [playerAliases.steamId, playerAliases.nameRaw],
+          set: {
+            name: participant.cleanName,
+            firstUsedAt: sql`LEAST(${playerAliases.firstUsedAt}, excluded.first_used_at)`,
+            lastUsedAt: sql`GREATEST(${playerAliases.lastUsedAt}, excluded.last_used_at)`,
+          },
+        });
     }
 
     // 6. Atomic insert into matches with ON CONFLICT DO NOTHING on (server_id, match_uuid)
@@ -768,14 +782,35 @@ export async function ingestMatch(
 
   if (ingestResult.status === "ingested") {
     if (needsXpReplay) {
-      const xpReplay = await recalculateXp(db, {
-        gametype: match.gametype,
-        seasonId,
-        targetMatchId: ingestResult.matchId,
-      });
-      ingestResult.xpDeltas = xpReplay.targetMatchXpDeltas ?? [];
+      let lastXpErr: unknown = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const xpReplay = await recalculateXp(db, {
+            gametype: match.gametype,
+            seasonId,
+            targetMatchId: ingestResult.matchId,
+          });
+          ingestResult.xpDeltas = xpReplay.targetMatchXpDeltas ?? [];
+          lastXpErr = null;
+          break;
+        } catch (err: unknown) {
+          lastXpErr = err;
+          options.logger?.error("post_commit_xp_replay_error", {
+            matchId: ingestResult.matchId,
+            attempt,
+            error: serializeError(err),
+          });
+        }
+      }
+      if (lastXpErr) {
+        options.logger?.error("post_commit_xp_replay_exhausted", {
+          matchId: ingestResult.matchId,
+          error: serializeError(lastXpErr),
+        });
+      }
     }
-    invalidateRatingsSnapshotCache(ingestResult.region);
+    // Invalidate all regional snapshot caches so global XP updates propagate across regions (S5-15)
+    invalidateRatingsSnapshotCache();
     if (
       ingestResult.winnerTeam !== null &&
       match.gametype === "duel" &&

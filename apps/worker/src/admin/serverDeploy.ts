@@ -150,57 +150,77 @@ export async function testServerConnection(
 
   const client = (options.createDeployClient ?? createDeploySftpClient)();
   try {
-    const baseConnect = await resolveSftpConnectConfig(
-      { ...sftpAuth, strictHostKey: false },
-      server,
-      logger,
-    );
-
     const expectedVerifier = expectedFingerprint
       ? createHostKeyVerifier(expectedFingerprint)
       : null;
+
+    if (!expectedFingerprint) {
+      // Unpinned probe (S6-01): NEVER send real credentials (privateKey/password) to an
+      // untrusted host. Capture the presented SHA-256 fingerprint during KEX and immediately
+      // return false from hostVerifier so ssh2 aborts before ssh-userauth begins.
+      const host = server.host;
+      const port = server.sftpPort ?? sftpAuth.port ?? 22;
+      const username = server.sftpUsername ?? sftpAuth.username ?? "probe";
+      try {
+        await client.connect({
+          host,
+          port,
+          username,
+          readyTimeout: 10_000,
+          hostHash: "sha256",
+          hostVerifier: (hashedKey: string) => {
+            presentedFingerprint = formatSha256Fingerprint(hashedKey);
+            return false;
+          },
+        });
+      } catch (probeErr: unknown) {
+        if (!presentedFingerprint) {
+          throw probeErr;
+        }
+      }
+
+      return {
+        serverSlug: server.slug,
+        udp,
+        sftp: {
+          ok: true,
+          pinned: false,
+          matched: false,
+          presentedFingerprint,
+          expectedFingerprint: null,
+          message: presentedFingerprint
+            ? "Host key captured before authentication (not yet pinned). Verify and pin this fingerprint before enabling polling or deployment."
+            : "Connected, but server did not provide a valid SHA-256 host key digest.",
+        },
+      };
+    }
+
+    const baseConnect = await resolveSftpConnectConfig(
+      { ...sftpAuth, strictHostKey: true },
+      server,
+      logger,
+    );
 
     await client.connect({
       ...baseConnect,
       hostHash: "sha256",
       hostVerifier: (hashedKey: string) => {
         presentedFingerprint = formatSha256Fingerprint(hashedKey);
-        if (expectedVerifier) {
-          matched = expectedVerifier(hashedKey);
-          return matched;
-        }
-        // Unpinned probe: accept handshake only to capture fingerprint, then immediately disconnect
-        return presentedFingerprint !== null;
+        matched = expectedVerifier!(hashedKey);
+        return matched;
       },
     });
-
-    if (expectedFingerprint) {
-      return {
-        serverSlug: server.slug,
-        udp,
-        sftp: {
-          ok: true,
-          pinned: true,
-          matched: true,
-          presentedFingerprint,
-          expectedFingerprint,
-          message: "SFTP handshake succeeded and matched pinned host key.",
-        },
-      };
-    }
 
     return {
       serverSlug: server.slug,
       udp,
       sftp: {
         ok: true,
-        pinned: false,
-        matched: false,
+        pinned: true,
+        matched: true,
         presentedFingerprint,
-        expectedFingerprint: null,
-        message: presentedFingerprint
-          ? "Host key not yet pinned. Verify and pin this fingerprint before enabling polling or deployment."
-          : "Connected, but server did not provide a valid SHA-256 host key digest.",
+        expectedFingerprint,
+        message: "SFTP handshake succeeded and matched pinned host key.",
       },
     };
   } catch (err: unknown) {

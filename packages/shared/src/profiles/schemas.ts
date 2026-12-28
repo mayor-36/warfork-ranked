@@ -180,11 +180,11 @@ export interface ParsedPlayerProfileUpdate {
 
 export const playerProfileUpdateSchema = z
   .object({
-    countryCode: z.string().nullable().optional(),
-    preferredNameRaw: z.string().nullable().optional(),
-    twitchInput: z.string().nullable().optional(),
-    youtubeInput: z.string().nullable().optional(),
-    defaultRegion: z.string().nullable().optional(),
+    countryCode: z.string().max(16).nullable().optional(),
+    preferredNameRaw: z.string().max(256).nullable().optional(),
+    twitchInput: z.string().max(256).nullable().optional(),
+    youtubeInput: z.string().max(256).nullable().optional(),
+    defaultRegion: z.string().max(64).nullable().optional(),
   })
   .strict()
   .superRefine((data, ctx) => {

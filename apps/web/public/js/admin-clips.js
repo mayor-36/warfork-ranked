@@ -1,4 +1,4 @@
-/* global document, window, HTMLFormElement, HTMLInputElement, HTMLTextAreaElement, Element */
+/* global document, HTMLFormElement, HTMLInputElement, HTMLTextAreaElement, Element */
 // Strict-CSP client helper for /admin/clips: confirmation prompts, live .cfg
 // preset allowlist validation feedback, and preset edit prefill.
 (() => {
@@ -162,15 +162,6 @@
       setCheck("isActive", editBtn.getAttribute("data-preset-active") === "true");
       renderFeedback();
       form.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
-  });
-
-  document.addEventListener("submit", (event) => {
-    const form = event.target;
-    if (!(form instanceof HTMLFormElement)) return;
-    const message = form.getAttribute("data-confirm");
-    if (message && !window.confirm(message)) {
-      event.preventDefault();
     }
   });
 })();

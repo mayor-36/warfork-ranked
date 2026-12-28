@@ -172,7 +172,54 @@ String WF_DM_JsonEscape( const String &in input )
         else if ( ch == 13 ) outStr += "\\r";
         else if ( ch == 9 ) outStr += "\\t";
         else if ( ch < 32 ) outStr += "\\u00" + WF_DM_HexDigit( int( ch >> 4 ) ) + WF_DM_HexDigit( int( ch & 15 ) );
-        else outStr += input.substr( i, 1 );
+        else if ( ch == 127 ) outStr += "?";
+        else if ( ch < 128 ) outStr += input.substr( i, 1 );
+        else
+        {
+            bool validUtf8 = false;
+            uint seqLen = 1;
+            if ( ch >= 0xC2 && ch <= 0xDF && i + 1 < length )
+            {
+                uint8 b1 = input[i + 1];
+                if ( ( b1 & 0xC0 ) == 0x80 ) { validUtf8 = true; seqLen = 2; }
+            }
+            else if ( ch >= 0xE0 && ch <= 0xEF && i + 2 < length )
+            {
+                uint8 b1 = input[i + 1];
+                uint8 b2 = input[i + 2];
+                if ( ( b1 & 0xC0 ) == 0x80 && ( b2 & 0xC0 ) == 0x80 )
+                {
+                    if ( !( ch == 0xE0 && b1 < 0xA0 ) && !( ch == 0xED && b1 >= 0xA0 ) )
+                    {
+                        validUtf8 = true;
+                        seqLen = 3;
+                    }
+                }
+            }
+            else if ( ch >= 0xF0 && ch <= 0xF4 && i + 3 < length )
+            {
+                uint8 b1 = input[i + 1];
+                uint8 b2 = input[i + 2];
+                uint8 b3 = input[i + 3];
+                if ( ( b1 & 0xC0 ) == 0x80 && ( b2 & 0xC0 ) == 0x80 && ( b3 & 0xC0 ) == 0x80 )
+                {
+                    if ( !( ch == 0xF0 && b1 < 0x90 ) && !( ch == 0xF4 && b1 >= 0x90 ) )
+                    {
+                        validUtf8 = true;
+                        seqLen = 4;
+                    }
+                }
+            }
+            if ( validUtf8 )
+            {
+                outStr += input.substr( i, seqLen );
+                i += seqLen - 1;
+            }
+            else
+            {
+                outStr += "?";
+            }
+        }
     }
     return outStr;
 }

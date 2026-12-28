@@ -147,6 +147,14 @@ export async function resolvePlayerTarget(
       AND COALESCE(NULLIF(btrim(pm.display_name_override), ''), '[Redacted]') ILIKE ${pattern}
   )`;
 
+  const notBannedSql = sql`NOT EXISTS (
+    SELECT 1
+    FROM player_bans pb
+    WHERE pb.steam_id = ${players.steamId}
+      AND pb.revoked_at IS NULL
+      AND (pb.expires_at IS NULL OR pb.expires_at > NOW())
+  )`;
+
   const candidates = await db
     .select({
       steamId: players.steamId,
@@ -159,23 +167,26 @@ export async function resolvePlayerTarget(
     .from(players)
     .leftJoin(playerProfiles, eq(players.steamId, playerProfiles.steamId))
     .where(
-      or(
-        obscuredOverrideMatchSql,
-        and(
-          notObscuredSql,
-          or(
-            ilike(players.latestName, pattern),
-            ilike(playerProfiles.preferredNameClean, pattern),
-            exists(
-              db
-                .select({ one: sql`1` })
-                .from(playerAliases)
-                .where(
-                  and(
-                    eq(playerAliases.steamId, players.steamId),
-                    ilike(playerAliases.name, pattern),
+      and(
+        notBannedSql,
+        or(
+          obscuredOverrideMatchSql,
+          and(
+            notObscuredSql,
+            or(
+              ilike(players.latestName, pattern),
+              ilike(playerProfiles.preferredNameClean, pattern),
+              exists(
+                db
+                  .select({ one: sql`1` })
+                  .from(playerAliases)
+                  .where(
+                    and(
+                      eq(playerAliases.steamId, players.steamId),
+                      ilike(playerAliases.name, pattern),
+                    ),
                   ),
-                ),
+              ),
             ),
           ),
         ),

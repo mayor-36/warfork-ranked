@@ -253,6 +253,21 @@ String WF_Mod_FoldUtf8CasePreserving( const String &in stripped, bool &out hasRl
     {
         uint8 b0 = stripped[i];
 
+        // 4-byte UTF-8: Invisible Unicode Tags (U+E0000..E007F) & Variation Selectors (U+E0100..E01EF)
+        if ( b0 == 0xF3 && i + 3 < length )
+        {
+            uint8 b1 = stripped[i + 1];
+            uint8 b2 = stripped[i + 2];
+            uint8 b3 = stripped[i + 3];
+            if ( b1 == 0xA0
+                && ( ( b2 >= 0x80 && b2 <= 0x81 ) || ( b2 >= 0x84 && b2 <= 0x87 ) )
+                && ( b3 & 0xC0 ) == 0x80 )
+            {
+                i += 3;
+                continue;
+            }
+        }
+
         // 4-byte UTF-8: Squared, Negative Circled, Negative Squared & Regional Indicators
         if ( b0 == 0xF0 && i + 3 < length )
         {
@@ -355,6 +370,12 @@ String WF_Mod_FoldUtf8CasePreserving( const String &in stripped, bool &out hasRl
                 }
                 else if ( b1 == 0x81 && b2 >= 0xA0 && b2 <= 0xAF )
                 {
+                    i += 2;
+                    continue;
+                }
+                else if ( b1 == 0xA0 && b2 == 0x80 )
+                {
+                    // Braille Pattern Blank (U+2800)
                     i += 2;
                     continue;
                 }
@@ -1108,22 +1129,25 @@ bool WF_Mod_MatchesTokenWildcardCore( const String &in tok, const String &in nee
     {
         for ( uint k = 0; k <= nLen; k++ ) nxt[k] = -1;
         uint8 pch = cpat[pi];
-        for ( uint ni = 0; ni <= nLen; ni++ )
+        if ( pch == 42 )
         {
-            int best = cur[ni];
-            if ( best < 0 )
-                continue;
-
-            if ( pch == 42 )
+            int runningMax = -1;
+            for ( uint ni = 0; ni <= nLen; ni++ )
             {
-                for ( uint nextNi = ni + 1; nextNi <= nLen; nextNi++ )
-                {
-                    if ( best > nxt[nextNi] )
-                        nxt[nextNi] = best;
-                }
+                if ( runningMax >= 0 && runningMax > nxt[ni] )
+                    nxt[ni] = runningMax;
+                if ( cur[ni] > runningMax )
+                    runningMax = cur[ni];
             }
-            else
+        }
+        else
+        {
+            for ( uint ni = 0; ni <= nLen; ni++ )
             {
+                int best = cur[ni];
+                if ( best < 0 )
+                    continue;
+
                 if ( ni < nLen && needle[ni] == pch )
                 {
                     if ( best + 1 > nxt[ni + 1] )
@@ -1195,6 +1219,8 @@ bool WF_Mod_ContainsSubstringWildcard( const String &in rawHaystack, const Strin
     {
         if ( cpat[start] != firstCh )
             continue;
+        if ( start > 0 && cpat[start - 1] == firstCh )
+            continue;
         if ( pLen - start < 4 )
             break;
 
@@ -1217,18 +1243,19 @@ bool WF_Mod_ContainsSubstringWildcard( const String &in rawHaystack, const Strin
 
             if ( pch == 42 )
             {
-                for ( uint ni = 1; ni < nLen; ni++ )
+                int runningMax = -1;
+                for ( uint ni = 1; ni <= nLen; ni++ )
                 {
-                    int best = noStar[ni];
-                    if ( withStar[ni] > best ) best = withStar[ni];
-                    if ( best < 0 ) continue;
-                    for ( uint nextNi = ni + 1; nextNi <= nLen; nextNi++ )
+                    if ( runningMax >= 0 )
                     {
-                        if ( best > nextWithStar[nextNi] )
-                        {
-                            nextWithStar[nextNi] = best;
-                            anyReachable = true;
-                        }
+                        nextWithStar[ni] = runningMax;
+                        anyReachable = true;
+                    }
+                    if ( ni < nLen )
+                    {
+                        int best = noStar[ni];
+                        if ( withStar[ni] > best ) best = withStar[ni];
+                        if ( best > runningMax ) runningMax = best;
                     }
                 }
             }
@@ -1467,18 +1494,14 @@ WfModSlurRule @WF_Mod_EvaluateVariant( const String &in variant )
                 String[] subToks;
                 WF_Mod_TokenizeAlnum( wsChunks[c], subToks );
                 if ( subToks.length() == 0 ) continue;
-                bool hasAllow = false;
                 String joined = "";
                 for ( uint s = 0; s < subToks.length(); s++ )
                 {
                     if ( WF_Mod_IsAllowlisted( subToks[s] ) )
-                    {
-                        hasAllow = true;
-                        break;
-                    }
+                        continue;
                     joined += subToks[s];
                 }
-                if ( hasAllow || WF_Mod_IsAllowlisted( joined ) ) continue;
+                if ( joined.empty() || WF_Mod_IsAllowlisted( joined ) ) continue;
                 uint pos = wsCollapsed.length();
                 wsCollapsed.resize( pos + 1 );
                 wsCollapsed[pos] = joined;
@@ -1540,23 +1563,18 @@ WfModSlurRule @WF_Mod_EvaluateVariant( const String &in variant )
     String[] wsCollapsedW;
     for ( uint c = 0; c < wsChunksW.length(); c++ )
     {
-        String[] alnumSubs;
-        WF_Mod_TokenizeAlnum( wsChunksW[c], alnumSubs );
-        bool hasAllow = false;
-        for ( uint s = 0; s < alnumSubs.length(); s++ )
-        {
-            if ( WF_Mod_IsAllowlisted( alnumSubs[s] ) )
-            {
-                hasAllow = true;
-                break;
-            }
-        }
-        if ( hasAllow ) continue;
         String[] wSubs;
         WF_Mod_TokenizeWildcard( wsChunksW[c], wSubs );
         if ( wSubs.length() == 0 ) continue;
         String joined = "";
-        for ( uint s = 0; s < wSubs.length(); s++ ) joined += wSubs[s];
+        for ( uint s = 0; s < wSubs.length(); s++ )
+        {
+            String subTrim = WF_Mod_TrimOuterStars( wSubs[s] );
+            if ( !subTrim.empty() && !WF_Mod_ContainsByte( subTrim, 42 ) && WF_Mod_IsAllowlisted( subTrim ) )
+                continue;
+            joined += wSubs[s];
+        }
+        if ( joined.empty() ) continue;
         String trimmed = WF_Mod_TrimOuterStars( joined );
         if ( !trimmed.empty() && !WF_Mod_ContainsByte( trimmed, 42 ) && WF_Mod_IsAllowlisted( trimmed ) )
             continue;
@@ -1945,9 +1963,12 @@ void WF_Mod_EmitEvent(
     String cleanName = WF_Mod_StripColors( playerNameRaw );
     if ( cleanName.empty() )
         cleanName = "Player";
-    String safeRawName = playerNameRaw.empty() ? "Player" : playerNameRaw;
-    safeRawName = WF_Mod_TruncateUtf8Bytes( safeRawName, 128 );
+    String safeRawName = WF_Mod_TruncateUtf8Bytes( playerNameRaw, 128 );
+    if ( safeRawName.empty() )
+        safeRawName = "Player";
     cleanName = WF_Mod_TruncateUtf8Bytes( cleanName, 128 );
+    if ( cleanName.empty() )
+        cleanName = "Player";
 
     String safeOffending = WF_Mod_TruncateUtf8Bytes( offendingText, 512 );
 
@@ -1973,6 +1994,7 @@ void WF_Mod_EmitEvent(
 
 void WF_Ranked_Moderation_EnforceClients()
 {
+    int64 nowMono = WF_Ranked_GetMonoClockMs();
     for ( int i = 0; i < maxClients; i++ )
     {
         Client @c = @G_GetClient( i );
@@ -1986,13 +2008,13 @@ void WF_Ranked_Moderation_EnforceClients()
         if ( c.isBot() )
             continue;
 
-        if ( levelTime - g_wfModLastKickTime[i] < WF_RANKED_MOD_KICK_COOLDOWN_MS )
+        if ( nowMono - g_wfModLastKickTime[i] < WF_RANKED_MOD_KICK_COOLDOWN_MS )
             continue;
 
         String steamId = WF_Ranked_ExtractSteamId( @c );
         if ( !steamId.empty() && WF_Mod_IsSteamIdBanned( steamId ) )
         {
-            g_wfModLastKickTime[i] = levelTime;
+            g_wfModLastKickTime[i] = nowMono;
             WF_Mod_EmitEvent( "ban_kick", steamId, c.name, "connect", "", 0, "" );
             G_Print( "[warfork-ranked] Kicking banned SteamID " + steamId + "\n" );
             c.dropClient( "You are banned from Warfork Ranked servers." );
@@ -2006,7 +2028,7 @@ void WF_Ranked_Moderation_EnforceClients()
             WfModSlurRule @matched = @WF_Mod_MatchSlur( rawName );
             if ( @matched != null )
             {
-                g_wfModLastKickTime[i] = levelTime;
+                g_wfModLastKickTime[i] = nowMono;
                 WF_Mod_EmitEvent( "slur_name_kick", steamId, rawName, "name", rawName, matched.id, matched.normalizedTerm );
                 G_Print( "[warfork-ranked] Kicked client slot " + i + " for prohibited language in player name (rule #" + matched.id + ")\n" );
                 G_PrintMsg( null, "^5[Warfork Ranked]^7 A player was kicked for prohibited language\n" );
@@ -2052,10 +2074,11 @@ bool WF_Mod_CheckChatFlood( int slot )
     if ( maxMsgs <= 0 || windowSec <= 0 )
         return false;
 
+    int64 nowMono = WF_Ranked_GetMonoClockMs();
     int64 windowMs = int64( windowSec ) * 1000;
-    if ( levelTime - g_wfChatWindowStart[slot] >= windowMs )
+    if ( nowMono - g_wfChatWindowStart[slot] >= windowMs )
     {
-        g_wfChatWindowStart[slot] = levelTime;
+        g_wfChatWindowStart[slot] = nowMono;
         g_wfChatWindowCount[slot] = 1;
         return false;
     }
@@ -2073,6 +2096,7 @@ bool WF_Ranked_Moderation_OnChatCommand( Client @client, const String &in cmdStr
     if ( @senderEnt == null )
         return true;
 
+    int64 nowMono = WF_Ranked_GetMonoClockMs();
     int senderSlot = senderEnt.playerNum;
     if ( !client.isBot() )
     {
@@ -2080,7 +2104,7 @@ bool WF_Ranked_Moderation_OnChatCommand( Client @client, const String &in cmdStr
         if ( !senderSteamId.empty() && WF_Mod_IsSteamIdBanned( senderSteamId ) )
         {
             if ( senderSlot >= 0 && uint( senderSlot ) < g_wfModLastKickTime.length() )
-                g_wfModLastKickTime[senderSlot] = levelTime;
+                g_wfModLastKickTime[senderSlot] = nowMono;
             WF_Mod_EmitEvent( "ban_kick", senderSteamId, client.name, cmdString, "", 0, "" );
             G_Print( "[warfork-ranked] Kicking banned SteamID " + senderSteamId + " on " + cmdString + "\n" );
             client.dropClient( "You are banned from Warfork Ranked servers." );
@@ -2092,7 +2116,7 @@ bool WF_Ranked_Moderation_OnChatCommand( Client @client, const String &in cmdStr
         {
             if ( senderSlot >= 0 && uint( senderSlot ) < g_wfModLastKickTime.length() )
             {
-                g_wfModLastKickTime[senderSlot] = levelTime;
+                g_wfModLastKickTime[senderSlot] = nowMono;
                 g_wfModLastCheckedName[senderSlot] = client.name;
             }
             WF_Mod_EmitEvent( "slur_name_kick", senderSteamId, client.name, "name", client.name, nameMatched.id, nameMatched.normalizedTerm );
@@ -2113,7 +2137,7 @@ bool WF_Ranked_Moderation_OnChatCommand( Client @client, const String &in cmdStr
     {
         int slot = senderEnt.playerNum;
         if ( slot >= 0 && uint( slot ) < g_wfModLastKickTime.length() )
-            g_wfModLastKickTime[slot] = levelTime;
+            g_wfModLastKickTime[slot] = nowMono;
 
         String steamId = WF_Ranked_ExtractSteamId( @client );
         WF_Mod_EmitEvent( "slur_chat_kick", steamId, client.name, cmdString, text, matched.id, matched.normalizedTerm );
@@ -2166,15 +2190,16 @@ bool WF_Ranked_Moderation_OnChatCommand( Client @client, const String &in cmdStr
 
 void WF_Ranked_Moderation_OnThink()
 {
-    if ( levelTime - g_wfLastModReloadTime >= int64( WF_RANKED_MOD_RELOAD_MS ) )
+    int64 nowMono = WF_Ranked_GetMonoClockMs();
+    if ( nowMono - g_wfLastModReloadTime >= int64( WF_RANKED_MOD_RELOAD_MS ) )
     {
-        g_wfLastModReloadTime = levelTime;
+        g_wfLastModReloadTime = nowMono;
         WF_Ranked_ReloadModerationIfChanged( false );
     }
 
-    if ( levelTime - g_wfLastModEnforceTime >= int64( WF_RANKED_MOD_ENFORCE_MS ) )
+    if ( nowMono - g_wfLastModEnforceTime >= int64( WF_RANKED_MOD_ENFORCE_MS ) )
     {
-        g_wfLastModEnforceTime = levelTime;
+        g_wfLastModEnforceTime = nowMono;
         WF_Ranked_Moderation_EnforceClients();
     }
 }

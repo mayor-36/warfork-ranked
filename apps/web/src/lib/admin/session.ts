@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { APIContext } from "astro";
-import { eq } from "drizzle-orm";
+import { eq, lt } from "drizzle-orm";
 import {
   hasPermission,
   resolveEffectiveRole,
@@ -37,7 +37,7 @@ export function hashSessionToken(rawToken: string): string {
 export function parseCookies(
   cookieHeader: string | null,
 ): Record<string, string> {
-  const result: Record<string, string> = {};
+  const result = Object.create(null) as Record<string, string>;
   if (!cookieHeader) {
     return result;
   }
@@ -48,7 +48,7 @@ export function parseCookies(
     }
     const name = part.slice(0, eqIndex).trim();
     const rawValue = part.slice(eqIndex + 1).trim();
-    if (!name) {
+    if (!name || name in result) {
       continue;
     }
     try {
@@ -119,6 +119,12 @@ export async function createAdminSession(
   const csrfToken = randomBytes(32).toString("hex");
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SESSION_ABSOLUTE_TTL_MS);
+
+  // Opportunistically prune expired admin sessions (S3-11)
+  await db
+    .delete(adminSessions)
+    .where(lt(adminSessions.expiresAt, now))
+    .catch(() => {});
 
   await db.insert(adminSessions).values({
     tokenHash,

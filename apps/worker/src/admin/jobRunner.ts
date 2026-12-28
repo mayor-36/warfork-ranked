@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile, stat, unlink } from "node:fs/promises";
 import { basename, resolve } from "node:path";
-import { and, eq, gte, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import {
   getRequiredPermissionForJob,
   isSafeHudAssetFilename,
@@ -29,7 +29,11 @@ import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
 import { shouldUseNeutralDemoKey } from "../ingest/moderation.js";
 import { ingestMatch } from "../ingest/processor.js";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
-import type { SftpAuthConfig } from "../sftp/poller.js";
+import {
+  isDemoBufferCompleteAsync,
+  MAX_DEMO_BYTES,
+  type SftpAuthConfig,
+} from "../sftp/poller.js";
 import type { R2FullUploader } from "../storage/r2.js";
 import {
   executeServerRcon,
@@ -134,7 +138,7 @@ export async function reapStaleAdminJobsAndUploads(
     .where(
       and(
         eq(adminJobs.status, "running"),
-        lt(adminJobs.startedAt, staleCutoff),
+        sql`COALESCE(${adminJobs.workerHeartbeatAt}, ${adminJobs.startedAt}, ${adminJobs.createdAt}) < ${staleCutoff}`,
       ),
     )
     .returning({
@@ -223,7 +227,8 @@ export async function claimNextAdminJob(
     )
     UPDATE admin_jobs
     SET status = 'running',
-        started_at = NOW()
+        started_at = NOW(),
+        worker_heartbeat_at = NOW()
     FROM next_job
     WHERE admin_jobs.id = next_job.id
     RETURNING
@@ -237,6 +242,7 @@ export async function claimNextAdminJob(
       admin_jobs.error_text AS "errorText",
       admin_jobs.created_at AS "createdAt",
       admin_jobs.started_at AS "startedAt",
+      admin_jobs.worker_heartbeat_at AS "workerHeartbeatAt",
       admin_jobs.finished_at AS "finishedAt"
   `);
 
@@ -322,6 +328,13 @@ export async function executeClaimedAdminJob(
     deps.env.adminUploadDir,
     job.paramsJson,
   );
+  const heartbeatTimer = setInterval(() => {
+    db.update(adminJobs)
+      .set({ workerHeartbeatAt: new Date() })
+      .where(and(eq(adminJobs.id, job.id), eq(adminJobs.status, "running")))
+      .catch(() => {});
+  }, 60_000);
+  heartbeatTimer.unref?.();
 
   try {
     const authCheck = await verifyJobRequesterPermission(
@@ -692,6 +705,16 @@ export async function executeClaimedAdminJob(
               params.demoStagedFile,
             );
             const demoBuf = await readFile(demoPath);
+            if (demoBuf.byteLength > MAX_DEMO_BYTES) {
+              throw new Error(
+                `Demo file exceeds maximum allowed size (${MAX_DEMO_BYTES} bytes).`,
+              );
+            }
+            if (!(await isDemoBufferCompleteAsync(demoBuf))) {
+              throw new Error(
+                "Uploaded .wfdz22 demo is empty or has a corrupted/truncated gzip stream.",
+              );
+            }
             const useNeutralKey = await shouldUseNeutralDemoKey(db, {
               participants: validated.teams.flatMap((t) =>
                 t.players.map((p) => ({
@@ -705,6 +728,7 @@ export async function executeClaimedAdminJob(
               gametype: validated.gametype,
               startedAt: validated.startedAt,
               demoFilename: requestedDemoName,
+              serverSlug: validated.serverSlug,
               ...(useNeutralKey ? { matchUuid: validated.matchUuid } : {}),
               body: demoBuf,
             });
@@ -751,6 +775,16 @@ export async function executeClaimedAdminJob(
             params.demoStagedFile,
           );
           const demoBuf = await readFile(demoPath);
+          if (demoBuf.byteLength > MAX_DEMO_BYTES) {
+            throw new Error(
+              `Demo file exceeds maximum allowed size (${MAX_DEMO_BYTES} bytes).`,
+            );
+          }
+          if (!(await isDemoBufferCompleteAsync(demoBuf))) {
+            throw new Error(
+              "Uploaded .wfdz22 demo is empty or has a corrupted/truncated gzip stream.",
+            );
+          }
           const useNeutralKey = await shouldUseNeutralDemoKey(db, {
             participants: validated.teams.flatMap((t) =>
               t.players.map((p) => ({
@@ -766,6 +800,7 @@ export async function executeClaimedAdminJob(
             gametype: validated.gametype,
             startedAt: validated.startedAt,
             demoFilename: requestedDemoName,
+            serverSlug: validated.serverSlug,
             ...(useNeutralKey ? { matchUuid: validated.matchUuid } : {}),
             body: demoBuf,
           });
@@ -1051,7 +1086,7 @@ export async function executeClaimedAdminJob(
         errorText: null,
         finishedAt: new Date(),
       })
-      .where(eq(adminJobs.id, job.id));
+      .where(and(eq(adminJobs.id, job.id), eq(adminJobs.status, "running")));
 
     logger.info("admin_job_succeeded", {
       jobId: job.id,
@@ -1067,7 +1102,7 @@ export async function executeClaimedAdminJob(
         errorText: serialized.message,
         finishedAt: new Date(),
       })
-      .where(eq(adminJobs.id, job.id));
+      .where(and(eq(adminJobs.id, job.id), eq(adminJobs.status, "running")));
 
     logger.error("admin_job_failed", {
       jobId: job.id,
@@ -1076,6 +1111,7 @@ export async function executeClaimedAdminJob(
       error: serialized,
     });
   } finally {
+    clearInterval(heartbeatTimer);
     await unlinkStagedFiles(stagedFilesToClean);
   }
 }

@@ -554,9 +554,11 @@ export async function getPlayerXpProfile(
           matchId: xpEvents.matchId,
           matchMapName: matches.mapName,
           matchRegion: matches.region,
+          matchHidden: matches.isHidden,
           competitionId: xpEvents.competitionId,
           competitionSlug: competitions.slug,
           competitionTitle: competitions.title,
+          competitionStatus: competitions.status,
           achievementId: xpEvents.achievementId,
           xpAmount: xpEvents.xpAmount,
           levelBefore: xpEvents.levelBefore,
@@ -578,27 +580,32 @@ export async function getPlayerXpProfile(
   const totalRankedPlayers = Number(totalRankedRows[0]?.total ?? 0);
   const isBanned = activeBanRows.length > 0;
 
-  const recentEvents: PlayerXpRecentEvent[] = eventRows.map((row) => ({
-    id: row.id,
-    sourceType:
-      row.sourceType === "achievement" || row.sourceType === "cup"
-        ? row.sourceType
-        : "match",
-    eventKey: row.eventKey,
-    matchId: row.matchId,
-    matchMapName: row.matchMapName ? normalizeMapSlug(row.matchMapName) : null,
-    matchRegion: row.matchRegion,
-    competitionId: row.competitionId,
-    competitionSlug: row.competitionSlug,
-    competitionTitle: row.competitionTitle,
-    achievementId: row.achievementId,
-    xpAmount: Number(row.xpAmount),
-    levelBefore: Number(row.levelBefore),
-    levelAfter: Number(row.levelAfter),
-    totalXpAfter: Number(row.totalXpAfter),
-    breakdown: Array.isArray(row.breakdownJson) ? row.breakdownJson : [],
-    awardedAt: row.awardedAt,
-  }));
+  const recentEvents: PlayerXpRecentEvent[] = eventRows.map((row) => {
+    const hideMatch = row.matchHidden === true;
+    const hideComp = row.competitionStatus === "draft";
+    return {
+      id: row.id,
+      sourceType:
+        row.sourceType === "achievement" || row.sourceType === "cup"
+          ? row.sourceType
+          : "match",
+      eventKey: row.eventKey,
+      matchId: hideMatch ? null : row.matchId,
+      matchMapName:
+        hideMatch || !row.matchMapName ? null : normalizeMapSlug(row.matchMapName),
+      matchRegion: hideMatch ? null : row.matchRegion,
+      competitionId: hideComp ? null : row.competitionId,
+      competitionSlug: hideComp ? null : row.competitionSlug,
+      competitionTitle: hideComp ? null : row.competitionTitle,
+      achievementId: row.achievementId,
+      xpAmount: Number(row.xpAmount),
+      levelBefore: Number(row.levelBefore),
+      levelAfter: Number(row.levelAfter),
+      totalXpAfter: Number(row.totalXpAfter),
+      breakdown: Array.isArray(row.breakdownJson) ? row.breakdownJson : [],
+      awardedAt: row.awardedAt,
+    };
+  });
 
   if (!xpRow) {
     const emptyProgress = calculateLevelProgress(0);

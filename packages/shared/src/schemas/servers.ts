@@ -14,15 +14,37 @@ function isPlaceholderHostOrUser(value: string): boolean {
   );
 }
 
+const STRICT_IPV4_REGEX =
+  /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const STRICT_HOSTNAME_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+function isStrictHostnameOrIpv4(value: string): boolean {
+  if (value.length === 0 || value.length > 253) {
+    return false;
+  }
+  if (STRICT_IPV4_REGEX.test(value)) {
+    return true;
+  }
+  if (value.endsWith(".")) {
+    return false;
+  }
+  const labels = value.split(".");
+  if (labels.length === 0) {
+    return false;
+  }
+  // Reject all-numeric final label when not valid dotted IPv4
+  const lastLabel = labels[labels.length - 1] ?? "";
+  if (/^\d+$/.test(lastLabel)) {
+    return false;
+  }
+  return labels.every((label) => STRICT_HOSTNAME_LABEL_REGEX.test(label));
+}
+
 function isSafeServerHost(value: string): boolean {
   if (isPlaceholderHostOrUser(value)) {
     return false;
   }
-  if (value.length > 253) {
-    return false;
-  }
-  // Disallow whitespace, control chars, URI delimiters, and credentials/path syntax
-  return !/[\s\0/\\@?#:]/.test(value) && !value.includes("://");
+  return isStrictHostnameOrIpv4(value);
 }
 
 const IPV6_HEX_GROUP_REGEX = /^[0-9a-fA-F]{1,4}$/;
@@ -31,7 +53,7 @@ function isValidBareIpv6(value: string): boolean {
   if (!value.includes(":") || !/^[0-9a-fA-F:]+$/.test(value)) {
     return false;
   }
-  if (value.includes(":::")) {
+  if (value === "::" || value.includes(":::")) {
     return false;
   }
   const doubleColonParts = value.split("::");
@@ -64,23 +86,22 @@ function isSafeRconHost(value: string): boolean {
   if (value.length > 253) {
     return false;
   }
-  // Allow IPv4, hostname, or bare IPv6 (contains ':'), while disallowing whitespace, control chars, URI/path/auth delimiters
-  if (/[\s\0/\\@?#]/.test(value) || value.includes("://")) {
-    return false;
-  }
   if (value.includes(":")) {
     // Only allow valid bare IPv6 addresses (no port syntax like host:44400)
     return isValidBareIpv6(value);
   }
-  return true;
+  return isStrictHostnameOrIpv4(value);
 }
 
 function isSafePosixBasePath(value: string): boolean {
   if (!value.startsWith("/") || value.length > 512) {
     return false;
   }
-  if (/[\0\r\n]/.test(value)) {
-    return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
   }
   return !value.split("/").some((segment) => segment === "..");
 }

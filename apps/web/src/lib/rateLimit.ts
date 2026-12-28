@@ -42,14 +42,17 @@ export function createRateLimiter(options: RateLimiterOptions) {
   return {
     check(key: string, now: number = Date.now()): RateLimitResult {
       opsSincePrune += 1;
-      if (opsSincePrune >= 256 || buckets.size >= maxTrackedKeys) {
+      if (opsSincePrune >= 256) {
         opsSincePrune = 0;
         pruneExpired(now);
       }
 
       const existing = buckets.get(key);
       if (!existing || existing.resetAtMs <= now) {
-        if (!existing && buckets.size >= maxTrackedKeys) {
+        if (existing) {
+          // Delete first so re-insertion refreshes Map order to match new resetAtMs (S3-03)
+          buckets.delete(key);
+        } else if (buckets.size >= maxTrackedKeys) {
           const oldestKey = buckets.keys().next().value;
           if (oldestKey !== undefined) {
             buckets.delete(oldestKey);
@@ -99,7 +102,7 @@ function parseSingleIpHeader(raw: string | null): string | null {
     return null;
   }
   const first = raw.split(",")[0]?.trim() ?? "";
-  return IP_CHAR_REGEX.test(first) ? first : null;
+  return IP_CHAR_REGEX.test(first) && net.isIP(first) !== 0 ? first : null;
 }
 
 function parseRightmostIpHeader(raw: string | null): string | null {
@@ -108,7 +111,7 @@ function parseRightmostIpHeader(raw: string | null): string | null {
   }
   const parts = raw.split(",");
   const last = parts[parts.length - 1]?.trim() ?? "";
-  return IP_CHAR_REGEX.test(last) ? last : null;
+  return IP_CHAR_REGEX.test(last) && net.isIP(last) !== 0 ? last : null;
 }
 
 export function extractClientIp(
@@ -211,6 +214,19 @@ export function normalizeRateLimitIp(ip: string): string {
   if (net.isIPv6(trimmed)) {
     const groups = expandIpv6Groups(trimmed);
     if (groups) {
+      // Unwrap hex-formatted IPv4-mapped IPv6 (e.g. ::ffff:c000:0201 -> 192.0.2.1)
+      if (
+        groups[0] === "0000" &&
+        groups[1] === "0000" &&
+        groups[2] === "0000" &&
+        groups[3] === "0000" &&
+        groups[4] === "0000" &&
+        groups[5] === "ffff"
+      ) {
+        const hi = Number.parseInt(groups[6]!, 16);
+        const lo = Number.parseInt(groups[7]!, 16);
+        return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+      }
       return `${groups[0]}:${groups[1]}:${groups[2]}:${groups[3]}::/64`;
     }
   }

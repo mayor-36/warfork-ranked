@@ -78,7 +78,7 @@ export interface WorkerBotClientOptions {
   logger?: Logger;
 }
 
-const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_TIMEOUT_MS = 25_000;
 const GENERIC_WORKER_UNAVAILABLE =
   "Server control service is temporarily unavailable.";
 

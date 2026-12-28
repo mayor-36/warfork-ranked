@@ -8,6 +8,9 @@ export const MAX_DEMO_DECOMPRESSED_BYTES = 128 * 1024 * 1024;
 export const MAX_CHUNK_INFLATED_BYTES = 8 * 1024 * 1024;
 export const MAX_TOTAL_INFLATED_BYTES = 256 * 1024 * 1024;
 export const MAX_DEMO_CHUNKS = 200_000;
+export const MAX_DEMO_EVENTS = 50_000;
+export const MAX_DEMO_PLAYERS = 256;
+export const MAX_LAST_SEEN_CMDS = 4_096;
 const SVC_CLCACK = 0x0a;
 const SVC_FRAME = 0x0c;
 const SVC_DEMOINFO = 0x0d;
@@ -501,15 +504,16 @@ export function parseDemoEvents(
   let lastDemoSec = 0;
   let fightStartSec: number | null = null;
   let matchEndSec: number | null = null;
-  let totalInflatedBytes = 0;
+  let totalScannedBytes = 0;
 
   const lastSeenCmd = new Map<string, number>();
   const events: DemoEvent[] = [];
 
+  // Anchor to start-of-chunk, NUL delimiter, or svc_servercmd (0x05) so chat/userinfo text cannot spoof commands.
   // eslint-disable-next-line no-control-regex
-  const csRegex = /cs (\d+) "([^\x00"]*)"/g;
+  const csRegex = /(?:^|[\x00\x05])cs (\d+) "([^\x00"]*)"/g;
   // eslint-disable-next-line no-control-regex
-  const cmdRegex = /\b(obry|aw|pr|cp) [^\x00]{1,256}/g;
+  const cmdRegex = /(?:^|[\x00\x05])((?:obry|aw|pr|cp) [^\x00]{1,256})/g;
   const obryRegex = /^obry\s+(\d+)\s+(\d+)\s+(\d+)(?:\s|$)/;
   const quotedArgRegex = /^(?:aw|cp|pr)\s+"([^"]*)"/;
 
@@ -556,13 +560,13 @@ export function parseDemoEvents(
         );
         break;
       }
-      totalInflatedBytes += payload.length;
-      if (totalInflatedBytes > MAX_TOTAL_INFLATED_BYTES) {
-        warn(
-          `[demo-parser] Exceeded max total inflated bytes (${MAX_TOTAL_INFLATED_BYTES}) in ${sourceLabel}; stopping parse.`,
-        );
-        break;
-      }
+    }
+    totalScannedBytes += payload.length;
+    if (totalScannedBytes > MAX_TOTAL_INFLATED_BYTES) {
+      warn(
+        `[demo-parser] Exceeded max total scanned bytes (${MAX_TOTAL_INFLATED_BYTES}) in ${sourceLabel}; stopping parse.`,
+      );
+      break;
     }
 
     if (chunkIndex === 0 && payload.length > 0 && payload[0] === SVC_DEMOINFO) {
@@ -602,9 +606,16 @@ export function parseDemoEvents(
     while ((csMatch = csRegex.exec(text)) !== null) {
       const idx = Number(csMatch[1]);
       const userinfoStr = csMatch[2] ?? "";
-      if (idx >= CS_PLAYERINFOS_START && userinfoStr.includes("\\name\\")) {
+      if (
+        idx >= CS_PLAYERINFOS_START &&
+        idx < CS_PLAYERINFOS_START + MAX_DEMO_PLAYERS &&
+        userinfoStr.includes("\\name\\")
+      ) {
         const slot = idx - CS_PLAYERINFOS_START;
         const entNum = slot + 1;
+        if (!players.has(entNum) && players.size >= MAX_DEMO_PLAYERS) {
+          continue;
+        }
         const info = parseDemoUserinfo(userinfoStr);
         const rawName = info["name"] ?? "";
         const cleanName = stripWarforkColors(rawName);
@@ -650,14 +661,39 @@ export function parseDemoEvents(
     cmdRegex.lastIndex = 0;
     let cmdMatch: RegExpExecArray | null;
     while ((cmdMatch = cmdRegex.exec(text)) !== null) {
-      const cmdStr = cmdMatch[0];
-      const verb = cmdMatch[1];
+      const cmdStr = cmdMatch[1] ?? "";
+      const spaceIdx = cmdStr.indexOf(" ");
+      const verb = spaceIdx > 0 ? cmdStr.slice(0, spaceIdx) : "";
 
       const prevSec = lastSeenCmd.get(cmdStr);
-      if (prevSec !== undefined && demoSec - prevSec < DEDUP_WINDOW_SEC) {
+      if (
+        prevSec !== undefined &&
+        demoSec >= prevSec &&
+        demoSec - prevSec < DEDUP_WINDOW_SEC
+      ) {
         continue;
       }
+      if (lastSeenCmd.size >= MAX_LAST_SEEN_CMDS) {
+        for (const [k, ts] of lastSeenCmd.entries()) {
+          if (demoSec - ts >= DEDUP_WINDOW_SEC || demoSec < ts) {
+            lastSeenCmd.delete(k);
+          }
+        }
+        if (lastSeenCmd.size >= MAX_LAST_SEEN_CMDS) {
+          const oldestKey = lastSeenCmd.keys().next().value;
+          if (oldestKey !== undefined) {
+            lastSeenCmd.delete(oldestKey);
+          }
+        }
+      }
       lastSeenCmd.set(cmdStr, demoSec);
+
+      if (events.length >= MAX_DEMO_EVENTS) {
+        warn(
+          `[demo-parser] Exceeded max event count (${MAX_DEMO_EVENTS}) in ${sourceLabel}; skipping remaining events.`,
+        );
+        break;
+      }
 
       if (verb === "obry") {
         const om = obryRegex.exec(cmdStr);
@@ -771,15 +807,18 @@ export function reclassifyDemoEventsForPov(
       return { ...ev };
     }
     if (targetSteamId && (ev.attackerSteamId || ev.victimSteamId)) {
+      const attackerIsUser = ev.attackerSteamId
+        ? ev.attackerSteamId === targetSteamId
+        : resolved.entNum !== null && ev.attackerEnt === resolved.entNum;
+      const victimIsUser = ev.victimSteamId
+        ? ev.victimSteamId === targetSteamId
+        : resolved.entNum !== null && ev.victimEnt === resolved.entNum;
       let type: DemoKillEvent["type"] = "other_kill";
-      if (
-        ev.attackerSteamId === targetSteamId &&
-        ev.victimSteamId !== targetSteamId
-      ) {
+      if (attackerIsUser && !victimIsUser) {
         type = "user_kill";
-      } else if (ev.victimSteamId === targetSteamId) {
+      } else if (victimIsUser) {
         type =
-          ev.attackerEnt === 0 || ev.attackerSteamId === targetSteamId
+          ev.attackerEnt === 0 || attackerIsUser
             ? "user_suicide"
             : "user_death";
       }

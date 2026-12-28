@@ -51,29 +51,32 @@ function sanitizeObject(
   return out;
 }
 
-export type AuditTargetType =
-  | "auth"
-  | "map"
-  | "match"
-  | "match_flag"
-  | "server"
-  | "rating"
-  | "xp"
-  | "job"
-  | "admin_user"
-  | "player"
-  | "slur_rule"
-  | "slur_allowlist"
-  | "clip"
-  | "clip_permission"
-  | "clip_render_job"
-  | "clip_render_preset"
-  | "clip_hud_asset"
-  | "pickup_mappool"
-  | "pickup_match"
-  | "competition"
-  | "competition_host_permission"
-  | "cup_vod";
+export const AUDIT_TARGET_TYPES = [
+  "auth",
+  "map",
+  "match",
+  "match_flag",
+  "server",
+  "rating",
+  "xp",
+  "job",
+  "admin_user",
+  "player",
+  "slur_rule",
+  "slur_allowlist",
+  "clip",
+  "clip_permission",
+  "clip_render_job",
+  "clip_render_preset",
+  "clip_hud_asset",
+  "pickup_mappool",
+  "pickup_match",
+  "competition",
+  "competition_host_permission",
+  "cup_vod",
+] as const;
+
+export type AuditTargetType = (typeof AUDIT_TARGET_TYPES)[number];
 
 export async function writeAuditLog(
   db: Pick<Database, "insert">,

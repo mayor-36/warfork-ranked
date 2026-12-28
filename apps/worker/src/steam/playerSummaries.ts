@@ -116,6 +116,7 @@ export async function fetchSteamPlayerCountries(
     });
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       const kind: SteamCountriesErrorKind =
         response.status === 429
           ? "rate_limited"

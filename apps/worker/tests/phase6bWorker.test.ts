@@ -712,7 +712,10 @@ describe("Phase 6B Ceremonial DM Ingestion & cupDmMatcher", () => {
         }
         return {
           from: () => ({
-            where: async () => [{ steamId: P1 }, { steamId: P2 }],
+            where: async () => [
+              { competitionId: 12, steamId: P1 },
+              { competitionId: 12, steamId: P2 },
+            ],
           }),
         };
       },
@@ -767,15 +770,23 @@ describe("Phase 6B Ceremonial DM Ingestion & cupDmMatcher", () => {
             }
             return { from: () => ({ where: () => ({ limit: async () => [] }) }) };
           },
+          delete: () => ({
+            where: async () => [],
+          }),
           insert: (table: unknown) => ({
-            values: (vals: Record<string, unknown>) => ({
-              onConflictDoUpdate: async () => {
-                if (table === cupCeremonialDmResults) {
-                  upsertedResults.push(vals);
-                }
-                return [];
-              },
-            }),
+            values: (
+              vals: Record<string, unknown> | Record<string, unknown>[],
+            ) => {
+              const items = Array.isArray(vals) ? vals : [vals];
+              if (table === cupCeremonialDmResults) {
+                upsertedResults.push(...items);
+              }
+              const res = Promise.resolve([]) as unknown as Promise<unknown[]> & {
+                onConflictDoUpdate: () => Promise<unknown[]>;
+              };
+              res.onConflictDoUpdate = async () => [];
+              return res;
+            },
           }),
           update: (table: unknown) => ({
             set: (vals: Record<string, unknown>) => ({

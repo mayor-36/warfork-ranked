@@ -173,13 +173,17 @@ export function isPrivateRconHost(host: string): boolean {
     return false;
   }
 
-  if (net.isIPv6(trimmed)) {
-    if (trimmed === "::1") return true;
-    // fc00::/7 ULA (fc.. or fd..) and fe80::/10 link-local
+  const unbracketed =
+    trimmed.startsWith("[") && trimmed.endsWith("]")
+      ? trimmed.slice(1, -1)
+      : trimmed;
+
+  if (net.isIPv6(unbracketed)) {
+    if (unbracketed === "::1") return true;
+    // fc00::/7 ULA (fc00..fdff) and fe80::/10 link-local (fe80..febf) (S6-05)
     if (
-      trimmed.startsWith("fc") ||
-      trimmed.startsWith("fd") ||
-      trimmed.startsWith("fe80:")
+      /^f[cd][0-9a-f]{2}:/.test(unbracketed) ||
+      /^fe[89ab][0-9a-f]:/.test(unbracketed)
     ) {
       return true;
     }
@@ -468,19 +472,33 @@ export async function executeSshForcedRestart(
     };
   }
 
-  const hostVerifier = createHostKeyVerifier(server.sftpHostKeyFingerprint);
+  let hostVerifier: (hashedKey: string) => boolean;
+  try {
+    hostVerifier = createHostKeyVerifier(server.sftpHostKeyFingerprint);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: `Invalid pinned SFTP host key fingerprint: ${serializeError(err).message}`,
+    };
+  }
   const sftpWrapper = new SftpClient("warfork-restart-ssh");
   const sshClient = sftpWrapper.client;
+  const MAX_SSH_OUTPUT_BYTES = 16 * 1024;
 
   return new Promise((resolve) => {
     let settled = false;
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
-        sshClient.end();
+        try {
+          sshClient.destroy();
+        } catch {
+          // ignore destroy errors
+        }
         resolve({ ok: false, error: `SSH restart timed out after ${timeoutMs}ms` });
       }
     }, timeoutMs);
+    timer.unref?.();
 
     const finish = (outcome: { ok: boolean; output?: string; error?: string }) => {
       if (settled) return;
@@ -504,21 +522,28 @@ export async function executeSshForcedRestart(
           let stdout = "";
           let stderr = "";
           stream.on("data", (chunk: Buffer) => {
-            stdout += chunk.toString("utf8");
+            if (stdout.length < MAX_SSH_OUTPUT_BYTES) {
+              stdout += chunk.toString("utf8").slice(0, MAX_SSH_OUTPUT_BYTES - stdout.length);
+            }
           });
           stream.stderr.on("data", (chunk: Buffer) => {
-            stderr += chunk.toString("utf8");
+            if (stderr.length < MAX_SSH_OUTPUT_BYTES) {
+              stderr += chunk.toString("utf8").slice(0, MAX_SSH_OUTPUT_BYTES - stderr.length);
+            }
           });
-          stream.on("close", (code: number | null) => {
-            if (code === 0 || code === null) {
+          stream.on("close", (code: number | null, signal?: string | null) => {
+            if (code === 0 && !signal) {
               finish({
                 ok: true,
                 output: (stdout || stderr || "Restart command completed").trim(),
               });
             } else {
+              const reason = signal
+                ? `SSH command terminated by signal ${signal}`
+                : `SSH command exited with code ${code ?? "unknown"}`;
               finish({
                 ok: false,
-                error: `SSH command exited with code ${code}: ${(stderr || stdout).trim()}`,
+                error: `${reason}: ${(stderr || stdout).trim()}`,
               });
             }
           });
@@ -526,6 +551,9 @@ export async function executeSshForcedRestart(
       })
       .on("error", (err) => {
         finish({ ok: false, error: err.message });
+      })
+      .on("close", () => {
+        finish({ ok: false, error: "SSH connection closed before command completed." });
       })
       .connect({
         host,

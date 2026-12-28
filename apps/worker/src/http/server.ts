@@ -1024,11 +1024,47 @@ export function createInternalApiServer(
           return;
         }
 
+        const botRateKey = `bot:${remoteIp ?? "unknown"}`;
+        const botRate = generalLimiter.check(botRateKey, nowFn());
+        if (!botRate.allowed) {
+          logger.warn("bot_internal_api_rate_limited", {
+            pathname,
+            remoteIp: remoteIp ?? null,
+            retryAfterSeconds: botRate.retryAfterSeconds,
+          });
+          sendJson(
+            res,
+            429,
+            { error: "Too Many Requests" },
+            { "Retry-After": String(botRate.retryAfterSeconds) },
+          );
+          return;
+        }
+
+        const botBlocked = authFailLimiter.isBlocked(botRateKey, nowFn());
+        if (botBlocked.blocked) {
+          logger.warn("bot_internal_api_auth_rate_limited", {
+            pathname,
+            remoteIp: remoteIp ?? null,
+            retryAfterSeconds: botBlocked.retryAfterSeconds,
+          });
+          sendJson(
+            res,
+            429,
+            { error: "Too Many Requests" },
+            { "Retry-After": String(botBlocked.retryAfterSeconds) },
+          );
+          return;
+        }
+
         const botAuth = verifyBotInternalToken(
           req.headers.authorization,
           deps.botInternalApiToken,
         );
         if (!botAuth.ok) {
+          if (botAuth.status === 401) {
+            authFailLimiter.record(botRateKey, nowFn());
+          }
           sendJson(res, botAuth.status, { error: botAuth.error });
           return;
         }

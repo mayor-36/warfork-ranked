@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { createPool } from "./client.js";
 import { validatePgRoleName } from "./ensureReadOnlyRole.js";
 import { isMainModule, loadWorkspaceEnv } from "./env.js";
@@ -49,9 +50,10 @@ export async function ensurePlayerWebRole(
   }
 
   const pool = createPool(options.databaseUrl, { statement_timeout: 30_000 });
-  const client = await pool.connect();
+  let client: PoolClient | undefined;
 
   try {
+    client = await pool.connect();
     await client.query("BEGIN");
     await client.query(
       "SELECT set_config('warfork.pl_user', $1, true), set_config('warfork.pl_pass', $2, true)",
@@ -451,7 +453,7 @@ export async function ensurePlayerWebRole(
           EXECUTE 'DROP POLICY IF EXISTS cup_settings_player_insert ON public.cup_settings';
           EXECUTE 'DROP POLICY IF EXISTS cup_settings_player_update ON public.cup_settings';
           EXECUTE format(
-            'CREATE POLICY cup_settings_player_select ON public.cup_settings FOR SELECT TO %I USING (true)',
+            'CREATE POLICY cup_settings_player_select ON public.cup_settings FOR SELECT TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_settings.competition_id AND (c.status <> ''draft'' OR c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
             v_user
           );
           EXECUTE format(
@@ -475,19 +477,19 @@ export async function ensurePlayerWebRole(
           EXECUTE 'DROP POLICY IF EXISTS cup_registrations_player_update ON public.cup_registrations';
           EXECUTE 'DROP POLICY IF EXISTS cup_registrations_player_delete ON public.cup_registrations';
           EXECUTE format(
-            'CREATE POLICY cup_registrations_player_select ON public.cup_registrations FOR SELECT TO %I USING (true)',
+            'CREATE POLICY cup_registrations_player_select ON public.cup_registrations FOR SELECT TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.status <> ''draft'' OR c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
             v_user
           );
           EXECUTE format(
-            'CREATE POLICY cup_registrations_player_insert ON public.cup_registrations FOR INSERT TO %I WITH CHECK (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            'CREATE POLICY cup_registrations_player_insert ON public.cup_registrations FOR INSERT TO %I WITH CHECK ((steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') AND EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND c.status IN (''registration'', ''check_in''))) OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
             v_user
           );
           EXECUTE format(
-            'CREATE POLICY cup_registrations_player_update ON public.cup_registrations FOR UPDATE TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))))) WITH CHECK (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            'CREATE POLICY cup_registrations_player_update ON public.cup_registrations FOR UPDATE TO %I USING ((steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') AND status <> ''disqualified'') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))))) WITH CHECK ((steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') AND status <> ''disqualified'') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
             v_user
           );
           EXECUTE format(
-            'CREATE POLICY cup_registrations_player_delete ON public.cup_registrations FOR DELETE TO %I USING (steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
+            'CREATE POLICY cup_registrations_player_delete ON public.cup_registrations FOR DELETE TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = cup_registrations.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
             v_user
           );
         END IF;
@@ -509,10 +511,11 @@ export async function ensurePlayerWebRole(
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_update', tbl);
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', tbl || '_player_delete', tbl);
             EXECUTE format(
-              'CREATE POLICY %I ON public.%I FOR SELECT TO %I USING (true)',
+              'CREATE POLICY %I ON public.%I FOR SELECT TO %I USING (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.status <> ''draft'' OR c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
               tbl || '_player_select',
               tbl,
-              v_user
+              v_user,
+              tbl
             );
             EXECUTE format(
               'CREATE POLICY %I ON public.%I FOR INSERT TO %I WITH CHECK (EXISTS (SELECT 1 FROM public.competitions c WHERE c.id = %I.competition_id AND (c.created_by_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR EXISTS (SELECT 1 FROM public.competition_admins ca WHERE ca.competition_id = c.id AND ca.steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')))))',
@@ -650,10 +653,12 @@ export async function ensurePlayerWebRole(
     );
     return { status: "configured", role };
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
     throw err;
   } finally {
-    client.release();
+    client?.release();
     await pool.end();
   }
 }

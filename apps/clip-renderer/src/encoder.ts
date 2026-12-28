@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -96,29 +96,129 @@ export function buildSanitizedChildEnv(
 export function execFileAsync(
   cmd: string,
   args: string[],
-  options: { timeout?: number; env?: NodeJS.ProcessEnv } = {},
+  options: { timeout?: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
 ): Promise<ExecFileResult> {
+  const MAX_BUFFER_BYTES = 20 * 1024 * 1024;
   return new Promise((resolve, reject) => {
-    execFile(
-      cmd,
-      args,
-      {
-        windowsHide: true,
-        maxBuffer: 20 * 1024 * 1024,
-        env: options.env ?? buildSanitizedChildEnv(),
-        ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          const enriched = err as Error & { stdout?: string; stderr?: string };
-          enriched.stdout = stdout;
-          enriched.stderr = stderr;
-          reject(enriched);
-          return;
+    const useDetached = process.platform !== "win32";
+    const child = spawn(cmd, args, {
+      windowsHide: true,
+      detached: useDetached,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: options.env ?? buildSanitizedChildEnv(),
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let killReason: Error | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const killGroup = (sig: NodeJS.Signals): void => {
+      try {
+        if (useDetached && child.pid) {
+          process.kill(-child.pid, sig);
+        } else {
+          child.kill(sig);
         }
-        resolve({ stdout, stderr });
-      },
-    );
+      } catch {
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const terminate = (reason: Error): void => {
+      if (killReason) return;
+      killReason = reason;
+      killGroup("SIGTERM");
+      sigkillTimer = setTimeout(() => {
+        killGroup("SIGKILL");
+      }, 3_000);
+      sigkillTimer.unref?.();
+    };
+
+    const onAbort = (): void => {
+      terminate(new Error(`Command "${cmd}" aborted.`));
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    if (options.timeout !== undefined && options.timeout > 0) {
+      timeoutTimer = setTimeout(() => {
+        terminate(
+          new Error(`Command "${cmd}" timed out after ${options.timeout}ms.`),
+        );
+      }, options.timeout);
+      timeoutTimer.unref?.();
+    }
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes <= MAX_BUFFER_BYTES) {
+        stdoutChunks.push(chunk);
+      } else {
+        terminate(new Error(`Command "${cmd}" stdout exceeded maxBuffer.`));
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrBytes += chunk.byteLength;
+      if (stderrBytes <= MAX_BUFFER_BYTES) {
+        stderrChunks.push(chunk);
+      } else {
+        terminate(new Error(`Command "${cmd}" stderr exceeded maxBuffer.`));
+      }
+    });
+
+    const cleanup = (): void => {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+      if (sigkillTimer !== undefined) clearTimeout(sigkillTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+
+    child.once("exit", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (killReason) {
+        const enriched = killReason as Error & { stdout?: string; stderr?: string };
+        enriched.stdout = stdout;
+        enriched.stderr = stderr;
+        reject(enriched);
+        return;
+      }
+      if (code !== 0) {
+        const err = new Error(
+          `Command failed (${code ?? signal ?? "unknown"}): ${cmd}`,
+        ) as Error & { stdout?: string; stderr?: string; code?: number | null };
+        err.code = code;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
   });
 }
 
@@ -198,7 +298,7 @@ export async function measureAudioLoudness(
       ? ["-t", String(roundSec(options.durationSec))]
       : []),
     "-af",
-    "ebur128=peak=true",
+    "ebur128=peak=true:framelog=verbose",
     "-vn",
     "-sn",
     "-dn",
@@ -694,7 +794,18 @@ export async function encodeCapturedClip(
       execFile: execFn,
     });
     loudnessPlan = computeNormalizationPlan(measurement);
+    if (loudnessPlan.reason === "silent") {
+      throw new Error(
+        `Captured audio track is completely silent (${measurement.integratedLufs} LUFS); aborting encode before video pass.`,
+      );
+    }
   } catch (err: unknown) {
+    if (
+      err instanceof Error &&
+      err.message.includes("completely silent")
+    ) {
+      throw err;
+    }
     logger.warn("clip_loudness_measure_failed", {
       audioPath: input.audioPath,
       error: err instanceof Error ? err.message : String(err),

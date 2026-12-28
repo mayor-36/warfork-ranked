@@ -135,6 +135,7 @@ export async function recalculateRatings(
   }
 
   const result = await db.transaction(async (tx) => {
+    await tx.execute(sql`SET LOCAL statement_timeout = '120000'`);
     // Prevent concurrent deterministic rating replays and live ingestions from racing
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,

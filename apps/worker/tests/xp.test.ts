@@ -519,6 +519,7 @@ describe("Phase 7 Worker XP unit tests", () => {
       errorText: null,
       createdAt: new Date(),
       startedAt: new Date(),
+      workerHeartbeatAt: null,
       finishedAt: null,
     };
 

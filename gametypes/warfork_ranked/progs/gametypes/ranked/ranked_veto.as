@@ -81,6 +81,10 @@ String g_wfCupAssignVersion = "";
 int64 g_wfLastAssignReloadTime = 0;
 int64 g_wfLastVetoThinkTime = 0;
 int g_wfLastCompletedCupMatchId = 0;
+int64 g_wfVetoMissingSinceTime = -1;
+int64 g_wfVetoTurnStartedAt = 0;
+const int64 WF_RANKED_VETO_ABSENCE_ABORT_MS = 60000;
+const int64 WF_RANKED_VETO_TURN_TIMEOUT_MS = 180000;
 
 // Active veto session state
 bool g_wfVetoActive = false;
@@ -796,6 +800,7 @@ void WF_Veto_HandleAction( Client @client, const String &in requestedAction, con
     g_wfVetoRemainingMaps = nextRemaining;
     g_wfVetoStepIndex++;
     g_wfVetoLastReminderTime = WF_Ranked_GetMonoClockMs();
+    g_wfVetoTurnStartedAt = g_wfVetoLastReminderTime;
 
     String verb = ( expectedAction == "ban" ) ? "^1BANNED^7" : "^2PICKED^7";
     WF_Ranked_PrintChunked( null,
@@ -942,6 +947,13 @@ void WF_Ranked_Veto_EvaluateCupAssignment()
         return;
     }
 
+    // S9-06: Check persisted last-completed cupMatchId cvar across map loads so
+    // a completed cup series never immediately re-locks before cup_assignment.dat refreshes.
+    Cvar lastDoneCvar( "wf_ranked_last_completed_cup_match_id", "0", 0 );
+    int persistedCompletedId = lastDoneCvar.integer;
+    if ( persistedCompletedId > 0 && persistedCompletedId == g_wfCupAssign.cupMatchId )
+        return;
+
     // Mode 2: Cup in-game veto (vetoMode != "none", vetoStatus == "pending", vetoVenue != "discord_only")
     if ( g_wfCupAssign.vetoMode != "none"
         && g_wfCupAssign.vetoStatus == "pending"
@@ -1020,10 +1032,47 @@ void WF_Ranked_Veto_OnThink()
     {
         gametype.hasChallengersQueue = false;
 
-        // Abort standalone/cup veto if match somehow left warmup or both players disconnected.
+        // Abort standalone/cup veto if match somehow left warmup.
         if ( match.getState() > MATCH_STATE_WARMUP )
         {
             WF_Veto_ResetSession();
+            if ( !g_wfSeriesActive )
+                gametype.hasChallengersQueue = true;
+            return;
+        }
+
+        // S9-02: Abort veto if either participant disconnects for >60s or turn times out (180s),
+        // restoring challengers queue so the server arena cannot stay permanently locked.
+        Client @v1 = @WF_Veto_FindArenaClientBySteamId( g_wfVetoP1SteamId );
+        Client @v2 = @WF_Veto_FindArenaClientBySteamId( g_wfVetoP2SteamId );
+        if ( @v1 == null || @v2 == null )
+        {
+            if ( g_wfVetoMissingSinceTime < 0 )
+                g_wfVetoMissingSinceTime = nowMono;
+            else if ( nowMono - g_wfVetoMissingSinceTime >= WF_RANKED_VETO_ABSENCE_ABORT_MS )
+            {
+                WF_Ranked_PrintChunked( null,
+                    "^3[VETO]^7 Map veto cancelled because a participant left the server for 60s.\n" );
+                WF_Veto_ResetSession();
+                if ( !g_wfSeriesActive )
+                    gametype.hasChallengersQueue = true;
+                return;
+            }
+        }
+        else
+        {
+            g_wfVetoMissingSinceTime = -1;
+        }
+
+        if ( g_wfVetoTurnStartedAt <= 0 )
+            g_wfVetoTurnStartedAt = nowMono;
+        else if ( nowMono - g_wfVetoTurnStartedAt >= WF_RANKED_VETO_TURN_TIMEOUT_MS )
+        {
+            WF_Ranked_PrintChunked( null,
+                "^3[VETO]^7 Map veto cancelled after 180s inactivity timeout.\n" );
+            WF_Veto_ResetSession();
+            if ( !g_wfSeriesActive )
+                gametype.hasChallengersQueue = true;
             return;
         }
 
@@ -1035,6 +1084,8 @@ void WF_Ranked_Veto_OnThink()
         return;
     }
 
+    g_wfVetoMissingSinceTime = -1;
+    g_wfVetoTurnStartedAt = 0;
     WF_Ranked_Veto_EvaluateCupAssignment();
 }
 

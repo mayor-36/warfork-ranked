@@ -5,6 +5,7 @@ import { adminUsers, playerProfiles } from "@warfork-ranked/db";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import { getAdminClientIp } from "../../../lib/admin/pageHelpers.js";
 import {
+  buildClearSessionCookieHeader,
   createAdminSession,
   getSessionCookieName,
   hashSessionToken,
@@ -68,15 +69,15 @@ export const GET: APIRoute = async (context) => {
       context.url.searchParams.get("state"),
     )
   ) {
-    await writeAuditLog(db, {
-      actorSteamId: "unknown",
-      actorRole: "denied",
-      action: "auth.invalid_callback",
-      targetType: "auth",
-      targetId: "steam_openid",
-      payload: { reason: "Missing or mismatched login state nonce." },
-      ipAddress: ip,
-    });
+    // Log unauthenticated/missing-cookie callback failures to structured server logs
+    // rather than writing to admin_audit_logs (prevents unauthenticated audit log flooding, S3-07).
+    console.warn(
+      JSON.stringify({
+        event: "steam_openid_invalid_state",
+        ip,
+        hasCookieState: Boolean(cookieState),
+      }),
+    );
     return renderErrorHtml(
       403,
       "Steam Authentication Failed",
@@ -202,24 +203,29 @@ export const GET: APIRoute = async (context) => {
       payload: { role, next },
       ipAddress: ip,
     });
-  } else if (next === "/admin" || next.startsWith("/admin/")) {
-    await writeAuditLog(db, {
-      actorSteamId: steamId,
-      actorRole: "denied",
-      action: "auth.denied",
-      targetType: "auth",
-      targetId: steamId,
-      payload: { reason: "SteamID64 is not an active staff member." },
-      ipAddress: ip,
-    });
-    return renderErrorHtml(
-      403,
-      "Access Denied",
-      `SteamID64 ${steamId} is not authorized for /admin access. Contact an owner if you believe this is an error.`,
-      "/clips",
-      "Return to Clips",
-      headers.getSetCookie(),
-    );
+  } else {
+    if (prevAdminToken) {
+      headers.append("Set-Cookie", buildClearSessionCookieHeader(env));
+    }
+    if (next === "/admin" || next.startsWith("/admin/")) {
+      await writeAuditLog(db, {
+        actorSteamId: steamId,
+        actorRole: "denied",
+        action: "auth.denied",
+        targetType: "auth",
+        targetId: steamId,
+        payload: { reason: "SteamID64 is not an active staff member." },
+        ipAddress: ip,
+      });
+      return renderErrorHtml(
+        403,
+        "Access Denied",
+        `SteamID64 ${steamId} is not authorized for /admin access. Contact an owner if you believe this is an error.`,
+        "/clips",
+        "Return to Clips",
+        headers.getSetCookie(),
+      );
+    }
   }
 
   const targetOrigin = new URL(env.publicSiteUrl).origin;

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import {
   mkdir,
@@ -81,8 +81,40 @@ function resolveTargetRelativePath(asset: PersistentAssetDescriptor): string {
   ) {
     throw new Error(`Unsafe persistent asset filename "${asset.filename}".`);
   }
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("data0_") || lower.startsWith("modules_")) {
+    throw new Error(`Stock engine asset override rejected: "${asset.filename}".`);
+  }
+  const normalizedKey = asset.r2Key.replace(/^\/+/, "");
   if (asset.kind === "hud_file") {
+    if (!lower.endsWith(".hud") || !normalizedKey.startsWith("assets/huds/")) {
+      throw new Error(
+        `HUD file asset "${asset.filename}" (${asset.r2Key}) violates extension/prefix allowlist.`,
+      );
+    }
     return join("huds", raw);
+  }
+  if (!lower.endsWith(".pk3")) {
+    throw new Error(
+      `Archive asset "${asset.filename}" must have .pk3 extension.`,
+    );
+  }
+  if (
+    asset.kind === "map_pk3" &&
+    !normalizedKey.startsWith("basewf/")
+  ) {
+    throw new Error(
+      `Map pk3 "${asset.filename}" (${asset.r2Key}) must reside under basewf/.`,
+    );
+  }
+  if (
+    asset.kind === "hud_pk3" &&
+    !normalizedKey.startsWith("assets/huds/") &&
+    !normalizedKey.startsWith("basewf/")
+  ) {
+    throw new Error(
+      `HUD pk3 "${asset.filename}" (${asset.r2Key}) must reside under assets/huds/ or basewf/.`,
+    );
   }
   return raw;
 }
@@ -146,7 +178,7 @@ export async function syncAssetDescriptors(
       }
     }
 
-    const tmpPath = `${overlayPath}.tmp_${process.pid}_${Date.now()}`;
+    const tmpPath = `${overlayPath}.tmp_${process.pid}_${Date.now()}_${randomBytes(6).toString("hex")}`;
     try {
       await writeFile(tmpPath, bytes);
       await rename(tmpPath, overlayPath);

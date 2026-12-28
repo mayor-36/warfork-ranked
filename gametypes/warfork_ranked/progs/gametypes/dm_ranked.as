@@ -63,6 +63,9 @@ void DM_SetUpMatch()
 
 bool GT_Command( Client @client, const String &cmdString, const String &argsString, int argc )
 {
+    if ( cmdString == "say" || cmdString == "say_team" )
+        return WF_Ranked_Moderation_OnChatCommand( @client, cmdString, argsString );
+
     if ( cmdString == "drop" )
     {
         String token;
@@ -229,6 +232,7 @@ void GT_ThinkRules()
 
     // --- WARFORK RANKED HOOK START ---
     WF_DM_OnThink();
+    WF_Ranked_Moderation_OnThink();
     // --- WARFORK RANKED HOOK END ---
 
     if ( match.getState() >= MATCH_STATE_POSTMATCH )
@@ -395,5 +399,6 @@ void GT_InitGametype()
 
     // --- WARFORK RANKED HOOK START ---
     WF_DM_Init();
+    WF_Ranked_Moderation_Init();
     // --- WARFORK RANKED HOOK END ---
 }

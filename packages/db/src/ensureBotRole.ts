@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { createPool } from "./client.js";
 import { validatePgRoleName } from "./ensureReadOnlyRole.js";
 import { isMainModule, loadWorkspaceEnv } from "./env.js";
@@ -45,9 +46,10 @@ export async function ensureBotRole(
   }
 
   const pool = createPool(options.databaseUrl, { statement_timeout: 30_000 });
-  const client = await pool.connect();
+  let client: PoolClient | undefined;
 
   try {
+    client = await pool.connect();
     await client.query("BEGIN");
     await client.query(
       "SELECT set_config('warfork.bot_user', $1, true), set_config('warfork.bot_pass', $2, true)",
@@ -86,6 +88,10 @@ export async function ensureBotRole(
         EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
+        EXECUTE format(
+          'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I',
+          v_user
+        );
 
         -- Public & shared read-only tables (excluding servers, granted column-level below)
         FOREACH tbl IN ARRAY ARRAY[
@@ -296,6 +302,13 @@ export async function ensureBotRole(
             v_user
           );
         END IF;
+
+        IF to_regprocedure('public.bot_unlink_discord_by_discord_id(varchar)') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT EXECUTE ON FUNCTION public.bot_unlink_discord_by_discord_id(varchar) TO %I',
+            v_user
+          );
+        END IF;
       END
       $$;
     `);
@@ -306,10 +319,12 @@ export async function ensureBotRole(
     );
     return { status: "configured", role };
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
     throw err;
   } finally {
-    client.release();
+    client?.release();
     await pool.end();
   }
 }

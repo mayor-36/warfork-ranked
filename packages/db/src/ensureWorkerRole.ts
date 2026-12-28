@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { createPool } from "./client.js";
 import { validatePgRoleName } from "./ensureReadOnlyRole.js";
 import { isMainModule, loadWorkspaceEnv } from "./env.js";
@@ -48,9 +49,10 @@ export async function ensureWorkerRole(
   }
 
   const pool = createPool(options.databaseUrl, { statement_timeout: 30_000 });
-  const client = await pool.connect();
+  let client: PoolClient | undefined;
 
   try {
+    client = await pool.connect();
     await client.query("BEGIN");
     await client.query(
       "SELECT set_config('warfork.wrk_user', $1, true), set_config('warfork.wrk_pass', $2, true)",
@@ -89,6 +91,10 @@ export async function ensureWorkerRole(
         EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', v_user);
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', v_user);
+        EXECUTE format(
+          'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I',
+          v_user
+        );
 
         -- Worker-owned and operational tables (full CRUD)
         FOREACH tbl IN ARRAY ARRAY[
@@ -103,14 +109,11 @@ export async function ensureWorkerRole(
           'maps',
           'live_server_snapshots',
           'admin_jobs',
-          'admin_audit_logs',
-          'moderation_events',
           'clip_hud_assets',
           'clips',
           'clip_exports',
           'clip_render_jobs',
           'r2_usage_snapshots',
-          'discord_link_tokens',
           'competitions',
           'cup_settings',
           'cup_registrations',
@@ -131,6 +134,28 @@ export async function ensureWorkerRole(
             );
           END IF;
         END LOOP;
+
+        -- Append-only event/audit tables: SELECT + INSERT only (no UPDATE/DELETE, S2-06)
+        FOREACH tbl IN ARRAY ARRAY[
+          'admin_audit_logs',
+          'moderation_events'
+        ] LOOP
+          IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
+            EXECUTE format(
+              'GRANT SELECT, INSERT ON TABLE public.%I TO %I',
+              tbl,
+              v_user
+            );
+          END IF;
+        END LOOP;
+
+        -- Worker only sweeps expired discord_link_tokens (SELECT + DELETE, S2-06)
+        IF to_regclass('public.discord_link_tokens') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT, DELETE ON TABLE public.discord_link_tokens TO %I',
+            v_user
+          );
+        END IF;
 
         -- Bot-internal server provisioning updates pickup_matches.server_id
         IF to_regclass('public.pickup_matches') IS NOT NULL THEN
@@ -263,10 +288,12 @@ export async function ensureWorkerRole(
     );
     return { status: "configured", role };
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
     throw err;
   } finally {
-    client.release();
+    client?.release();
     await pool.end();
   }
 }
