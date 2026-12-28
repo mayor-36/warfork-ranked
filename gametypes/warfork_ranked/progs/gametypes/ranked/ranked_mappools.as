@@ -381,8 +381,8 @@ void WF_Ranked_Mappools_OnThink()
                             lastNonceCvar.set( reqNonce );
                             G_WriteFile( WF_RANKED_FS_RESTART_REQ_FILE, "" );
                             String curMap = WF_Ranked_GetMapName();
-                            G_Print( "[warfork-ranked] Server empty; running fs_restart to mount newly deployed .pk3 maps (nonce=" + reqNonce + ", map=" + curMap + ")\n" );
-                            G_CmdExecute( "fs_restart\nmap " + curMap + "\n" );
+                            G_Print( "[warfork-ranked] Server empty; running 'maplist rebuild' to mount newly deployed .pk3 maps (nonce=" + reqNonce + ", map=" + curMap + ")\n" );
+                            G_CmdExecute( "maplist rebuild\nmap " + curMap + "\n" );
                             return;
                         }
                     }
