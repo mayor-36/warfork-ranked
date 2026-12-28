@@ -41,6 +41,7 @@ import {
   type PlayerAchievementsSummary,
 } from "./achievements.js";
 import { loadPublicModerationContext } from "./moderation.js";
+import { getPlayerXpProfile, type PlayerXpProfile } from "./xp.js";
 
 export interface PlayerRegionalRating {
   region: string;
@@ -157,6 +158,7 @@ export interface PlayerProfile {
   mapStats: PlayerMapStat[];
   weaponStats: PlayerWeaponAggregate[];
   achievements: PlayerAchievementsSummary;
+  xp: PlayerXpProfile;
   aliases: {
     name: string;
     nameRaw: string;
@@ -329,6 +331,7 @@ export async function getPlayerProfile(
     totalMatchRows,
     pageParticipations,
     achievements,
+    xp,
   ] = await Promise.all([
     db
       .select()
@@ -429,6 +432,7 @@ export async function getPlayerProfile(
         .limit(matchLimit)
         .offset(matchOffset),
       getPlayerAchievements(db, trimmedSteamId),
+      getPlayerXpProfile(db, trimmedSteamId, 10),
     ]);
 
   const historyRows = [...historyRowsDesc].reverse();
@@ -755,6 +759,7 @@ export async function getPlayerProfile(
     mapStats,
     weaponStats,
     achievements,
+    xp,
     aliases: sanitizedAliases,
     matches: {
       items: matchItems,

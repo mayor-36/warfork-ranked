@@ -50,6 +50,7 @@ import {
   loadPublicModerationContext,
   notHiddenProfileSql,
 } from "./moderation.js";
+import { getMatchXpEvents, type MatchParticipantXpGain } from "./xp.js";
 
 export interface MatchParticipantSummary {
   id: number;
@@ -136,6 +137,7 @@ export interface MatchDetailParticipant extends MatchParticipantSummary {
   items: Partial<PlayerItems>;
   weapons: PlayerWeapons;
   mapRatingDelta: MatchParticipantSummary["ratingDelta"];
+  xpGain: MatchParticipantXpGain | null;
 }
 
 export interface MatchDetail {
@@ -695,23 +697,25 @@ export async function getMatchDetail(
     return null;
   }
 
-  const [participantRows, historyRows, achievementsUnlocked] = await Promise.all([
-    db
-      .select()
-      .from(matchParticipants)
-      .where(eq(matchParticipants.matchId, matchId))
-      .orderBy(asc(matchParticipants.teamIndex), asc(matchParticipants.id)),
-    db
-      .select()
-      .from(ratingHistory)
-      .where(
-        and(
-          eq(ratingHistory.matchId, matchId),
-          eq(ratingHistory.region, row.region),
+  const [participantRows, historyRows, achievementsUnlocked, xpBySteamId] =
+    await Promise.all([
+      db
+        .select()
+        .from(matchParticipants)
+        .where(eq(matchParticipants.matchId, matchId))
+        .orderBy(asc(matchParticipants.teamIndex), asc(matchParticipants.id)),
+      db
+        .select()
+        .from(ratingHistory)
+        .where(
+          and(
+            eq(ratingHistory.matchId, matchId),
+            eq(ratingHistory.region, row.region),
+          ),
         ),
-      ),
-    getMatchAchievements(db, matchId),
-  ]);
+      getMatchAchievements(db, matchId),
+      getMatchXpEvents(db, matchId),
+    ]);
 
   const normalizedMapName = normalizeMapSlug(row.mapName);
 
@@ -814,6 +818,8 @@ export async function getMatchDetail(
         p.steamId !== null ? (historyBySteamId.get(p.steamId) ?? null) : null,
       mapRatingDelta:
         p.steamId !== null ? (mapHistoryBySteamId.get(p.steamId) ?? null) : null,
+      xpGain:
+        p.steamId !== null ? (xpBySteamId.get(p.steamId) ?? null) : null,
     };
   });
 

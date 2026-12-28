@@ -23,6 +23,7 @@ import {
   type Database,
 } from "@warfork-ranked/db";
 import { recalculateRatings } from "../cli/recalculate.js";
+import { recalculateXp } from "../ingest/xp.js";
 import type { WorkerEnv } from "../env.js";
 import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
 import { shouldUseNeutralDemoKey } from "../ingest/moderation.js";
@@ -295,6 +296,7 @@ export interface ProcessAdminJobDeps {
   sftpAuth: SftpAuthConfig;
   logger?: Logger;
   recalculateRatingsFn?: typeof recalculateRatings;
+  recalculateXpFn?: typeof recalculateXp;
   ingestMatchFn?: typeof ingestMatch;
   testServerConnectionFn?: typeof testServerConnection;
   deployServerAssetsFn?: typeof deployServerAssets;
@@ -594,6 +596,27 @@ export async function executeClaimedAdminJob(
           overallPlayersRated: summary.overallPlayersRated,
           mapRatingsCount: summary.mapRatingsCount,
           ratingHistoryRows: summary.ratingHistoryRows,
+        };
+        break;
+      }
+
+      case "xp.recalculate": {
+        const gametype =
+          typeof params.gametype === "string" && params.gametype.trim()
+            ? params.gametype.trim().toLowerCase()
+            : "duel";
+        const seasonId =
+          typeof params.seasonId === "string" && params.seasonId.trim()
+            ? params.seasonId.trim()
+            : "all-time";
+        const recalcXpFn = deps.recalculateXpFn ?? recalculateXp;
+        const summary = await recalcXpFn(db, { gametype, seasonId });
+        invalidateRatingsSnapshotCache();
+        result = {
+          matchesReplayed: summary.matchesReplayed,
+          cupsReplayed: summary.cupsReplayed,
+          xpEventsCreated: summary.xpEventsCreated,
+          playersWithXp: summary.playersWithXp,
         };
         break;
       }

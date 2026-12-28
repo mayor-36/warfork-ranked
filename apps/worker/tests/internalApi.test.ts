@@ -440,6 +440,7 @@ describe("Worker internal HTTP API", () => {
       forfeit: false,
       players: [],
       achievements: [],
+      xp: [],
     });
   });
 

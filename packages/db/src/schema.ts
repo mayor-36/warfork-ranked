@@ -28,6 +28,8 @@ import type {
   PlayerHighlights,
   PlayerItems,
   PlayerWeapons,
+  XpAwardItem,
+  XpCategoryTotals,
 } from "@warfork-ranked/shared";
 
 export interface LiveServerPlayer {
@@ -2075,6 +2077,98 @@ export const cupMatchVetoes = pgTable(
   ],
 );
 
+// 54. player_xp (Phase 7 global materialized XP & level summary per player)
+export const playerXp = pgTable(
+  "player_xp",
+  {
+    steamId: varchar("steam_id", { length: 20 })
+      .primaryKey()
+      .references(() => players.steamId),
+    totalXp: bigint("total_xp", { mode: "number" }).notNull().default(0),
+    level: integer("level").notNull().default(1),
+    matchesXpCount: integer("matches_xp_count").notNull().default(0),
+    categoryTotalsJson: jsonb("category_totals_json")
+      .$type<XpCategoryTotals>()
+      .notNull()
+      .default({}),
+    lastXpAt: timestamp("last_xp_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("player_xp_leaderboard_idx").on(
+      table.totalXp.desc(),
+      table.lastXpAt.asc(),
+      table.steamId.asc(),
+    ),
+    check("player_xp_total_xp_nonneg_chk", sql`${table.totalXp} >= 0`),
+    check("player_xp_level_min_chk", sql`${table.level} >= 1`),
+    check(
+      "player_xp_matches_count_nonneg_chk",
+      sql`${table.matchesXpCount} >= 0`,
+    ),
+  ],
+);
+
+// 55. xp_events (Phase 7 immutable-on-ingest, deterministically rebuildable XP ledger)
+export const xpEvents = pgTable(
+  "xp_events",
+  {
+    id: serial("id").primaryKey(),
+    steamId: varchar("steam_id", { length: 20 })
+      .notNull()
+      .references(() => players.steamId),
+    sourceType: text("source_type").notNull(),
+    eventKey: text("event_key").notNull(),
+    matchId: integer("match_id").references(() => matches.id, {
+      onDelete: "cascade",
+    }),
+    competitionId: integer("competition_id").references(() => competitions.id, {
+      onDelete: "cascade",
+    }),
+    achievementId: text("achievement_id"),
+    xpAmount: integer("xp_amount").notNull(),
+    levelBefore: integer("level_before").notNull(),
+    levelAfter: integer("level_after").notNull(),
+    totalXpAfter: bigint("total_xp_after", { mode: "number" }).notNull(),
+    breakdownJson: jsonb("breakdown_json")
+      .$type<XpAwardItem[]>()
+      .notNull()
+      .default([]),
+    awardedAt: timestamp("awarded_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("xp_events_steam_event_key_uidx").on(
+      table.steamId,
+      table.eventKey,
+    ),
+    index("xp_events_steam_awarded_idx").on(
+      table.steamId,
+      table.awardedAt.desc(),
+      table.id.desc(),
+    ),
+    index("xp_events_match_id_idx").on(table.matchId),
+    index("xp_events_competition_id_idx").on(table.competitionId),
+    check(
+      "xp_events_source_type_chk",
+      sql`${table.sourceType} IN ('match', 'achievement', 'cup')`,
+    ),
+    check("xp_events_amount_pos_chk", sql`${table.xpAmount} > 0`),
+    check("xp_events_level_before_min_chk", sql`${table.levelBefore} >= 1`),
+    check("xp_events_level_after_min_chk", sql`${table.levelAfter} >= 1`),
+    check(
+      "xp_events_total_after_nonneg_chk",
+      sql`${table.totalXpAfter} >= 0`,
+    ),
+  ],
+);
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
@@ -2107,12 +2201,17 @@ export const adminJobsRelations = relations(adminJobs, ({ one }) => ({
   }),
 }));
 
-export const playersRelations = relations(players, ({ many }) => ({
+export const playersRelations = relations(players, ({ one, many }) => ({
   aliases: many(playerAliases),
   participations: many(matchParticipants),
   ratings: many(playerRatings),
   ratingHistory: many(ratingHistory),
   achievements: many(playerAchievements),
+  xp: one(playerXp, {
+    fields: [players.steamId],
+    references: [playerXp.steamId],
+  }),
+  xpEvents: many(xpEvents),
 }));
 
 export const playerAliasesRelations = relations(playerAliases, ({ one }) => ({
@@ -2130,6 +2229,7 @@ export const matchesRelations = relations(matches, ({ one, many }) => ({
   participants: many(matchParticipants),
   ratingHistory: many(ratingHistory),
   achievements: many(playerAchievements),
+  xpEvents: many(xpEvents),
   clips: many(clips),
   reviewFlags: many(matchReviewFlags),
 }));
@@ -2299,6 +2399,7 @@ export const competitionsRelations = relations(
     }),
     ceremonialDmResults: many(cupCeremonialDmResults),
     matchVetoes: many(cupMatchVetoes),
+    xpEvents: many(xpEvents),
   }),
 );
 
@@ -2431,6 +2532,28 @@ export const cupMatchVetoesRelations = relations(cupMatchVetoes, ({ one }) => ({
   }),
   competition: one(competitions, {
     fields: [cupMatchVetoes.competitionId],
+    references: [competitions.id],
+  }),
+}));
+
+export const playerXpRelations = relations(playerXp, ({ one }) => ({
+  player: one(players, {
+    fields: [playerXp.steamId],
+    references: [players.steamId],
+  }),
+}));
+
+export const xpEventsRelations = relations(xpEvents, ({ one }) => ({
+  player: one(players, {
+    fields: [xpEvents.steamId],
+    references: [players.steamId],
+  }),
+  match: one(matches, {
+    fields: [xpEvents.matchId],
+    references: [matches.id],
+  }),
+  competition: one(competitions, {
+    fields: [xpEvents.competitionId],
     references: [competitions.id],
   }),
 }));
@@ -2604,3 +2727,9 @@ export type NewCupCeremonialDmResult =
 
 export type CupMatchVeto = typeof cupMatchVetoes.$inferSelect;
 export type NewCupMatchVeto = typeof cupMatchVetoes.$inferInsert;
+
+export type PlayerXp = typeof playerXp.$inferSelect;
+export type NewPlayerXp = typeof playerXp.$inferInsert;
+
+export type XpEvent = typeof xpEvents.$inferSelect;
+export type NewXpEvent = typeof xpEvents.$inferInsert;

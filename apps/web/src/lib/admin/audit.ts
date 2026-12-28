@@ -58,6 +58,7 @@ export type AuditTargetType =
   | "match_flag"
   | "server"
   | "rating"
+  | "xp"
   | "job"
   | "admin_user"
   | "player"

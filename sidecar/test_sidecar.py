@@ -219,6 +219,129 @@ class SidecarFormattingTests(unittest.TestCase):
             "RESULT 1787850700_duel_wfdm12_112233 1787851205 EU wfdm12 0 too_short",
         )
 
+    def test_format_ratings_dat_xp_lines(self) -> None:
+        snapshot = {
+            "version": "xpver001",
+            "regionLabel": "EU",
+            "players": {
+                "76561198000000001": {
+                    "overall": {
+                        "displayRating": 1642,
+                        "rank": 4,
+                        "isProvisional": False,
+                        "matchesPlayed": 12,
+                        "provisionalThreshold": 5,
+                    },
+                    "maps": {},
+                    "xp": {
+                        "level": 24,
+                        "totalXp": 10650,
+                        "xpIntoLevel": 330,
+                        "xpToNextLevel": 770,
+                        "rank": 7,
+                    },
+                },
+                "76561198000000002": {
+                    "overall": {
+                        "displayRating": 1500,
+                        "rank": None,
+                        "isProvisional": True,
+                        "matchesPlayed": 1,
+                        "provisionalThreshold": 5,
+                    },
+                    "maps": {},
+                    "xp": {
+                        "level": 2,
+                        "totalXp": 280,
+                        "xpIntoLevel": 30,
+                        "xpToNextLevel": 260,
+                        "rank": None,
+                    },
+                },
+                "76561198000000003": {
+                    "overall": None,
+                    "maps": {},
+                    "xp": {
+                        "level": 10,
+                        "totalXp": 2760,
+                        "xpIntoLevel": 0,
+                        "xpToNextLevel": 390,
+                        "rank": 42,
+                    },
+                },
+            },
+        }
+        ver, text = format_ratings_dat(snapshot)
+        self.assertEqual(ver, "xpver001")
+        lines = text.strip().splitlines()
+        self.assertEqual(lines[0], "VERSION xpver001 EU")
+        self.assertEqual(lines[1], "P 76561198000000001 all 1642 4 0 12 5")
+        self.assertEqual(lines[2], "X 76561198000000001 24 10650 330 770 7")
+        self.assertEqual(lines[3], "P 76561198000000002 all 1500 0 1 1 5")
+        self.assertEqual(lines[4], "X 76561198000000002 2 280 30 260 0")
+        self.assertEqual(lines[5], "X 76561198000000003 10 2760 0 390 42")
+
+    def test_format_match_result_dat_xp_lines(self) -> None:
+        resp_with_xp = {
+            "matchUuid": "1787850900_duel_wfdm12_xp1234",
+            "regionLabel": "EU",
+            "map": "wfdm12",
+            "isRanked": True,
+            "unrankedReason": None,
+            "players": [],
+            "xp": [
+                {
+                    "steamId": "76561198000000001",
+                    "rawName": '^1"Winner"\n\tPlayer',
+                    "xpGained": 320,
+                    "levelBefore": 9,
+                    "levelAfter": 10,
+                    "totalXpAfter": 2800,
+                    "summary": 'Duel +100, Win +50, "Midair" +20\n\x07New Map +100',
+                },
+                {
+                    "steamId": "76561198000000002",
+                    "rawName": "Forfeiter",
+                    "xpGained": 0,
+                    "levelBefore": 5,
+                    "levelAfter": 5,
+                    "totalXpAfter": 1200,
+                    "summary": "",
+                },
+            ],
+        }
+        out = format_match_result_dat(resp_with_xp, 1787851300)
+        lines = out.strip().splitlines()
+        self.assertEqual(
+            lines[0],
+            "RESULT 1787850900_duel_wfdm12_xp1234 1787851300 EU wfdm12 1 -",
+        )
+        self.assertEqual(
+            lines[1],
+            'XP 76561198000000001 "^1\'Winner\'Player" 320 9 10 2800 "Duel +100, Win +50, \'Midair\' +20New Map +100"',
+        )
+        self.assertEqual(
+            lines[2],
+            'XP 76561198000000002 "Forfeiter" 0 5 5 1200 "-"',
+        )
+
+        # Missing xp field is handled gracefully
+        out_missing_xp = format_match_result_dat(
+            {
+                "matchUuid": "1787850901_duel_wfdm12_noxp00",
+                "regionLabel": "NA",
+                "map": "wfdm5",
+                "isRanked": True,
+                "unrankedReason": None,
+                "players": [],
+            },
+            1787851305,
+        )
+        self.assertEqual(
+            out_missing_xp.strip(),
+            "RESULT 1787850901_duel_wfdm12_noxp00 1787851305 NA wfdm5 1 -",
+        )
+
     def test_format_moderation_dat_sorted_and_complete(self) -> None:
         snapshot = {
             "version": "a1b2c3d4e5f60718",

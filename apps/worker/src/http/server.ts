@@ -21,6 +21,7 @@ import {
 import { eq } from "drizzle-orm";
 import { servers, type Database } from "@warfork-ranked/db";
 import type { UnlockedMatchAchievement } from "../ingest/achievements.js";
+import type { PlayerMatchXpDelta } from "../ingest/xp.js";
 import {
   getClipPermissionsSnapshot,
   type ClipPermissionsSnapshot,
@@ -131,9 +132,11 @@ export interface InternalApiDependencies {
   redactMatchIngestNamesFn?: (
     players: readonly PlayerMatchRatingDelta[],
     achievements: readonly UnlockedMatchAchievement[],
+    xp?: readonly PlayerMatchXpDelta[],
   ) => Promise<{
     players: PlayerMatchRatingDelta[];
     achievements: UnlockedMatchAchievement[];
+    xp?: PlayerMatchXpDelta[];
   }>;
   botInternalApiToken?: string;
   rconEncKey?: string;
@@ -403,14 +406,16 @@ export function createInternalApiServer(
     (async (
       players: readonly PlayerMatchRatingDelta[],
       achievements: readonly UnlockedMatchAchievement[],
+      xp: readonly PlayerMatchXpDelta[] = [],
     ) => {
       if (!deps.db) {
         return {
           players: [...players],
           achievements: [...achievements],
+          xp: [...xp],
         };
       }
-      return redactMatchIngestNames(deps.db, players, achievements);
+      return redactMatchIngestNames(deps.db, players, achievements, xp);
     });
 
   const authenticateInternalRequest = async (
@@ -918,6 +923,7 @@ export function createInternalApiServer(
               forfeit: parsedMatch.forfeit,
               players: [],
               achievements: [],
+              xp: [],
             });
             return;
           }
@@ -955,6 +961,7 @@ export function createInternalApiServer(
           const redacted = await redactIngest(
             ingestResult.rankDeltas ?? [],
             ingestResult.achievements ?? [],
+            ingestResult.xpDeltas ?? [],
           );
 
           sendJson(res, 200, {
@@ -970,6 +977,7 @@ export function createInternalApiServer(
             forfeit: parsedMatch.forfeit,
             players: redacted.players,
             achievements: redacted.achievements,
+            xp: redacted.xp ?? ingestResult.xpDeltas ?? [],
           });
           return;
         }

@@ -110,12 +110,30 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
 >
   <div class="space-y-4">
     <div
-      class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3"
+      class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3"
     >
-      <div class="flex flex-wrap items-baseline gap-3">
+      <div class="flex flex-wrap items-center gap-3">
         <h1 class="text-ink text-xl font-semibold tracking-tight">
           Leaderboard
         </h1>
+        <nav
+          aria-label="Leaderboard mode"
+          class="border-border bg-surface inline-flex items-center border p-0.5"
+        >
+          <a
+            href={`/leaderboard?region=${encodeURIComponent(region)}`}
+            aria-current="page"
+            class="border-fork bg-surface-alt text-fork tabular-mono border px-2.5 py-0.5 text-xs font-semibold no-underline hover:no-underline"
+          >
+            Ratings
+          </a>
+          <a
+            href="/leaderboard/xp"
+            class="text-muted hover:text-ink tabular-mono border border-transparent px-2.5 py-0.5 text-xs font-medium no-underline hover:no-underline"
+          >
+            XP
+          </a>
+        </nav>
         <span class="border-border bg-surface text-fork tabular-mono border px-2 py-0.5 text-xs font-semibold">
           {regionLabel}
         </span>

@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
   evaluateDuelEligibility,
@@ -17,6 +17,7 @@ import {
   playerAliases,
   players,
   servers,
+  xpEvents,
   type Database,
 } from "@warfork-ranked/db";
 import {
@@ -42,6 +43,11 @@ import {
   evaluateAndPersistMatchAchievements,
   type UnlockedMatchAchievement,
 } from "./achievements.js";
+import {
+  evaluateAndPersistMatchXp,
+  recalculateXp,
+  type PlayerMatchXpDelta,
+} from "./xp.js";
 
 export const MATCH_INGESTED_NOTIFY_CHANNEL = "warfork_match_ingested";
 
@@ -94,6 +100,7 @@ export type IngestMatchResult =
       mapRatingResult?: ApplyDuelRatingResult | null;
       rankDeltas?: PlayerMatchRatingDelta[] | null;
       achievements?: UnlockedMatchAchievement[];
+      xpDeltas?: PlayerMatchXpDelta[];
       outOfOrderReplayed?: boolean;
       hasUnsyncedSteamCountry?: boolean;
     };
@@ -210,6 +217,7 @@ export async function ingestMatch(
   const resolvedDemoSizeBytes = options.demoSizeBytes ?? null;
   const resolvedDemoR2Key = options.demoR2Key ?? null;
 
+  let needsXpReplay = false;
   const ingestResult: IngestMatchResult = await db.transaction(async (tx) => {
     // 1. Server resolution (needed for per-region lock and (server_id, match_uuid) uniqueness)
     const serverRows = await tx
@@ -395,6 +403,7 @@ export async function ingestMatch(
     let mapRatingResult: ApplyDuelRatingResult | null = null;
     let rankDeltas: PlayerMatchRatingDelta[] | null = null;
     let unlockedAchievements: UnlockedMatchAchievement[] = [];
+    let xpDeltas: PlayerMatchXpDelta[] = [];
     let outOfOrderReplayed = false;
     const normalizedMap = normalizeMapSlug(match.map);
 
@@ -584,6 +593,87 @@ export async function ingestMatch(
         ranksAfterMap,
       });
 
+      const newerPlayerMatches =
+        newerRegionMatches.length > 0
+          ? []
+          : await tx
+              .select({ id: matches.id })
+              .from(matchParticipants)
+              .innerJoin(matches, eq(matchParticipants.matchId, matches.id))
+              .where(
+                and(
+                  inArray(matchParticipants.steamId, steamIds),
+                  eq(matches.gametype, match.gametype),
+                  eq(matches.isRanked, true),
+                  eq(matches.isHidden, false),
+                  ne(matches.id, insertedMatch.id),
+                  gt(matches.endedAt, endedAt),
+                ),
+              )
+              .limit(1);
+
+      const newerPlayerXpEvents =
+        newerRegionMatches.length > 0 || newerPlayerMatches.length > 0
+          ? []
+          : await tx
+              .select({ id: xpEvents.id })
+              .from(xpEvents)
+              .where(
+                and(
+                  inArray(xpEvents.steamId, steamIds),
+                  or(
+                    gt(xpEvents.awardedAt, endedAt),
+                    and(
+                      eq(xpEvents.awardedAt, endedAt),
+                      ne(xpEvents.sourceType, "match"),
+                    ),
+                  ),
+                ),
+              )
+              .limit(1);
+
+      const isOutOfOrderForXp =
+        newerRegionMatches.length > 0 ||
+        newerPlayerMatches.length > 0 ||
+        newerPlayerXpEvents.length > 0;
+
+      if (isOutOfOrderForXp) {
+        // Defer to a full chronological `recalculateXp()` replay right after
+        // this transaction commits (releasing the shared replay lock first so
+        // acquiring the exclusive replay lock cannot deadlock).
+        needsXpReplay = true;
+      } else {
+        xpDeltas = await evaluateAndPersistMatchXp(tx, {
+          matchId: insertedMatch.id,
+          gametype: match.gametype,
+          mapName: normalizedMap,
+          endedAt,
+          overtimeSeconds: match.overtimeSeconds,
+          forfeit: match.forfeit,
+          winnerTeam,
+          player0: {
+            steamId: player0.steamId,
+            teamIndex: team0.teamIndex,
+            rawName: player0.rawName,
+            cleanName: p0Clean,
+            score: player0.score,
+            frags: player0.frags,
+            highlights: player0.highlights ?? null,
+          },
+          player1: {
+            steamId: player1.steamId,
+            teamIndex: team1.teamIndex,
+            rawName: player1.rawName,
+            cleanName: p1Clean,
+            score: player1.score,
+            frags: player1.frags,
+            highlights: player1.highlights ?? null,
+          },
+          overallRatingResult: dualResult.overall,
+          unlockedAchievements,
+        });
+      }
+
       if (includeRankDeltas) {
         rankDeltas = [
           {
@@ -670,12 +760,21 @@ export async function ingestMatch(
       mapRatingResult,
       rankDeltas,
       achievements: unlockedAchievements,
+      xpDeltas,
       outOfOrderReplayed,
       hasUnsyncedSteamCountry,
     };
   });
 
   if (ingestResult.status === "ingested") {
+    if (needsXpReplay) {
+      const xpReplay = await recalculateXp(db, {
+        gametype: match.gametype,
+        seasonId,
+        targetMatchId: ingestResult.matchId,
+      });
+      ingestResult.xpDeltas = xpReplay.targetMatchXpDeltas ?? [];
+    }
     invalidateRatingsSnapshotCache(ingestResult.region);
     if (
       ingestResult.winnerTeam !== null &&

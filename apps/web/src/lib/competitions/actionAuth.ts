@@ -43,6 +43,16 @@ function jsonNoStore(body: unknown, status: number, extraHeaders?: Headers): Res
   return new Response(JSON.stringify(body), { status, headers });
 }
 
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function sanitizeCompetitionReturnPath(
   raw: string | null | undefined,
   fallbackSlug: string,
@@ -55,7 +65,7 @@ export function sanitizeCompetitionReturnPath(
     trimmed.length > 512 ||
     trimmed.startsWith("//") ||
     trimmed.includes("\\") ||
-    /[\u0000-\u001f\u007f]/.test(trimmed)
+    hasControlChars(trimmed)
   ) {
     return fallback;
   }

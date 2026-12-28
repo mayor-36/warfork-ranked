@@ -1,0 +1,18 @@
+---
+interface Props {
+  level: number;
+  class?: string;
+}
+
+const { level, class: className } = Astro.props;
+const safeLevel = Number.isFinite(level) ? Math.max(1, Math.floor(level)) : 1;
+---
+
+<span
+  class:list={[
+    "border-border-strong bg-canvas text-ink tabular-mono inline-block border px-2 py-0.5 text-xs font-semibold whitespace-nowrap",
+    className,
+  ]}
+>
+  Lv. {safeLevel}
+</span>

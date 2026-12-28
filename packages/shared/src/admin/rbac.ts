@@ -135,6 +135,7 @@ export const ADMIN_JOB_TYPES = [
   "asset.sync_maps_r2",
   "asset.upload_hud",
   "rating.recalculate",
+  "xp.recalculate",
   "match.ingest_manual",
   "server.test",
   "server.deploy",
@@ -171,6 +172,7 @@ export function getRequiredPermissionForJob(
     case "asset.upload_hud":
       return "clips:assets";
     case "rating.recalculate":
+    case "xp.recalculate":
       return "ratings:recalculate";
     case "match.ingest_manual":
       return "matches:import";

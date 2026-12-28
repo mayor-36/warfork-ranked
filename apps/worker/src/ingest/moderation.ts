@@ -19,6 +19,7 @@ import {
 } from "@warfork-ranked/shared";
 import type { UnlockedMatchAchievement } from "./achievements.js";
 import type { PlayerMatchRatingDelta } from "./ranks.js";
+import type { PlayerMatchXpDelta } from "./xp.js";
 
 export interface ModerationSnapshotBan {
   steamId: string;
@@ -196,18 +197,21 @@ export async function redactMatchIngestNames(
   db: Database,
   players: readonly PlayerMatchRatingDelta[],
   achievements: readonly UnlockedMatchAchievement[],
+  xp: readonly PlayerMatchXpDelta[] = [],
 ): Promise<{
   players: PlayerMatchRatingDelta[];
   achievements: UnlockedMatchAchievement[];
+  xp: PlayerMatchXpDelta[];
 }> {
-  if (players.length === 0 && achievements.length === 0) {
-    return { players: [], achievements: [] };
+  if (players.length === 0 && achievements.length === 0 && xp.length === 0) {
+    return { players: [], achievements: [], xp: [] };
   }
 
   const steamIds = [
     ...new Set([
       ...players.map((p) => p.steamId),
       ...achievements.map((a) => a.steamId),
+      ...xp.map((x) => x.steamId),
     ]),
   ];
 
@@ -310,9 +314,25 @@ export async function redactMatchIngestNames(
     };
   });
 
+  const redactedXp = xp.map((x) => {
+    const resolved = resolvePublicPlayerName({
+      rawName: x.rawName,
+      cleanName: x.cleanName,
+      moderation: getModerationForSteam(x.steamId),
+      slurRules: rules,
+      slurAllowlist: allowlist,
+    });
+    return {
+      ...x,
+      rawName: resolved.nameRaw,
+      cleanName: resolved.nameClean,
+    };
+  });
+
   return {
     players: redactedPlayers,
     achievements: redactedAchievements,
+    xp: redactedXp,
   };
 }
 

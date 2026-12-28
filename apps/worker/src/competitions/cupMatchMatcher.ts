@@ -20,6 +20,8 @@ import {
   type Database,
 } from "@warfork-ranked/db";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
+import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
+import { awardCupXpTx } from "../ingest/xp.js";
 
 export const CUP_MATCH_START_GRACE_MS = 2 * 60 * 1000;
 export const CUP_MATCH_RECONCILE_INTERVAL_MS = 30_000;
@@ -823,6 +825,21 @@ export async function matchIngestedMatchToCups(
       return { attached: false, reason: "already_attached" };
     }
     if (outcome.kind === "attached") {
+      if (outcome.result.competitionCompleted) {
+        try {
+          const cupXpRes = await db.transaction((tx) =>
+            awardCupXpTx(tx, outcome.result.competitionId),
+          );
+          if (cupXpRes.eventsInserted > 0) {
+            invalidateRatingsSnapshotCache();
+          }
+        } catch (err: unknown) {
+          logger.error("cup_xp_award_error", {
+            competitionId: outcome.result.competitionId,
+            error: serializeError(err),
+          });
+        }
+      }
       logger.info("cup_match_game_auto_pulled", {
         matchId: duel.matchId,
         matchRegion: duel.region,

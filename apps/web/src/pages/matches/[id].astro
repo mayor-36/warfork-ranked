@@ -58,6 +58,10 @@ const matchMapSlug = match ? match.mapName.toLowerCase() : "";
 const matchMapLabel = match
   ? (match.mapDisplayName ?? matchMapSlug).toLowerCase()
   : "";
+const isRankedDuel =
+  match !== null && match.isRanked && match.gametype === "duel";
+const hasAnyMatchXp =
+  match !== null && match.participants.some((p) => p.xpGain !== null);
 
 const itemRows = [
   { key: "megaHealth", label: "Mega Health" },
@@ -241,6 +245,29 @@ const tierClassMap = {
                     {p0.frags}F / {p0.deaths}D / {p0.suicides}S ·{" "}
                     {p0.damageGiven.toLocaleString("en-US")} dmg
                   </div>
+                  {isRankedDuel && (p0.xpGain || (match.forfeit && !p0Won)) && (
+                    <div class="tabular-mono flex flex-wrap items-center gap-1.5 text-xs md:justify-end">
+                      {p0.xpGain ? (
+                        <>
+                          <span class="text-positive font-semibold">
+                            +{p0.xpGain.totalXpGained.toLocaleString("en-US")} XP
+                          </span>
+                          {p0.xpGain.leveledUp && (
+                            <span class="border-fork/60 bg-fork/10 text-fork border px-1.5 py-0.5 text-[11px] font-semibold">
+                              Lv {p0.xpGain.levelBefore} &rarr; Lv {p0.xpGain.levelAfter}
+                            </span>
+                          )}
+                          {match.forfeit && !p0Won && p0.xpGain.matchXpGained === 0 && (
+                            <span class="text-war">
+                              (0 match XP · Forfeit)
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span class="text-war">0 match XP (Forfeit)</span>
+                      )}
+                    </div>
+                  )}
                 </>
               ) : (
                 <span class="text-dim">—</span>
@@ -368,6 +395,29 @@ const tierClassMap = {
                     {p1.frags}F / {p1.deaths}D / {p1.suicides}S ·{" "}
                     {p1.damageGiven.toLocaleString("en-US")} dmg
                   </div>
+                  {isRankedDuel && (p1.xpGain || (match.forfeit && !p1Won)) && (
+                    <div class="tabular-mono flex flex-wrap items-center gap-1.5 text-xs">
+                      {p1.xpGain ? (
+                        <>
+                          <span class="text-positive font-semibold">
+                            +{p1.xpGain.totalXpGained.toLocaleString("en-US")} XP
+                          </span>
+                          {p1.xpGain.leveledUp && (
+                            <span class="border-fork/60 bg-fork/10 text-fork border px-1.5 py-0.5 text-[11px] font-semibold">
+                              Lv {p1.xpGain.levelBefore} &rarr; Lv {p1.xpGain.levelAfter}
+                            </span>
+                          )}
+                          {match.forfeit && !p1Won && p1.xpGain.matchXpGained === 0 && (
+                            <span class="text-war">
+                              (0 match XP · Forfeit)
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span class="text-war">0 match XP (Forfeit)</span>
+                      )}
+                    </div>
+                  )}
                 </>
               ) : (
                 <span class="text-dim">—</span>
@@ -543,6 +593,86 @@ const tierClassMap = {
             </div>
           )}
         </section>
+
+        {/* Itemized XP Breakdown (Ranked Duels) */}
+        {isRankedDuel && (hasAnyMatchXp || match.forfeit) && (
+          <section aria-labelledby="match-xp-breakdown-heading" class="space-y-2">
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <h2
+                id="match-xp-breakdown-heading"
+                class="text-muted text-sm font-semibold tracking-wider uppercase"
+              >
+                XP Breakdown
+              </h2>
+              <a href="/docs/xp" class="text-dim hover:text-fork tabular-mono text-xs">
+                How XP works &rarr;
+              </a>
+            </div>
+            <div class="grid gap-3 md:grid-cols-2">
+              {match.participants.map((p) => {
+                const isWinner =
+                  match.winnerTeam !== null && match.winnerTeam === p.teamIndex;
+                const forfeitedLoss = match.forfeit && !isWinner;
+                const gain = p.xpGain;
+                return (
+                  <div class="border-border bg-surface space-y-2.5 border p-4">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="text-sm font-semibold">
+                        {p.steamId && !p.profileHidden ? (
+                          <a
+                            href={`/players/${encodeURIComponent(p.steamId)}?region=${encodeURIComponent(match.region)}`}
+                            class="no-underline hover:underline"
+                          >
+                            <WarforkName raw={p.nameRaw} />
+                          </a>
+                        ) : (
+                          <WarforkName raw={p.nameRaw} />
+                        )}
+                      </div>
+                      <div class="tabular-mono flex flex-wrap items-center gap-2 text-xs">
+                        {gain ? (
+                          <>
+                            {gain.leveledUp && (
+                              <span class="border-fork/60 bg-fork/10 text-fork border px-1.5 py-0.5 font-semibold">
+                                Lv {gain.levelBefore} &rarr; Lv {gain.levelAfter}
+                              </span>
+                            )}
+                            <span class="text-positive font-semibold">
+                              +{gain.totalXpGained.toLocaleString("en-US")} XP
+                            </span>
+                          </>
+                        ) : (
+                          <span class="text-dim">0 XP</span>
+                        )}
+                      </div>
+                    </div>
+
+                    {forfeitedLoss && (!gain || gain.matchXpGained === 0) && (
+                      <div class="border-war/50 bg-war/10 text-war tabular-mono border px-2.5 py-1.5 text-xs">
+                        Forfeit — 0 match XP
+                      </div>
+                    )}
+
+                    {gain && gain.breakdown.length > 0 ? (
+                      <div class="flex flex-wrap gap-1.5">
+                        {gain.breakdown.map((item) => (
+                          <span class="border-border bg-canvas text-ink tabular-mono inline-flex items-center gap-1 border px-2 py-0.5 text-xs">
+                            <span>{item.label}</span>
+                            <span class="text-positive font-semibold">
+                              +{item.amount}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : !forfeitedLoss ? (
+                      <div class="text-dim text-xs">No XP events recorded.</div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* Weapon Accuracy & Damage */}
         <section class="space-y-2">

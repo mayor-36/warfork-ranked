@@ -97,6 +97,49 @@ if (Astro.request.method === "POST") {
     }
   }
 
+  if (action === "recalculate_xp") {
+    const recalcAuth = await requireAdminAuth(Astro, "ratings:recalculate");
+    if (!recalcAuth.ok) {
+      return new Response(recalcAuth.reason, { status: recalcAuth.status });
+    }
+    const returnTab = formString(formData, "returnTab");
+    const returnFlagStatus = formString(formData, "returnFlagStatus") || "open";
+    const recalcReturnPath =
+      returnTab === "flags"
+        ? `/admin/matches?tab=flags&flagStatus=${encodeURIComponent(returnFlagStatus)}`
+        : "/admin/matches";
+    try {
+      assertValidFormCsrf(recalcAuth.session, formData);
+      const [job] = await recalcAuth.db
+        .insert(adminJobs)
+        .values({
+          type: "xp.recalculate",
+          status: "pending",
+          requestedBySteamId: recalcAuth.session.steamId,
+          paramsJson: { gametype: "duel", seasonId: "all-time" },
+        })
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(recalcAuth.db, {
+        actorSteamId: recalcAuth.session.steamId,
+        actorRole: recalcAuth.session.role,
+        action: "xp.recalculate",
+        targetType: "xp",
+        targetId: "global",
+        payload: { jobId: job?.id },
+        ipAddress: getAdminClientIp(Astro, recalcAuth.env),
+      });
+
+      return redirectWithStatus(recalcReturnPath, {
+        notice: `Queued deterministic XP replay job #${job?.id}.`,
+      });
+    } catch (err: unknown) {
+      return redirectWithStatus(recalcReturnPath, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   const modAuth = await requireAdminAuth(Astro, "matches:moderate");
   if (!modAuth.ok) {
     return new Response(modAuth.reason, { status: modAuth.status });
@@ -520,11 +563,13 @@ const [matchRows, serverList, mapList, recentReplayJobs, openFlagCountRows, flag
           canViewAllJobs
             ? inArray(adminJobs.type, [
                 "rating.recalculate",
+                "xp.recalculate",
                 "match.ingest_manual",
               ])
             : and(
                 inArray(adminJobs.type, [
                   "rating.recalculate",
+                  "xp.recalculate",
                   "match.ingest_manual",
                 ]),
                 eq(adminJobs.requestedBySteamId, auth.session.steamId),
@@ -621,16 +666,28 @@ for (const p of participantRows) {
             </p>
           </div>
           {canRecalculate && (
-            <form method="post" action="/admin/matches">
-              <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-              <input type="hidden" name="action" value="recalculate" />
-              <button
-                type="submit"
-                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
-              >
-                Trigger OpenSkill Rating Replay
-              </button>
-            </form>
+            <div class="flex flex-wrap items-center gap-2">
+              <form method="post" action="/admin/matches">
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="recalculate" />
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
+                >
+                  Trigger OpenSkill Rating Replay
+                </button>
+              </form>
+              <form method="post" action="/admin/matches">
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="recalculate_xp" />
+                <button
+                  type="submit"
+                  class="border-border-strong bg-surface-alt text-ink hover:border-fork hover:text-fork cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
+                >
+                  Recalculate XP
+                </button>
+              </form>
+            </div>
           )}
         </div>
 

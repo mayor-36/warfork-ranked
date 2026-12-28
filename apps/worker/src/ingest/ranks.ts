@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   ACHIEVEMENTS,
   ALL_MAPS_SCOPE,
+  calculateLevelProgress,
   getAchievementById,
   getProvisionalMatchThreshold,
   getRegionLabel,
@@ -14,6 +15,7 @@ import {
   playerAchievements,
   playerRatings,
   players,
+  playerXp,
   type Database,
 } from "@warfork-ranked/db";
 import { DEFAULT_SEASON_ID, type DbTransaction } from "./applyDuelRating.js";
@@ -33,6 +35,14 @@ export interface PlayerAchievementSnapshotSummary {
   recent: string[];
 }
 
+export interface PlayerXpSnapshotSummary {
+  level: number;
+  totalXp: number;
+  xpIntoLevel: number;
+  xpToNextLevel: number;
+  rank: number | null;
+}
+
 export interface RegionRatingsSnapshot {
   version: string;
   region: string;
@@ -46,6 +56,7 @@ export interface RegionRatingsSnapshot {
       overall: PlayerScopeRating | null;
       maps: Record<string, PlayerScopeRating>;
       achievements?: PlayerAchievementSnapshotSummary;
+      xp?: PlayerXpSnapshotSummary;
     }
   >;
 }
@@ -128,6 +139,7 @@ export function computeSnapshotVersion(
       overall: entry.overall,
       maps: sortedMaps,
       ...(entry.achievements ? { achievements: entry.achievements } : {}),
+      ...(entry.xp ? { xp: entry.xp } : {}),
     };
   }
 
@@ -147,6 +159,14 @@ const NOT_ACTIVELY_BANNED_SQL = sql`NOT EXISTS (
   SELECT 1
   FROM player_bans pb
   WHERE pb.steam_id = ${playerRatings.steamId}
+    AND pb.revoked_at IS NULL
+    AND (pb.expires_at IS NULL OR pb.expires_at > NOW())
+)`;
+
+const NOT_ACTIVELY_BANNED_XP_SQL = sql`NOT EXISTS (
+  SELECT 1
+  FROM player_bans pb
+  WHERE pb.steam_id = ${playerXp.steamId}
     AND pb.revoked_at IS NULL
     AND (pb.expires_at IS NULL OR pb.expires_at > NOW())
 )`;
@@ -219,6 +239,7 @@ export function buildRegionRatingsSnapshot(
     gametype?: string;
     seasonId?: string;
     achievementSummaries?: ReadonlyMap<string, PlayerAchievementSnapshotSummary>;
+    xpSummaries?: ReadonlyMap<string, PlayerXpSnapshotSummary>;
   },
 ): RegionRatingsSnapshot {
   const gametype = params.gametype ?? "duel";
@@ -278,6 +299,17 @@ export function buildRegionRatingsSnapshot(
     }
   }
 
+  if (params.xpSummaries) {
+    for (const [steamId, summary] of params.xpSummaries.entries()) {
+      let playerEntry = players[steamId];
+      if (!playerEntry) {
+        playerEntry = { overall: null, maps: {} };
+        players[steamId] = playerEntry;
+      }
+      playerEntry.xp = summary;
+    }
+  }
+
   const basePayload: Omit<RegionRatingsSnapshot, "version"> = {
     region: params.region,
     regionLabel: getRegionLabel(params.region),
@@ -308,7 +340,7 @@ export async function getRegionRatingsSnapshot(
   const gametype = params.gametype?.trim().toLowerCase() || "duel";
   const seasonId = params.seasonId?.trim() || DEFAULT_SEASON_ID;
 
-  const [registeredMapRows, ratingRows] = await Promise.all([
+  const [registeredMapRows, ratingRows, xpRows] = await Promise.all([
     db
       .select({ slug: maps.slug })
       .from(maps)
@@ -336,7 +368,34 @@ export async function getRegionRatingsSnapshot(
           NOT_ACTIVELY_BANNED_SQL,
         ),
       ),
+    db
+      .select({
+        steamId: playerXp.steamId,
+        totalXp: playerXp.totalXp,
+      })
+      .from(playerXp)
+      .where(NOT_ACTIVELY_BANNED_XP_SQL)
+      .orderBy(
+        desc(playerXp.totalXp),
+        asc(playerXp.lastXpAt),
+        asc(playerXp.steamId),
+      ),
   ]);
+
+  const xpSummaries = new Map<string, PlayerXpSnapshotSummary>();
+  let globalXpRank = 0;
+  for (const row of xpRows) {
+    const totalXp = Number(row.totalXp);
+    const progress = calculateLevelProgress(totalXp);
+    const rank = totalXp > 0 ? ++globalXpRank : null;
+    xpSummaries.set(row.steamId, {
+      level: progress.level,
+      totalXp: progress.totalXp,
+      xpIntoLevel: progress.xpIntoLevel,
+      xpToNextLevel: progress.xpToNextLevel,
+      rank,
+    });
+  }
 
   const steamIds = [...new Set(ratingRows.map((r) => r.steamId))];
   const achievementSummaries = new Map<
@@ -402,6 +461,7 @@ export async function getRegionRatingsSnapshot(
       gametype,
       seasonId,
       achievementSummaries,
+      xpSummaries,
     },
   );
 }

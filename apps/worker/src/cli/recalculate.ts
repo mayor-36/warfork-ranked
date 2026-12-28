@@ -32,6 +32,7 @@ import {
   resolveDuelOutcome,
 } from "../ingest/applyDuelRating.js";
 import { recalculateAchievementsTx } from "../ingest/achievements.js";
+import { recalculateXpTx } from "../ingest/xp.js";
 
 const REPLAY_INSERT_CHUNK_SIZE = 500;
 
@@ -476,8 +477,9 @@ export async function recalculateRatings(
 
     const ratingHistoryRows = historyToInsert.length;
 
-    // 3b. Rebuild career achievements deterministically inside the same transaction
+    // 3b. Rebuild career achievements & XP deterministically inside the same transaction
     await recalculateAchievementsTx(tx, { gametype, seasonId });
+    await recalculateXpTx(tx, { gametype, seasonId });
 
     // 4. Gather per-region overall summary stats and top 5 ratings, plus total map rating entries
     const allRatings = await tx

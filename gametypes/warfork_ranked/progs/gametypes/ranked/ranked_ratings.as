@@ -43,8 +43,19 @@ class WfRankedAchievementSummary
     String recent;
 }
 
+class WfRankedXpSummary
+{
+    String steamId;
+    int level;
+    int64 totalXp;
+    int xpIntoLevel;
+    int xpToNextLevel;
+    int xpRank;
+}
+
 WfRankedRatingEntry[] g_wfRatings;
 WfRankedAchievementSummary[] g_wfAchievementSummaries;
+WfRankedXpSummary[] g_wfXpSummaries;
 String g_wfRatingsVersion = "";
 String g_wfRegionLabel = "Region";
 String g_wfLastPrintedMatchUuid = "";
@@ -63,6 +74,7 @@ void WF_Ranked_Ratings_Init()
 {
     g_wfRatings.resize( 0 );
     g_wfAchievementSummaries.resize( 0 );
+    g_wfXpSummaries.resize( 0 );
     g_wfRatingsVersion = "";
     g_wfRegionLabel = "Region";
 
@@ -82,6 +94,8 @@ void WF_Ranked_Ratings_Init()
     G_RegisterCommand( "rank" );
     G_RegisterCommand( "achievements" );
     G_RegisterCommand( "medals" );
+    G_RegisterCommand( "xp" );
+    G_RegisterCommand( "level" );
 
     WF_Ranked_ReloadRatingsIfChanged( true );
 }
@@ -108,6 +122,7 @@ void WF_Ranked_ReloadRatingsIfChanged( bool force )
 
     WfRankedRatingEntry[] nextEntries;
     WfRankedAchievementSummary[] nextSummaries;
+    WfRankedXpSummary[] nextXpSummaries;
     String nextVersion = diskVer;
     String nextRegionLabel = "Region";
 
@@ -176,10 +191,34 @@ void WF_Ranked_ReloadRatingsIfChanged( bool force )
             nextSummaries.resize( apos + 1 );
             nextSummaries[apos] = sum;
         }
+        else if ( tag == "X" )
+        {
+            String tokSid = line.getToken( 1 );
+            String tokLevel = line.getToken( 2 );
+            String tokTotal = line.getToken( 3 );
+            String tokInto = line.getToken( 4 );
+            String tokNext = line.getToken( 5 );
+            String tokRank = line.getToken( 6 );
+
+            if ( tokSid.empty() || tokNext.empty() )
+                continue;
+
+            WfRankedXpSummary xpSum;
+            xpSum.steamId = tokSid;
+            xpSum.level = tokLevel.toInt();
+            xpSum.totalXp = WF_Ranked_ParseInt64( tokTotal );
+            xpSum.xpIntoLevel = tokInto.toInt();
+            xpSum.xpToNextLevel = tokNext.toInt();
+            xpSum.xpRank = tokRank.toInt();
+            uint xpos = nextXpSummaries.length();
+            nextXpSummaries.resize( xpos + 1 );
+            nextXpSummaries[xpos] = xpSum;
+        }
     }
 
     g_wfRatings = nextEntries;
     g_wfAchievementSummaries = nextSummaries;
+    g_wfXpSummaries = nextXpSummaries;
     if ( !nextVersion.empty() )
         g_wfRatingsVersion = nextVersion;
     if ( !nextRegionLabel.empty() )
@@ -211,6 +250,20 @@ WfRankedAchievementSummary @WF_Ranked_LookupAchievementSummary( const String &in
     {
         if ( g_wfAchievementSummaries[i].steamId == steamId )
             return @g_wfAchievementSummaries[i];
+    }
+    return null;
+}
+
+WfRankedXpSummary @WF_Ranked_LookupXpSummary( const String &in steamId )
+{
+    if ( steamId.empty() )
+        return null;
+
+    uint count = g_wfXpSummaries.length();
+    for ( uint i = 0; i < count; i++ )
+    {
+        if ( g_wfXpSummaries[i].steamId == steamId )
+            return @g_wfXpSummaries[i];
     }
     return null;
 }
@@ -265,9 +318,11 @@ String WF_Ranked_FormatClientLine( Client @client, const String &in mapName )
     WfRankedRatingEntry @reg = @WF_Ranked_LookupRating( steamId, "all" );
     WfRankedRatingEntry @mp = @WF_Ranked_LookupRating( steamId, mapName );
     WfRankedAchievementSummary @ach = @WF_Ranked_LookupAchievementSummary( steamId );
+    WfRankedXpSummary @xp = @WF_Ranked_LookupXpSummary( steamId );
+    String levelBadge = ( @xp != null && xp.level > 0 ) ? ( " ^7[Lv." + xp.level + "]^7" ) : "";
     String titleBadge = ( @ach != null && !ach.title.empty() ) ? ( " ^3[" + ach.title + "]^7" ) : "";
 
-    return client.name + "^7" + titleBadge + " - " + g_wfRegionLabel + ": "
+    return client.name + "^7" + levelBadge + titleBadge + " - " + g_wfRegionLabel + ": "
         + WF_Ranked_FormatConsoleRating( @reg, client.isBot() )
         + " | " + mapName + ": "
         + WF_Ranked_FormatConsoleRating( @mp, client.isBot() );
@@ -400,6 +455,42 @@ void WF_Ranked_OnAchievementsCommand( Client @client )
         String titleTag = !sum.title.empty() ? ( " ^3[" + sum.title + "]^7" ) : "";
         String recentTag = !sum.recent.empty() ? ( " ^9(Recent: ^7" + sum.recent + "^9)^7" ) : "";
         msg += "  " + c.name + "^7" + titleTag + " - ^2" + sum.unlockedCount + "/" + sum.totalCount + "^7" + recentTag + "\n";
+    }
+
+    if ( !hasPlayers )
+        msg += "  ^9No human players connected.^7\n";
+
+    msg += "^9------------------------------------------------------------^7\n";
+    WF_Ranked_PrintChunked( client.getEnt(), msg );
+}
+
+void WF_Ranked_OnXpCommand( Client @client )
+{
+    if ( @client == null )
+        return;
+
+    WF_Ranked_ReloadRatingsIfChanged( false );
+    String msg = "\n^5[Warfork Ranked]^7 Player Experience & Levels\n";
+    msg += "^9------------------------------------------------------------^7\n";
+
+    bool hasPlayers = false;
+    for ( int i = 0; i < maxClients; i++ )
+    {
+        Client @c = @G_GetClient( i );
+        if ( @c == null || c.state() < CS_SPAWNED || c.isBot() )
+            continue;
+
+        hasPlayers = true;
+        String steamId = WF_Ranked_ExtractSteamId( @c );
+        WfRankedXpSummary @xp = @WF_Ranked_LookupXpSummary( steamId );
+        if ( @xp == null || xp.level <= 0 )
+        {
+            msg += "  " + c.name + "^7 - ^7Lv.1^7 | ^90 XP^7 ^9(0/250 XP)^7\n";
+            continue;
+        }
+
+        String rankTag = ( xp.xpRank > 0 ) ? ( " | Global Rank: ^5#" + xp.xpRank + "^7" ) : "";
+        msg += "  " + c.name + "^7 - ^7Lv." + xp.level + "^7 | ^2" + xp.totalXp + " XP^7 ^9(" + xp.xpIntoLevel + "/" + xp.xpToNextLevel + " XP)^7" + rankTag + "\n";
     }
 
     if ( !hasPlayers )
@@ -623,6 +714,7 @@ void WF_Ranked_PollMatchResult()
 
     String msg = "\n^5[Warfork Ranked]^7 Match Result (^3" + regionLabel + "^7 - ^3" + mapSlug + "^7)\n";
     String achMsg = "";
+    String xpMsg = "";
 
     String line;
     while ( WF_Ranked_NextLine( text, cursor, nextCursor, line ) )
@@ -645,6 +737,38 @@ void WF_Ranked_PollMatchResult()
 
             String detailPart = ( achDetail.empty() || achDetail == "-" ) ? "" : ( " - ^9" + achDetail + "^7" );
             achMsg += "  * " + achRawName + "^7 unlocked " + WF_Ranked_FormatTierTag( achTier ) + " ^3" + achName + "^7" + detailPart + "\n";
+            continue;
+        }
+
+        if ( pTag == "XP" )
+        {
+            String xpSid = line.getToken( 1 );
+            String xpRawName = line.getToken( 2 );
+            String tokXpGained = line.getToken( 3 );
+            String tokLevelBefore = line.getToken( 4 );
+            String tokLevelAfter = line.getToken( 5 );
+            String tokTotalXpAfter = line.getToken( 6 );
+            String xpSummary = line.getToken( 7 );
+
+            if ( xpSid.empty() || tokTotalXpAfter.empty() )
+                continue;
+
+            int xpGained = tokXpGained.toInt();
+            int levelBefore = tokLevelBefore.toInt();
+            int levelAfter = tokLevelAfter.toInt();
+
+            if ( xpGained > 0 )
+            {
+                String summaryPart = ( xpSummary.empty() || xpSummary == "-" ) ? "" : ( " - ^9" + xpSummary + "^7" );
+                xpMsg += "  " + xpRawName + "^7: ^2+" + xpGained + " XP^7 (^5Lv." + levelAfter + "^7)" + summaryPart + "\n";
+            }
+            else
+            {
+                xpMsg += "  " + xpRawName + "^7: ^90 match XP (forfeit)^7\n";
+            }
+
+            if ( levelAfter > levelBefore )
+                xpMsg += "  ^3LEVEL UP!^7 " + xpRawName + "^7 reached ^3Level " + levelAfter + "^7 (Lv." + levelBefore + " -> Lv." + levelAfter + ")\n";
             continue;
         }
 
@@ -710,6 +834,9 @@ void WF_Ranked_PollMatchResult()
 
     if ( !achMsg.empty() )
         msg += "^5[Warfork Ranked]^7 Achievements Unlocked!\n" + achMsg;
+
+    if ( !xpMsg.empty() )
+        msg += "^5[Warfork Ranked]^7 Experience Earned\n" + xpMsg;
 
     WF_Ranked_PrintChunked( null, msg );
 }

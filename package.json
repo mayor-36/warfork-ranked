@@ -24,6 +24,7 @@
     "worker:ingest-local": "pnpm --filter @warfork-ranked/worker ingest:local",
     "rating:recalculate": "pnpm --filter @warfork-ranked/worker rating:recalculate",
     "achievements:recalculate": "pnpm --filter @warfork-ranked/worker achievements:recalculate",
+    "xp:recalculate": "pnpm --filter @warfork-ranked/worker xp:recalculate",
     "servers:list": "pnpm --filter @warfork-ranked/worker servers list",
     "servers:upsert": "pnpm --filter @warfork-ranked/worker servers upsert",
     "servers:sync": "pnpm --filter @warfork-ranked/worker servers sync",

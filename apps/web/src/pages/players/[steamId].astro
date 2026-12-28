@@ -7,11 +7,13 @@ import {
   isEnabledRegion,
   isValidSteamId64,
   normalizeMapSlug,
+  XP_CATEGORY_META,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import AchievementBadge from "../../components/AchievementBadge.astro";
 import ClipCard from "../../components/ClipCard.astro";
 import CountryFlag from "../../components/CountryFlag.astro";
+import LevelBadge from "../../components/LevelBadge.astro";
 import Pagination from "../../components/Pagination.astro";
 import RatingChart from "../../components/RatingChart.astro";
 import SteamAvatar from "../../components/SteamAvatar.astro";
@@ -164,6 +166,7 @@ const tierClassMap = {
                 <h1 class="text-ink text-2xl font-semibold tracking-tight sm:text-3xl">
                   <WarforkName raw={profile.player.latestNameRaw} />
                 </h1>
+                <LevelBadge level={profile.xp.level} />
                 {profile.isBanned && (
                   <span class="border-negative/70 bg-negative/15 text-negative tabular-mono border px-2 py-0.5 text-xs font-semibold uppercase">
                     Banned
@@ -337,6 +340,176 @@ const tierClassMap = {
                 </dd>
               </div>
             </dl>
+          </div>
+        </section>
+
+        {/* Experience & Level (Global All-Time XP) */}
+        <section aria-labelledby="xp-level-heading" class="space-y-2">
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <h2
+              id="xp-level-heading"
+              class="text-muted text-sm font-semibold tracking-wider uppercase"
+            >
+              Experience &amp; Level
+            </h2>
+            <div class="flex flex-wrap items-center gap-3 text-xs">
+              <a href="/leaderboard/xp" class="text-muted hover:text-fork tabular-mono">
+                XP leaderboard &rarr;
+              </a>
+              <a href="/docs/xp" class="text-dim hover:text-fork tabular-mono">
+                XP rules
+              </a>
+            </div>
+          </div>
+
+          <div class="border-border bg-surface space-y-4 border p-4">
+            <div class="flex flex-wrap items-baseline justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-2.5">
+                <LevelBadge level={profile.xp.level} />
+                <span class="tabular-mono text-ink text-lg font-bold">
+                  {profile.xp.totalXp.toLocaleString("en-US")} XP
+                </span>
+                <span class="text-dim tabular-mono text-xs">
+                  {profile.xp.matchesXpCount.toLocaleString("en-US")} ranked{" "}
+                  {profile.xp.matchesXpCount === 1 ? "duel" : "duels"}
+                </span>
+              </div>
+              <div class="tabular-mono text-sm">
+                <span class="text-muted text-xs uppercase">Global XP Rank:</span>{" "}
+                {profile.xp.globalRank !== null ? (
+                  <>
+                    <span class="text-fork font-semibold">
+                      #{profile.xp.globalRank.toLocaleString("en-US")}
+                    </span>
+                    <span class="text-dim text-xs">
+                      {" "}of {profile.xp.totalRankedPlayers.toLocaleString("en-US")}
+                    </span>
+                  </>
+                ) : (
+                  <span class="text-dim">Unranked</span>
+                )}
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <progress
+                class="wf-progress wf-progress-inset"
+                value={profile.xp.xpIntoLevel}
+                max={profile.xp.xpToNextLevel}
+                aria-label={`Level ${profile.xp.level} progress: ${profile.xp.xpIntoLevel} of ${profile.xp.xpToNextLevel} XP (${profile.xp.progressPct}%) to Level ${profile.xp.level + 1}`}
+              ></progress>
+              <div class="tabular-mono text-muted flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span>
+                  {profile.xp.xpIntoLevel.toLocaleString("en-US")} /{" "}
+                  {profile.xp.xpToNextLevel.toLocaleString("en-US")} XP (
+                  {profile.xp.progressPct}%) to Level {profile.xp.level + 1}
+                </span>
+                <span class="text-dim">
+                  {(profile.xp.xpToNextLevel - profile.xp.xpIntoLevel).toLocaleString("en-US")} XP remaining
+                </span>
+              </div>
+            </div>
+
+            {/* Compact 8-category XP breakdown strip */}
+            <dl class="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
+              {XP_CATEGORY_META.map((cat) => {
+                const catTotal = Number(profile.xp.categoryTotals[cat.key] ?? 0);
+                return (
+                  <div
+                    class="border-border bg-canvas border px-2.5 py-2"
+                    title={cat.description}
+                  >
+                    <dt class="text-muted truncate text-[11px] uppercase tracking-wider">
+                      {cat.label}
+                    </dt>
+                    <dd
+                      class:list={[
+                        "tabular-mono mt-0.5 text-sm font-semibold",
+                        catTotal > 0 ? "text-ink" : "text-dim",
+                      ]}
+                    >
+                      {catTotal.toLocaleString("en-US")}
+                    </dd>
+                  </div>
+                );
+              })}
+            </dl>
+
+            {/* Expandable recent XP activity */}
+            {profile.xp.recentEvents.length > 0 && (
+              <details class="border-border bg-canvas border">
+                <summary class="hover:bg-surface-hover flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs select-none">
+                  <span class="text-ink font-semibold uppercase tracking-wider">
+                    Recent XP Activity ({profile.xp.recentEvents.length})
+                  </span>
+                  <span class="text-muted tabular-mono">Show / hide</span>
+                </summary>
+                <div class="border-border divide-border divide-y border-t">
+                  {profile.xp.recentEvents.map((ev) => {
+                    const leveledUp = ev.levelAfter > ev.levelBefore;
+                    const primaryLabel =
+                      ev.sourceType === "match"
+                        ? ev.matchMapName
+                          ? `Duel on ${ev.matchMapName}${ev.matchRegion ? ` (${getRegionLabel(ev.matchRegion)})` : ""}`
+                          : `Ranked Duel #${ev.matchId ?? ""}`
+                        : ev.sourceType === "cup"
+                          ? ev.competitionTitle
+                            ? `Cup: ${ev.competitionTitle}`
+                            : `Cup #${ev.competitionId ?? ""}`
+                          : ev.breakdown[0]?.label ??
+                            (ev.achievementId
+                              ? `Achievement: ${ev.achievementId}`
+                              : "Achievement");
+                    const href =
+                      ev.matchId !== null
+                        ? `/matches/${ev.matchId}`
+                        : ev.competitionSlug
+                          ? `/competitions/${encodeURIComponent(ev.competitionSlug)}`
+                          : null;
+                    return (
+                      <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                        <div class="min-w-0 space-y-0.5">
+                          <div class="flex flex-wrap items-center gap-2">
+                            {href ? (
+                              <a
+                                href={href}
+                                class="text-ink hover:text-fork font-medium no-underline hover:underline"
+                              >
+                                {primaryLabel}
+                              </a>
+                            ) : (
+                              <span class="text-ink font-medium">{primaryLabel}</span>
+                            )}
+                            <span class="text-dim tabular-mono">
+                              {formatUtcDate(ev.awardedAt)}
+                            </span>
+                          </div>
+                          {ev.breakdown.length > 0 && (
+                            <div class="text-muted flex flex-wrap gap-x-2 gap-y-0.5 text-[11px]">
+                              {ev.breakdown.map((item) => (
+                                <span class="tabular-mono">
+                                  {item.label} +{item.amount}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <div class="tabular-mono flex shrink-0 items-center gap-2">
+                          {leveledUp && (
+                            <span class="border-fork/60 bg-fork/10 text-fork border px-1.5 py-0.5 text-[11px] font-semibold">
+                              Lv {ev.levelBefore} &rarr; Lv {ev.levelAfter}
+                            </span>
+                          )}
+                          <span class="text-positive font-semibold">
+                            +{ev.xpAmount.toLocaleString("en-US")} XP
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
+            )}
           </div>
         </section>
 

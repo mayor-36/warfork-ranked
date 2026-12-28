@@ -34,6 +34,7 @@ import {
   CUP_MATCH_RECONCILE_INTERVAL_MS,
   reconcilePendingCupMatches,
 } from "./competitions/cupMatchMatcher.js";
+import { reconcileCompletedCupXp } from "./ingest/xp.js";
 import { createSteamCountrySyncController } from "./steam/countrySync.js";
 
 export interface WorkerCliArgs {
@@ -552,6 +553,10 @@ export async function startWorkerDaemon(
           const res = await reconcilePendingCupMatches(db, { logger });
           if (res.attachedCount > 0 || res.errors > 0) {
             logger.info("cup_match_reconcile_complete", { ...res });
+          }
+          const xpRes = await reconcileCompletedCupXp(db, { logger });
+          if (xpRes.eventsInserted > 0 || xpRes.errors > 0) {
+            logger.info("cup_xp_reconcile_complete", { ...xpRes });
           }
         },
         logger,

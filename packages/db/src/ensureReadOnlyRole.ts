@@ -123,7 +123,9 @@ export async function ensureReadOnlyWebRole(
           'cup_vods',
           'cup_ceremonial_dm',
           'cup_ceremonial_dm_results',
-          'cup_match_vetoes'
+          'cup_match_vetoes',
+          'player_xp',
+          'xp_events'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);

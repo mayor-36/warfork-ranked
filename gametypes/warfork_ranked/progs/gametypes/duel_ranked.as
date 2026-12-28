@@ -168,6 +168,11 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
         WF_Ranked_OnAchievementsCommand( @client );
         return true;
     }
+    else if ( cmdString == "xp" || cmdString == "level" )
+    {
+        WF_Ranked_OnXpCommand( @client );
+        return true;
+    }
     else if ( cmdString == "say" || cmdString == "say_team" )
     {
         bool handled = WF_Ranked_Moderation_OnChatCommand( @client, cmdString, argsString );

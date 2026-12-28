@@ -8,6 +8,7 @@ const JOB_TYPE_LABELS: Readonly<Record<string, string>> = {
   "asset.upload_hud": "HUD Asset Upload",
   "asset.sync_maps_r2": "R2 Map Sync",
   "rating.recalculate": "Rating Replay",
+  "xp.recalculate": "XP Replay",
   "match.ingest_manual": "Match Import",
   "server.test": "Connection Test",
   "server.deploy": "SFTP Asset Push",
@@ -174,6 +175,21 @@ export function formatAdminJobSummary(job: {
       return {
         label,
         summary: `Replayed ${replayed} matches across ${rated} players`,
+      };
+    }
+
+    case "xp.recalculate": {
+      const matchesReplayed =
+        typeof res.matchesReplayed === "number" ? res.matchesReplayed : 0;
+      const cupsReplayed =
+        typeof res.cupsReplayed === "number" ? res.cupsReplayed : 0;
+      const xpEventsCreated =
+        typeof res.xpEventsCreated === "number" ? res.xpEventsCreated : 0;
+      const playersWithXp =
+        typeof res.playersWithXp === "number" ? res.playersWithXp : 0;
+      return {
+        label,
+        summary: `Replayed ${matchesReplayed} matches & ${cupsReplayed} cups (${xpEventsCreated} XP events across ${playersWithXp} players)`,
       };
     }
 

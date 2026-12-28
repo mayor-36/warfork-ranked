@@ -353,10 +353,12 @@ function createMockMatcherDb(state: MockMatcherDbState) {
           )?.value ??
           stringChunks.find((s) => s === COMPETITION_EVENT_NOTIFY_CHANNEL) ??
           "";
-        notifyCalls.push({
-          channel: String(channelVal),
-          payload: String(payloadObj),
-        });
+        if (channelVal || payloadObj) {
+          notifyCalls.push({
+            channel: String(channelVal),
+            payload: String(payloadObj),
+          });
+        }
         return { rows: [] };
       },
     };

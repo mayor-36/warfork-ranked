@@ -299,6 +299,41 @@ def format_ratings_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
                 lines.append(
                     f'A {sanitize_token(steam_id)} {unlocked_count} {total_count} "{title}" "{recent_str}"'
                 )
+            xp_obj = entry.get("xp")
+            if isinstance(xp_obj, dict):
+                raw_level = xp_obj.get("level")
+                level = (
+                    int(raw_level)
+                    if raw_level is not None and not isinstance(raw_level, bool)
+                    else 1
+                )
+                raw_total_xp = xp_obj.get("totalXp")
+                total_xp = (
+                    int(raw_total_xp)
+                    if raw_total_xp is not None and not isinstance(raw_total_xp, bool)
+                    else 0
+                )
+                raw_into = xp_obj.get("xpIntoLevel")
+                xp_into_level = (
+                    int(raw_into)
+                    if raw_into is not None and not isinstance(raw_into, bool)
+                    else 0
+                )
+                raw_next = xp_obj.get("xpToNextLevel")
+                xp_to_next_level = (
+                    int(raw_next)
+                    if raw_next is not None and not isinstance(raw_next, bool)
+                    else 250
+                )
+                raw_rank = xp_obj.get("rank")
+                xp_rank = (
+                    int(raw_rank)
+                    if isinstance(raw_rank, int) and not isinstance(raw_rank, bool) and raw_rank > 0
+                    else 0
+                )
+                lines.append(
+                    f"X {sanitize_token(steam_id)} {level} {total_xp} {xp_into_level} {xp_to_next_level} {xp_rank}"
+                )
 
     return version, "\n".join(lines) + "\n"
 
@@ -364,6 +399,42 @@ def format_match_result_dat(ingest_resp: dict[str, Any], now_unix: int) -> str:
             detail = sanitize_quoted_name(ach.get("detail"), "-", max_len=128)
             lines.append(
                 f'ACHIEVEMENT {steam_id} "{raw_name}" {tier} "{name}" "{detail}"'
+            )
+
+    xp_items = ingest_resp.get("xp") or []
+    if isinstance(xp_items, list):
+        for item in xp_items:
+            if not isinstance(item, dict):
+                continue
+            steam_id = sanitize_token(item.get("steamId"), "-")
+            raw_name = sanitize_quoted_name(item.get("rawName"), "Player")
+            raw_gained = item.get("xpGained")
+            xp_gained = (
+                int(raw_gained)
+                if raw_gained is not None and not isinstance(raw_gained, bool)
+                else 0
+            )
+            raw_lvl_before = item.get("levelBefore")
+            level_before = (
+                int(raw_lvl_before)
+                if raw_lvl_before is not None and not isinstance(raw_lvl_before, bool)
+                else 1
+            )
+            raw_lvl_after = item.get("levelAfter")
+            level_after = (
+                int(raw_lvl_after)
+                if raw_lvl_after is not None and not isinstance(raw_lvl_after, bool)
+                else 1
+            )
+            raw_total_after = item.get("totalXpAfter")
+            total_xp_after = (
+                int(raw_total_after)
+                if raw_total_after is not None and not isinstance(raw_total_after, bool)
+                else 0
+            )
+            summary = sanitize_quoted_name(item.get("summary"), "-", max_len=160)
+            lines.append(
+                f'XP {steam_id} "{raw_name}" {xp_gained} {level_before} {level_after} {total_xp_after} "{summary}"'
             )
 
     return "\n".join(lines) + "\n"

@@ -119,7 +119,9 @@ export async function ensureWorkerRole(
           'cup_vods',
           'cup_ceremonial_dm',
           'cup_ceremonial_dm_results',
-          'cup_match_vetoes'
+          'cup_match_vetoes',
+          'player_xp',
+          'xp_events'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(
@@ -175,7 +177,8 @@ export async function ensureWorkerRole(
           'cup_matches_id_seq',
           'cup_match_games_id_seq',
           'cup_vods_id_seq',
-          'cup_ceremonial_dm_results_id_seq'
+          'cup_ceremonial_dm_results_id_seq',
+          'xp_events_id_seq'
         ] LOOP
           IF to_regclass(format('public.%I', seq)) IS NOT NULL THEN
             EXECUTE format(

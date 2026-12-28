@@ -14,3 +14,4 @@ export * from "./warfork/colors.js";
 export * from "./warfork/regions.js";
 export * from "./warfork/weapons.js";
 export * from "./rating/openskill.js";
+export * from "./xp/index.js";
