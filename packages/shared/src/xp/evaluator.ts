@@ -309,7 +309,7 @@ export function evaluateAchievementXp(
 }
 
 /**
- * Evaluates participation (+150) and podium (+500 / +300 / +200) XP awards
+ * Evaluates participation (+50) and podium (+165 / +100 / +65) XP awards
  * for a completed Cup.
  */
 export function evaluateCupXp(

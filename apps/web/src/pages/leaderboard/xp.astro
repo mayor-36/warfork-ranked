@@ -1,6 +1,5 @@
 ---
 import BaseLayout from "../../layouts/BaseLayout.astro";
-import CountryFlag from "../../components/CountryFlag.astro";
 import LevelBadge from "../../components/LevelBadge.astro";
 import Pagination from "../../components/Pagination.astro";
 import SteamAvatar from "../../components/SteamAvatar.astro";
@@ -180,7 +179,6 @@ if (leaderboard.total > 0 && page > totalPages) {
                             name={entry.latestName}
                             size="sm"
                           />
-                          <CountryFlag code={entry.countryCode} />
                           <WarforkName raw={entry.latestNameRaw} />
                         </a>
                       </td>

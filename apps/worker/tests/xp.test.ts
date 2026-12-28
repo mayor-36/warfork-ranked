@@ -311,7 +311,7 @@ describe("Phase 7 Worker XP unit tests", () => {
         totalXpAfter: 250,
         forfeited: false,
         breakdown: [],
-        summary: "Duel +100",
+        summary: "Duel +30",
       },
       {
         steamId: cleanSteam,
@@ -326,7 +326,7 @@ describe("Phase 7 Worker XP unit tests", () => {
         totalXpAfter: 150,
         forfeited: false,
         breakdown: [],
-        summary: "Duel +100",
+        summary: "Duel +30",
       },
     ];
 
@@ -375,16 +375,16 @@ describe("Phase 7 Worker XP unit tests", () => {
       steamId: "76561198000000001",
       rawName: "^1ESCAPE^7 twinks",
       cleanName: "ESCAPE twinks",
-      xpGained: 445,
-      matchXpGained: 345,
-      achievementXpGained: 100,
+      xpGained: 150,
+      matchXpGained: 115,
+      achievementXpGained: 35,
       levelBefore: 1,
       levelAfter: 2,
-      totalXpBefore: 0,
-      totalXpAfter: 445,
+      totalXpBefore: 150,
+      totalXpAfter: 300,
       forfeited: false,
       breakdown: [],
-      summary: "Duel +100, Win +50",
+      summary: "Duel +30, Win +15",
     };
 
     let nextIngest: IngestMatchResult = {
@@ -444,7 +444,7 @@ describe("Phase 7 Worker XP unit tests", () => {
       };
       expect(ingestJson.xp).toHaveLength(1);
       expect(ingestJson.xp[0]?.rawName).toBe("RedactedName");
-      expect(ingestJson.xp[0]?.xpGained).toBe(445);
+      expect(ingestJson.xp[0]?.xpGained).toBe(150);
 
       // Skipped match returns xp: []
       nextIngest = {
@@ -1015,7 +1015,7 @@ describe.runIf(pgAvailable)(
 
       // 2. Ingest an earlier same-region EU match (11:10 UTC): pC beats pD on wfdm14
       // This should trigger XP replay so the 11:10 match gets first_map/new_opponent/daily
-      // and the 12:10 match gets win_streak (+15) without duplicate discovery/daily bonuses!
+      // and the 12:10 match gets win_streak (+5) without duplicate discovery/daily bonuses!
       const earlierEu = await ingestMatch(
         db,
         makeSampleMatchLog({

@@ -514,7 +514,7 @@ export async function evaluateAndPersistMatchXp(
 }
 
 /**
- * Idempotently awards Cup participation (+150) and podium (+500 / +300 / +200)
+ * Idempotently awards Cup participation (+50) and podium (+165 / +100 / +65)
  * XP for a completed Cup inside an active transaction.
  */
 export async function awardCupXpTx(

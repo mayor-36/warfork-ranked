@@ -203,13 +203,13 @@ describe("evaluatePlayerMatchXp", () => {
       }),
     );
     const bySource = new Map(winnerItems.map((item) => [item.source, item]));
-    expect(bySource.get("duel_played")?.amount).toBe(100);
-    expect(bySource.get("duel_won")?.amount).toBe(50);
-    expect(bySource.get("frags")?.amount).toBe(40);
-    expect(bySource.get("first_map")?.amount).toBe(100);
-    expect(bySource.get("new_opponent")?.amount).toBe(50);
-    expect(bySource.get("first_match_of_day")?.amount).toBe(75);
-    expect(bySource.get("first_win_of_day")?.amount).toBe(100);
+    expect(bySource.get("duel_played")?.amount).toBe(30);
+    expect(bySource.get("duel_won")?.amount).toBe(15);
+    expect(bySource.get("frags")?.amount).toBe(16);
+    expect(bySource.get("first_map")?.amount).toBe(35);
+    expect(bySource.get("new_opponent")?.amount).toBe(15);
+    expect(bySource.get("first_match_of_day")?.amount).toBe(25);
+    expect(bySource.get("first_win_of_day")?.amount).toBe(35);
     expect(bySource.has("close_match")).toBe(false);
   });
 
@@ -225,7 +225,7 @@ describe("evaluatePlayerMatchXp", () => {
     expect(fragItem).toEqual({
       source: "frags",
       category: "frags",
-      amount: 600,
+      amount: 240,
       label: "120 Frags",
       count: 120,
     });
@@ -239,7 +239,7 @@ describe("evaluatePlayerMatchXp", () => {
         opponentScore: 14,
       }),
     );
-    expect(otClose.find((i) => i.source === "overtime_match")?.amount).toBe(40);
+    expect(otClose.find((i) => i.source === "overtime_match")?.amount).toBe(15);
     expect(otClose.find((i) => i.source === "close_match")).toBeUndefined();
 
     const regClose = evaluatePlayerMatchXp(
@@ -249,7 +249,7 @@ describe("evaluatePlayerMatchXp", () => {
         opponentScore: 13, // margin = 3
       }),
     );
-    expect(regClose.find((i) => i.source === "close_match")?.amount).toBe(25);
+    expect(regClose.find((i) => i.source === "close_match")?.amount).toBe(10);
     expect(regClose.find((i) => i.source === "overtime_match")).toBeUndefined();
 
     const regBlowout = evaluatePlayerMatchXp(
@@ -262,16 +262,16 @@ describe("evaluatePlayerMatchXp", () => {
     expect(regBlowout.find((i) => i.source === "close_match")).toBeUndefined();
   });
 
-  it("scales win streak XP from 2 wins (+15) up to cap at 6+ wins (+75)", () => {
+  it("scales win streak XP from 2 wins (+5) up to cap at 6+ wins (+25)", () => {
     const streakCases: Array<[number, number | undefined]> = [
       [0, undefined],
       [1, undefined],
-      [2, 15],
-      [3, 30],
-      [4, 45],
-      [5, 60],
-      [6, 75],
-      [12, 75],
+      [2, 5],
+      [3, 10],
+      [4, 15],
+      [5, 20],
+      [6, 25],
+      [12, 25],
     ];
 
     for (const [streak, expected] of streakCases) {
@@ -306,7 +306,7 @@ describe("evaluatePlayerMatchXp", () => {
         oppOverallBefore: { displayRating: 1500, isProvisional: false },
       }),
     );
-    expect(exact.find((i) => i.source === "underdog_win")?.amount).toBe(50);
+    expect(exact.find((i) => i.source === "underdog_win")?.amount).toBe(15);
 
     // 99 above -> not awarded
     const belowThreshold = evaluatePlayerMatchXp(
@@ -361,14 +361,16 @@ describe("evaluatePlayerMatchXp", () => {
     );
 
     const bySource = new Map(items.map((item) => [item.source, item]));
+    expect(bySource.get("highlight_first_blood")?.amount).toBe(3);
     expect(bySource.get("highlight_first_blood")?.amount).toBe(
       XP_REWARDS.highlightFirstBlood,
     );
-    expect(bySource.get("highlight_speed_kill")?.amount).toBe(3 * 15);
-    expect(bySource.get("highlight_low_hp_kill")?.amount).toBe(2 * 15);
-    expect(bySource.get("highlight_midair")?.amount).toBe(4 * 20);
-    expect(bySource.get("highlight_gb_melee")?.amount).toBe(1 * 25);
-    expect(bySource.get("highlight_telefrag")?.amount).toBe(2 * 25);
+    expect(bySource.get("highlight_speed_kill")?.amount).toBe(3 * 5);
+    expect(bySource.get("highlight_low_hp_kill")?.amount).toBe(2 * 5);
+    expect(bySource.get("highlight_midair")?.amount).toBe(4 * 7);
+    expect(bySource.get("highlight_gb_melee")?.amount).toBe(1 * 8);
+    expect(bySource.get("highlight_telefrag")?.amount).toBe(2 * 8);
+    expect(bySource.get("highlight_buzzer_beater")?.amount).toBe(8);
     expect(bySource.get("highlight_buzzer_beater")?.amount).toBe(
       XP_REWARDS.highlightBuzzerBeater,
     );
@@ -378,11 +380,11 @@ describe("evaluatePlayerMatchXp", () => {
 describe("evaluateAchievementXp", () => {
   it("maps all 5 achievement tiers accurately and ignores unknown/duplicate IDs", () => {
     expect(ACHIEVEMENT_TIER_XP).toEqual({
-      bronze: 100,
-      silver: 200,
-      secret: 300,
-      gold: 350,
-      diamond: 500,
+      bronze: 35,
+      silver: 65,
+      secret: 100,
+      gold: 115,
+      diamond: 165,
     });
 
     const items = evaluateAchievementXp([
@@ -397,11 +399,11 @@ describe("evaluateAchievementXp", () => {
 
     expect(items).toHaveLength(5);
     expect(items.map((i) => [i.meta?.achievementId, i.meta?.tier, i.amount])).toEqual([
-      ["spam_artist", "bronze", 100],
-      ["welder", "silver", 200],
-      ["gravitys_fault", "secret", 300],
-      ["demoman", "gold", 350],
-      ["untouchable", "diamond", 500],
+      ["spam_artist", "bronze", 35],
+      ["welder", "silver", 65],
+      ["gravitys_fault", "secret", 100],
+      ["demoman", "gold", 115],
+      ["untouchable", "diamond", 165],
     ]);
     for (const item of items) {
       expect(item.source).toBe("achievement");
@@ -411,7 +413,7 @@ describe("evaluateAchievementXp", () => {
 });
 
 describe("evaluateCupXp", () => {
-  it("awards participation (+150) and podium (+500 / +300 / +200) XP", () => {
+  it("awards participation (+50) and podium (+165 / +100 / +65) XP", () => {
     const awards = evaluateCupXp({
       competitionId: 42,
       title: "EU Weekly #1",
@@ -428,19 +430,19 @@ describe("evaluateCupXp", () => {
     });
 
     expect(awards.size).toBe(4);
-    expect(awards.get("76561198000000001")?.participation?.amount).toBe(150);
-    expect(awards.get("76561198000000001")?.podium?.amount).toBe(500);
+    expect(awards.get("76561198000000001")?.participation?.amount).toBe(50);
+    expect(awards.get("76561198000000001")?.podium?.amount).toBe(165);
     expect(awards.get("76561198000000001")?.podium?.meta?.placement).toBe(1);
 
-    expect(awards.get("76561198000000002")?.participation?.amount).toBe(150);
-    expect(awards.get("76561198000000002")?.podium?.amount).toBe(300);
+    expect(awards.get("76561198000000002")?.participation?.amount).toBe(50);
+    expect(awards.get("76561198000000002")?.podium?.amount).toBe(100);
     expect(awards.get("76561198000000002")?.podium?.meta?.placement).toBe(2);
 
-    expect(awards.get("76561198000000003")?.participation?.amount).toBe(150);
-    expect(awards.get("76561198000000003")?.podium?.amount).toBe(200);
+    expect(awards.get("76561198000000003")?.participation?.amount).toBe(50);
+    expect(awards.get("76561198000000003")?.podium?.amount).toBe(65);
     expect(awards.get("76561198000000003")?.podium?.meta?.placement).toBe(3);
 
-    expect(awards.get("76561198000000004")?.participation?.amount).toBe(150);
+    expect(awards.get("76561198000000004")?.participation?.amount).toBe(50);
     expect(awards.get("76561198000000004")?.podium).toBeNull();
   });
 });
@@ -470,7 +472,7 @@ describe("summarizeXpBreakdownForChat & accumulateCategoryTotals", () => {
     );
 
     const short = summarizeXpBreakdownForChat(items.slice(0, 4), 150);
-    expect(short).toBe("Duel +100, Win +50, 14 Frags +70, New Map +100");
+    expect(short).toBe("Duel +30, Win +15, 14 Frags +28, New Map +35");
 
     const truncated = summarizeXpBreakdownForChat(items, 60);
     expect(truncated.length).toBeLessThanOrEqual(60);
