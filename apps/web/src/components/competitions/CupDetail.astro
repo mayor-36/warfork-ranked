@@ -1,6 +1,7 @@
 ---
 import { getRegionLabel } from "@warfork-ranked/shared";
 import CountryFlag from "../CountryFlag.astro";
+import SteamAvatar from "../SteamAvatar.astro";
 import WarforkName from "../WarforkName.astro";
 import { formatBytes, formatUtcTimestamp } from "../../lib/format.js";
 import {
@@ -693,6 +694,11 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                       </td>
                       <td>
                         <div class="inline-flex items-center gap-2">
+                          <SteamAvatar
+                            hash={reg.player.steamAvatarHash}
+                            name={reg.player.nameClean}
+                            size="xs"
+                          />
                           <CountryFlag code={reg.player.countryCode} />
                           {playerLink ? (
                             <a
@@ -1218,6 +1224,11 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                         <td class="tabular-mono text-right font-semibold">#{row.placement}</td>
                         <td>
                           <div class="inline-flex items-center gap-2">
+                            <SteamAvatar
+                              hash={row.player.steamAvatarHash}
+                              name={row.player.nameClean}
+                              size="xs"
+                            />
                             <CountryFlag code={row.player.countryCode} />
                             {pLink ? (
                               <a
@@ -1425,6 +1436,11 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                     <WarforkName raw={m.player1.nameRaw} />
                   )}
                   <CountryFlag code={m.player1.countryCode} />
+                  <SteamAvatar
+                    hash={m.player1.steamAvatarHash}
+                    name={m.player1.nameClean}
+                    size="xs"
+                  />
                 </div>
               ) : (
                 <span class="text-dim italic">{m.status === "bye" ? "BYE" : "TBD"}</span>
@@ -1447,6 +1463,11 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
             <div class="col-span-4 text-left">
               {m.player2 ? (
                 <div class="inline-flex items-center gap-1.5 font-semibold">
+                  <SteamAvatar
+                    hash={m.player2.steamAvatarHash}
+                    name={m.player2.nameClean}
+                    size="xs"
+                  />
                   <CountryFlag code={m.player2.countryCode} />
                   {getPlayerLink(m.player2) ? (
                     <a href={getPlayerLink(m.player2)!} class="text-ink hover:text-fork no-underline hover:underline">

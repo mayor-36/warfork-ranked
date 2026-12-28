@@ -461,7 +461,7 @@ describe("Server connection test & internal-sftp deploy", () => {
       const res = await deployServerAssets(
         dummyDb,
         { ...baseServer, sftpHostKeyFingerprint: sampleFingerprint },
-        { gametypeVariant: "duel_ranked" },
+        { gametypeVariant: "duel_ranked", runFsRestart: true },
         {
           sftpAuth: { password: "dev", allowPasswordAuth: true },
           r2Uploader: r2,
@@ -476,6 +476,11 @@ describe("Server connection test & internal-sftp deploy", () => {
         "/home/warfork/basewf/progs/gametypes/duel_ranked.gt",
       );
       expect(res.uploaded[0]?.sizeBytes).toBe("duel ranked gt".length);
+      expect(res.fsRestartQueued).toBe(true);
+      expect(res.fsRestartResult).toBeNull();
+      expect(
+        uploadedBuffers.has("/home/warfork/basewf/ranked/fs_restart.req"),
+      ).toBe(true);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

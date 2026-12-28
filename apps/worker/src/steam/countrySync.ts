@@ -128,8 +128,28 @@ export async function applySteamCountryUpdates(
   db: Database,
   countriesBySteamId: ReadonlyMap<string, CountryCode | null>,
   syncedAt: Date,
+  avatarsBySteamId?: ReadonlyMap<string, string | null>,
 ): Promise<void> {
   if (countriesBySteamId.size === 0) {
+    return;
+  }
+
+  if (avatarsBySteamId) {
+    const valueTuples = [...countriesBySteamId.entries()].map(
+      ([steamId, countryCode]) =>
+        sql`(${steamId}::varchar, ${countryCode}::varchar, ${avatarsBySteamId.get(steamId) ?? null}::varchar)`,
+    );
+
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`UPDATE players AS p
+            SET country_code = v.country_code,
+                steam_avatar_hash = v.steam_avatar_hash,
+                steam_country_synced_at = ${syncedAt}
+            FROM (VALUES ${sql.join(valueTuples, sql`, `)}) AS v(steam_id, country_code, steam_avatar_hash)
+            WHERE p.steam_id = v.steam_id`,
+      );
+    });
     return;
   }
 
@@ -193,6 +213,7 @@ export interface SyncSteamCountriesCycleOptions {
     db: Database,
     countriesBySteamId: ReadonlyMap<string, CountryCode | null>,
     syncedAt: Date,
+    avatarsBySteamId?: ReadonlyMap<string, string | null>,
   ) => Promise<void>;
   fetchCountriesFn?: (
     steamIds: readonly string[],
@@ -211,6 +232,7 @@ export interface SyncSteamCountriesCycleResult {
   batchesProcessed: number;
   playersChecked: number;
   playersWithCountry: number;
+  playersWithAvatar: number;
   playersCleared: number;
   errorKind?: SteamCountriesErrorKind;
   errorMessage?: string;
@@ -245,6 +267,7 @@ export async function syncSteamCountriesCycle(
   let batchesProcessed = 0;
   let playersChecked = 0;
   let playersWithCountry = 0;
+  let playersWithAvatar = 0;
   let playersCleared = 0;
   let remainingTotal =
     options.totalLimit !== undefined
@@ -257,6 +280,7 @@ export async function syncSteamCountriesCycle(
         batchesProcessed,
         playersChecked,
         playersWithCountry,
+        playersWithAvatar,
         playersCleared,
         stoppedEarly: true,
       };
@@ -287,6 +311,7 @@ export async function syncSteamCountriesCycle(
           batchesProcessed,
           playersChecked,
           playersWithCountry,
+          playersWithAvatar,
           playersCleared,
           stoppedEarly: true,
         };
@@ -306,6 +331,7 @@ export async function syncSteamCountriesCycle(
         batchesProcessed,
         playersChecked,
         playersWithCountry,
+        playersWithAvatar,
         playersCleared,
         errorKind: res.kind,
         errorMessage: redactSteamApiKey(res.message),
@@ -314,7 +340,7 @@ export async function syncSteamCountriesCycle(
     }
 
     if (!dryRun) {
-      await applyBatch(db, res.countriesBySteamId, nowFn());
+      await applyBatch(db, res.countriesBySteamId, nowFn(), res.avatarsBySteamId);
     }
 
     batchesProcessed += 1;
@@ -329,6 +355,9 @@ export async function syncSteamCountriesCycle(
       } else if (candidate.countryCode !== null) {
         playersCleared += 1;
       }
+      if ((res.avatarsBySteamId?.get(candidate.steamId) ?? null) !== null) {
+        playersWithAvatar += 1;
+      }
     }
 
     if (candidates.length < requestLimit) {
@@ -340,6 +369,7 @@ export async function syncSteamCountriesCycle(
     batchesProcessed,
     playersChecked,
     playersWithCountry,
+    playersWithAvatar,
     playersCleared,
     stoppedEarly: false,
   };
@@ -488,6 +518,7 @@ export function createSteamCountrySyncController(
               batchesProcessed: result.batchesProcessed,
               playersChecked: result.playersChecked,
               playersWithCountry: result.playersWithCountry,
+              playersWithAvatar: result.playersWithAvatar,
               playersCleared: result.playersCleared,
             });
           }

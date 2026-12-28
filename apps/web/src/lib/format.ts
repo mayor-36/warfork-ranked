@@ -92,6 +92,8 @@ export function formatUnrankedReason(reason: string | null): string {
       return "Invalid forfeit";
     case "unsupported_gametype":
       return "Unranked gametype";
+    case "non_standard_timelimit":
+      return "Non-10-min timelimit";
     case "admin_voided":
       return "Voided by admin";
     default:

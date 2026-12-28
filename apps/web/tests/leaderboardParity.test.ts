@@ -47,6 +47,7 @@ function createFakeLeaderboardDb(
     steamId: string;
     latestName: string;
     latestNameRaw: string;
+    steamAvatarHash?: string | null;
     countryCode: string | null;
     region: string;
     map: string;
@@ -96,6 +97,7 @@ function createFakeLeaderboardDb(
                 r.steamId,
                 r.latestName,
                 r.latestNameRaw,
+                r.steamAvatarHash ?? null,
                 r.countryCode,
                 r.region,
                 r.map,

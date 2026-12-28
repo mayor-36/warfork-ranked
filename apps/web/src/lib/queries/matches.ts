@@ -27,6 +27,7 @@ import {
   ALL_MAPS_SCOPE,
   isEnabledRegion,
   normalizeMapSlug,
+  normalizeSteamAvatarHash,
   resolveEffectiveCountryCode,
   type PlayerItems,
   type PlayerWeapons,
@@ -127,6 +128,7 @@ export interface MatchListResult {
 
 export interface MatchDetailParticipant extends MatchParticipantSummary {
   countryCode: string | null;
+  steamAvatarHash: string | null;
   damageGiven: number;
   damageTaken: number;
   healthTaken: number;
@@ -746,21 +748,22 @@ export async function getMatchDetail(
     .map((p) => p.steamId)
     .filter((id): id is string => id !== null);
 
-  const [detailModCtx, playerCountryRows] = await Promise.all([
+  const [detailModCtx, playerMetaRows] = await Promise.all([
     loadPublicModerationContext(db, participantSteamIds),
     participantSteamIds.length > 0
       ? db
           .select({
             steamId: players.steamId,
             countryCode: players.countryCode,
+            steamAvatarHash: players.steamAvatarHash,
           })
           .from(players)
           .where(inArray(players.steamId, participantSteamIds))
       : Promise.resolve([]),
   ]);
 
-  const fallbackCountryBySteam = new Map(
-    playerCountryRows.map((r) => [r.steamId, r.countryCode] as const),
+  const fallbackMetaBySteam = new Map(
+    playerMetaRows.map((r) => [r.steamId, r] as const),
   );
 
   const detailPrivacyParticipants: DemoPrivacyParticipant[] = [];
@@ -774,9 +777,13 @@ export async function getMatchDetail(
       profileHidden,
     });
     const profile = detailModCtx.getProfile(p.steamId);
-    const fallbackCountry = p.steamId
-      ? (fallbackCountryBySteam.get(p.steamId) ?? null)
+    const fallbackMeta = p.steamId
+      ? (fallbackMetaBySteam.get(p.steamId) ?? null)
       : null;
+    const safeAvatarHash =
+      p.isBot || profileHidden || resolved.isObscured
+        ? null
+        : normalizeSteamAvatarHash(fallbackMeta?.steamAvatarHash);
     return {
       id: p.id,
       steamId: profileHidden ? null : p.steamId,
@@ -788,8 +795,9 @@ export async function getMatchDetail(
         : resolveEffectiveCountryCode(
             profile?.countryCode,
             profile?.countryCodeOverridden,
-            fallbackCountry,
+            fallbackMeta?.countryCode ?? null,
           ),
+      steamAvatarHash: safeAvatarHash,
       isBot: p.isBot,
       profileHidden,
       score: p.score,

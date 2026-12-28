@@ -9,6 +9,7 @@ import {
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import ClipCard from "../../components/ClipCard.astro";
 import CountryFlag from "../../components/CountryFlag.astro";
+import SteamAvatar from "../../components/SteamAvatar.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import WeaponIcon from "../../components/WeaponIcon.astro";
 import ItemIcon from "../../components/ItemIcon.astro";
@@ -163,11 +164,21 @@ const tierClassMap = {
                       >
                         <WarforkName raw={p0.nameRaw} />
                         <CountryFlag code={p0.countryCode} />
+                        <SteamAvatar
+                          hash={p0.steamAvatarHash}
+                          name={p0.nameClean}
+                          size="md"
+                        />
                       </a>
                     ) : (
                       <span class="inline-flex items-center gap-2">
                         <WarforkName raw={p0.nameRaw} />
                         <CountryFlag code={p0.countryCode} />
+                        <SteamAvatar
+                          hash={p0.steamAvatarHash}
+                          name={p0.nameClean}
+                          size="md"
+                        />
                         {p0.isBot && (
                           <span class="text-dim tabular-mono ml-1 text-xs">
                             [bot]
@@ -278,11 +289,21 @@ const tierClassMap = {
                         href={`/players/${p1.steamId}?region=${encodeURIComponent(match.region)}`}
                         class="inline-flex items-center gap-2 no-underline hover:underline"
                       >
+                        <SteamAvatar
+                          hash={p1.steamAvatarHash}
+                          name={p1.nameClean}
+                          size="md"
+                        />
                         <CountryFlag code={p1.countryCode} />
                         <WarforkName raw={p1.nameRaw} />
                       </a>
                     ) : (
                       <span class="inline-flex items-center gap-2">
+                        <SteamAvatar
+                          hash={p1.steamAvatarHash}
+                          name={p1.nameClean}
+                          size="md"
+                        />
                         <CountryFlag code={p1.countryCode} />
                         <WarforkName raw={p1.nameRaw} />
                         {p1.isBot && (

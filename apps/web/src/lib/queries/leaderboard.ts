@@ -1,6 +1,7 @@
 import { and, asc, count, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import {
   ALL_MAPS_SCOPE,
+  buildSteamAvatarUrl,
   buildTwitchUrl,
   buildYoutubeUrl,
   DEFAULT_REGION,
@@ -9,6 +10,7 @@ import {
   isEnabledRegion,
   normalizeCountryCode,
   normalizeMapSlug,
+  normalizeSteamAvatarHash,
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import {
@@ -100,6 +102,8 @@ export interface LeaderboardEntry {
   latestName: string;
   latestNameRaw: string;
   countryCode: string | null;
+  steamAvatarHash: string | null;
+  avatarUrl: string | null;
   twitchHandle: string | null;
   twitchUrl: string | null;
   youtubeUrl: string | null;
@@ -208,6 +212,7 @@ export async function getLeaderboard(
       steamId: playerRatings.steamId,
       latestName: players.latestName,
       latestNameRaw: players.latestNameRaw,
+      steamAvatarHash: players.steamAvatarHash,
       countryCode: sql<string | null>`CASE
         WHEN ${playerProfiles.countryCode} IS NOT NULL THEN ${playerProfiles.countryCode}
         WHEN coalesce(${playerProfiles.countryCodeOverridden}, false) THEN NULL
@@ -393,12 +398,18 @@ export async function getLeaderboard(
             ? profile.defaultRegion
             : null;
 
+        const safeAvatarHash = resolved.isObscured
+          ? null
+          : normalizeSteamAvatarHash(row.steamAvatarHash);
+
         filtered.push({
           rank: normalizeLeaderboardRank(row.rank, row.isProvisional),
           steamId: row.steamId,
           latestName: resolved.nameClean,
           latestNameRaw: resolved.nameRaw,
           countryCode: normalizeCountryCode(row.countryCode),
+          steamAvatarHash: safeAvatarHash,
+          avatarUrl: buildSteamAvatarUrl(safeAvatarHash, "md"),
           twitchHandle: safeTwitchHandle,
           twitchUrl: buildTwitchUrl(safeTwitchHandle),
           youtubeUrl: safeYoutubeUrl,
@@ -482,12 +493,18 @@ export async function getLeaderboard(
         ? profile.defaultRegion
         : null;
 
+    const safeAvatarHash = resolved.isObscured
+      ? null
+      : normalizeSteamAvatarHash(row.steamAvatarHash);
+
     return {
       rank: normalizeLeaderboardRank(row.rank, row.isProvisional),
       steamId: row.steamId,
       latestName: resolved.nameClean,
       latestNameRaw: resolved.nameRaw,
       countryCode: normalizeCountryCode(row.countryCode),
+      steamAvatarHash: safeAvatarHash,
+      avatarUrl: buildSteamAvatarUrl(safeAvatarHash, "md"),
       twitchHandle: safeTwitchHandle,
       twitchUrl: buildTwitchUrl(safeTwitchHandle),
       youtubeUrl: safeYoutubeUrl,

@@ -531,6 +531,8 @@ String WF_Ranked_HumanUnrankedReason( const String &in reason )
         return "duplicate SteamID";
     if ( reason == "unsupported_gametype" )
         return "unsupported gametype";
+    if ( reason == "non_standard_timelimit" )
+        return "non-10-min timelimit";
     return reason;
 }
 

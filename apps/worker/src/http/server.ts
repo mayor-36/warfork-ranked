@@ -890,12 +890,20 @@ export function createInternalApiServer(
             return;
           }
 
-          if (ingestResult.status === "skipped_bot") {
+          if (
+            ingestResult.status === "skipped_bot" ||
+            ingestResult.status === "skipped_non_standard_timelimit"
+          ) {
             const resolvedRegion = ingestResult.region ?? authServer.region;
-            logger.info("internal_api_match_skipped_bot", {
-              serverSlug: authServer.slug,
-              matchUuid: ingestResult.matchUuid,
-            });
+            logger.info(
+              ingestResult.status === "skipped_bot"
+                ? "internal_api_match_skipped_bot"
+                : "internal_api_match_skipped_non_standard_timelimit",
+              {
+                serverSlug: authServer.slug,
+                matchUuid: ingestResult.matchUuid,
+              },
+            );
             sendJson(res, 200, {
               status: "ingested",
               skipped: true,
@@ -905,7 +913,7 @@ export function createInternalApiServer(
               regionLabel: getRegionLabel(resolvedRegion),
               map: ingestResult.mapName ?? parsedMatch.map.toLowerCase(),
               isRanked: false,
-              unrankedReason: "bot_present",
+              unrankedReason: ingestResult.unrankedReason,
               winnerTeam: determineWinnerTeam(parsedMatch),
               forfeit: parsedMatch.forfeit,
               players: [],

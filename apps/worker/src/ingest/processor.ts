@@ -3,6 +3,7 @@ import {
   ALL_MAPS_SCOPE,
   evaluateDuelEligibility,
   getProvisionalMatchThreshold,
+  isTrackedDuelTimelimit,
   matchLogSchema,
   normalizeMapSlug,
   normalizeRegionSlug,
@@ -70,6 +71,14 @@ export type IngestMatchResult =
       region?: string;
       mapName?: string;
       unrankedReason: "bot_present";
+    }
+  | {
+      status: "skipped_non_standard_timelimit";
+      matchUuid: string;
+      matchId: null;
+      region?: string;
+      mapName?: string;
+      unrankedReason: "non_standard_timelimit";
     }
   | {
       status: "ingested";
@@ -177,6 +186,16 @@ export async function ingestMatch(
     throw new Error(
       `Match "${match.matchUuid}" serverSlug "${match.serverSlug}" does not match expected server "${options.expectedServerSlug}".`,
     );
+  }
+
+  if (match.gametype === "duel" && !isTrackedDuelTimelimit(match)) {
+    return {
+      status: "skipped_non_standard_timelimit",
+      matchUuid: match.matchUuid,
+      matchId: null,
+      mapName: normalizeMapSlug(match.map),
+      unrankedReason: "non_standard_timelimit",
+    };
   }
 
   const seasonId = options.seasonId ?? DEFAULT_SEASON_ID;

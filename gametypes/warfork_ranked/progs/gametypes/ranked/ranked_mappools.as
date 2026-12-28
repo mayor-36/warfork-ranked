@@ -19,8 +19,10 @@ and auto-resets to `default` once 0 human players have been connected for 60s.
 const String WF_RANKED_MAPPOOLS_VER_FILE = "ranked/mappools.ver";
 const String WF_RANKED_MAPPOOLS_DAT_FILE = "ranked/mappools.dat";
 const String WF_RANKED_MAPPOOL_STATE_FILE = "ranked/mappool_state.dat";
+const String WF_RANKED_FS_RESTART_REQ_FILE = "ranked/fs_restart.req";
 
 const uint WF_RANKED_MAPPOOLS_RELOAD_MS = 1500;
+const int64 WF_RANKED_FS_RESTART_CHECK_MS = 2000;
 const int64 WF_RANKED_MAPPOOL_THINK_MS = 1000;
 const int64 WF_RANKED_MAPPOOL_EMPTY_RESET_MS = 60000;
 
@@ -37,6 +39,7 @@ String g_wfMappoolsVersion = "";
 String g_wfActiveMappoolSlug = "default";
 
 int64 g_wfLastMappoolsReloadTime = 0;
+int64 g_wfLastFsRestartCheckTime = 0;
 int64 g_wfLastMappoolThinkTime = 0;
 int64 g_wfMappoolEmptySinceTime = -1;
 
@@ -168,6 +171,9 @@ bool WF_Mappools_ApplyPool( const String &in rawSlug, bool announce )
 
     Cvar maplistCvar( "g_maplist", "", 0 );
     maplistCvar.set( pool.joinedMaps );
+
+    Cvar mapPoolCvar( "g_map_pool", "", 0 );
+    mapPoolCvar.set( pool.joinedMaps );
 
     Cvar enforceCvar( "g_enforce_map_pool", "0", 0 );
     enforceCvar.set( "1" );
@@ -305,10 +311,11 @@ void WF_Ranked_Mappools_Init()
     g_wfMappoolsVersion = "";
     g_wfActiveMappoolSlug = "default";
     g_wfLastMappoolsReloadTime = 0;
+    g_wfLastFsRestartCheckTime = 0;
     g_wfLastMappoolThinkTime = 0;
     g_wfMappoolEmptySinceTime = -1;
 
-    G_RegisterCallvote( "mappool", "default or competition slug", "string", "Switch active map pool between default and an active competition or pickup pool" );
+    G_RegisterCallvote( "mappool", "default or competition slug", "text", "Switch active map pool between default and an active competition or pickup pool" );
     G_RegisterCommand( "mappools" );
 
     WF_Ranked_ReloadMappoolsIfChanged( true );
@@ -319,6 +326,7 @@ void WF_Ranked_Mappools_Init()
 void WF_Ranked_Mappools_OnSpawnGametype()
 {
     g_wfLastMappoolsReloadTime = 0;
+    g_wfLastFsRestartCheckTime = 0;
     g_wfLastMappoolThinkTime = 0;
     g_wfMappoolEmptySinceTime = -1;
 
@@ -340,6 +348,47 @@ void WF_Ranked_Mappools_OnThink()
     {
         g_wfLastMappoolsReloadTime = nowMono;
         WF_Ranked_ReloadMappoolsIfChanged( false );
+    }
+
+    // Watch ranked/fs_restart.req (written by Hub SFTP deploy) and run fs_restart once server is empty.
+    if ( nowMono - g_wfLastFsRestartCheckTime >= WF_RANKED_FS_RESTART_CHECK_MS )
+    {
+        g_wfLastFsRestartCheckTime = nowMono;
+        if ( G_FileExists( WF_RANKED_FS_RESTART_REQ_FILE ) )
+        {
+            const String @reqText = @G_LoadFile( WF_RANKED_FS_RESTART_REQ_FILE );
+            if ( @reqText != null )
+            {
+                uint reqCursor = 0;
+                uint reqNext = 0;
+                String reqLine;
+                if ( WF_Ranked_NextLine( reqText, reqCursor, reqNext, reqLine )
+                    && reqLine.getToken( 0 ) == "FS_RESTART" )
+                {
+                    String reqNonce = reqLine.getToken( 1 );
+                    Cvar lastNonceCvar( "wf_ranked_last_fs_restart_nonce", "", 0 );
+                    if ( !reqNonce.empty() && reqNonce != lastNonceCvar.string.getToken( 0 ) )
+                    {
+                        int fsHumans = 0;
+                        for ( int hi = 0; hi < maxClients; hi++ )
+                        {
+                            Client @hc = @G_GetClient( hi );
+                            if ( @hc != null && hc.state() >= CS_CONNECTED && !hc.isBot() )
+                                fsHumans++;
+                        }
+                        if ( fsHumans == 0 )
+                        {
+                            lastNonceCvar.set( reqNonce );
+                            G_WriteFile( WF_RANKED_FS_RESTART_REQ_FILE, "" );
+                            String curMap = WF_Ranked_GetMapName();
+                            G_Print( "[warfork-ranked] Server empty; running fs_restart to mount newly deployed .pk3 maps (nonce=" + reqNonce + ", map=" + curMap + ")\n" );
+                            G_CmdExecute( "fs_restart\nmap " + curMap + "\n" );
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // RCON bridge: `set wf_ranked_mappool_req <slug>`

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile, stat, unlink } from "node:fs/promises";
 import { basename, resolve } from "node:path";
-import { and, eq, gte, inArray, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import {
   getRequiredPermissionForJob,
   isSafeHudAssetFilename,
@@ -448,6 +448,48 @@ export async function executeClaimedAdminJob(
         await db.update(maps).set(updates).where(eq(maps.slug, slug));
         invalidateRatingsSnapshotCache();
         result.slug = slug;
+
+        if (
+          params.pushToServers === true &&
+          typeof params.pk3StagedFile === "string" &&
+          hasPermission(authCheck.role, "servers:deploy")
+        ) {
+          const targetServers = await db
+            .select({ id: servers.id, slug: servers.slug })
+            .from(servers)
+            .where(
+              and(
+                eq(servers.isActive, true),
+                isNull(servers.archivedAt),
+                eq(servers.sftpEnabled, true),
+                isNotNull(servers.sftpHostKeyFingerprint),
+              ),
+            );
+
+          if (targetServers.length > 0) {
+            const insertedDeployJobs = await db
+              .insert(adminJobs)
+              .values(
+                targetServers.map((srv) => ({
+                  type: "server.deploy",
+                  status: "pending",
+                  requestedBySteamId: job.requestedBySteamId,
+                  targetServerId: srv.id,
+                  paramsJson: {
+                    mapSlugs: [slug],
+                    runFsRestart: true,
+                  },
+                })),
+              )
+              .returning({ id: adminJobs.id });
+
+            result.queuedDeployJobIds = insertedDeployJobs.map((j) => j.id);
+            result.queuedDeployServers = targetServers.map((s) => s.slug);
+          } else {
+            result.queuedDeployJobIds = [];
+            result.queuedDeployServers = [];
+          }
+        }
         break;
       }
 
@@ -719,6 +761,15 @@ export async function executeClaimedAdminJob(
             await deps.r2Uploader.deleteObject(demoR2Key).catch(() => {});
           }
           throw ingestErr;
+        }
+
+        if (
+          (ingestRes.status === "skipped_bot" ||
+            ingestRes.status === "skipped_non_standard_timelimit") &&
+          demoR2Key
+        ) {
+          await deps.r2Uploader.deleteObject(demoR2Key).catch(() => {});
+          demoR2Key = null;
         }
 
         if (ingestRes.status === "skipped_duplicate" && demoR2Key) {

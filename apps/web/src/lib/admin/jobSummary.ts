@@ -88,9 +88,17 @@ export function formatAdminJobSummary(job: {
     case "server.deploy": {
       const uploaded = Array.isArray(res.uploaded) ? res.uploaded.length : 0;
       const slug = typeof res.serverSlug === "string" ? res.serverSlug : "server";
+      const reloadSuffix =
+        res.fsRestartQueued === true
+          ? " · fs_restart queued (when empty)"
+          : res.fsRestartResult &&
+              typeof res.fsRestartResult === "object" &&
+              (res.fsRestartResult as Record<string, unknown>).ok === true
+            ? " · fs_restart executed"
+            : "";
       return {
         label,
-        summary: `Uploaded ${uploaded} file${uploaded === 1 ? "" : "s"} to ${slug}`,
+        summary: `Uploaded ${uploaded} file${uploaded === 1 ? "" : "s"} to ${slug}${reloadSuffix}`,
       };
     }
 
@@ -121,9 +129,16 @@ export function formatAdminJobSummary(job: {
       const uploaded: string[] = [];
       if (res.thumbnailR2Key) uploaded.push("thumbnail");
       if (res.pk3R2Key) uploaded.push(".pk3");
+      const queuedServers = Array.isArray(res.queuedDeployServers)
+        ? res.queuedDeployServers.length
+        : 0;
+      const pushSuffix =
+        queuedServers > 0
+          ? ` · Queued push to ${queuedServers} server${queuedServers === 1 ? "" : "s"}`
+          : "";
       return {
         label,
-        summary: `Uploaded ${uploaded.join(" + ") || "assets"} for ${slug} to R2`,
+        summary: `Uploaded ${uploaded.join(" + ") || "assets"} for ${slug} to R2${pushSuffix}`,
       };
     }
 

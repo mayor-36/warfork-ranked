@@ -7,11 +7,13 @@ import {
   MAP_PROVISIONAL_MATCH_THRESHOLD,
   OPENSKILL_TAU,
   PROVISIONAL_MATCH_THRESHOLD,
+  REQUIRED_RANKED_DUEL_TIMELIMIT_SECONDS,
   createInitialPlayerRating,
   evaluateDuelEligibility,
   getProvisionalMatchThreshold,
   hasBotParticipant,
   inflateSigmaForInactivity,
+  isTrackedDuelTimelimit,
   matchLogSchema,
   normalizeMapSlug,
   rateDuelMatch,
@@ -100,6 +102,32 @@ function createDuelMatch(overrides: Partial<MatchLog> = {}): MatchLog {
 }
 
 describe("OpenSkill display rating and Plackett-Luce updates", () => {
+  it("enforces 10-minute timelimit (600s) for ranked duel eligibility and tracking", () => {
+    expect(REQUIRED_RANKED_DUEL_TIMELIMIT_SECONDS).toBe(600);
+
+    const standard10m = createDuelMatch({ timeLimitSeconds: 600, durationSeconds: 600 });
+    expect(isTrackedDuelTimelimit(standard10m)).toBe(true);
+    expect(evaluateDuelEligibility(standard10m)).toEqual({
+      isRanked: true,
+      unrankedReason: null,
+    });
+
+    for (const badLimit of [0, 300, 900]) {
+      const nonStandard = createDuelMatch({
+        timeLimitSeconds: badLimit,
+        durationSeconds: 300,
+      });
+      expect(isTrackedDuelTimelimit(nonStandard)).toBe(false);
+      expect(evaluateDuelEligibility(nonStandard)).toEqual({
+        isRanked: false,
+        unrankedReason: "non_standard_timelimit",
+      });
+    }
+
+    // Ceremonial DM gametypes are not constrained to 600s
+    expect(isTrackedDuelTimelimit({ gametype: "dm", timeLimitSeconds: 300 })).toBe(true);
+  });
+
   it("starts a fresh player at displayRating === 1500 and scales pure skill mu", () => {
     const fresh = createInitialPlayerRating();
     expect(fresh.mu).toBe(INITIAL_MU);

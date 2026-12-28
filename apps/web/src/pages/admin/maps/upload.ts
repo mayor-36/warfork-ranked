@@ -3,10 +3,11 @@ import { resolve } from "node:path";
 import type { APIRoute } from "astro";
 import { eq } from "drizzle-orm";
 import { adminJobs, maps } from "@warfork-ranked/db";
-import { normalizeMapSlug } from "@warfork-ranked/shared";
+import { hasPermission, normalizeMapSlug } from "@warfork-ranked/shared";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import {
   assertValidFormCsrf,
+  formBoolean,
   formString,
   getAdminClientIp,
   redirectWithStatus,
@@ -80,6 +81,14 @@ export const POST: APIRoute = async (context) => {
       throw new Error("Select a thumbnail image and/or .pk3 file to upload.");
     }
 
+    const pushToServers =
+      Boolean(paramsJson.pk3StagedFile) &&
+      formBoolean(formData, "pushToServers") &&
+      hasPermission(auth.session.role, "servers:deploy");
+    if (pushToServers) {
+      paramsJson.pushToServers = true;
+    }
+
     const [job] = await auth.db
       .insert(adminJobs)
       .values({
@@ -101,12 +110,15 @@ export const POST: APIRoute = async (context) => {
         hasThumbnail: Boolean(paramsJson.thumbnailStagedFile),
         hasPk3: Boolean(paramsJson.pk3StagedFile),
         pk3Filename: paramsJson.pk3Filename ?? null,
+        pushToServers,
       },
       ipAddress: getAdminClientIp(context, auth.env),
     });
 
     return redirectWithStatus("/admin/maps", {
-      notice: `Queued asset upload job #${job?.id} for "${slug}".`,
+      notice: pushToServers
+        ? `Queued asset upload job #${job?.id} for "${slug}". Once uploaded to R2, the .pk3 will be pushed automatically to all active game servers.`
+        : `Queued asset upload job #${job?.id} for "${slug}".`,
     });
   } catch (err: unknown) {
     await Promise.all(

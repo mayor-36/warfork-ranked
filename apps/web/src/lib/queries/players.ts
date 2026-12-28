@@ -10,6 +10,7 @@ import {
 } from "@warfork-ranked/db";
 import {
   ALL_MAPS_SCOPE,
+  buildSteamAvatarUrl,
   buildTwitchUrl,
   buildYoutubeUrl,
   calculateAccuracy,
@@ -19,6 +20,7 @@ import {
   isEnabledRegion,
   isValidSteamId64,
   normalizeMapSlug,
+  normalizeSteamAvatarHash,
   resolveEffectiveCountryCode,
   WEAPONS_ORDERED,
   type EnabledRegionSlug,
@@ -133,6 +135,8 @@ export interface PlayerProfile {
     latestName: string;
     latestNameRaw: string;
     countryCode: string | null;
+    steamAvatarHash: string | null;
+    avatarUrl: string | null;
     twitchHandle: string | null;
     twitchUrl: string | null;
     youtubeUrl: string | null;
@@ -712,6 +716,10 @@ export async function getPlayerProfile(
         };
       });
 
+  const safeSelfAvatarHash = resolvedSelf.isObscured
+    ? null
+    : normalizeSteamAvatarHash(playerRow.steamAvatarHash);
+
   return {
     player: {
       steamId: playerRow.steamId,
@@ -722,6 +730,8 @@ export async function getPlayerProfile(
         selfProfile?.countryCodeOverridden,
         playerRow.countryCode,
       ),
+      steamAvatarHash: safeSelfAvatarHash,
+      avatarUrl: buildSteamAvatarUrl(safeSelfAvatarHash, "lg"),
       twitchHandle: safeTwitchHandle,
       twitchUrl: buildTwitchUrl(safeTwitchHandle),
       youtubeUrl: safeYoutubeUrl,

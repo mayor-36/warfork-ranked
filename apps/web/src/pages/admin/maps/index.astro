@@ -1,6 +1,6 @@
 ---
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
-import { adminJobs, competitions, maps, pickupMappools } from "@warfork-ranked/db";
+import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { adminJobs, competitions, maps, pickupMappools, servers } from "@warfork-ranked/db";
 import {
   ACTIVE_COMPETITION_MAPPOOL_STATUSES,
   hasPermission,
@@ -39,6 +39,88 @@ if (Astro.request.method === "POST") {
     assertValidFormCsrf(writeAuth.session, formData);
     const action = formString(formData, "action");
     const ip = getAdminClientIp(Astro, writeAuth.env);
+
+    if (action === "push_map_fleet") {
+      const deployAuth = await requireAdminAuth(Astro, "servers:deploy");
+      if (!deployAuth.ok) {
+        return new Response(deployAuth.reason, { status: deployAuth.status });
+      }
+      const slug = formString(formData, "slug").toLowerCase();
+      if (!slug) {
+        throw new Error("Missing map slug.");
+      }
+
+      const [mapRow] = await deployAuth.db
+        .select({
+          slug: maps.slug,
+          isActive: maps.isActive,
+          pk3Filename: maps.pk3Filename,
+          pk3R2Key: maps.pk3R2Key,
+        })
+        .from(maps)
+        .where(eq(maps.slug, slug))
+        .limit(1);
+
+      if (!mapRow || !mapRow.isActive) {
+        throw new Error(`Active map "${slug}" not found.`);
+      }
+      if (!mapRow.pk3R2Key || !mapRow.pk3Filename) {
+        throw new Error(`Map "${slug}" does not have a .pk3 uploaded to R2.`);
+      }
+
+      const targetServers = await deployAuth.db
+        .select({ id: servers.id, slug: servers.slug })
+        .from(servers)
+        .where(
+          and(
+            eq(servers.isActive, true),
+            isNull(servers.archivedAt),
+            eq(servers.sftpEnabled, true),
+            isNotNull(servers.sftpHostKeyFingerprint),
+          ),
+        )
+        .orderBy(asc(servers.id));
+
+      if (targetServers.length === 0) {
+        throw new Error(
+          "No active SFTP-verified game servers are configured to receive map pushes.",
+        );
+      }
+
+      const inserted = await deployAuth.db
+        .insert(adminJobs)
+        .values(
+          targetServers.map((srv) => ({
+            type: "server.deploy",
+            status: "pending",
+            requestedBySteamId: deployAuth.session.steamId,
+            targetServerId: srv.id,
+            paramsJson: {
+              mapSlugs: [slug],
+              runFsRestart: true,
+            },
+          })),
+        )
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(deployAuth.db, {
+        actorSteamId: deployAuth.session.steamId,
+        actorRole: deployAuth.session.role,
+        action: "map.push_fleet",
+        targetType: "map",
+        targetId: slug,
+        payload: {
+          pk3Filename: mapRow.pk3Filename,
+          servers: targetServers.map((s) => s.slug),
+          jobIds: inserted.map((j) => j.id),
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/maps", {
+        notice: `Queued "${mapRow.pk3Filename}" push to ${targetServers.length} game server${targetServers.length === 1 ? "" : "s"} (auto-reloads when empty).`,
+      });
+    }
 
     if (action === "sync_r2") {
       const [job] = await writeAuth.db
@@ -328,6 +410,7 @@ if (Astro.request.method === "POST") {
 }
 
 const canWrite = auth.ok && hasPermission(auth.session.role, "maps:write");
+const canDeploy = auth.ok && hasPermission(auth.session.role, "servers:deploy");
 const canViewAllJobs =
   auth.ok && hasPermission(auth.session.role, "admin:audit_read");
 const editSlug = Astro.url.searchParams.get("edit")?.trim().toLowerCase() ?? "";
@@ -359,14 +442,22 @@ const [mapRows, mappoolRows, liveCupRows, uploadJobs] = auth.ok
         .from(adminJobs)
         .where(
           canViewAllJobs
-            ? inArray(adminJobs.type, ["asset.upload_map", "asset.sync_maps_r2"])
+            ? inArray(adminJobs.type, [
+                "asset.upload_map",
+                "asset.sync_maps_r2",
+                "server.deploy",
+              ])
             : and(
-                inArray(adminJobs.type, ["asset.upload_map", "asset.sync_maps_r2"]),
+                inArray(adminJobs.type, [
+                  "asset.upload_map",
+                  "asset.sync_maps_r2",
+                  "server.deploy",
+                ]),
                 eq(adminJobs.requestedBySteamId, auth.session.steamId),
               ),
         )
         .orderBy(desc(adminJobs.createdAt))
-        .limit(10),
+        .limit(15),
     ])
   : [[], [], [], []];
 
@@ -511,6 +602,27 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                       <td class="text-right whitespace-nowrap">
                         {canWrite && (
                           <div class="flex justify-end gap-1.5">
+                            {canDeploy && m.isActive && m.pk3Filename && m.pk3R2Key && (
+                              <form method="post" action="/admin/maps" class="inline">
+                                <input
+                                  type="hidden"
+                                  name="_csrf"
+                                  value={auth.session.csrfToken}
+                                />
+                                <input
+                                  type="hidden"
+                                  name="action"
+                                  value="push_map_fleet"
+                                />
+                                <input type="hidden" name="slug" value={m.slug} />
+                                <button
+                                  type="submit"
+                                  class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 cursor-pointer border px-2.5 py-1 text-xs"
+                                >
+                                  Push to Servers
+                                </button>
+                              </form>
+                            )}
                             <a
                               href={`/admin/maps?edit=${encodeURIComponent(m.slug)}#map-editor`}
                               class="border-border bg-surface-alt text-ink hover:border-fork border px-2.5 py-1 text-xs no-underline hover:no-underline"
@@ -717,6 +829,20 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                     class="text-muted mt-1 block w-full text-xs"
                   />
                 </div>
+                {canDeploy && (
+                  <label class="text-muted flex items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      name="pushToServers"
+                      value="true"
+                      checked
+                      class="accent-fork"
+                    />
+                    <span>
+                      Push uploaded <code>.pk3</code> to all active game servers (auto-reloads when empty)
+                    </span>
+                  </label>
+                )}
                 <button
                   type="submit"
                   class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"

@@ -116,6 +116,8 @@ void WF_Series_ApplyRemainingMaplist()
     {
         Cvar maplistCvar( "g_maplist", "", 0 );
         maplistCvar.set( joined );
+        Cvar mapPoolCvar( "g_map_pool", "", 0 );
+        mapPoolCvar.set( joined );
         Cvar enforceCvar( "g_enforce_map_pool", "0", 0 );
         enforceCvar.set( "1" );
     }
@@ -389,7 +391,7 @@ void WF_Ranked_Series_Init()
     g_wfSeriesLastCheckTime = 0;
     WF_Series_ResetKickCooldowns();
 
-    G_RegisterCallvote( "series", "bo1, bo3, bo5, or bo7", "string", "Switch between Bo1, Bo3, Bo5, and Bo7 with the current duel participants" );
+    G_RegisterCallvote( "series", "bo1, bo3, bo5, or bo7", "text", "Switch between Bo1, Bo3, Bo5, and Bo7 with the current duel participants" );
     G_RegisterCommand( "series" );
 
     WF_Series_LoadState();

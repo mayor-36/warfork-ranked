@@ -295,6 +295,7 @@ function createTriStateMockDb(states: readonly MockPlayerState[]): Database {
                   s.latestName,
                   s.latestNameRaw,
                   s.steamCountryCode,
+                  null,
                   now,
                   null,
                   now,
@@ -305,6 +306,7 @@ function createTriStateMockDb(states: readonly MockPlayerState[]): Database {
                   latestName: s.latestName,
                   latestNameRaw: s.latestNameRaw,
                   countryCode: s.steamCountryCode,
+                  steamAvatarHash: null,
                   steamCountrySyncedAt: now,
                   featuredAchievementId: null,
                   firstSeenAt: now,
@@ -320,22 +322,33 @@ function createTriStateMockDb(states: readonly MockPlayerState[]): Database {
           // competitions.ts fetchPlayerNamesMap
           const rows = matchingStates.map((s) =>
             isArrayMode
-              ? [s.steamId, s.latestName, s.latestNameRaw, s.steamCountryCode]
+              ? [
+                  s.steamId,
+                  s.latestName,
+                  s.latestNameRaw,
+                  s.steamCountryCode,
+                  null,
+                ]
               : {
                   steamId: s.steamId,
                   latestName: s.latestName,
                   latestNameRaw: s.latestNameRaw,
                   countryCode: s.steamCountryCode,
+                  steamAvatarHash: null,
                 },
           );
           return { rows };
         }
         if (normalized.includes('"country_code"')) {
-          // matches.ts playerCountryRows
+          // matches.ts playerMetaRows
           const rows = matchingStates.map((s) =>
             isArrayMode
-              ? [s.steamId, s.steamCountryCode]
-              : { steamId: s.steamId, countryCode: s.steamCountryCode },
+              ? [s.steamId, s.steamCountryCode, null]
+              : {
+                  steamId: s.steamId,
+                  countryCode: s.steamCountryCode,
+                  steamAvatarHash: null,
+                },
           );
           return { rows };
         }

@@ -4,7 +4,11 @@ import { posix } from "node:path";
 import { gunzipSync } from "node:zlib";
 import SftpClient from "ssh2-sftp-client";
 import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
-import { hasBotParticipant, matchLogSchema } from "@warfork-ranked/shared";
+import {
+  hasBotParticipant,
+  isTrackedDuelTimelimit,
+  matchLogSchema,
+} from "@warfork-ranked/shared";
 import { matches, type Database, type Server } from "@warfork-ranked/db";
 import {
   DEFAULT_SFTP_BASE_PATH,
@@ -1618,6 +1622,8 @@ export async function pollServerSftp(
         }
 
         const isBotMatch = hasBotParticipant(parsedMatch);
+        const isNonStandardTimelimitDuel = !isTrackedDuelTimelimit(parsedMatch);
+        const skipDemoUpload = isBotMatch || isNonStandardTimelimitDuel;
         const ownedDemoFilename = existingRecord?.demoFilename ?? null;
         const availableDemoCandidates = demoCandidates.filter(
           (candidate) =>
@@ -1625,11 +1631,11 @@ export async function pollServerSftp(
             (ownedDemoFilename !== null &&
               candidate.filename === ownedDemoFilename),
         );
-        const matchedDemo = isBotMatch
+        const matchedDemo = skipDemoUpload
           ? null
           : matchDemoFile(parsedMatch, availableDemoCandidates);
 
-        if (!isBotMatch) {
+        if (!skipDemoUpload) {
           if (matchedDemo === null) {
             const jsonMtimeMs = jsonMtimeByName.get(filename);
             const parsedEndedAtMs = Date.parse(parsedMatch.endedAt);
@@ -1826,14 +1832,24 @@ export async function pollServerSftp(
         });
         uploadedDemoR2KeyForCleanup = null;
 
-        if (ingestResult.status === "skipped_bot") {
-          skippedBots += 1;
-          logger.info("sftp_match_skipped_bot", {
-            serverSlug: server.slug,
-            filename,
-            matchUuid: ingestResult.matchUuid,
-            source: "ingest",
-          });
+        if (
+          ingestResult.status === "skipped_bot" ||
+          ingestResult.status === "skipped_non_standard_timelimit"
+        ) {
+          if (ingestResult.status === "skipped_bot") {
+            skippedBots += 1;
+          }
+          logger.info(
+            ingestResult.status === "skipped_bot"
+              ? "sftp_match_skipped_bot"
+              : "sftp_match_skipped_non_standard_timelimit",
+            {
+              serverSlug: server.slug,
+              filename,
+              matchUuid: ingestResult.matchUuid,
+              source: "ingest",
+            },
+          );
         } else {
           if (resolvedDemoFilename !== null && !demoOversized && !r2UploadFailed) {
             claimedDemoFilenames.add(resolvedDemoFilename);
@@ -1934,7 +1950,8 @@ export async function pollServerSftp(
         if (
           !r2UploadFailed &&
           ingestResult.status !== "skipped_bot" &&
-          (demoOversized || (matchedDemo === null && !isBotMatch))
+          ingestResult.status !== "skipped_non_standard_timelimit" &&
+          (demoOversized || (matchedDemo === null && !skipDemoUpload))
         ) {
           markTerminalDemoBackfill(stemUuid, parsedMatch.matchUuid);
         }

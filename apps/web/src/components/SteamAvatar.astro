@@ -1,0 +1,59 @@
+---
+import { buildSteamAvatarUrl } from "@warfork-ranked/shared";
+
+interface Props {
+  hash: string | null | undefined;
+  name?: string | null;
+  size?: "xs" | "sm" | "md" | "lg";
+  class?: string;
+}
+
+const { hash, name, size = "sm", class: className } = Astro.props;
+
+const sizeConfig = {
+  xs: { px: 18, classes: "h-[18px] w-[18px]", cdn: "md" as const },
+  sm: { px: 22, classes: "h-[22px] w-[22px]", cdn: "md" as const },
+  md: { px: 32, classes: "h-8 w-8", cdn: "md" as const },
+  lg: { px: 48, classes: "h-12 w-12", cdn: "lg" as const },
+}[size];
+
+const avatarUrl = buildSteamAvatarUrl(hash, sizeConfig.cdn);
+const altText = name ? `${name} Steam avatar` : "";
+---
+
+{
+  avatarUrl ? (
+    <img
+      src={avatarUrl}
+      alt={altText}
+      width={sizeConfig.px}
+      height={sizeConfig.px}
+      loading="lazy"
+      decoding="async"
+      referrerpolicy="no-referrer"
+      class:list={[
+        "border-border/70 bg-canvas inline-block shrink-0 border object-cover align-middle",
+        sizeConfig.classes,
+        className,
+      ]}
+    />
+  ) : (
+    <span
+      aria-hidden="true"
+      class:list={[
+        "border-border/70 bg-canvas text-dim inline-flex shrink-0 items-center justify-center border align-middle",
+        sizeConfig.classes,
+        className,
+      ]}
+    >
+      <svg
+        viewBox="0 0 24 24"
+        fill="currentColor"
+        class="h-[70%] w-[70%] opacity-60"
+        aria-hidden="true"
+      >
+        <path d="M12 12a4.25 4.25 0 1 0 0-8.5 4.25 4.25 0 0 0 0 8.5Zm0 2c-3.87 0-7 2.01-7 4.5V20h14v-1.5c0-2.49-3.13-4.5-7-4.5Z" />
+      </svg>
+    </span>
+  )
+}

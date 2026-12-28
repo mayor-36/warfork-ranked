@@ -6,10 +6,25 @@ export const PROVISIONAL_MATCH_THRESHOLD = 5;
 export const MAP_PROVISIONAL_MATCH_THRESHOLD = 3;
 export const MIN_DUEL_DURATION_SECONDS = 120;
 export const MIN_FORFEIT_DURATION_SECONDS = 60;
+export const REQUIRED_RANKED_DUEL_TIMELIMIT_SECONDS = 600;
 export const ALLOWED_RANKED_DUEL_VARIANTS: ReadonlySet<string> = new Set([
   "duel_ranked",
   "admin_manual",
 ]);
+
+/**
+ * Returns true when a match log satisfies the standard 10-minute timelimit
+ * requirement for Duel tracking. Non-duel gametypes (e.g. ceremonial DM) are
+ * unaffected and always return true.
+ */
+export function isTrackedDuelTimelimit(
+  match: Pick<MatchLog, "gametype" | "timeLimitSeconds">,
+): boolean {
+  if (match.gametype !== "duel") {
+    return true;
+  }
+  return match.timeLimitSeconds === REQUIRED_RANKED_DUEL_TIMELIMIT_SECONDS;
+}
 
 /**
  * Normalizes a map slug or name to trimmed lowercase.
@@ -70,6 +85,7 @@ export type UnrankedReason =
   | "bot_present"
   | "missing_steam_id"
   | "duplicate_steam_id"
+  | "non_standard_timelimit"
   | "too_short";
 
 export type DuelEligibilityResult =
@@ -207,6 +223,10 @@ export function evaluateDuelEligibility(match: MatchLog): DuelEligibilityResult 
 
   if (player0.steamId === player1.steamId) {
     return { isRanked: false, unrankedReason: "duplicate_steam_id" };
+  }
+
+  if (match.timeLimitSeconds !== REQUIRED_RANKED_DUEL_TIMELIMIT_SECONDS) {
+    return { isRanked: false, unrankedReason: "non_standard_timelimit" };
   }
 
   const meetsDuration =

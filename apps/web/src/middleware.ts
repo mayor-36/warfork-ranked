@@ -1,4 +1,5 @@
 import { defineMiddleware } from "astro:middleware";
+import { STEAM_AVATAR_CDN_ORIGIN } from "@warfork-ranked/shared";
 import { getWebEnv } from "./lib/env.js";
 import { errorResponse, PUBLIC_CACHE_CONTROL } from "./lib/http.js";
 import {
@@ -113,7 +114,7 @@ function buildCspHeader(isHttps: boolean, r2PublicBaseUrl: string | null): strin
     "default-src 'self'",
     isDev ? "script-src 'self' 'unsafe-inline'" : "script-src 'self'",
     isDev ? "style-src 'self' 'unsafe-inline'" : "style-src 'self'",
-    `img-src 'self' data:${r2Origin}`,
+    `img-src 'self' data:${r2Origin} ${STEAM_AVATAR_CDN_ORIGIN}`,
     `media-src 'self'${r2Origin}`,
     "font-src 'self'",
     isDev ? "connect-src 'self' ws: wss:" : "connect-src 'self'",

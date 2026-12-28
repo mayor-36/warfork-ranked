@@ -106,6 +106,7 @@ export const players = pgTable(
     latestName: text("latest_name").notNull(),
     latestNameRaw: text("latest_name_raw").notNull(),
     countryCode: varchar("country_code", { length: 2 }),
+    steamAvatarHash: varchar("steam_avatar_hash", { length: 40 }),
     steamCountrySyncedAt: timestamp("steam_country_synced_at", {
       withTimezone: true,
     }),
@@ -121,6 +122,10 @@ export const players = pgTable(
     check(
       "players_country_code_chk",
       sql`${table.countryCode} IS NULL OR ${table.countryCode} ~ '^[A-Z]{2}$'`,
+    ),
+    check(
+      "players_steam_avatar_hash_chk",
+      sql`${table.steamAvatarHash} IS NULL OR ${table.steamAvatarHash} ~ '^[0-9a-f]{40}$'`,
     ),
     index("players_steam_country_synced_at_idx").on(table.steamCountrySyncedAt),
   ],

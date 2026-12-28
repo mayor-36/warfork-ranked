@@ -11,6 +11,10 @@ matching `@warfork-ranked/shared`'s `matchLogSchema` verbatim.
 const int WF_RANKED_SCHEMA_VERSION = 1;
 const int WF_RANKED_WEAP_COUNT = 8;
 const uint WF_RANKED_SNAPSHOT_INTERVAL_MS = 1000;
+const int WF_RANKED_REQUIRED_TIMELIMIT_MIN = 10;
+const int WF_RANKED_REQUIRED_TIMELIMIT_SEC = 600;
+const int64 WF_RANKED_TIMELIMIT_CHECK_MS = 500;
+const int64 WF_RANKED_TIMELIMIT_EMPTY_RESET_MS = 60000;
 const String WF_RANKED_DUEL_ITEMS_CFG = "configs/server/ranked_duel_items.cfg";
 
 class WfRankedPlayerSlot
@@ -129,6 +133,10 @@ int g_wfRankedForfeitWinnerTeam = -1;
 bool g_wfRankedDuelItemsRestored = false;
 bool g_wfRankedFirstBloodAwarded = false;
 bool g_wfRankedOvertimeCaptured = false;
+int g_wfRankedLastSeenTimelimit = WF_RANKED_REQUIRED_TIMELIMIT_MIN;
+bool g_wfRankedMatchHadNonStandardTimelimit = false;
+int64 g_wfRankedLastTimelimitCheckTime = 0;
+int64 g_wfRankedTimelimitEmptySinceTime = -1;
 
 // Authoritative match clock tracking.
 //
@@ -421,12 +429,87 @@ String WF_Ranked_GetMapName()
     return map;
 }
 
-int WF_Ranked_GetTimeLimitSeconds()
+int WF_Ranked_GetTimeLimitMinutes()
 {
     Cvar tlCvar( "g_timelimit", "10", 0 );
-    if ( tlCvar.integer > 0 )
-        return tlCvar.integer * 60;
+    return tlCvar.integer;
+}
+
+int WF_Ranked_GetTimeLimitSeconds()
+{
+    int tlMin = WF_Ranked_GetTimeLimitMinutes();
+    if ( tlMin > 0 )
+        return tlMin * 60;
     return 0;
+}
+
+void WF_Ranked_CheckTimelimit()
+{
+    int64 nowMono = WF_Ranked_GetMonoClockMs();
+    if ( nowMono - g_wfRankedLastTimelimitCheckTime < WF_RANKED_TIMELIMIT_CHECK_MS )
+        return;
+    g_wfRankedLastTimelimitCheckTime = nowMono;
+
+    int curTl = WF_Ranked_GetTimeLimitMinutes();
+    if ( curTl != g_wfRankedLastSeenTimelimit )
+    {
+        g_wfRankedLastSeenTimelimit = curTl;
+        if ( curTl != WF_RANKED_REQUIRED_TIMELIMIT_MIN )
+        {
+            if ( g_wfRankedMatchActive && match.getState() == MATCH_STATE_PLAYTIME )
+                g_wfRankedMatchHadNonStandardTimelimit = true;
+
+            WF_Ranked_PrintChunked( null,
+                "^1[Warfork Ranked]^7 Timelimit changed to ^3" + curTl + " min^7. Only ^210-minute^7 duels are tracked — matches will NOT be tracked, rated, or eligible for achievements until timelimit is set back to 10.\n" );
+        }
+        else
+        {
+            if ( g_wfRankedMatchActive && match.getState() == MATCH_STATE_PLAYTIME && g_wfRankedMatchHadNonStandardTimelimit )
+            {
+                WF_Ranked_PrintChunked( null,
+                    "^3[Warfork Ranked]^7 Timelimit restored to ^210 min^7. The current match was already modified and will NOT be tracked; the next match will be tracked and rated.\n" );
+            }
+            else
+            {
+                WF_Ranked_PrintChunked( null,
+                    "^2[Warfork Ranked]^7 Timelimit restored to ^210 min^7 — matches are tracked, rated, and eligible for achievements again.\n" );
+            }
+        }
+    }
+
+    if ( curTl == WF_RANKED_REQUIRED_TIMELIMIT_MIN )
+    {
+        g_wfRankedTimelimitEmptySinceTime = -1;
+        return;
+    }
+
+    int humanCount = 0;
+    for ( int i = 0; i < maxClients; i++ )
+    {
+        Client @c = @G_GetClient( i );
+        if ( @c != null && c.state() >= CS_CONNECTED && !c.isBot() )
+            humanCount++;
+    }
+
+    if ( humanCount == 0 )
+    {
+        if ( g_wfRankedTimelimitEmptySinceTime < 0 )
+        {
+            g_wfRankedTimelimitEmptySinceTime = nowMono;
+        }
+        else if ( nowMono - g_wfRankedTimelimitEmptySinceTime >= WF_RANKED_TIMELIMIT_EMPTY_RESET_MS )
+        {
+            g_wfRankedTimelimitEmptySinceTime = -1;
+            Cvar tlCvar( "g_timelimit", "10", 0 );
+            tlCvar.set( "" + WF_RANKED_REQUIRED_TIMELIMIT_MIN );
+            g_wfRankedLastSeenTimelimit = WF_RANKED_REQUIRED_TIMELIMIT_MIN;
+            G_Print( "[warfork-ranked] Server empty for 60s; resetting g_timelimit to 10.\n" );
+        }
+    }
+    else
+    {
+        g_wfRankedTimelimitEmptySinceTime = -1;
+    }
 }
 
 // Validates that a candidate SteamID64 is strictly 17 ASCII decimal digits
@@ -691,6 +774,7 @@ void WF_Ranked_ResetState()
     g_wfRankedForfeitWinnerTeam = -1;
     g_wfRankedFirstBloodAwarded = false;
     g_wfRankedOvertimeCaptured = false;
+    g_wfRankedMatchHadNonStandardTimelimit = false;
     g_wfRankedClockValid = false;
     g_wfRankedClockSegmentStart = 0;
     g_wfRankedClockAccumMs = 0;
@@ -993,6 +1077,9 @@ void WF_Ranked_WriteMatchLog()
 void WF_Ranked_Init()
 {
     g_wfRankedDuelItemsRestored = false;
+    g_wfRankedLastSeenTimelimit = WF_Ranked_GetTimeLimitMinutes();
+    g_wfRankedLastTimelimitCheckTime = 0;
+    g_wfRankedTimelimitEmptySinceTime = -1;
     WF_Ranked_ResetState();
     String serverSlug = WF_Ranked_GetServerSlug();
     String variant = gametype.name.empty() ? "duel_ranked" : gametype.name;
@@ -1096,6 +1183,10 @@ void WF_Ranked_EnsureDuelItems()
 
 void WF_Ranked_OnSpawnGametype()
 {
+    g_wfRankedLastSeenTimelimit = WF_Ranked_GetTimeLimitMinutes();
+    g_wfRankedLastTimelimitCheckTime = 0;
+    g_wfRankedTimelimitEmptySinceTime = -1;
+
     if ( g_wfRankedDuelItemsRestored )
         return;
 
@@ -1112,10 +1203,25 @@ void WF_Ranked_OnWarmup()
     WF_Ranked_ResetState();
 }
 
+void WF_Ranked_OnCountdown()
+{
+    int curTl = WF_Ranked_GetTimeLimitMinutes();
+    g_wfRankedLastSeenTimelimit = curTl;
+    if ( curTl != WF_RANKED_REQUIRED_TIMELIMIT_MIN )
+    {
+        WF_Ranked_PrintChunked( null,
+            "^1[Warfork Ranked]^7 Notice: Timelimit is ^3" + curTl + " min^7 (not 10 min) — this match will NOT be tracked, rated, or eligible for achievements.\n" );
+    }
+}
+
 void WF_Ranked_OnMatchStart()
 {
     WF_Ranked_ResetState();
     g_wfRankedMatchActive = true;
+    int curTl = WF_Ranked_GetTimeLimitMinutes();
+    g_wfRankedLastSeenTimelimit = curTl;
+    if ( curTl != WF_RANKED_REQUIRED_TIMELIMIT_MIN )
+        g_wfRankedMatchHadNonStandardTimelimit = true;
     g_wfRankedStartUnix = localTime;
     g_wfRankedStartLevelTime = levelTime;
     g_wfRankedLastSnapshotTime = levelTime;
@@ -1365,6 +1471,15 @@ void WF_Ranked_OnMatchEnd()
     g_wfRankedEndServerTime = match.startTime();
     g_wfRankedEndServerTimeValid = true;
 
+    int curTl = WF_Ranked_GetTimeLimitMinutes();
+    if ( WF_Ranked_GetTimeLimitSeconds() != WF_RANKED_REQUIRED_TIMELIMIT_SEC || g_wfRankedMatchHadNonStandardTimelimit )
+    {
+        g_wfRankedMatchActive = false;
+        WF_Ranked_PrintChunked( null,
+            "^1[Warfork Ranked]^7 Non-10-minute duel (timelimit: ^3" + curTl + " min^7) — match was NOT tracked, rated, or eligible for achievements. Vote ^3callvote timelimit 10^7 to resume ranked play.\n" );
+        return;
+    }
+
     WF_Ranked_WriteMatchLog();
     WF_Ranked_Ratings_OnMatchEnd();
 }
@@ -1375,6 +1490,11 @@ void WF_Ranked_OnShutdown()
     // MATCH_STATE_POSTMATCH, flush the completed forfeit match log once.
     if ( g_wfRankedMatchActive && !g_wfRankedMatchWritten && g_wfRankedForfeit )
     {
+        if ( WF_Ranked_GetTimeLimitSeconds() != WF_RANKED_REQUIRED_TIMELIMIT_SEC || g_wfRankedMatchHadNonStandardTimelimit )
+        {
+            g_wfRankedMatchActive = false;
+            return;
+        }
         WF_Ranked_WriteMatchLog();
     }
 }

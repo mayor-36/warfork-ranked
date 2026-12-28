@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   adminProfileClearSchema,
   adminProfileLocksSchema,
+  buildSteamAvatarUrl,
   buildTwitchUrl,
   buildYoutubeUrl,
   COUNTRY_CODES,
@@ -19,16 +20,51 @@ import {
   normalizeCountryCode,
   normalizeDiscordLinkCode,
   normalizeNameForComparison,
+  normalizeSteamAvatarHash,
   normalizeTwitchInput,
   normalizeYoutubeInput,
   playerProfileUpdateSchema,
   REDACTED_NAME,
   resolveEffectiveCountryCode,
   resolvePublicPlayerName,
+  STEAM_AVATAR_CDN_ORIGIN,
   steamPlayerSummariesResponseSchema,
   steamPlayerSummarySchema,
   type SlurRuleLike,
 } from "../src/index.js";
+
+describe("Steam avatar hash normalization & CDN URLs", () => {
+  it("normalizes valid 40-char hex hashes, extracts from CDN URLs, and builds strict URLs", () => {
+    const hash = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+    expect(STEAM_AVATAR_CDN_ORIGIN).toBe("https://avatars.steamstatic.com");
+    expect(normalizeSteamAvatarHash(hash.toUpperCase())).toBe(hash);
+    expect(
+      normalizeSteamAvatarHash(
+        null,
+        `https://avatars.steamstatic.com/${hash}_full.jpg`,
+      ),
+    ).toBe(hash);
+    expect(
+      normalizeSteamAvatarHash(
+        "not-a-hash",
+        `https://avatars.akamai.steamstatic.com/${hash}_medium.jpg`,
+      ),
+    ).toBe(hash);
+    expect(normalizeSteamAvatarHash("short")).toBeNull();
+    expect(normalizeSteamAvatarHash(null, "https://evil.example/avatar.jpg")).toBeNull();
+
+    expect(buildSteamAvatarUrl(hash, "sm")).toBe(
+      `https://avatars.steamstatic.com/${hash}.jpg`,
+    );
+    expect(buildSteamAvatarUrl(hash, "md")).toBe(
+      `https://avatars.steamstatic.com/${hash}_medium.jpg`,
+    );
+    expect(buildSteamAvatarUrl(hash, "lg")).toBe(
+      `https://avatars.steamstatic.com/${hash}_full.jpg`,
+    );
+    expect(buildSteamAvatarUrl("invalid")).toBeNull();
+  });
+});
 
 describe("ISO 3166-1 alpha-2 country catalog", () => {
   it("validates and normalizes known country codes and rejects invalid ones", () => {

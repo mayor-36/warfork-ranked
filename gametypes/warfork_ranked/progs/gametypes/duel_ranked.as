@@ -402,6 +402,7 @@ void GT_ThinkRules()
     GENERIC_Think();
 
     // --- WARFORK RANKED HOOK START ---
+    WF_Ranked_CheckTimelimit();
     WF_Ranked_Moderation_OnThink();
     WF_Ranked_Ratings_OnThink();
     WF_Ranked_Clips_OnThink();
@@ -505,6 +506,9 @@ void GT_MatchStateStarted()
         gametype.dropableItemsMask = 0; // disallow item drop
         GENERIC_SetUpCountdown();
 		SpawnIndicators::Delete();
+        // --- WARFORK RANKED HOOK START ---
+        WF_Ranked_OnCountdown();
+        // --- WARFORK RANKED HOOK END ---
         break;
 
     case MATCH_STATE_PLAYTIME:

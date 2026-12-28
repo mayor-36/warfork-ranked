@@ -277,6 +277,10 @@ export const steamPlayerSummarySchema = z.object({
   steamid: z.string(),
   communityvisibilitystate: z.number().int().optional(),
   loccountrycode: z.string().optional(),
+  avatarhash: z.string().optional(),
+  avatar: z.string().optional(),
+  avatarmedium: z.string().optional(),
+  avatarfull: z.string().optional(),
 });
 
 export type SteamPlayerSummary = z.infer<typeof steamPlayerSummarySchema>;

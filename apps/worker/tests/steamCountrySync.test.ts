@@ -455,6 +455,7 @@ describe("selectSteamCountrySyncBatch, applySteamCountryUpdates & syncSteamCount
       batchesProcessed: 0,
       playersChecked: 0,
       playersWithCountry: 0,
+      playersWithAvatar: 0,
       playersCleared: 0,
       stoppedEarly: false,
     });
@@ -472,17 +473,29 @@ describe("selectSteamCountrySyncBatch, applySteamCountryUpdates & syncSteamCount
 
     const appliedUpdates: Array<{
       map: ReadonlyMap<string, string | null>;
+      avatars?: ReadonlyMap<string, string | null>;
       syncedAt: Date;
     }> = [];
 
+    const avatarHash1 = "1111111111111111111111111111111111111111";
+    const avatarHash2 = "2222222222222222222222222222222222222222";
     const nowDate = new Date("2026-09-01T12:00:00Z");
     const fetchMock = vi.fn<typeof fetch>(async () =>
       new Response(
         JSON.stringify({
           response: {
             players: [
-              { steamid: s1, communityvisibilitystate: 3, loccountrycode: "se" },
-              { steamid: s2, communityvisibilitystate: 1 },
+              {
+                steamid: s1,
+                communityvisibilitystate: 3,
+                loccountrycode: "se",
+                avatarhash: avatarHash1,
+              },
+              {
+                steamid: s2,
+                communityvisibilitystate: 1,
+                avatarfull: `https://avatars.steamstatic.com/${avatarHash2}_full.jpg`,
+              },
             ],
           },
         }),
@@ -495,8 +508,8 @@ describe("selectSteamCountrySyncBatch, applySteamCountryUpdates & syncSteamCount
       maxBatches: 3,
       now: () => nowDate,
       selectBatchFn: async () => candidates,
-      applyBatchFn: async (_db, map, syncedAt) => {
-        appliedUpdates.push({ map, syncedAt });
+      applyBatchFn: async (_db, map, syncedAt, avatars) => {
+        appliedUpdates.push({ map, avatars, syncedAt });
       },
       fetchFn: fetchMock,
     });
@@ -505,6 +518,7 @@ describe("selectSteamCountrySyncBatch, applySteamCountryUpdates & syncSteamCount
       batchesProcessed: 1,
       playersChecked: 3,
       playersWithCountry: 1,
+      playersWithAvatar: 2,
       playersCleared: 1,
       stoppedEarly: false,
     });
@@ -513,6 +527,9 @@ describe("selectSteamCountrySyncBatch, applySteamCountryUpdates & syncSteamCount
     expect(appliedUpdates[0]!.map.get(s1)).toBe("SE");
     expect(appliedUpdates[0]!.map.get(s2)).toBeNull();
     expect(appliedUpdates[0]!.map.get(s3)).toBeNull();
+    expect(appliedUpdates[0]!.avatars?.get(s1)).toBe(avatarHash1);
+    expect(appliedUpdates[0]!.avatars?.get(s2)).toBe(avatarHash2);
+    expect(appliedUpdates[0]!.avatars?.get(s3)).toBeNull();
   });
 
   it("never mutates players when Steam returns an error and stops early", async () => {
@@ -588,6 +605,7 @@ describe("createSteamCountrySyncController", () => {
           batchesProcessed: 1,
           playersChecked: 2,
           playersWithCountry: 2,
+          playersWithAvatar: 2,
           playersCleared: 0,
           stoppedEarly: false,
         };
@@ -643,6 +661,7 @@ describe("createSteamCountrySyncController", () => {
           batchesProcessed: 0,
           playersChecked: 0,
           playersWithCountry: 0,
+          playersWithAvatar: 0,
           playersCleared: 0,
           errorKind: "rate_limited" as const,
           errorMessage: `HTTP 429 key=${TEST_API_KEY}`,
@@ -652,6 +671,7 @@ describe("createSteamCountrySyncController", () => {
           batchesProcessed: 0,
           playersChecked: 0,
           playersWithCountry: 0,
+          playersWithAvatar: 0,
           playersCleared: 0,
           errorKind: "rate_limited" as const,
           errorMessage: "HTTP 429",
@@ -661,6 +681,7 @@ describe("createSteamCountrySyncController", () => {
           batchesProcessed: 0,
           playersChecked: 0,
           playersWithCountry: 0,
+          playersWithAvatar: 0,
           playersCleared: 0,
           errorKind: "auth_error" as const,
           errorMessage: `HTTP 403 key=${TEST_API_KEY}`,
@@ -670,6 +691,7 @@ describe("createSteamCountrySyncController", () => {
           batchesProcessed: 1,
           playersChecked: 1,
           playersWithCountry: 1,
+          playersWithAvatar: 1,
           playersCleared: 0,
           stoppedEarly: false,
         },

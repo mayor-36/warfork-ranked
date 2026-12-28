@@ -249,9 +249,10 @@ void WF_Veto_CollectActivePoolMaps( String[] &out mapsOut )
             return;
     }
 
-    // Fallback to g_maplist cvar.
+    // Fallback to g_map_pool / g_maplist cvars.
+    Cvar mapPoolCvar( "g_map_pool", "", 0 );
     Cvar maplistCvar( "g_maplist", "", 0 );
-    String rawList = maplistCvar.string;
+    String rawList = !mapPoolCvar.string.empty() ? mapPoolCvar.string : maplistCvar.string;
     uint tokIdx = 0;
     while ( true )
     {
@@ -845,7 +846,7 @@ void WF_Ranked_Veto_Init()
     WF_Veto_ResetSession();
     WF_Veto_ResetKickCooldowns();
 
-    G_RegisterCallvote( "veto", "ban_first|pick_first [bo1|bo3|bo5|bo7]", "string", "Start a coin-toss map veto with the active mappool" );
+    G_RegisterCallvote( "veto", "ban_first|pick_first [bo1|bo3|bo5|bo7]", "text", "Start a coin-toss map veto with the active mappool" );
     G_RegisterCommand( "ban" );
     G_RegisterCommand( "pick" );
     G_RegisterCommand( "veto" );

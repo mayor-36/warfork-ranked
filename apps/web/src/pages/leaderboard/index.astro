@@ -9,8 +9,8 @@ import {
   type EnabledRegionSlug,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
-import CountryFlag from "../../components/CountryFlag.astro";
 import Pagination from "../../components/Pagination.astro";
+import SteamAvatar from "../../components/SteamAvatar.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import { getDb } from "../../lib/db.js";
 import { readPreferredRegionCookie } from "../../lib/playerSession.js";
@@ -292,9 +292,13 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
                       <td>
                         <a
                           href={playerHref}
-                          class="inline-flex items-center gap-1.5 font-medium no-underline hover:underline"
+                          class="inline-flex items-center gap-2 font-medium no-underline hover:underline"
                         >
-                          <CountryFlag code={entry.countryCode} />
+                          <SteamAvatar
+                            hash={entry.steamAvatarHash}
+                            name={entry.latestName}
+                            size="sm"
+                          />
                           <WarforkName raw={entry.latestNameRaw} />
                         </a>
                         {entry.isProvisional && (

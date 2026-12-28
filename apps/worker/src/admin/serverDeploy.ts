@@ -240,6 +240,7 @@ export interface DeployServerAssetsResult {
   basePath: string;
   uploaded: DeployAssetItem[];
   fsRestartResult: ServerControlResult | null;
+  fsRestartQueued: boolean;
 }
 
 export interface DeployServerAssetsDeps {
@@ -453,6 +454,7 @@ export async function deployServerAssets(
 
   const client = (deps.createDeployClient ?? createDeploySftpClient)();
   const uploaded: DeployAssetItem[] = [];
+  let fsRestartQueued = false;
 
   try {
     await client.connect(connectConfig);
@@ -464,6 +466,12 @@ export async function deployServerAssets(
         sizeBytes: item.buffer.byteLength,
         sha256: createHash("sha256").update(item.buffer).digest("hex"),
       });
+    }
+    if (params.runFsRestart && !server.rconPasswordEnc) {
+      const reqPath = posix.join(basePath, "ranked", "fs_restart.req");
+      const reqBuf = Buffer.from(`FS_RESTART ${Date.now()}\n`, "utf8");
+      await uploadBufferVerified(client, reqPath, reqBuf);
+      fsRestartQueued = true;
     }
   } finally {
     await client.end().catch(() => {});
@@ -487,5 +495,6 @@ export async function deployServerAssets(
     basePath,
     uploaded,
     fsRestartResult,
+    fsRestartQueued,
   };
 }

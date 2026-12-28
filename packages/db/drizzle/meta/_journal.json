@@ -204,6 +204,13 @@
       "when": 1799175600000,
       "tag": "0028_phase_4b_audit_hardening",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1799262000000,
+      "tag": "0029_steam_avatar_hash",
+      "breakpoints": true
     }
   ]
 }

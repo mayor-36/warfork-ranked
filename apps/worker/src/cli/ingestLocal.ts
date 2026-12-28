@@ -149,7 +149,10 @@ export async function ingestLocalFixtures(
 
     if (result.status === "skipped_duplicate") {
       skippedDuplicates += 1;
-    } else if (result.status === "skipped_bot") {
+    } else if (
+      result.status === "skipped_bot" ||
+      result.status === "skipped_non_standard_timelimit"
+    ) {
       skippedBots += 1;
     } else {
       ingested += 1;
@@ -192,9 +195,12 @@ async function main(): Promise<void> {
         console.log(
           `[skip] ${item.filename} (uuid=${item.result.matchUuid}, duplicate, demo=${demoLabel})`,
         );
-      } else if (item.result.status === "skipped_bot") {
+      } else if (
+        item.result.status === "skipped_bot" ||
+        item.result.status === "skipped_non_standard_timelimit"
+      ) {
         console.log(
-          `[skip] ${item.filename} (uuid=${item.result.matchUuid}, bot_present)`,
+          `[skip] ${item.filename} (uuid=${item.result.matchUuid}, ${item.result.unrankedReason})`,
         );
       } else {
         const rankLabel = item.result.isRanked
