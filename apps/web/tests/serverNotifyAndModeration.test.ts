@@ -69,6 +69,8 @@ describe("Milestone C strict CSP & template invariants", () => {
     expect(modPage).toContain("data-prefill-merge-primary");
     expect(modPage).toContain("data-swap-merge-steamids");
     expect(modPage).toContain('id="merge-ban-alt"');
+    expect(modPage).not.toContain('name="csrfToken"');
+    expect(modPage).not.toContain("data-confirm-message=");
 
     const playerPage = readWebFile("src/pages/players/[steamId].astro");
     expect(playerPage).toContain("resolveCanonicalSteamId");

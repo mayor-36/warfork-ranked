@@ -2661,9 +2661,9 @@ const nowMs = Date.now();
             method="post"
             action="/admin/moderation"
             class="border-border bg-surface space-y-3 border p-4"
-            data-confirm-message="Merge this alt SteamID into the primary account? This moves all matches, aliases, clips, and cup entries to the primary account and triggers a full rating, achievement, and XP recalculation."
+            data-confirm="Merge this alt SteamID into the primary account? This moves all matches, aliases, clips, and cup entries to the primary account and triggers a full rating, achievement, and XP recalculation."
           >
-            <input type="hidden" name="csrfToken" value={auth.session.csrfToken} />
+            <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
             <input type="hidden" name="action" value="merge_accounts" />
 
             <div class="grid gap-3 md:grid-cols-[1fr_auto_1fr]">
@@ -2866,9 +2866,9 @@ const nowMs = Date.now();
                           method="post"
                           action="/admin/moderation"
                           class="inline"
-                          data-confirm-message="Unlink this alt SteamID? Future matches and /players/<alt> will no longer redirect to the primary account. Already-merged historical matches stay on the primary account."
+                          data-confirm="Unlink this alt SteamID? Future matches and /players/<alt> will no longer redirect to the primary account. Already-merged historical matches stay on the primary account."
                         >
-                          <input type="hidden" name="csrfToken" value={auth.session.csrfToken} />
+                          <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                           <input type="hidden" name="action" value="unlink_account" />
                           <input type="hidden" name="altSteamId" value={link.altSteamId} />
                           <button
