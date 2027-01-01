@@ -21,7 +21,9 @@ COPY packages/shared ./packages/shared
 COPY packages/db ./packages/db
 COPY apps/web ./apps/web
 COPY gametypes/warfork_ranked ./gametypes/warfork_ranked
+COPY configs ./configs
 COPY sidecar ./sidecar
+COPY scripts/build-veto-ui-pak.mjs ./scripts/build-veto-ui-pak.mjs
 COPY scripts/package-community-kit.mjs ./scripts/package-community-kit.mjs
 
 ARG PUBLIC_SITE_DOMAIN=warforkranked.com

@@ -23,6 +23,7 @@ COPY apps/worker ./apps/worker
 COPY gametypes/warfork_ranked ./gametypes/warfork_ranked
 COPY configs ./configs
 COPY apps/web/public/maps ./apps/web/public/maps
+COPY scripts/build-veto-ui-pak.mjs ./scripts/build-veto-ui-pak.mjs
 COPY scripts/package-gametype.mjs ./scripts/package-gametype.mjs
 
 RUN pnpm --filter @warfork-ranked/shared build \
