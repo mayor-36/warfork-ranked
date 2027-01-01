@@ -17,6 +17,8 @@ import {
   competitionHostPermissionUpsertSchema,
 } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import R2StorageBudget from "../../../components/R2StorageBudget.astro";
+import ScrollTable from "../../../components/ScrollTable.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import {
@@ -39,9 +41,6 @@ import {
   formatBytes,
   formatUtcTimestamp,
 } from "../../../lib/format.js";
-
-const R2_SOFT_CAP_BYTES = 9_000_000_000;
-const R2_HARD_LIMIT_BYTES = 10_000_000_000;
 
 const auth = await requireAdminAuth(Astro, "competitions:manage");
 if (!auth.ok) {
@@ -367,11 +366,13 @@ const [
           regions: competitions.regions,
           startsAt: competitions.startsAt,
           createdBySteamId: competitions.createdBySteamId,
+          creatorName: players.latestName,
           format: cupSettings.format,
           maxPlayers: cupSettings.maxPlayers,
         })
         .from(competitions)
         .leftJoin(cupSettings, eq(cupSettings.competitionId, competitions.id))
+        .leftJoin(players, eq(players.steamId, competitions.createdBySteamId))
         .where(validStatusFilter ? eq(competitions.status, validStatusFilter) : undefined)
         .orderBy(
           sql`CASE ${competitions.status}
@@ -439,18 +440,16 @@ const regCounts =
 const regCountByComp = new Map(regCounts.map((r) => [r.competitionId, Number(r.cnt) || 0]));
 
 const latestR2 = r2SnapshotRows[0] ?? null;
-const r2Pct = latestR2
-  ? Math.min(100, Math.round((latestR2.totalBytes / R2_HARD_LIMIT_BYTES) * 100))
-  : 0;
-const r2BreakdownEntries = latestR2
-  ? Object.entries(latestR2.breakdownJson ?? {}).sort((a, b) => b[1] - a[1])
-  : [];
 ---
 
 <AdminLayout title="Competitions" session={auth.ok ? auth.session : null}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        hasSession={Boolean(auth.session)}
+      />
     ) : (
       <div class="space-y-6">
         <div class="flex flex-wrap items-center justify-between gap-3">
@@ -472,27 +471,19 @@ const r2BreakdownEntries = latestR2
 
         <nav
           aria-label="Competitions admin sections"
-          class="border-border flex flex-wrap gap-1 border-b"
+          class="wf-subtabs"
         >
           <a
             href="/admin/competitions?tab=permissions"
-            class:list={[
-              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
-              activeTab === "permissions"
-                ? "border-fork text-ink"
-                : "text-muted hover:text-ink border-transparent",
-            ]}
+            aria-current={activeTab === "permissions" ? "page" : undefined}
+            class="wf-subtab"
           >
             Organizer Permissions ({permissionRows.length})
           </a>
           <a
             href="/admin/competitions?tab=competitions"
-            class:list={[
-              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
-              activeTab === "competitions"
-                ? "border-fork text-ink"
-                : "text-muted hover:text-ink border-transparent",
-            ]}
+            aria-current={activeTab === "competitions" ? "page" : undefined}
+            class="wf-subtab"
           >
             All Competitions &amp; VOD Queue ({compRows.length})
           </a>
@@ -514,17 +505,28 @@ const r2BreakdownEntries = latestR2
                   type="search"
                   autocomplete="off"
                   placeholder="Type at least 2 characters…"
-                  data-comp-player-search
-                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  data-wf-combobox
+                  data-search-url="/admin/competitions/players"
+                  data-target-input="host-steam-id"
+                  data-results-id="host-player-results"
+                  data-status-id="host-player-status"
+                  class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                 />
                 <div
-                  data-comp-player-results
+                  id="host-player-results"
                   hidden
-                  class="border-border bg-surface-alt absolute z-20 mt-1 max-h-56 w-full overflow-y-auto border shadow-lg"
+                  class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
+                ></div>
+                <div
+                  id="host-player-status"
+                  role="status"
+                  aria-live="polite"
+                  class="sr-only"
                 ></div>
               </div>
 
               <form
+                id="host-perm-form"
                 method="post"
                 aria-labelledby="host-perm-heading"
                 class="grid gap-3 md:grid-cols-2"
@@ -541,7 +543,7 @@ const r2BreakdownEntries = latestR2
                     required
                     pattern="7656119[0-9]{10}"
                     placeholder="76561198000000001"
-                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
                   />
                 </div>
                 <div>
@@ -555,11 +557,11 @@ const r2BreakdownEntries = latestR2
                     min="1"
                     max="50"
                     value="3"
-                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
                   />
                 </div>
                 <div class="flex flex-wrap items-center gap-5 text-xs md:col-span-2">
-                  <label class="flex cursor-pointer items-center gap-1.5">
+                  <label class="wf-check-target">
                     <input
                       id="host-is-active"
                       type="checkbox"
@@ -573,7 +575,7 @@ const r2BreakdownEntries = latestR2
                     <legend class="sr-only">Allowed competition types</legend>
                     <span class="text-muted">Allowed types:</span>
                     {COMPETITION_TYPES.map((t) => (
-                      <label class="flex cursor-pointer items-center gap-1.5">
+                      <label class="wf-check-target">
                         <input
                           type="checkbox"
                           name="allowedTypes"
@@ -594,13 +596,13 @@ const r2BreakdownEntries = latestR2
                     name="note"
                     maxlength="500"
                     placeholder="Community tournament organizer context"
-                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                   />
                 </div>
                 <div class="md:col-span-2">
                   <button
                     type="submit"
-                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
                   >
                     Save Organizer Permission
                   </button>
@@ -614,36 +616,47 @@ const r2BreakdownEntries = latestR2
                   Configured Organizers ({permissionRows.length})
                 </h2>
                 <search>
-                  <form method="get" class="flex items-center gap-2">
+                  <form method="get" class="flex flex-wrap items-center gap-2">
                     <input type="hidden" name="tab" value="permissions" />
+                    <label for="org-filter-q" class="sr-only">
+                      Filter organizers
+                    </label>
                     <input
+                      id="org-filter-q"
                       name="q"
                       type="search"
                       value={searchQuery}
                       placeholder="Filter SteamID or alias"
-                      aria-label="Filter organizers"
-                      class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                      class="wf-control bg-canvas text-ink border px-2 py-1 text-xs"
                     />
                     <button
                       type="submit"
-                      class="border-border bg-surface-alt text-muted hover:text-ink cursor-pointer border px-2 py-1 text-xs"
+                      class="border-border bg-surface-alt text-muted hover:text-ink wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
                     >
                       Filter
                     </button>
+                    {searchQuery && (
+                      <a
+                        href="/admin/competitions?tab=permissions"
+                        class="text-muted hover:text-ink wf-touch-target px-2 py-1 text-xs"
+                      >
+                        Reset
+                      </a>
+                    )}
                   </form>
                 </search>
               </div>
-              <div class="overflow-x-auto">
+              <ScrollTable label="Configured competition organizers">
                 <table class="wf-table text-left text-xs">
                   <thead>
                     <tr>
-                      <th>Player / SteamID64</th>
-                      <th>Status</th>
-                      <th>Allowed Types</th>
-                      <th>Max Active</th>
-                      <th>Note</th>
-                      <th>Updated</th>
-                      <th>Actions</th>
+                      <th scope="col">Player / SteamID64</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Allowed Types</th>
+                      <th scope="col">Max Active</th>
+                      <th scope="col">Note</th>
+                      <th scope="col">Updated</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -685,20 +698,22 @@ const r2BreakdownEntries = latestR2
                                 data-prefill-host-max={String(row.maxActiveCompetitions)}
                                 data-prefill-host-active={String(row.isActive)}
                                 data-prefill-host-note={row.note ?? ""}
-                                class="border-border text-fork hover:border-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                data-prefill-host-allowed-types={JSON.stringify(row.allowedTypes)}
+                                class="border-border text-fork hover:border-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                               >
                                 Edit
                               </button>
                               <form
                                 method="post"
                                 data-confirm={`Revoke organizer permissions for ${row.steamId}?`}
+                                data-confirm-tone="danger"
                               >
                                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                                 <input type="hidden" name="action" value="revoke_host_permission" />
                                 <input type="hidden" name="steamId" value={row.steamId} />
                                 <button
                                   type="submit"
-                                  class="border-border text-negative hover:border-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                                  class="border-border text-negative hover:border-negative wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                 >
                                   Revoke
                                 </button>
@@ -710,63 +725,14 @@ const r2BreakdownEntries = latestR2
                     )}
                   </tbody>
                 </table>
-              </div>
+              </ScrollTable>
             </section>
           </div>
         )}
 
         {activeTab === "competitions" && (
           <div class="space-y-6">
-            <section class="border-border bg-surface border p-4">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
-                  Cloudflare R2 Storage Budget
-                </h2>
-                <span class="text-dim tabular-mono text-xs">
-                  {latestR2
-                    ? `Measured ${formatUtcTimestamp(latestR2.measuredAt)} (${latestR2.objectCount.toLocaleString("en-US")} objects)`
-                    : "No snapshot recorded yet"}
-                </span>
-              </div>
-              {latestR2 ? (
-                <div class="mt-3 space-y-2">
-                  <div class="flex items-baseline justify-between text-xs">
-                    <span class="tabular-mono text-ink font-semibold">
-                      {formatBytes(latestR2.totalBytes)} / {formatBytes(R2_HARD_LIMIT_BYTES)} ({r2Pct}%)
-                    </span>
-                    <span
-                      class:list={[
-                        "tabular-mono",
-                        latestR2.totalBytes >= R2_SOFT_CAP_BYTES
-                          ? "text-war font-semibold"
-                          : "text-muted",
-                      ]}
-                    >
-                      Soft cap: {formatBytes(R2_SOFT_CAP_BYTES)}
-                    </span>
-                  </div>
-                  <progress
-                    class="wf-progress"
-                    value={Math.min(latestR2.totalBytes, R2_HARD_LIMIT_BYTES)}
-                    max={R2_HARD_LIMIT_BYTES}
-                  />
-                  {r2BreakdownEntries.length > 0 && (
-                    <div class="flex flex-wrap gap-3 pt-1 text-xs">
-                      {r2BreakdownEntries.map(([prefix, bytes]) => (
-                        <span class="border-border bg-canvas tabular-mono border px-2 py-0.5">
-                          <span class="text-muted">{prefix}:</span>{" "}
-                          <span class="text-ink">{formatBytes(bytes)}</span>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <p class="text-muted mt-2 text-xs">
-                  The worker records R2 usage snapshots every 15 minutes during retention sweeps.
-                </p>
-              )}
-            </section>
+            <R2StorageBudget snapshot={latestR2} />
 
             <section class="border-border bg-surface border">
               <div class="border-border flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
@@ -774,13 +740,13 @@ const r2BreakdownEntries = latestR2
                   All Competitions ({compRows.length})
                 </h2>
                 <search>
-                  <form method="get" class="flex items-center gap-2 text-xs">
+                  <form method="get" class="flex flex-wrap items-center gap-2 text-xs">
                     <input type="hidden" name="tab" value="competitions" />
                     <label for="admin-comp-status" class="text-muted">Status</label>
                     <select
                       id="admin-comp-status"
                       name="status"
-                      class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                      class="wf-control bg-canvas text-ink border px-2 py-1 text-xs"
                     >
                       <option value="">All</option>
                       {COMPETITION_STATUSES.map((s) => (
@@ -791,24 +757,32 @@ const r2BreakdownEntries = latestR2
                     </select>
                     <button
                       type="submit"
-                      class="border-border bg-surface-alt text-muted hover:text-ink cursor-pointer border px-2 py-1 text-xs"
+                      class="border-border bg-surface-alt text-muted hover:text-ink wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
                     >
-                      Apply
+                      Filter
                     </button>
+                    {validStatusFilter && (
+                      <a
+                        href="/admin/competitions?tab=competitions"
+                        class="text-muted hover:text-ink wf-touch-target px-2 py-1 text-xs"
+                      >
+                        Reset
+                      </a>
+                    )}
                   </form>
                 </search>
               </div>
-              <div class="overflow-x-auto">
+              <ScrollTable label="All competitions">
                 <table class="wf-table text-left text-xs">
                   <thead>
                     <tr>
-                      <th>Competition</th>
-                      <th>Status</th>
-                      <th>Format / Region</th>
-                      <th>Players</th>
-                      <th>Creator</th>
-                      <th>Start (UTC)</th>
-                      <th>Actions</th>
+                      <th scope="col">Competition</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Format / Region</th>
+                      <th scope="col">Players</th>
+                      <th scope="col">Creator</th>
+                      <th scope="col">Start (UTC)</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -844,10 +818,13 @@ const r2BreakdownEntries = latestR2
                           <td class="tabular-mono">
                             {regCountByComp.get(c.id) ?? 0}/{c.maxPlayers ?? "—"}
                           </td>
-                          <td class="tabular-mono text-dim text-[11px]">
-                            <a href={`/players/${c.createdBySteamId}`} class="text-fork">
-                              {c.createdBySteamId}
+                          <td class="text-xs">
+                            <a href={`/players/${c.createdBySteamId}`} class="text-fork font-medium">
+                              {c.creatorName || c.createdBySteamId}
                             </a>
+                            <div class="tabular-mono text-dim text-[11px]">
+                              {c.createdBySteamId}
+                            </div>
                           </td>
                           <td class="tabular-mono text-dim">
                             {formatUtcTimestamp(c.startsAt)}
@@ -856,14 +833,14 @@ const r2BreakdownEntries = latestR2
                             <div class="flex flex-wrap gap-1.5">
                               <a
                                 href={`/competitions/${c.slug}/manage`}
-                                class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 border px-2 py-0.5 text-[11px] font-semibold no-underline hover:no-underline"
+                                class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 wf-touch-target border px-2 py-0.5 text-[11px] font-semibold no-underline hover:no-underline"
                               >
                                 Manage
                               </a>
                               {c.status !== "draft" && (
                                 <a
                                   href={`/competitions/${c.slug}`}
-                                  class="border-border text-muted hover:text-ink border px-2 py-0.5 text-[11px] no-underline hover:no-underline"
+                                  class="border-border text-muted hover:text-ink wf-touch-target border px-2 py-0.5 text-[11px] no-underline hover:no-underline"
                                 >
                                   Public
                                 </a>
@@ -872,13 +849,14 @@ const r2BreakdownEntries = latestR2
                                 <form
                                   method="post"
                                   data-confirm={`Cancel competition "${c.slug}"?`}
+                                  data-confirm-tone="danger"
                                 >
                                   <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                                   <input type="hidden" name="action" value="cancel_competition" />
                                   <input type="hidden" name="competitionId" value={c.id} />
                                   <button
                                     type="submit"
-                                    class="border-border text-negative hover:border-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                                    class="border-border text-negative hover:border-negative wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                   >
                                     Cancel
                                   </button>
@@ -891,7 +869,7 @@ const r2BreakdownEntries = latestR2
                     )}
                   </tbody>
                 </table>
-              </div>
+              </ScrollTable>
             </section>
 
             <section class="border-border bg-surface border">
@@ -900,19 +878,19 @@ const r2BreakdownEntries = latestR2
                   Stitched Cup VOD Queue ({vodRows.length})
                 </h2>
               </div>
-              <div class="overflow-x-auto">
+              <ScrollTable label="Stitched cup VOD queue">
                 <table class="wf-table text-left text-xs">
                   <thead>
                     <tr>
-                      <th>VOD</th>
-                      <th>Competition / Match</th>
-                      <th>Spec</th>
-                      <th>Status</th>
-                      <th>Progress</th>
-                      <th>Size / TTL</th>
-                      <th>Attempts</th>
-                      <th>Error</th>
-                      <th>Actions</th>
+                      <th scope="col">VOD</th>
+                      <th scope="col">Competition / Match</th>
+                      <th scope="col">Spec</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Progress</th>
+                      <th scope="col">Size / TTL</th>
+                      <th scope="col">Attempts</th>
+                      <th scope="col">Error</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -957,13 +935,26 @@ const r2BreakdownEntries = latestR2
                               )}
                             </td>
                             <td class="tabular-mono">{v.attempts}</td>
-                            <td class="text-negative max-w-44 truncate">{v.errorText ?? "—"}</td>
+                            <td class="text-negative text-xs">
+                              {v.errorText ? (
+                                <details>
+                                  <summary class="max-w-44 cursor-pointer truncate">
+                                    {v.errorText}
+                                  </summary>
+                                  <pre class="bg-canvas text-negative tabular-mono mt-1 max-w-xs overflow-x-auto p-2 text-[11px] whitespace-pre-wrap break-words">
+                                    {v.errorText}
+                                  </pre>
+                                </details>
+                              ) : (
+                                "—"
+                              )}
+                            </td>
                             <td>
                               <div class="flex flex-wrap gap-1.5">
                                 {downloadUrl && (
                                   <a
                                     href={downloadUrl}
-                                    class="border-positive/60 text-positive border px-2 py-0.5 text-[11px] no-underline hover:no-underline"
+                                    class="border-positive/60 text-positive wf-touch-target border px-2 py-0.5 text-[11px] no-underline hover:no-underline"
                                   >
                                     Download
                                   </a>
@@ -975,7 +966,7 @@ const r2BreakdownEntries = latestR2
                                     <input type="hidden" name="vodId" value={v.id} />
                                     <button
                                       type="submit"
-                                      class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                      class="border-border text-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                     >
                                       Retry
                                     </button>
@@ -985,13 +976,14 @@ const r2BreakdownEntries = latestR2
                                   <form
                                     method="post"
                                     data-confirm={`Cancel cup VOD job #${v.id}?`}
+                                    data-confirm-tone="danger"
                                   >
                                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                                     <input type="hidden" name="action" value="cancel_vod" />
                                     <input type="hidden" name="vodId" value={v.id} />
                                     <button
                                       type="submit"
-                                      class="border-border text-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                                      class="border-border text-negative wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                     >
                                       Cancel
                                     </button>
@@ -1005,12 +997,11 @@ const r2BreakdownEntries = latestR2
                     )}
                   </tbody>
                 </table>
-              </div>
+              </ScrollTable>
             </section>
           </div>
         )}
       </div>
     )
   }
-  <script src="/js/competition-manage.js" defer></script>
 </AdminLayout>

@@ -1,5 +1,5 @@
 ---
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import {
   adminJobs,
   clipExports,
@@ -20,6 +20,9 @@ import {
   hasPermission,
 } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import Pagination from "../../../components/Pagination.astro";
+import R2StorageBudget from "../../../components/R2StorageBudget.astro";
+import ScrollTable from "../../../components/ScrollTable.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import { formatAdminJobSummary } from "../../../lib/admin/jobSummary.js";
@@ -35,10 +38,22 @@ import {
   escapeLikePattern,
   formatBytes,
   formatUtcTimestamp,
+  parseIntParam,
+  sanitizeSearchQuery,
 } from "../../../lib/format.js";
 
-const R2_SOFT_CAP_BYTES = 9_000_000_000;
-const R2_HARD_LIMIT_BYTES = 10_000_000_000;
+const QUEUE_PAGE_SIZE = 25;
+
+function buildClipsQueueReturnPath(formData: FormData): string {
+  const qs = new URLSearchParams({ tab: "queue" });
+  const jobStatus = formString(formData, "returnJobStatus");
+  const clipQ = formString(formData, "returnClipQ");
+  const page = Number.parseInt(formString(formData, "returnPage") || "1", 10);
+  if (jobStatus) qs.set("jobStatus", jobStatus);
+  if (clipQ) qs.set("clipQ", clipQ);
+  if (Number.isInteger(page) && page > 1) qs.set("page", String(page));
+  return `/admin/clips?${qs.toString()}`;
+}
 
 const auth = await requireAdminAuth(Astro, "clips:manage");
 if (!auth.ok) {
@@ -224,7 +239,7 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/clips?tab=queue", {
+      return redirectWithStatus(buildClipsQueueReturnPath(formData), {
         notice: `Requeued render job #${jobId}.`,
       });
     }
@@ -305,7 +320,7 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/clips?tab=queue", {
+      return redirectWithStatus(buildClipsQueueReturnPath(formData), {
         notice: `Cancelled render job #${jobId}.`,
       });
     }
@@ -337,7 +352,7 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/clips?tab=queue", {
+      return redirectWithStatus(buildClipsQueueReturnPath(formData), {
         notice: `Clip #${clipId} is now ${nextHidden ? "hidden" : "visible"}.`,
       });
     }
@@ -426,12 +441,12 @@ if (Astro.request.method === "POST") {
       });
 
       if (rerenderResult.alreadyActiveJobId !== null) {
-        return redirectWithStatus("/admin/clips?tab=queue", {
+        return redirectWithStatus(buildClipsQueueReturnPath(formData), {
           notice: `Clip #${clipId} already has an active public preview job (#${rerenderResult.alreadyActiveJobId}).`,
         });
       }
 
-      return redirectWithStatus("/admin/clips?tab=queue", {
+      return redirectWithStatus(buildClipsQueueReturnPath(formData), {
         notice: `Queued priority re-render job #${rerenderResult.jobId} for clip #${clipId}.`,
       });
     }
@@ -585,11 +600,41 @@ if (Astro.request.method === "POST") {
 }
 
 const searchQuery = (Astro.url.searchParams.get("q") ?? "").trim().slice(0, 64);
+const jobStatusFilter = (Astro.url.searchParams.get("jobStatus") ?? "").trim().toLowerCase();
+const validJobStatus = ["queued", "running", "succeeded", "failed", "cancelled"].includes(
+  jobStatusFilter,
+)
+  ? jobStatusFilter
+  : "";
+const clipQ = sanitizeSearchQuery(Astro.url.searchParams.get("clipQ"));
+const queuePage = parseIntParam(Astro.url.searchParams.get("page"), 1, 1, 500);
+const queueOffset = (queuePage - 1) * QUEUE_PAGE_SIZE;
+
+const jobConditions = [];
+if (validJobStatus) {
+  jobConditions.push(eq(clipRenderJobs.status, validJobStatus));
+}
+
+const clipConditions = [];
+if (clipQ) {
+  const clipPattern = `%${escapeLikePattern(clipQ)}%`;
+  const numericClipId = /^\d+$/.test(clipQ) ? Number.parseInt(clipQ, 10) : null;
+  clipConditions.push(
+    or(
+      ilike(clips.povNameClean, clipPattern),
+      ilike(clips.mapName, clipPattern),
+      ilike(clips.povSteamId, clipPattern),
+      numericClipId !== null ? eq(clips.id, numericClipId) : sql`false`,
+    ),
+  );
+}
 
 const [
   filteredPermissions,
   r2SnapshotRows,
+  renderJobCountRows,
   renderJobRows,
+  recentClipCountRows,
   recentClipRows,
   presetRows,
   hudRows,
@@ -624,20 +669,40 @@ const [
         .from(r2UsageSnapshots)
         .orderBy(desc(r2UsageSnapshots.measuredAt))
         .limit(1),
-      auth.db
-        .select()
-        .from(clipRenderJobs)
-        .orderBy(
-          sql`CASE ${clipRenderJobs.status} WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END`,
-          desc(clipRenderJobs.priority),
-          desc(clipRenderJobs.createdAt),
-        )
-        .limit(40),
-      auth.db
-        .select()
-        .from(clips)
-        .orderBy(desc(clips.createdAt), desc(clips.id))
-        .limit(40),
+      activeTab === "queue"
+        ? auth.db
+            .select({ total: count() })
+            .from(clipRenderJobs)
+            .where(jobConditions.length > 0 ? and(...jobConditions) : undefined)
+        : Promise.resolve([{ total: 0 }]),
+      activeTab === "queue"
+        ? auth.db
+            .select()
+            .from(clipRenderJobs)
+            .where(jobConditions.length > 0 ? and(...jobConditions) : undefined)
+            .orderBy(
+              sql`CASE ${clipRenderJobs.status} WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END`,
+              desc(clipRenderJobs.priority),
+              desc(clipRenderJobs.createdAt),
+            )
+            .limit(QUEUE_PAGE_SIZE)
+            .offset(queueOffset)
+        : Promise.resolve([]),
+      activeTab === "queue"
+        ? auth.db
+            .select({ total: count() })
+            .from(clips)
+            .where(clipConditions.length > 0 ? and(...clipConditions) : undefined)
+        : Promise.resolve([{ total: 0 }]),
+      activeTab === "queue"
+        ? auth.db
+            .select()
+            .from(clips)
+            .where(clipConditions.length > 0 ? and(...clipConditions) : undefined)
+            .orderBy(desc(clips.createdAt), desc(clips.id))
+            .limit(QUEUE_PAGE_SIZE)
+            .offset(queueOffset)
+        : Promise.resolve([]),
       auth.db
         .select()
         .from(clipRenderPresets)
@@ -657,22 +722,22 @@ const [
             .limit(10)
         : Promise.resolve([]),
     ])
-  : [[], [], [], [], [], [], []];
+  : [[], [], [{ total: 0 }], [], [{ total: 0 }], [], [], [], []];
 
 const latestR2 = r2SnapshotRows[0] ?? null;
-
-const r2Pct = latestR2
-  ? Math.min(100, Math.round((latestR2.totalBytes / R2_HARD_LIMIT_BYTES) * 100))
-  : 0;
-const r2BreakdownEntries = latestR2
-  ? Object.entries(latestR2.breakdownJson ?? {}).sort((a, b) => b[1] - a[1])
-  : [];
+const totalRenderJobs = Number(renderJobCountRows[0]?.total ?? 0);
+const totalRecentClips = Number(recentClipCountRows[0]?.total ?? 0);
+const queuePaginationTotal = Math.max(totalRenderJobs, totalRecentClips);
 ---
 
 <AdminLayout title="Clips" session={auth.ok ? auth.session : null}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        hasSession={Boolean(auth.session)}
+      />
     ) : (
       <div class="space-y-6">
         <div class="flex flex-wrap items-center justify-between gap-3">
@@ -690,38 +755,26 @@ const r2BreakdownEntries = latestR2
 
         <nav
           aria-label="Clips admin sections"
-          class="border-border flex flex-wrap gap-1 border-b"
+          class="wf-subtabs"
         >
           <a
             href="/admin/clips?tab=permissions"
-            class:list={[
-              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
-              activeTab === "permissions"
-                ? "border-fork text-ink"
-                : "text-muted hover:text-ink border-transparent",
-            ]}
+            aria-current={activeTab === "permissions" ? "page" : undefined}
+            class="wf-subtab"
           >
             Permissions ({filteredPermissions.length})
           </a>
           <a
             href="/admin/clips?tab=queue"
-            class:list={[
-              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
-              activeTab === "queue"
-                ? "border-fork text-ink"
-                : "text-muted hover:text-ink border-transparent",
-            ]}
+            aria-current={activeTab === "queue" ? "page" : undefined}
+            class="wf-subtab"
           >
             Queue, Clips &amp; R2 Budget
           </a>
           <a
             href="/admin/clips?tab=assets"
-            class:list={[
-              "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
-              activeTab === "assets"
-                ? "border-fork text-ink"
-                : "text-muted hover:text-ink border-transparent",
-            ]}
+            aria-current={activeTab === "assets" ? "page" : undefined}
+            class="wf-subtab"
           >
             Presets &amp; HUD Assets
           </a>
@@ -733,59 +786,91 @@ const r2BreakdownEntries = latestR2
               <h2 class="text-ink mb-3 text-sm font-semibold tracking-wider uppercase">
                 Add or Update Player Permissions
               </h2>
-              <form method="post" class="grid gap-3 md:grid-cols-2">
+              <div class="relative mb-3 max-w-md">
+                <label for="clip-perm-player-search" class="text-muted block text-xs">
+                  Search player by SteamID64 or alias
+                </label>
+                <input
+                  id="clip-perm-player-search"
+                  type="search"
+                  autocomplete="off"
+                  placeholder="Type at least 2 characters…"
+                  data-wf-combobox
+                  data-search-url="/admin/moderation/players"
+                  data-target-input="clip-perm-steam-id"
+                  data-results-id="clip-perm-player-results"
+                  data-status-id="clip-perm-player-status"
+                  class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                />
+                <div
+                  id="clip-perm-player-results"
+                  hidden
+                  class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
+                ></div>
+                <div id="clip-perm-player-status" role="status" aria-live="polite" class="sr-only"></div>
+              </div>
+              <form id="clip-perm-form" method="post" class="grid gap-3 md:grid-cols-2">
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                 <input type="hidden" name="action" value="upsert_permission" />
-                <label class="block text-xs">
-                  <span class="text-muted">SteamID64</span>
+                <div>
+                  <label for="clip-perm-steam-id" class="text-muted block text-xs">
+                    SteamID64
+                  </label>
                   <input
+                    id="clip-perm-steam-id"
                     name="steamId"
                     required
                     pattern="7656119[0-9]{10}"
                     placeholder="76561198000000001"
-                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
                   />
-                </label>
-                <label class="block text-xs">
-                  <span class="text-muted">Daily export limit override (default 10)</span>
+                </div>
+                <div>
+                  <label for="clip-perm-daily-limit" class="text-muted block text-xs">
+                    Daily export limit override (default 10)
+                  </label>
                   <input
+                    id="clip-perm-daily-limit"
                     name="dailyExportLimit"
                     type="number"
                     min="1"
                     max="100"
                     placeholder="10"
-                    class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
                   />
-                </label>
+                </div>
                 <div class="flex flex-wrap items-center gap-4 text-xs md:col-span-2">
-                  <label class="flex items-center gap-1.5">
-                    <input type="checkbox" name="canIngameClip" value="true" />
+                  <label class="wf-check-target">
+                    <input id="clip-perm-ingame" type="checkbox" name="canIngameClip" value="true" />
                     <span>In-game <code>clip</code> command</span>
                   </label>
-                  <label class="flex items-center gap-1.5">
-                    <input type="checkbox" name="canExportAnyClip" value="true" />
+                  <label class="wf-check-target">
+                    <input id="clip-perm-any" type="checkbox" name="canExportAnyClip" value="true" />
                     <span>Can export any public clip</span>
                   </label>
                   {CLIP_EXPORT_TIERS.map((tier) => (
-                    <label class="flex items-center gap-1.5">
+                    <label class="wf-check-target">
                       <input type="checkbox" name="allowedExportTiers" value={tier} />
                       <span class="tabular-mono">{tier}</span>
                     </label>
                   ))}
                 </div>
-                <label class="block text-xs md:col-span-2">
-                  <span class="text-muted">Note (optional)</span>
+                <div class="md:col-span-2">
+                  <label for="clip-perm-note" class="text-muted block text-xs">
+                    Note (optional)
+                  </label>
                   <input
+                    id="clip-perm-note"
                     name="note"
                     maxlength="500"
                     placeholder="Reason or player context"
-                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                   />
-                </label>
+                </div>
                 <div class="md:col-span-2">
                   <button
                     type="submit"
-                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
                   >
                     Save Permissions
                   </button>
@@ -798,34 +883,47 @@ const r2BreakdownEntries = latestR2
                 <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
                   Granted Permissions ({filteredPermissions.length})
                 </h2>
-                <form method="get" class="flex items-center gap-2">
+                <form method="get" class="flex flex-wrap items-center gap-2">
                   <input type="hidden" name="tab" value="permissions" />
+                  <label for="clip-perm-filter-q" class="sr-only">
+                    Filter clip permissions
+                  </label>
                   <input
+                    id="clip-perm-filter-q"
                     name="q"
+                    type="search"
                     value={searchQuery}
                     placeholder="Filter SteamID or alias"
-                    class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                    class="wf-control bg-canvas text-ink border px-2 py-1 text-xs"
                   />
                   <button
                     type="submit"
-                    class="border-border bg-surface-alt text-muted hover:text-ink cursor-pointer border px-2 py-1 text-xs"
+                    class="border-border bg-surface-alt text-muted hover:text-ink wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
                   >
                     Filter
                   </button>
+                  {searchQuery && (
+                    <a
+                      href="/admin/clips?tab=permissions"
+                      class="text-muted hover:text-ink wf-touch-target px-2 py-1 text-xs"
+                    >
+                      Reset
+                    </a>
+                  )}
                 </form>
               </div>
-              <div class="overflow-x-auto">
+              <ScrollTable label="Granted clip permissions">
                 <table class="wf-table w-full text-left text-xs">
                   <thead>
                     <tr>
-                      <th>Player / SteamID64</th>
-                      <th>In-Game</th>
-                      <th>Export Tiers</th>
-                      <th>Any Clip</th>
-                      <th>Daily Limit</th>
-                      <th>Note</th>
-                      <th>Updated</th>
-                      <th>Actions</th>
+                      <th scope="col">Player / SteamID64</th>
+                      <th scope="col">In-Game</th>
+                      <th scope="col">Export Tiers</th>
+                      <th scope="col">Any Clip</th>
+                      <th scope="col">Daily Limit</th>
+                      <th scope="col">Note</th>
+                      <th scope="col">Updated</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -863,123 +961,143 @@ const r2BreakdownEntries = latestR2
                             {formatUtcTimestamp(row.updatedAt)}
                           </td>
                           <td>
-                            <form
-                              method="post"
-                              data-confirm={`Remove clip permissions for ${row.steamId}?`}
-                            >
-                              <input
-                                type="hidden"
-                                name="_csrf"
-                                value={auth.session.csrfToken}
-                              />
-                              <input
-                                type="hidden"
-                                name="action"
-                                value="delete_permission"
-                              />
-                              <input
-                                type="hidden"
-                                name="steamId"
-                                value={row.steamId}
-                              />
+                            <div class="flex flex-wrap gap-1.5">
                               <button
-                                type="submit"
-                                class="border-border text-negative hover:border-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                                type="button"
+                                data-edit-clip-perm
+                                data-perm-steamid={row.steamId}
+                                data-perm-ingame={String(row.canIngameClip)}
+                                data-perm-any={String(row.canExportAnyClip)}
+                                data-perm-limit={row.dailyExportLimit !== null ? String(row.dailyExportLimit) : ""}
+                                data-perm-note={row.note ?? ""}
+                                data-perm-tiers={JSON.stringify(row.allowedExportTiers)}
+                                class="border-border text-fork hover:border-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                               >
-                                Remove
+                                Edit
                               </button>
-                            </form>
+                              <form
+                                method="post"
+                                data-confirm={`Remove clip permissions for ${row.steamId}?`}
+                                data-confirm-tone="danger"
+                              >
+                                <input
+                                  type="hidden"
+                                  name="_csrf"
+                                  value={auth.session.csrfToken}
+                                />
+                                <input
+                                  type="hidden"
+                                  name="action"
+                                  value="delete_permission"
+                                />
+                                <input
+                                  type="hidden"
+                                  name="steamId"
+                                  value={row.steamId}
+                                />
+                                <button
+                                  type="submit"
+                                  class="border-border text-negative hover:border-negative wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
+                                >
+                                  Remove
+                                </button>
+                              </form>
+                            </div>
                           </td>
                         </tr>
                       ))
                     )}
                   </tbody>
                 </table>
-              </div>
+              </ScrollTable>
             </section>
           </div>
         )}
 
         {activeTab === "queue" && (
           <div class="space-y-6">
-            <section class="border-border bg-surface border p-4">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
-                  Cloudflare R2 Storage Budget
-                </h2>
-                <span class="text-dim tabular-mono text-xs">
-                  {latestR2
-                    ? `Measured ${formatUtcTimestamp(latestR2.measuredAt)} (${latestR2.objectCount.toLocaleString("en-US")} objects)`
-                    : "No snapshot recorded yet"}
-                </span>
+            <R2StorageBudget snapshot={latestR2} />
+
+            <form
+              method="get"
+              action="/admin/clips"
+              class="border-border bg-surface flex flex-wrap items-end gap-3 border p-3 text-xs"
+            >
+              <input type="hidden" name="tab" value="queue" />
+              <div>
+                <label for="queue-job-status" class="text-muted block text-xs">
+                  Job Status
+                </label>
+                <select
+                  id="queue-job-status"
+                  name="jobStatus"
+                  class="wf-control bg-canvas text-ink mt-1 border px-2.5 py-1 text-xs"
+                >
+                  <option value="">All statuses</option>
+                  <option value="queued" selected={validJobStatus === "queued"}>Queued</option>
+                  <option value="running" selected={validJobStatus === "running"}>Running</option>
+                  <option value="succeeded" selected={validJobStatus === "succeeded"}>Succeeded</option>
+                  <option value="failed" selected={validJobStatus === "failed"}>Failed</option>
+                  <option value="cancelled" selected={validJobStatus === "cancelled"}>Cancelled</option>
+                </select>
               </div>
-              {latestR2 ? (
-                <div class="mt-3 space-y-2">
-                  <div class="flex items-baseline justify-between text-xs">
-                    <span class="tabular-mono text-ink font-semibold">
-                      {formatBytes(latestR2.totalBytes)} / {formatBytes(R2_HARD_LIMIT_BYTES)} ({r2Pct}%)
-                    </span>
-                    <span
-                      class:list={[
-                        "tabular-mono",
-                        latestR2.totalBytes >= R2_SOFT_CAP_BYTES
-                          ? "text-war font-semibold"
-                          : "text-muted",
-                      ]}
-                    >
-                      Soft cap: {formatBytes(R2_SOFT_CAP_BYTES)}
-                    </span>
-                  </div>
-                  <progress
-                    class="wf-progress"
-                    value={Math.min(latestR2.totalBytes, R2_HARD_LIMIT_BYTES)}
-                    max={R2_HARD_LIMIT_BYTES}
-                  />
-                  {r2BreakdownEntries.length > 0 && (
-                    <div class="flex flex-wrap gap-3 pt-1 text-xs">
-                      {r2BreakdownEntries.map(([prefix, bytes]) => (
-                        <span class="border-border bg-canvas tabular-mono border px-2 py-0.5">
-                          <span class="text-muted">{prefix}:</span>{" "}
-                          <span class="text-ink">{formatBytes(bytes)}</span>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <p class="text-muted mt-2 text-xs">
-                  The worker records R2 usage snapshots every 15 minutes during
-                  retention sweeps.
-                </p>
-              )}
-            </section>
+              <div class="min-w-[200px] flex-1 max-w-sm">
+                <label for="queue-clip-q" class="text-muted block text-xs">
+                  Search Clips (ID, POV, Map, SteamID64)
+                </label>
+                <input
+                  id="queue-clip-q"
+                  name="clipQ"
+                  type="search"
+                  value={clipQ}
+                  placeholder="e.g. wfdm2 or player name..."
+                  class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1 text-xs"
+                />
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  type="submit"
+                  class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1 text-xs"
+                >
+                  Filter
+                </button>
+                {(validJobStatus || clipQ) && (
+                  <a
+                    href="/admin/clips?tab=queue"
+                    class="text-muted hover:text-ink wf-touch-target px-2 py-1 text-xs"
+                  >
+                    Reset
+                  </a>
+                )}
+              </div>
+            </form>
 
             <section class="border-border bg-surface border">
               <div class="border-border border-b px-4 py-2.5">
                 <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
-                  Render Queue ({renderJobRows.length})
+                  Render Queue ({totalRenderJobs})
                 </h2>
               </div>
-              <div class="overflow-x-auto">
+              <ScrollTable label="Clip render queue">
                 <table class="wf-table w-full text-left text-xs">
                   <thead>
                     <tr>
-                      <th>Job</th>
-                      <th>Clip</th>
-                      <th>Kind / Tier</th>
-                      <th>Status</th>
-                      <th>Progress</th>
-                      <th>Priority</th>
-                      <th>Attempts</th>
-                      <th>Error</th>
-                      <th>Actions</th>
+                      <th scope="col">Job</th>
+                      <th scope="col">Clip</th>
+                      <th scope="col">Kind / Tier</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Progress</th>
+                      <th scope="col">Priority</th>
+                      <th scope="col">Attempts</th>
+                      <th scope="col">Error</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
                     {renderJobRows.length === 0 ? (
                       <tr>
                         <td colspan="9" class="text-dim py-6 text-center">
-                          No render jobs yet.
+                          No render jobs match the current filter.
                         </td>
                       </tr>
                     ) : (
@@ -1001,8 +1119,19 @@ const r2BreakdownEntries = latestR2
                           </td>
                           <td class="tabular-mono">{job.priority}</td>
                           <td class="tabular-mono">{job.attempts}</td>
-                          <td class="text-negative max-w-48 truncate">
-                            {job.errorText ?? "—"}
+                          <td class="text-negative text-xs">
+                            {job.errorText ? (
+                              <details>
+                                <summary class="max-w-48 cursor-pointer truncate">
+                                  {job.errorText}
+                                </summary>
+                                <pre class="bg-canvas text-negative tabular-mono mt-1 max-w-xs overflow-x-auto p-2 text-[11px] whitespace-pre-wrap break-words">
+                                  {job.errorText}
+                                </pre>
+                              </details>
+                            ) : (
+                              "—"
+                            )}
                           </td>
                           <td>
                             <div class="flex gap-1.5">
@@ -1024,9 +1153,12 @@ const r2BreakdownEntries = latestR2
                                     name="jobId"
                                     value={job.id}
                                   />
+                                  <input type="hidden" name="returnJobStatus" value={validJobStatus} />
+                                  <input type="hidden" name="returnClipQ" value={clipQ} />
+                                  <input type="hidden" name="returnPage" value={String(queuePage)} />
                                   <button
                                     type="submit"
-                                    class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                    class="border-border text-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                   >
                                     Retry
                                   </button>
@@ -1037,6 +1169,7 @@ const r2BreakdownEntries = latestR2
                                 <form
                                   method="post"
                                   data-confirm={`Cancel render job #${job.id}?`}
+                                  data-confirm-tone="danger"
                                 >
                                   <input
                                     type="hidden"
@@ -1053,9 +1186,12 @@ const r2BreakdownEntries = latestR2
                                     name="jobId"
                                     value={job.id}
                                   />
+                                  <input type="hidden" name="returnJobStatus" value={validJobStatus} />
+                                  <input type="hidden" name="returnClipQ" value={clipQ} />
+                                  <input type="hidden" name="returnPage" value={String(queuePage)} />
                                   <button
                                     type="submit"
-                                    class="border-border text-negative cursor-pointer border px-2 py-0.5 text-[11px]"
+                                    class="border-border text-negative wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                   >
                                     Cancel
                                   </button>
@@ -1068,34 +1204,34 @@ const r2BreakdownEntries = latestR2
                     )}
                   </tbody>
                 </table>
-              </div>
+              </ScrollTable>
             </section>
 
             <section class="border-border bg-surface border">
               <div class="border-border border-b px-4 py-2.5">
                 <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
-                  Recent Clips ({recentClipRows.length})
+                  Recent Clips ({totalRecentClips})
                 </h2>
               </div>
-              <div class="overflow-x-auto">
+              <ScrollTable label="Recent clips">
                 <table class="wf-table w-full text-left text-xs">
                   <thead>
                     <tr>
-                      <th>ID</th>
-                      <th>POV</th>
-                      <th>Map</th>
-                      <th>Status</th>
-                      <th>Size</th>
-                      <th>Hidden</th>
-                      <th>Created</th>
-                      <th>Actions</th>
+                      <th scope="col">ID</th>
+                      <th scope="col">POV</th>
+                      <th scope="col">Map</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Size</th>
+                      <th scope="col">Hidden</th>
+                      <th scope="col">Created</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
                     {recentClipRows.length === 0 ? (
                       <tr>
                         <td colspan="8" class="text-dim py-6 text-center">
-                          No clips recorded yet.
+                          No clips match the current filter.
                         </td>
                       </tr>
                     ) : (
@@ -1120,7 +1256,15 @@ const r2BreakdownEntries = latestR2
                           </td>
                           <td>
                             <div class="flex gap-1.5">
-                              <form method="post">
+                              <form
+                                method="post"
+                                data-confirm={
+                                  clip.isHidden
+                                    ? `Unhide clip #${clip.id} on the public gallery?`
+                                    : `Hide clip #${clip.id} from the public gallery?`
+                                }
+                                data-confirm-tone={clip.isHidden ? "default" : "danger"}
+                              >
                                 <input
                                   type="hidden"
                                   name="_csrf"
@@ -1141,14 +1285,21 @@ const r2BreakdownEntries = latestR2
                                   name="hidden"
                                   value={clip.isHidden ? "false" : "true"}
                                 />
+                                <input type="hidden" name="returnJobStatus" value={validJobStatus} />
+                                <input type="hidden" name="returnClipQ" value={clipQ} />
+                                <input type="hidden" name="returnPage" value={String(queuePage)} />
                                 <button
                                   type="submit"
-                                  class="border-border text-muted hover:text-ink cursor-pointer border px-2 py-0.5 text-[11px]"
+                                  class="border-border text-muted hover:text-ink wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                 >
                                   {clip.isHidden ? "Unhide" : "Hide"}
                                 </button>
                               </form>
-                              <form method="post">
+                              <form
+                                method="post"
+                                data-confirm={`Queue a priority 720p60 re-render for clip #${clip.id}?`}
+                                data-confirm-tone="warning"
+                              >
                                 <input
                                   type="hidden"
                                   name="_csrf"
@@ -1164,9 +1315,12 @@ const r2BreakdownEntries = latestR2
                                   name="clipId"
                                   value={clip.id}
                                 />
+                                <input type="hidden" name="returnJobStatus" value={validJobStatus} />
+                                <input type="hidden" name="returnClipQ" value={clipQ} />
+                                <input type="hidden" name="returnPage" value={String(queuePage)} />
                                 <button
                                   type="submit"
-                                  class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                  class="border-border text-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                 >
                                   Re-render
                                 </button>
@@ -1178,8 +1332,21 @@ const r2BreakdownEntries = latestR2
                     )}
                   </tbody>
                 </table>
-              </div>
+              </ScrollTable>
             </section>
+
+            <Pagination
+              basePath="/admin/clips"
+              currentPage={queuePage}
+              totalItems={queuePaginationTotal}
+              pageSize={QUEUE_PAGE_SIZE}
+              unitLabel="items"
+              queryParams={{
+                tab: "queue",
+                jobStatus: validJobStatus || undefined,
+                clipQ: clipQ || undefined,
+              }}
+            />
           </div>
         )}
 
@@ -1190,6 +1357,23 @@ const r2BreakdownEntries = latestR2
                 <h2 class="text-ink mb-3 text-sm font-semibold tracking-wider uppercase">
                   Create or Update Render Preset
                 </h2>
+                <div
+                  id="preset-editing-banner"
+                  hidden
+                  role="status"
+                  class="border-fork/60 bg-fork/10 text-fork mb-3 flex flex-wrap items-center justify-between gap-2 border px-3 py-2 text-xs"
+                >
+                  <span>
+                    Editing preset: <strong data-editing-preset-slug class="tabular-mono"></strong>
+                  </span>
+                  <button
+                    type="button"
+                    data-cancel-preset-edit
+                    class="border-fork/60 bg-surface text-ink hover:border-fork wf-touch-target cursor-pointer border px-2.5 py-0.5 text-xs"
+                  >
+                    Cancel
+                  </button>
+                </div>
                 <form
                   id="preset-upsert-form"
                   method="post"
@@ -1197,55 +1381,69 @@ const r2BreakdownEntries = latestR2
                 >
                   <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                   <input type="hidden" name="action" value="upsert_preset" />
-                  <label class="block text-xs">
-                    <span class="text-muted">Slug (lowercase, hyphens)</span>
+                  <div>
+                    <label for="preset-slug-input" class="text-muted block text-xs">
+                      Slug (lowercase, hyphens)
+                    </label>
                     <input
+                      id="preset-slug-input"
                       name="slug"
                       required
                       pattern="[a-z0-9][a-z0-9-]{0,63}"
                       placeholder="clean-broadcast"
-                      class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm read-only:opacity-75"
                     />
-                  </label>
-                  <label class="block text-xs">
-                    <span class="text-muted">Display Name</span>
+                  </div>
+                  <div>
+                    <label for="preset-name-input" class="text-muted block text-xs">
+                      Display Name
+                    </label>
                     <input
+                      id="preset-name-input"
                       name="name"
                       required
                       maxlength="120"
                       placeholder="Clean Broadcast"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
-                  </label>
-                  <label class="block text-xs md:col-span-2">
-                    <span class="text-muted">Description</span>
+                  </div>
+                  <div class="md:col-span-2">
+                    <label for="preset-desc-input" class="text-muted block text-xs">
+                      Description
+                    </label>
                     <input
+                      id="preset-desc-input"
                       name="description"
                       maxlength="500"
                       placeholder="Optional description"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
-                  </label>
-                  <label class="block text-xs md:col-span-2">
-                    <span class="text-muted">
+                  </div>
+                  <div class="md:col-span-2">
+                    <label for="preset-cfg-input" class="text-muted block text-xs">
                       Allowlisted Warfork .cfg (validated against safe cvar allowlist)
-                    </span>
+                    </label>
                     <textarea
                       id="preset-cfg-input"
                       name="cfgContent"
                       required
                       rows="6"
+                      aria-describedby="preset-cfg-feedback"
                       placeholder="seta fov 105&#10;seta cg_hudFiles 1&#10;seta s_volume 1"
-                      class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
+                      class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
                     />
-                    <div id="preset-cfg-feedback" class="text-dim mt-1 text-[11px]"></div>
-                  </label>
+                    <div
+                      id="preset-cfg-feedback"
+                      aria-live="polite"
+                      class="text-dim mt-1 text-[11px]"
+                    ></div>
+                  </div>
                   <div class="flex flex-wrap items-center gap-4 text-xs md:col-span-2">
-                    <label class="flex items-center gap-1.5">
+                    <label class="wf-check-target">
                       <input type="checkbox" name="isDefault" value="true" />
                       <span>Set as default preset</span>
                     </label>
-                    <label class="flex items-center gap-1.5">
+                    <label class="wf-check-target">
                       <input type="checkbox" name="isActive" value="true" checked />
                       <span>Active</span>
                     </label>
@@ -1253,7 +1451,7 @@ const r2BreakdownEntries = latestR2
                   <div class="md:col-span-2">
                     <button
                       type="submit"
-                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
                     >
                       Save Preset
                     </button>
@@ -1297,12 +1495,15 @@ const r2BreakdownEntries = latestR2
                             data-preset-cfg={preset.cfgContent}
                             data-preset-default={String(preset.isDefault)}
                             data-preset-active={String(preset.isActive)}
-                            class="border-border text-muted hover:text-ink cursor-pointer border px-2 py-0.5 text-[11px]"
+                            class="border-border text-muted hover:text-ink wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                           >
                             Edit
                           </button>
                           {!preset.isDefault && (
-                            <form method="post">
+                            <form
+                              method="post"
+                              data-confirm={`Set "${preset.slug}" as the default clip render preset?`}
+                            >
                               <input
                                 type="hidden"
                                 name="_csrf"
@@ -1320,7 +1521,7 @@ const r2BreakdownEntries = latestR2
                               />
                               <button
                                 type="submit"
-                                class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                class="border-border text-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                               >
                                 Set Default
                               </button>
@@ -1346,42 +1547,54 @@ const r2BreakdownEntries = latestR2
               </h2>
               {canEditAssets && (
                 <form
+                  id="hud-upload-form"
                   method="post"
                   action="/admin/clips/huds/upload"
                   enctype="multipart/form-data"
-                  class="mb-4 flex flex-wrap items-end gap-3"
+                  data-hud-upload-form
+                  class="mb-4 space-y-2"
                 >
                   <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                  <label class="block text-xs">
-                    <span class="text-muted">Upload .pk3 (max 120 MB) or .hud (max 2 MB)</span>
-                    <input
-                      type="file"
-                      name="hud"
-                      accept=".pk3,.hud"
-                      required
-                      class="border-border bg-canvas text-ink mt-1 block border px-2 py-1 text-xs"
-                    />
-                  </label>
-                  <button
-                    type="submit"
-                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3 py-1.5 text-xs font-medium"
-                  >
-                    Upload HUD
-                  </button>
+                  <div class="flex flex-wrap items-end gap-3">
+                    <div>
+                      <label for="hud-file-input" class="text-muted block text-xs">
+                        Upload .pk3 (max 120 MB) or .hud (max 2 MB)
+                      </label>
+                      <input
+                        id="hud-file-input"
+                        type="file"
+                        name="hud"
+                        accept=".pk3,.hud"
+                        required
+                        class="wf-control bg-canvas text-ink mt-1 block border px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                    >
+                      Upload HUD
+                    </button>
+                  </div>
+                  <div
+                    data-hud-upload-error
+                    role="alert"
+                    class="border-negative/60 bg-negative/10 text-negative hidden border px-3 py-1.5 text-xs"
+                  ></div>
                 </form>
               )}
 
-              <div class="overflow-x-auto">
+              <ScrollTable label="Custom HUD assets">
                 <table class="wf-table w-full text-left text-xs">
                   <thead>
                     <tr>
-                      <th>Filename</th>
-                      <th>R2 Key</th>
-                      <th>Size</th>
-                      <th>SHA-256</th>
-                      <th>Status</th>
-                      <th>Updated</th>
-                      <th>Actions</th>
+                      <th scope="col">Filename</th>
+                      <th scope="col">R2 Key</th>
+                      <th scope="col">Size</th>
+                      <th scope="col">SHA-256</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Updated</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1412,7 +1625,15 @@ const r2BreakdownEntries = latestR2
                           </td>
                           <td>
                             {canEditAssets && (
-                              <form method="post">
+                              <form
+                                method="post"
+                                data-confirm={
+                                  hud.isActive
+                                    ? `Disable HUD asset "${hud.filename}"?`
+                                    : undefined
+                                }
+                                data-confirm-tone="warning"
+                              >
                                 <input
                                   type="hidden"
                                   name="_csrf"
@@ -1435,7 +1656,7 @@ const r2BreakdownEntries = latestR2
                                 />
                                 <button
                                   type="submit"
-                                  class="border-border text-muted hover:text-ink cursor-pointer border px-2 py-0.5 text-[11px]"
+                                  class="border-border text-muted hover:text-ink wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                 >
                                   {hud.isActive ? "Disable" : "Enable"}
                                 </button>
@@ -1447,7 +1668,7 @@ const r2BreakdownEntries = latestR2
                     )}
                   </tbody>
                 </table>
-              </div>
+              </ScrollTable>
 
               {canSeeHudJobs && recentHudJobs.length > 0 && (
                 <div class="mt-4 space-y-1 text-xs">

@@ -3,7 +3,6 @@ import { eq } from "drizzle-orm";
 import { adminJobs, servers } from "@warfork-ranked/db";
 import {
   getRegionLabel,
-  hasPermission,
   REGIONS,
   serverEntrySchema,
 } from "@warfork-ranked/shared";
@@ -24,14 +23,32 @@ import {
 } from "../../../lib/admin/serverTokens.js";
 import { requireAdminAuth } from "../../../lib/admin/session.js";
 
-const auth = await requireAdminAuth(Astro, "admin:read");
+const auth = await requireAdminAuth(Astro, "servers:manage");
 if (!auth.ok) {
   Astro.response.status = auth.status;
 }
 
-const canManage = auth.ok && hasPermission(auth.session.role, "servers:manage");
 const rawMode = Astro.url.searchParams.get("mode")?.trim().toLowerCase() ?? "";
-const initialMode = rawMode === "sftp" ? "sftp" : "self-hosted";
+let activeMode: "self-hosted" | "sftp" = rawMode === "sftp" ? "sftp" : "self-hosted";
+
+const shValues = {
+  name: "",
+  slug: "",
+  host: "",
+  udpPort: "44400",
+  region: (REGIONS[0] ?? "eu") as string,
+};
+
+const sfValues = {
+  name: "",
+  slug: "",
+  host: "",
+  udpPort: "44400",
+  region: (REGIONS[0] ?? "eu") as string,
+  sftpUsername: "warfork",
+  sftpPort: "22",
+  sftpBasePath: "/home/warfork/.local/share/warfork-2.1/basewf",
+};
 
 let handoff: {
   slug: string;
@@ -43,25 +60,48 @@ let handoff: {
 let inlineError: string | null = null;
 
 if (Astro.request.method === "POST") {
-  const manageAuth = await requireAdminAuth(Astro, "servers:manage");
-  if (!manageAuth.ok) {
-    return new Response(manageAuth.reason, { status: manageAuth.status });
+  if (!auth.ok) {
+    return new Response(auth.reason, { status: auth.status });
   }
 
+  let submittedMode = activeMode;
   try {
     const formData = await Astro.request.formData();
-    assertValidFormCsrf(manageAuth.session, formData);
+    assertValidFormCsrf(auth.session, formData);
     const mode = formString(formData, "mode");
-    const ip = getAdminClientIp(Astro, manageAuth.env);
+    if (mode === "sftp") {
+      submittedMode = "sftp";
+      activeMode = "sftp";
+      sfValues.name = formString(formData, "name");
+      sfValues.slug = formString(formData, "slug");
+      sfValues.host = formString(formData, "host");
+      sfValues.udpPort = formString(formData, "udpPort") || "44400";
+      sfValues.region = formString(formData, "region") || (REGIONS[0] ?? "eu");
+      sfValues.sftpUsername = formString(formData, "sftpUsername") || "warfork";
+      sfValues.sftpPort = formString(formData, "sftpPort") || "22";
+      sfValues.sftpBasePath =
+        formString(formData, "sftpBasePath") ||
+        "/home/warfork/.local/share/warfork-2.1/basewf";
+    } else if (mode === "self-hosted") {
+      submittedMode = "self-hosted";
+      activeMode = "self-hosted";
+      shValues.name = formString(formData, "name");
+      shValues.slug = formString(formData, "slug");
+      shValues.host = formString(formData, "host");
+      shValues.udpPort = formString(formData, "udpPort") || "44400";
+      shValues.region = formString(formData, "region") || (REGIONS[0] ?? "eu");
+    }
+
+    const ip = getAdminClientIp(Astro, auth.env);
 
     if (mode === "self-hosted") {
       const validated = serverEntrySchema.parse({
-        slug: formString(formData, "slug"),
-        name: formString(formData, "name"),
-        host: formString(formData, "host"),
+        slug: shValues.slug,
+        name: shValues.name,
+        host: shValues.host,
         rconHost: null,
-        udpPort: Number.parseInt(formString(formData, "udpPort") || "44400", 10),
-        region: formString(formData, "region"),
+        udpPort: Number.parseInt(shValues.udpPort, 10),
+        region: shValues.region,
         sftpEnabled: false,
         sftpPort: null,
         sftpUsername: null,
@@ -70,7 +110,7 @@ if (Astro.request.method === "POST") {
         isActive: true,
       });
 
-      const existing = await manageAuth.db
+      const existing = await auth.db
         .select({ slug: servers.slug, archivedAt: servers.archivedAt })
         .from(servers)
         .where(eq(servers.slug, validated.slug))
@@ -85,7 +125,7 @@ if (Astro.request.method === "POST") {
       const apiTokenHash = hashServerApiToken(apiToken);
 
       try {
-        await manageAuth.db.insert(servers).values({
+        await auth.db.insert(servers).values({
           slug: validated.slug,
           name: validated.name,
           host: validated.host,
@@ -103,7 +143,8 @@ if (Astro.request.method === "POST") {
           updatedAt: new Date(),
         });
       } catch (insertErr: unknown) {
-        const pgCode = (insertErr as { code?: string; cause?: { code?: string } })?.code ??
+        const pgCode =
+          (insertErr as { code?: string; cause?: { code?: string } })?.code ??
           (insertErr as { cause?: { code?: string } })?.cause?.code;
         if (pgCode === "23505") {
           throw new Error(
@@ -113,9 +154,9 @@ if (Astro.request.method === "POST") {
         throw insertErr;
       }
 
-      await writeAuditLog(manageAuth.db, {
-        actorSteamId: manageAuth.session.steamId,
-        actorRole: manageAuth.session.role,
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
         action: "server.create_community_self_hosted",
         targetType: "server",
         targetId: validated.slug,
@@ -130,39 +171,35 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      // Render one-time token handoff directly on POST (never in URL/query string)
       Astro.response.headers.set("Cache-Control", "no-store, private");
       handoff = {
         slug: validated.slug,
         name: validated.name,
         apiToken,
         sidecarJson: buildSidecarConfigJson({
-          hubUrl: manageAuth.env.publicSiteUrl,
+          hubUrl: auth.env.publicSiteUrl,
           slug: validated.slug,
           apiToken,
         }),
         serverCfg: buildServerCfgSnippet(validated.slug),
       };
     } else if (mode === "sftp") {
-      const sftpPortRaw = formString(formData, "sftpPort");
       const validated = serverEntrySchema.parse({
-        slug: formString(formData, "slug"),
-        name: formString(formData, "name"),
-        host: formString(formData, "host"),
+        slug: sfValues.slug,
+        name: sfValues.name,
+        host: sfValues.host,
         rconHost: null,
-        udpPort: Number.parseInt(formString(formData, "udpPort") || "44400", 10),
-        region: formString(formData, "region"),
+        udpPort: Number.parseInt(sfValues.udpPort, 10),
+        region: sfValues.region,
         sftpEnabled: true,
-        sftpPort: sftpPortRaw ? Number.parseInt(sftpPortRaw, 10) : 22,
-        sftpUsername: formString(formData, "sftpUsername") || "warfork",
-        sftpBasePath:
-          formString(formData, "sftpBasePath") ||
-          "/home/warfork/.local/share/warfork-2.1/basewf",
+        sftpPort: Number.parseInt(sfValues.sftpPort, 10),
+        sftpUsername: sfValues.sftpUsername,
+        sftpBasePath: sfValues.sftpBasePath,
         sftpHostKeyFingerprint: null,
         isActive: true,
       });
 
-      const existing = await manageAuth.db
+      const existing = await auth.db
         .select({ slug: servers.slug, archivedAt: servers.archivedAt })
         .from(servers)
         .where(eq(servers.slug, validated.slug))
@@ -175,7 +212,7 @@ if (Astro.request.method === "POST") {
 
       let saved: { id: number; slug: string } | undefined;
       try {
-        [saved] = await manageAuth.db
+        [saved] = await auth.db
           .insert(servers)
           .values({
             slug: validated.slug,
@@ -194,7 +231,8 @@ if (Astro.request.method === "POST") {
           })
           .returning({ id: servers.id, slug: servers.slug });
       } catch (insertErr: unknown) {
-        const pgCode = (insertErr as { code?: string; cause?: { code?: string } })?.code ??
+        const pgCode =
+          (insertErr as { code?: string; cause?: { code?: string } })?.code ??
           (insertErr as { cause?: { code?: string } })?.cause?.code;
         if (pgCode === "23505") {
           throw new Error(
@@ -205,18 +243,18 @@ if (Astro.request.method === "POST") {
       }
 
       if (saved) {
-        await manageAuth.db.insert(adminJobs).values({
+        await auth.db.insert(adminJobs).values({
           type: "server.test",
           status: "pending",
-          requestedBySteamId: manageAuth.session.steamId,
+          requestedBySteamId: auth.session.steamId,
           targetServerId: saved.id,
           paramsJson: { slug: saved.slug },
         });
       }
 
-      await writeAuditLog(manageAuth.db, {
-        actorSteamId: manageAuth.session.steamId,
-        actorRole: manageAuth.session.role,
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
         action: "server.create_community_sftp",
         targetType: "server",
         targetId: validated.slug,
@@ -240,7 +278,9 @@ if (Astro.request.method === "POST") {
       throw new Error(`Unknown setup mode "${mode}".`);
     }
   } catch (err: unknown) {
+    activeMode = submittedMode;
     inlineError = err instanceof Error ? err.message : String(err);
+    Astro.response.status = 422;
   }
 }
 
@@ -263,7 +303,12 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
 <AdminLayout title="Add Community Server" session={auth.session}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        requiredRole="owner"
+        hasSession={Boolean(auth.session)}
+      />
     ) : (
       <div class="space-y-6">
         <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
@@ -283,14 +328,17 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
           </div>
           <a
             href="/admin/servers/kit"
-            class="border-fork bg-fork/15 text-fork hover:bg-fork/25 border px-3 py-1.5 text-xs font-medium no-underline hover:no-underline"
+            class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target border px-3 py-1.5 text-xs font-medium no-underline hover:no-underline"
           >
             Download Community Setup Kit (.tar.gz)
           </a>
         </div>
 
         {inlineError && (
-          <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+          <div
+            role="alert"
+            class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm"
+          >
             {inlineError}
           </div>
         )}
@@ -308,7 +356,7 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
               </div>
               <a
                 href={`/admin/servers/${handoff.slug}`}
-                class="border-fork text-fork hover:bg-fork/15 border px-3 py-1 text-xs no-underline hover:no-underline"
+                class="border-fork text-fork hover:bg-fork/15 wf-touch-target border px-3 py-1 text-xs no-underline hover:no-underline"
               >
                 Open Server Page &rarr;
               </a>
@@ -320,13 +368,16 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
                   <span class="text-ink text-xs font-semibold uppercase">
                     1. One-Time API Token
                   </span>
-                  <button
-                    type="button"
-                    data-copy-target="handoff-token"
-                    class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
-                  >
-                    Copy
-                  </button>
+                  <div class="wf-copy">
+                    <button
+                      type="button"
+                      data-copy-target="handoff-token"
+                      class="wf-copy-button border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
+                    >
+                      Copy
+                    </button>
+                    <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+                  </div>
                 </div>
                 <pre
                   id="handoff-token"
@@ -346,13 +397,16 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
                   <span class="text-ink text-xs font-semibold uppercase">
                     2. Warfork server.cfg Lines
                   </span>
-                  <button
-                    type="button"
-                    data-copy-target="handoff-cfg"
-                    class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
-                  >
-                    Copy
-                  </button>
+                  <div class="wf-copy">
+                    <button
+                      type="button"
+                      data-copy-target="handoff-cfg"
+                      class="wf-copy-button border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
+                    >
+                      Copy
+                    </button>
+                    <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+                  </div>
                 </div>
                 <pre
                   id="handoff-cfg"
@@ -366,13 +420,16 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
                 <span class="text-ink text-xs font-semibold uppercase">
                   3. /etc/warfork-ranked/sidecar.json (Host saves this with chmod 600)
                 </span>
-                <button
-                  type="button"
-                  data-copy-target="handoff-sidecar"
-                  class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
-                >
-                  Copy
-                </button>
+                <div class="wf-copy">
+                  <button
+                    type="button"
+                    data-copy-target="handoff-sidecar"
+                    class="wf-copy-button border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
+                  >
+                    Copy
+                  </button>
+                  <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+                </div>
               </div>
               <pre
                 id="handoff-sidecar"
@@ -383,60 +440,73 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
         )}
 
         {/* Side-by-side Option Chooser */}
-        <div class="grid gap-4 md:grid-cols-2">
-          <a
-            href="/admin/servers/connect?mode=self-hosted"
+        <div
+          role="tablist"
+          aria-label="Server setup mode"
+          class="grid gap-4 md:grid-cols-2"
+        >
+          <button
+            type="button"
+            id="tab-self-hosted"
+            role="tab"
+            aria-selected={activeMode === "self-hosted" ? "true" : "false"}
+            aria-controls="panel-self-hosted"
             data-mode-btn="self-hosted"
-            aria-pressed={initialMode === "self-hosted" ? "true" : "false"}
             class:list={[
-              "border p-4 text-left no-underline transition-colors hover:no-underline",
-              initialMode === "self-hosted"
+              "cursor-pointer border p-4 text-left transition-colors",
+              activeMode === "self-hosted"
                 ? "border-fork bg-fork/15 text-fork"
                 : "border-border bg-surface text-muted hover:border-fork/60",
             ]}
           >
-            <div class="text-sm font-semibold">
+            <span class="block text-sm font-semibold">
               Option 1: Host Sets It Up Themselves (No SSH Needed)
-            </div>
-            <p class="text-muted mt-1 text-xs">
+            </span>
+            <span class="text-muted mt-1 block text-xs">
               Best for most community hosts. They keep full privacy and run a tiny Python script that sends finished matches to Warfork Ranked over HTTPS.
-            </p>
+            </span>
             <ul class="text-dim mt-2 list-disc space-y-0.5 pl-4 text-xs">
               <li>Instant match logging &amp; live in-game rating deltas</li>
               <li>Zero SSH/SFTP access required</li>
               <li>Note: Automatic demo (.wfdz22) archiving requires Option 2</li>
             </ul>
-          </a>
+          </button>
 
-          <a
-            href="/admin/servers/connect?mode=sftp"
+          <button
+            type="button"
+            id="tab-sftp"
+            role="tab"
+            aria-selected={activeMode === "sftp" ? "true" : "false"}
+            aria-controls="panel-sftp"
             data-mode-btn="sftp"
-            aria-pressed={initialMode === "sftp" ? "true" : "false"}
             class:list={[
-              "border p-4 text-left no-underline transition-colors hover:no-underline",
-              initialMode === "sftp"
+              "cursor-pointer border p-4 text-left transition-colors",
+              activeMode === "sftp"
                 ? "border-fork bg-fork/15 text-fork"
                 : "border-border bg-surface text-muted hover:border-fork/60",
             ]}
           >
-            <div class="text-sm font-semibold">
+            <span class="block text-sm font-semibold">
               Option 2: Hub-Managed via SFTP (Host Shares Access)
-            </div>
-            <p class="text-muted mt-1 text-xs">
+            </span>
+            <span class="text-muted mt-1 block text-xs">
               Best when a host trusts you with restricted SFTP-only access to their Warfork folder (no shell access needed).
-            </p>
+            </span>
             <ul class="text-dim mt-2 list-disc space-y-0.5 pl-4 text-xs">
               <li>Automatic match logging + .wfdz22 demo uploads to R2</li>
               <li>Push duel_ranked updates and custom .pk3 maps from this panel</li>
               <li>Optional: can also add a Sidecar token later for instant rating deltas</li>
             </ul>
-          </a>
+          </button>
         </div>
 
         {/* OPTION 1 PANEL: SELF-HOSTED */}
         <div
+          id="panel-self-hosted"
+          role="tabpanel"
+          aria-labelledby="tab-self-hosted"
           data-mode-panel="self-hosted"
-          class:list={["space-y-6", initialMode !== "self-hosted" && "hidden"]}
+          class:list={["space-y-6", activeMode !== "self-hosted" && "hidden"]}
         >
           <div class="grid gap-6 lg:grid-cols-2">
             <section class="border-border bg-surface space-y-3 border p-4">
@@ -466,101 +536,107 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
               <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
                 Register Self-Hosted Server &amp; Generate Token
               </h2>
-              {!canManage ? (
-                <p class="text-muted mt-3 text-sm">
-                  Only <strong>owner</strong> accounts can register new servers.
-                </p>
-              ) : (
-                <form method="post" action="/admin/servers/connect" class="mt-3 space-y-3">
-                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                  <input type="hidden" name="mode" value="self-hosted" />
+              <form
+                method="post"
+                action="/admin/servers/connect?mode=self-hosted"
+                class="mt-3 space-y-3"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="mode" value="self-hosted" />
 
-                  <div class="grid gap-3 sm:grid-cols-2">
-                    <div>
-                      <label for="sh-name" class="text-muted block text-xs">
-                        Display Name
-                      </label>
-                      <input
-                        id="sh-name"
-                        name="name"
-                        required
-                        placeholder="Community EU Duel #1"
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label for="sh-slug" class="text-muted block text-xs">
-                        Short Server ID (lowercase, hyphens)
-                      </label>
-                      <input
-                        id="sh-slug"
-                        name="slug"
-                        required
-                        placeholder="eu-de-community-1"
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                  </div>
-
-                  <div class="grid gap-3 sm:grid-cols-3">
-                    <div class="sm:col-span-2">
-                      <label for="sh-host" class="text-muted block text-xs">
-                        Server Public IP or Hostname
-                      </label>
-                      <input
-                        id="sh-host"
-                        name="host"
-                        required
-                        placeholder="203.0.113.42"
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label for="sh-port" class="text-muted block text-xs">
-                        Game UDP Port
-                      </label>
-                      <input
-                        id="sh-port"
-                        name="udpPort"
-                        type="number"
-                        value="44400"
-                        required
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                  </div>
-
+                <div class="grid gap-3 sm:grid-cols-2">
                   <div>
-                    <label for="sh-region" class="text-muted block text-xs">
-                      Region
+                    <label for="sh-name" class="text-muted block text-xs">
+                      Display Name
                     </label>
-                    <select
-                      id="sh-region"
-                      name="region"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                    >
-                      {REGIONS.map((r) => (
-                        <option value={r}>{getRegionLabel(r)} ({r})</option>
-                      ))}
-                    </select>
+                    <input
+                      id="sh-name"
+                      name="name"
+                      required
+                      value={shValues.name}
+                      placeholder="Community EU Duel #1"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
                   </div>
+                  <div>
+                    <label for="sh-slug" class="text-muted block text-xs">
+                      Short Server ID (lowercase, hyphens)
+                    </label>
+                    <input
+                      id="sh-slug"
+                      name="slug"
+                      required
+                      value={shValues.slug}
+                      placeholder="eu-de-community-1"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                </div>
 
-                  <button
-                    type="submit"
-                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                <div class="grid gap-3 sm:grid-cols-3">
+                  <div class="sm:col-span-2">
+                    <label for="sh-host" class="text-muted block text-xs">
+                      Server Public IP or Hostname
+                    </label>
+                    <input
+                      id="sh-host"
+                      name="host"
+                      required
+                      value={shValues.host}
+                      placeholder="203.0.113.42"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label for="sh-port" class="text-muted block text-xs">
+                      Game UDP Port
+                    </label>
+                    <input
+                      id="sh-port"
+                      name="udpPort"
+                      type="number"
+                      value={shValues.udpPort}
+                      required
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label for="sh-region" class="text-muted block text-xs">
+                    Region
+                  </label>
+                  <select
+                    id="sh-region"
+                    name="region"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                   >
-                    Register Server &amp; Create API Token
-                  </button>
-                </form>
-              )}
+                    {REGIONS.map((r) => (
+                      <option value={r} selected={r === shValues.region}>
+                        {getRegionLabel(r)} ({r})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                >
+                  Register Server &amp; Create API Token
+                </button>
+              </form>
             </section>
           </div>
         </div>
 
         {/* OPTION 2 PANEL: HUB-MANAGED SFTP */}
         <div
+          id="panel-sftp"
+          role="tabpanel"
+          aria-labelledby="tab-sftp"
           data-mode-panel="sftp"
-          class:list={["space-y-6", initialMode !== "sftp" && "hidden"]}
+          class:list={["space-y-6", activeMode !== "sftp" && "hidden"]}
         >
           <div class="grid gap-6 lg:grid-cols-2">
             <section class="border-border bg-surface space-y-3 border p-4">
@@ -568,13 +644,16 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
                 <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
                   Step 1: Send These Instructions to the Host
                 </h2>
-                <button
-                  type="button"
-                  data-copy-target="sftp-handoff-block"
-                  class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2.5 py-1 text-xs"
-                >
-                  Copy All
-                </button>
+                <div class="wf-copy">
+                  <button
+                    type="button"
+                    data-copy-target="sftp-handoff-block"
+                    class="wf-copy-button border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2.5 py-1 text-xs"
+                  >
+                    Copy All
+                  </button>
+                  <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+                </div>
               </div>
               <p class="text-muted text-xs">
                 Ask the host to allow SFTP from your Hub IP (<code>{hubIp}</code>) using your Hub public key. The <code>restrict,command="internal-sftp"</code> prefix guarantees we can only read/write Warfork files and cannot open a shell on their server.
@@ -592,137 +671,140 @@ ${buildServerCfgSnippet("<SERVER_SLUG>")}`;
               <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
                 Step 2: Register Server &amp; Test Connection
               </h2>
-              {!canManage ? (
-                <p class="text-muted mt-3 text-sm">
-                  Only <strong>owner</strong> accounts can register new servers.
-                </p>
-              ) : (
-                <form method="post" action="/admin/servers/connect" class="mt-3 space-y-3">
-                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                  <input type="hidden" name="mode" value="sftp" />
+              <form
+                method="post"
+                action="/admin/servers/connect?mode=sftp"
+                class="mt-3 space-y-3"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="mode" value="sftp" />
 
-                  <div class="grid gap-3 sm:grid-cols-2">
-                    <div>
-                      <label for="sf-name" class="text-muted block text-xs">
-                        Display Name
-                      </label>
-                      <input
-                        id="sf-name"
-                        name="name"
-                        required
-                        placeholder="Community EU Duel #1"
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label for="sf-slug" class="text-muted block text-xs">
-                        Short Server ID (lowercase, hyphens)
-                      </label>
-                      <input
-                        id="sf-slug"
-                        name="slug"
-                        required
-                        placeholder="eu-de-community-1"
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                  </div>
-
-                  <div class="grid gap-3 sm:grid-cols-3">
-                    <div class="sm:col-span-2">
-                      <label for="sf-host" class="text-muted block text-xs">
-                        Server Public IP or Hostname
-                      </label>
-                      <input
-                        id="sf-host"
-                        name="host"
-                        required
-                        placeholder="203.0.113.42"
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label for="sf-port" class="text-muted block text-xs">
-                        Game UDP Port
-                      </label>
-                      <input
-                        id="sf-port"
-                        name="udpPort"
-                        type="number"
-                        value="44400"
-                        required
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                  </div>
-
-                  <div class="grid gap-3 sm:grid-cols-3">
-                    <div>
-                      <label for="sf-region" class="text-muted block text-xs">
-                        Region
-                      </label>
-                      <select
-                        id="sf-region"
-                        name="region"
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      >
-                        {REGIONS.map((r) => (
-                          <option value={r}>{getRegionLabel(r)} ({r})</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label for="sf-user" class="text-muted block text-xs">
-                        SFTP Username
-                      </label>
-                      <input
-                        id="sf-user"
-                        name="sftpUsername"
-                        value="warfork"
-                        required
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label for="sf-sftp-port" class="text-muted block text-xs">
-                        SFTP Port
-                      </label>
-                      <input
-                        id="sf-sftp-port"
-                        name="sftpPort"
-                        type="number"
-                        value="22"
-                        required
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
-                      />
-                    </div>
-                  </div>
-
+                <div class="grid gap-3 sm:grid-cols-2">
                   <div>
-                    <label for="sf-base" class="text-muted block text-xs">
-                      Warfork <code>basewf</code> Folder Path
+                    <label for="sf-name" class="text-muted block text-xs">
+                      Display Name
                     </label>
                     <input
-                      id="sf-base"
-                      name="sftpBasePath"
-                      value="/home/warfork/.local/share/warfork-2.1/basewf"
+                      id="sf-name"
+                      name="name"
                       required
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      value={sfValues.name}
+                      placeholder="Community EU Duel #1"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
                   </div>
+                  <div>
+                    <label for="sf-slug" class="text-muted block text-xs">
+                      Short Server ID (lowercase, hyphens)
+                    </label>
+                    <input
+                      id="sf-slug"
+                      name="slug"
+                      required
+                      value={sfValues.slug}
+                      placeholder="eu-de-community-1"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                </div>
 
-                  <p class="text-dim text-xs">
-                    Step 3 happens automatically: saving will run a connection test and show a <strong>1-click "Trust &amp; Pin Key"</strong> button on the Servers page.
-                  </p>
+                <div class="grid gap-3 sm:grid-cols-3">
+                  <div class="sm:col-span-2">
+                    <label for="sf-host" class="text-muted block text-xs">
+                      Server Public IP or Hostname
+                    </label>
+                    <input
+                      id="sf-host"
+                      name="host"
+                      required
+                      value={sfValues.host}
+                      placeholder="203.0.113.42"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label for="sf-port" class="text-muted block text-xs">
+                      Game UDP Port
+                    </label>
+                    <input
+                      id="sf-port"
+                      name="udpPort"
+                      type="number"
+                      value={sfValues.udpPort}
+                      required
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                </div>
 
-                  <button
-                    type="submit"
-                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
-                  >
-                    Save &amp; Test Connection
-                  </button>
-                </form>
-              )}
+                <div class="grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label for="sf-region" class="text-muted block text-xs">
+                      Region
+                    </label>
+                    <select
+                      id="sf-region"
+                      name="region"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    >
+                      {REGIONS.map((r) => (
+                        <option value={r} selected={r === sfValues.region}>
+                          {getRegionLabel(r)} ({r})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label for="sf-user" class="text-muted block text-xs">
+                      SFTP Username
+                    </label>
+                    <input
+                      id="sf-user"
+                      name="sftpUsername"
+                      value={sfValues.sftpUsername}
+                      required
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label for="sf-sftp-port" class="text-muted block text-xs">
+                      SFTP Port
+                    </label>
+                    <input
+                      id="sf-sftp-port"
+                      name="sftpPort"
+                      type="number"
+                      value={sfValues.sftpPort}
+                      required
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label for="sf-base" class="text-muted block text-xs">
+                    Warfork <code>basewf</code> Folder Path
+                  </label>
+                  <input
+                    id="sf-base"
+                    name="sftpBasePath"
+                    value={sfValues.sftpBasePath}
+                    required
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  />
+                </div>
+
+                <p class="text-dim text-xs">
+                  Step 3 happens automatically: saving will run a connection test and show a <strong>1-click "Trust &amp; Pin Key"</strong> button on the Servers page.
+                </p>
+
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                >
+                  Save &amp; Test Connection
+                </button>
+              </form>
             </section>
           </div>
         </div>

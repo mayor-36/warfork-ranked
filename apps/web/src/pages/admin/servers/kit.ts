@@ -32,7 +32,7 @@ function findCommunityKitPath(): string | null {
 }
 
 export const GET: APIRoute = async (context) => {
-  const auth = await requireAdminAuth(context, "admin:read");
+  const auth = await requireAdminAuth(context, "servers:manage");
   if (!auth.ok) {
     return new Response(auth.reason, { status: auth.status });
   }

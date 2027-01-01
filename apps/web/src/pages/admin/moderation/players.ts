@@ -89,6 +89,8 @@ export const GET: APIRoute = async (context) => {
       items: rows.map((r) => ({
         steamId: r.steamId,
         latestName: r.latestName,
+        preferredNameClean: r.preferredNameClean ?? null,
+        displayName: r.preferredNameClean || r.latestName,
         isBanned: bannedSet.has(r.steamId),
         obscureName: obscuredSet.has(r.steamId),
       })),

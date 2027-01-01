@@ -15,16 +15,21 @@ import {
   evaluateDuelEligibility,
   getRegionLabel,
   hasPermission,
+  manualMatchEntrySchema,
   MATCH_REVIEW_REASON_LABELS,
   MATCH_REVIEW_STATUSES,
   matchLogSchema,
   matchModerationSchema,
   matchReviewFlagTriageSchema,
+  synthesizeManualMatchLog,
   type MatchReviewReason,
 } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import Pagination from "../../../components/Pagination.astro";
+import ScrollTable from "../../../components/ScrollTable.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
+import { formatAdminJobSummary } from "../../../lib/admin/jobSummary.js";
 import {
   assertValidFormCsrf,
   formBoolean,
@@ -39,13 +44,70 @@ import {
   formatDuration,
   formatUnrankedReason,
   formatUtcTimestamp,
+  parseIntParam,
   sanitizeSearchQuery,
 } from "../../../lib/format.js";
+
+const PAGE_SIZE = 25;
+
+function buildMatchesReturnPath(formData: FormData): string {
+  const qs = new URLSearchParams();
+  const returnTab = formString(formData, "returnTab");
+  if (returnTab === "flags") {
+    qs.set("tab", "flags");
+    const flagStatus = formString(formData, "returnFlagStatus") || "open";
+    qs.set("flagStatus", flagStatus);
+  } else {
+    const q = formString(formData, "returnQ");
+    const region = formString(formData, "returnRegion");
+    const visibility = formString(formData, "returnVisibility");
+    if (q) qs.set("q", q);
+    if (region) qs.set("region", region);
+    if (visibility) qs.set("visibility", visibility);
+  }
+  const page = Number.parseInt(formString(formData, "returnPage") || "1", 10);
+  if (Number.isInteger(page) && page > 1) {
+    qs.set("page", String(page));
+  }
+  const str = qs.toString();
+  return str ? `/admin/matches?${str}` : "/admin/matches";
+}
+
+function normalizeManualUtcInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(trimmed)) {
+    return `${trimmed}:00Z`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+    return `${trimmed}Z`;
+  }
+  return trimmed;
+}
 
 const auth = await requireAdminAuth(Astro, "admin:read");
 if (!auth.ok) {
   Astro.response.status = auth.status;
 }
+
+let manualError: string | null = null;
+const manualValues = {
+  serverSlug: "",
+  map: "",
+  startedAt: "",
+  endedAt: "",
+  forfeit: false,
+  forfeitWinnerTeam: "",
+  p0SteamId: "",
+  p0Name: "",
+  p0Score: "",
+  p0Frags: "",
+  p0Deaths: "",
+  p1SteamId: "",
+  p1Name: "",
+  p1Score: "",
+  p1Frags: "",
+  p1Deaths: "",
+};
 
 if (Astro.request.method === "POST") {
   if (!auth.ok) {
@@ -53,18 +115,96 @@ if (Astro.request.method === "POST") {
   }
   const formData = await Astro.request.formData();
   const action = formString(formData, "action");
+  const returnPath = buildMatchesReturnPath(formData);
 
-  if (action === "recalculate") {
+  if (action === "manual_import") {
+    const importAuth = await requireAdminAuth(Astro, "matches:import");
+    if (!importAuth.ok) {
+      return new Response(importAuth.reason, { status: importAuth.status });
+    }
+
+    manualValues.serverSlug = formString(formData, "serverSlug");
+    manualValues.map = formString(formData, "map");
+    manualValues.startedAt = formString(formData, "startedAt");
+    manualValues.endedAt = formString(formData, "endedAt");
+    manualValues.forfeit = formBoolean(formData, "forfeit");
+    manualValues.forfeitWinnerTeam = formString(formData, "forfeitWinnerTeam");
+    manualValues.p0SteamId = formString(formData, "p0SteamId");
+    manualValues.p0Name = formString(formData, "p0Name");
+    manualValues.p0Score = formString(formData, "p0Score");
+    manualValues.p0Frags = formString(formData, "p0Frags");
+    manualValues.p0Deaths = formString(formData, "p0Deaths");
+    manualValues.p1SteamId = formString(formData, "p1SteamId");
+    manualValues.p1Name = formString(formData, "p1Name");
+    manualValues.p1Score = formString(formData, "p1Score");
+    manualValues.p1Frags = formString(formData, "p1Frags");
+    manualValues.p1Deaths = formString(formData, "p1Deaths");
+
+    try {
+      assertValidFormCsrf(importAuth.session, formData);
+      const manualInput = manualMatchEntrySchema.parse({
+        serverSlug: manualValues.serverSlug,
+        map: manualValues.map,
+        startedAt: normalizeManualUtcInput(manualValues.startedAt),
+        endedAt: normalizeManualUtcInput(manualValues.endedAt),
+        forfeit: manualValues.forfeit,
+        forfeitWinnerTeam:
+          manualValues.forfeit && manualValues.forfeitWinnerTeam !== ""
+            ? Number.parseInt(manualValues.forfeitWinnerTeam, 10)
+            : null,
+        p0SteamId: manualValues.p0SteamId,
+        p0Name: manualValues.p0Name,
+        p0Score: Number.parseInt(manualValues.p0Score, 10),
+        p0Frags: Number.parseInt(manualValues.p0Frags, 10),
+        p0Deaths: Number.parseInt(manualValues.p0Deaths, 10),
+        p1SteamId: manualValues.p1SteamId,
+        p1Name: manualValues.p1Name,
+        p1Score: Number.parseInt(manualValues.p1Score, 10),
+        p1Frags: Number.parseInt(manualValues.p1Frags, 10),
+        p1Deaths: Number.parseInt(manualValues.p1Deaths, 10),
+      });
+
+      const synthesized = synthesizeManualMatchLog(manualInput);
+      const [job] = await importAuth.db
+        .insert(adminJobs)
+        .values({
+          type: "match.ingest_manual",
+          status: "pending",
+          requestedBySteamId: importAuth.session.steamId,
+          paramsJson: {
+            mode: "manual",
+            matchUuid: synthesized.matchUuid,
+            matchLog: synthesized,
+          },
+        })
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(importAuth.db, {
+        actorSteamId: importAuth.session.steamId,
+        actorRole: importAuth.session.role,
+        action: "match.import_manual",
+        targetType: "match",
+        targetId: synthesized.matchUuid,
+        payload: {
+          jobId: job?.id,
+          serverSlug: synthesized.serverSlug,
+          map: synthesized.map,
+        },
+        ipAddress: getAdminClientIp(Astro, importAuth.env),
+      });
+
+      return redirectWithStatus(returnPath, {
+        notice: `Queued manual match job #${job?.id} (${synthesized.matchUuid}).`,
+      });
+    } catch (err: unknown) {
+      manualError = err instanceof Error ? err.message : String(err);
+      Astro.response.status = 422;
+    }
+  } else if (action === "recalculate") {
     const recalcAuth = await requireAdminAuth(Astro, "ratings:recalculate");
     if (!recalcAuth.ok) {
       return new Response(recalcAuth.reason, { status: recalcAuth.status });
     }
-    const returnTab = formString(formData, "returnTab");
-    const returnFlagStatus = formString(formData, "returnFlagStatus") || "open";
-    const recalcReturnPath =
-      returnTab === "flags"
-        ? `/admin/matches?tab=flags&flagStatus=${encodeURIComponent(returnFlagStatus)}`
-        : "/admin/matches";
     try {
       assertValidFormCsrf(recalcAuth.session, formData);
       const [job] = await recalcAuth.db
@@ -87,27 +227,19 @@ if (Astro.request.method === "POST") {
         ipAddress: getAdminClientIp(Astro, recalcAuth.env),
       });
 
-      return redirectWithStatus(recalcReturnPath, {
+      return redirectWithStatus(returnPath, {
         notice: `Queued deterministic OpenSkill rating replay job #${job?.id}.`,
       });
     } catch (err: unknown) {
-      return redirectWithStatus(recalcReturnPath, {
+      return redirectWithStatus(returnPath, {
         error: err instanceof Error ? err.message : String(err),
       });
     }
-  }
-
-  if (action === "recalculate_xp") {
+  } else if (action === "recalculate_xp") {
     const recalcAuth = await requireAdminAuth(Astro, "ratings:recalculate");
     if (!recalcAuth.ok) {
       return new Response(recalcAuth.reason, { status: recalcAuth.status });
     }
-    const returnTab = formString(formData, "returnTab");
-    const returnFlagStatus = formString(formData, "returnFlagStatus") || "open";
-    const recalcReturnPath =
-      returnTab === "flags"
-        ? `/admin/matches?tab=flags&flagStatus=${encodeURIComponent(returnFlagStatus)}`
-        : "/admin/matches";
     try {
       assertValidFormCsrf(recalcAuth.session, formData);
       const [job] = await recalcAuth.db
@@ -130,345 +262,504 @@ if (Astro.request.method === "POST") {
         ipAddress: getAdminClientIp(Astro, recalcAuth.env),
       });
 
-      return redirectWithStatus(recalcReturnPath, {
+      return redirectWithStatus(returnPath, {
         notice: `Queued deterministic XP replay job #${job?.id}.`,
       });
-    } catch (err: unknown) {
-      return redirectWithStatus(recalcReturnPath, {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
-  const modAuth = await requireAdminAuth(Astro, "matches:moderate");
-  if (!modAuth.ok) {
-    return new Response(modAuth.reason, { status: modAuth.status });
-  }
-
-  if (action === "flag_triage") {
-    const returnStatus = formString(formData, "returnFlagStatus") || "open";
-    const returnPath = `/admin/matches?tab=flags&flagStatus=${encodeURIComponent(returnStatus)}`;
-    try {
-      assertValidFormCsrf(modAuth.session, formData);
-      const flagId = Number.parseInt(formString(formData, "flagId"), 10);
-      if (!Number.isInteger(flagId) || flagId <= 0) {
-        throw new Error("Invalid flagId.");
-      }
-
-      const parsed = matchReviewFlagTriageSchema.parse({
-        action: formString(formData, "triageAction"),
-        resolutionNote: formString(formData, "resolutionNote") || null,
-        triggerRecalculate: formBoolean(formData, "triggerRecalculate"),
-      });
-
-      const now = new Date();
-      const newStatus = parsed.action === "dismiss" ? "dismissed" : "resolved";
-      const mayRecalculate = hasPermission(
-        modAuth.session.role,
-        "ratings:recalculate",
-      );
-
-      const result = await modAuth.db.transaction(async (tx) => {
-        const updatedFlags = await tx
-          .update(matchReviewFlags)
-          .set({
-            status: newStatus,
-            resolvedBySteamId: modAuth.session.steamId,
-            resolutionNote: parsed.resolutionNote,
-            resolvedAt: now,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(matchReviewFlags.id, flagId),
-              eq(matchReviewFlags.status, "open"),
-            ),
-          )
-          .returning({
-            id: matchReviewFlags.id,
-            matchId: matchReviewFlags.matchId,
-            reporterSteamId: matchReviewFlags.reporterSteamId,
-            reason: matchReviewFlags.reason,
-          });
-
-        const flag = updatedFlags[0];
-        if (!flag) {
-          const existing = await tx
-            .select({ status: matchReviewFlags.status })
-            .from(matchReviewFlags)
-            .where(eq(matchReviewFlags.id, flagId))
-            .limit(1);
-          if (existing[0]) {
-            throw new Error(
-              `Flag #${flagId} has already been triaged (status: ${existing[0].status}).`,
-            );
-          }
-          throw new Error(`Match review flag #${flagId} not found.`);
-        }
-
-        let voidedMatch: { id: number; matchUuid: string } | null = null;
-        let autoResolvedFlagIds: number[] = [];
-        let recalcJobId: number | null = null;
-
-        if (parsed.action === "void_and_resolve") {
-          const voidedRows = await tx
-            .update(matches)
-            .set({
-              isRanked: false,
-              unrankedReason: "admin_voided",
-              ...(parsed.resolutionNote ? { adminNote: parsed.resolutionNote } : {}),
-            })
-            .where(
-              and(eq(matches.id, flag.matchId), eq(matches.isRanked, true)),
-            )
-            .returning({ id: matches.id, matchUuid: matches.matchUuid });
-
-          voidedMatch = voidedRows[0] ?? null;
-
-          const siblingNote =
-            parsed.resolutionNote ??
-            `Auto-resolved: match voided via flag #${flagId}.`;
-          const siblingRows = await tx
-            .update(matchReviewFlags)
-            .set({
-              status: "resolved",
-              resolvedBySteamId: modAuth.session.steamId,
-              resolutionNote: siblingNote,
-              resolvedAt: now,
-              updatedAt: now,
-            })
-            .where(
-              and(
-                eq(matchReviewFlags.matchId, flag.matchId),
-                ne(matchReviewFlags.id, flagId),
-                eq(matchReviewFlags.status, "open"),
-              ),
-            )
-            .returning({ id: matchReviewFlags.id });
-          autoResolvedFlagIds = siblingRows.map((r) => r.id);
-
-          if (parsed.triggerRecalculate && voidedMatch && mayRecalculate) {
-            const [job] = await tx
-              .insert(adminJobs)
-              .values({
-                type: "rating.recalculate",
-                status: "pending",
-                requestedBySteamId: modAuth.session.steamId,
-                paramsJson: { gametype: "duel", seasonId: "all-time" },
-              })
-              .returning({ id: adminJobs.id });
-            recalcJobId = job?.id ?? null;
-          }
-        }
-
-        return { flag, voidedMatch, autoResolvedFlagIds, recalcJobId };
-      });
-
-      const auditAction =
-        parsed.action === "resolve"
-          ? "match_flag.resolve"
-          : parsed.action === "dismiss"
-            ? "match_flag.dismiss"
-            : "match_flag.void_and_resolve";
-
-      const ip = getAdminClientIp(Astro, modAuth.env);
-      await writeAuditLog(modAuth.db, {
-        actorSteamId: modAuth.session.steamId,
-        actorRole: modAuth.session.role,
-        action: auditAction,
-        targetType: "match_flag",
-        targetId: String(flagId),
-        payload: {
-          matchId: result.flag.matchId,
-          reporterSteamId: result.flag.reporterSteamId,
-          reason: result.flag.reason,
-          resolutionNote: parsed.resolutionNote,
-          voidedMatch: result.voidedMatch !== null,
-          autoResolvedFlagIds: result.autoResolvedFlagIds,
-          recalcJobId: result.recalcJobId,
-        },
-        ipAddress: ip,
-      });
-
-      if (result.voidedMatch) {
-        await writeAuditLog(modAuth.db, {
-          actorSteamId: modAuth.session.steamId,
-          actorRole: modAuth.session.role,
-          action: "match.void",
-          targetType: "match",
-          targetId: String(result.flag.matchId),
-          payload: {
-            matchUuid: result.voidedMatch.matchUuid,
-            viaFlagId: flagId,
-            resolutionNote: parsed.resolutionNote,
-          },
-          ipAddress: ip,
-        });
-      }
-
-      if (result.recalcJobId !== null) {
-        await writeAuditLog(modAuth.db, {
-          actorSteamId: modAuth.session.steamId,
-          actorRole: modAuth.session.role,
-          action: "rating.recalculate",
-          targetType: "rating",
-          targetId: "duel:all-time",
-          payload: {
-            jobId: result.recalcJobId,
-            viaFlagId: flagId,
-            matchId: result.flag.matchId,
-          },
-          ipAddress: ip,
-        });
-      }
-
-      const siblingSuffix =
-        result.autoResolvedFlagIds.length > 0
-          ? ` Auto-resolved ${result.autoResolvedFlagIds.length} sibling open flag(s).`
-          : "";
-      let noticeMsg: string;
-      if (parsed.action === "void_and_resolve") {
-        if (result.voidedMatch) {
-          noticeMsg = result.recalcJobId !== null
-            ? `Voided match #${result.flag.matchId}, resolved flag #${flagId}, and queued rating replay job #${result.recalcJobId}.${siblingSuffix}`
-            : `Voided match #${result.flag.matchId} and resolved flag #${flagId}.${siblingSuffix} Trigger a rating replay to recompute ratings.`;
-        } else {
-          noticeMsg = `Match #${result.flag.matchId} was already unranked (existing reason preserved); resolved flag #${flagId}.${siblingSuffix}`;
-        }
-      } else {
-        noticeMsg = `Flag #${flagId} marked as ${newStatus}.`;
-      }
-
-      return redirectWithStatus(returnPath, { notice: noticeMsg });
     } catch (err: unknown) {
       return redirectWithStatus(returnPath, {
         error: err instanceof Error ? err.message : String(err),
       });
     }
-  }
-
-  try {
-    assertValidFormCsrf(modAuth.session, formData);
-    const matchId = Number.parseInt(formString(formData, "matchId"), 10);
-    if (!Number.isInteger(matchId) || matchId <= 0) {
-      throw new Error("Invalid matchId.");
+  } else {
+    const modAuth = await requireAdminAuth(Astro, "matches:moderate");
+    if (!modAuth.ok) {
+      return new Response(modAuth.reason, { status: modAuth.status });
     }
 
-    const hasAdminNoteField = formData.has("adminNote");
-    const parsed = matchModerationSchema.parse({
-      action,
-      ...(hasAdminNoteField
-        ? { adminNote: formString(formData, "adminNote") || null }
-        : {}),
-    });
+    if (action === "flag_triage") {
+      try {
+        assertValidFormCsrf(modAuth.session, formData);
+        const flagId = Number.parseInt(formString(formData, "flagId"), 10);
+        if (!Number.isInteger(flagId) || flagId <= 0) {
+          throw new Error("Invalid flagId.");
+        }
 
-    const updateValues: Partial<typeof matches.$inferInsert> = {};
-    if (parsed.action === "void") {
-      updateValues.isRanked = false;
-      updateValues.unrankedReason = "admin_voided";
-      if (parsed.adminNote !== undefined) {
-        updateValues.adminNote = parsed.adminNote;
-      }
-    } else if (parsed.action === "restore") {
-      const [targetMatch] = await modAuth.db
-        .select({
-          id: matches.id,
-          matchUuid: matches.matchUuid,
-          unrankedReason: matches.unrankedReason,
-          rawJson: matches.rawJson,
-        })
-        .from(matches)
-        .where(eq(matches.id, matchId))
-        .limit(1);
+        const parsed = matchReviewFlagTriageSchema.parse({
+          action: formString(formData, "triageAction"),
+          resolutionNote: formString(formData, "resolutionNote") || null,
+          triggerRecalculate: formBoolean(formData, "triggerRecalculate"),
+        });
 
-      if (!targetMatch) {
-        throw new Error(`Match #${matchId} not found.`);
-      }
-      if (targetMatch.unrankedReason !== "admin_voided") {
-        throw new Error(
-          `Only matches previously voided by staff (admin_voided) can be restored to ranked (current reason: ${targetMatch.unrankedReason ?? "none"}).`,
+        const now = new Date();
+        const newStatus = parsed.action === "dismiss" ? "dismissed" : "resolved";
+        const mayRecalculate = hasPermission(
+          modAuth.session.role,
+          "ratings:recalculate",
         );
-      }
 
-      const parsedRaw = matchLogSchema.safeParse(targetMatch.rawJson);
-      if (!parsedRaw.success) {
-        throw new Error(
-          `Cannot restore match #${matchId}: stored match log is invalid.`,
-        );
-      }
-      const eligibility = evaluateDuelEligibility(parsedRaw.data);
-      if (!eligibility.isRanked) {
-        throw new Error(
-          `Cannot restore match #${matchId}: match is not eligible for ranked Duel (${eligibility.unrankedReason ?? "ineligible"}).`,
-        );
-      }
+        const result = await modAuth.db.transaction(async (tx) => {
+          const updatedFlags = await tx
+            .update(matchReviewFlags)
+            .set({
+              status: newStatus,
+              resolvedBySteamId: modAuth.session.steamId,
+              resolutionNote: parsed.resolutionNote,
+              resolvedAt: now,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(matchReviewFlags.id, flagId),
+                eq(matchReviewFlags.status, "open"),
+              ),
+            )
+            .returning({
+              id: matchReviewFlags.id,
+              matchId: matchReviewFlags.matchId,
+              reporterSteamId: matchReviewFlags.reporterSteamId,
+              reason: matchReviewFlags.reason,
+            });
 
-      const targetParticipants = await modAuth.db
-        .select({
-          steamId: matchParticipants.steamId,
-          isBot: matchParticipants.isBot,
-        })
-        .from(matchParticipants)
-        .where(eq(matchParticipants.matchId, matchId));
+          const flag = updatedFlags[0];
+          if (!flag) {
+            const existing = await tx
+              .select({ status: matchReviewFlags.status })
+              .from(matchReviewFlags)
+              .where(eq(matchReviewFlags.id, flagId))
+              .limit(1);
+            if (existing[0]) {
+              throw new Error(
+                `Flag #${flagId} has already been triaged (status: ${existing[0].status}).`,
+              );
+            }
+            throw new Error(`Match review flag #${flagId} not found.`);
+          }
 
-      if (
-        targetParticipants.length !== 2 ||
-        targetParticipants.some((p) => p.isBot || p.steamId === null)
-      ) {
-        throw new Error(
-          `Cannot restore match #${matchId}: ranked Duel requires exactly 2 human participants with valid SteamID64.`,
-        );
-      }
+          let voidedMatch: { id: number; matchUuid: string } | null = null;
+          let autoResolvedFlagIds: number[] = [];
+          let recalcJobId: number | null = null;
 
-      updateValues.isRanked = true;
-      updateValues.unrankedReason = null;
-      if (parsed.adminNote !== undefined) {
-        updateValues.adminNote = parsed.adminNote;
+          if (parsed.action === "void_and_resolve") {
+            const voidedRows = await tx
+              .update(matches)
+              .set({
+                isRanked: false,
+                unrankedReason: "admin_voided",
+                ...(parsed.resolutionNote ? { adminNote: parsed.resolutionNote } : {}),
+              })
+              .where(
+                and(eq(matches.id, flag.matchId), eq(matches.isRanked, true)),
+              )
+              .returning({ id: matches.id, matchUuid: matches.matchUuid });
+
+            voidedMatch = voidedRows[0] ?? null;
+
+            const siblingNote =
+              parsed.resolutionNote ??
+              `Auto-resolved: match voided via flag #${flagId}.`;
+            const siblingRows = await tx
+              .update(matchReviewFlags)
+              .set({
+                status: "resolved",
+                resolvedBySteamId: modAuth.session.steamId,
+                resolutionNote: siblingNote,
+                resolvedAt: now,
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(matchReviewFlags.matchId, flag.matchId),
+                  ne(matchReviewFlags.id, flagId),
+                  eq(matchReviewFlags.status, "open"),
+                ),
+              )
+              .returning({ id: matchReviewFlags.id });
+            autoResolvedFlagIds = siblingRows.map((r) => r.id);
+
+            if (parsed.triggerRecalculate && voidedMatch && mayRecalculate) {
+              const [job] = await tx
+                .insert(adminJobs)
+                .values({
+                  type: "rating.recalculate",
+                  status: "pending",
+                  requestedBySteamId: modAuth.session.steamId,
+                  paramsJson: { gametype: "duel", seasonId: "all-time" },
+                })
+                .returning({ id: adminJobs.id });
+              recalcJobId = job?.id ?? null;
+            }
+          }
+
+          return { flag, voidedMatch, autoResolvedFlagIds, recalcJobId };
+        });
+
+        const auditAction =
+          parsed.action === "resolve"
+            ? "match_flag.resolve"
+            : parsed.action === "dismiss"
+              ? "match_flag.dismiss"
+              : "match_flag.void_and_resolve";
+
+        const ip = getAdminClientIp(Astro, modAuth.env);
+        await writeAuditLog(modAuth.db, {
+          actorSteamId: modAuth.session.steamId,
+          actorRole: modAuth.session.role,
+          action: auditAction,
+          targetType: "match_flag",
+          targetId: String(flagId),
+          payload: {
+            matchId: result.flag.matchId,
+            reporterSteamId: result.flag.reporterSteamId,
+            reason: result.flag.reason,
+            resolutionNote: parsed.resolutionNote,
+            voidedMatch: result.voidedMatch !== null,
+            autoResolvedFlagIds: result.autoResolvedFlagIds,
+            recalcJobId: result.recalcJobId,
+          },
+          ipAddress: ip,
+        });
+
+        if (result.voidedMatch) {
+          await writeAuditLog(modAuth.db, {
+            actorSteamId: modAuth.session.steamId,
+            actorRole: modAuth.session.role,
+            action: "match.void",
+            targetType: "match",
+            targetId: String(result.flag.matchId),
+            payload: {
+              matchUuid: result.voidedMatch.matchUuid,
+              viaFlagId: flagId,
+              resolutionNote: parsed.resolutionNote,
+            },
+            ipAddress: ip,
+          });
+        }
+
+        if (result.recalcJobId !== null) {
+          await writeAuditLog(modAuth.db, {
+            actorSteamId: modAuth.session.steamId,
+            actorRole: modAuth.session.role,
+            action: "rating.recalculate",
+            targetType: "rating",
+            targetId: "duel:all-time",
+            payload: {
+              jobId: result.recalcJobId,
+              viaFlagId: flagId,
+              matchId: result.flag.matchId,
+            },
+            ipAddress: ip,
+          });
+        }
+
+        const siblingSuffix =
+          result.autoResolvedFlagIds.length > 0
+            ? ` Auto-resolved ${result.autoResolvedFlagIds.length} sibling open flag(s).`
+            : "";
+        let noticeMsg: string;
+        if (parsed.action === "void_and_resolve") {
+          if (result.voidedMatch) {
+            noticeMsg = result.recalcJobId !== null
+              ? `Voided match #${result.flag.matchId}, resolved flag #${flagId}, and queued rating replay job #${result.recalcJobId}.${siblingSuffix}`
+              : `Voided match #${result.flag.matchId} and resolved flag #${flagId}.${siblingSuffix} Trigger a rating replay to recompute ratings.`;
+          } else {
+            noticeMsg = `Match #${result.flag.matchId} was already unranked (existing reason preserved); resolved flag #${flagId}.${siblingSuffix}`;
+          }
+        } else {
+          noticeMsg = `Flag #${flagId} marked as ${newStatus}.`;
+        }
+
+        return redirectWithStatus(returnPath, { notice: noticeMsg });
+      } catch (err: unknown) {
+        return redirectWithStatus(returnPath, {
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
-    } else if (parsed.action === "hide") {
-      updateValues.isHidden = true;
-      if (parsed.adminNote !== undefined) {
-        updateValues.adminNote = parsed.adminNote;
+    } else if (action === "flag_reopen") {
+      try {
+        assertValidFormCsrf(modAuth.session, formData);
+        const flagId = Number.parseInt(formString(formData, "flagId"), 10);
+        if (!Number.isInteger(flagId) || flagId <= 0) {
+          throw new Error("Invalid flagId.");
+        }
+        const now = new Date();
+        const updated = await modAuth.db
+          .update(matchReviewFlags)
+          .set({
+            status: "open",
+            resolvedBySteamId: null,
+            resolvedAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(matchReviewFlags.id, flagId),
+              inArray(matchReviewFlags.status, ["resolved", "dismissed"]),
+            ),
+          )
+          .returning({ id: matchReviewFlags.id, matchId: matchReviewFlags.matchId });
+
+        if (!updated[0]) {
+          throw new Error(`Flag #${flagId} is not closed or does not exist.`);
+        }
+
+        await writeAuditLog(modAuth.db, {
+          actorSteamId: modAuth.session.steamId,
+          actorRole: modAuth.session.role,
+          action: "match_flag.reopen",
+          targetType: "match_flag",
+          targetId: String(flagId),
+          payload: { matchId: updated[0].matchId },
+          ipAddress: getAdminClientIp(Astro, modAuth.env),
+        });
+
+        return redirectWithStatus(returnPath, {
+          notice: `Reopened match review flag #${flagId}.`,
+        });
+      } catch (err: unknown) {
+        return redirectWithStatus(returnPath, {
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
-    } else if (parsed.action === "unhide") {
-      updateValues.isHidden = false;
-      if (parsed.adminNote !== undefined) {
-        updateValues.adminNote = parsed.adminNote;
+    } else if (action === "bulk_dismiss_flags") {
+      try {
+        assertValidFormCsrf(modAuth.session, formData);
+        const flagIds = formData
+          .getAll("flagIds")
+          .map((v) => Number.parseInt(String(v), 10))
+          .filter((n) => Number.isInteger(n) && n > 0);
+        if (flagIds.length === 0) {
+          throw new Error("Select at least one open flag to dismiss.");
+        }
+        const now = new Date();
+        const updated = await modAuth.db
+          .update(matchReviewFlags)
+          .set({
+            status: "dismissed",
+            resolvedBySteamId: modAuth.session.steamId,
+            resolvedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              inArray(matchReviewFlags.id, flagIds),
+              eq(matchReviewFlags.status, "open"),
+            ),
+          )
+          .returning({ id: matchReviewFlags.id });
+
+        await writeAuditLog(modAuth.db, {
+          actorSteamId: modAuth.session.steamId,
+          actorRole: modAuth.session.role,
+          action: "match_flag.bulk_dismiss",
+          targetType: "match_flag",
+          targetId: updated.map((r) => r.id).join(",") || "none",
+          payload: { flagIds: updated.map((r) => r.id) },
+          ipAddress: getAdminClientIp(Astro, modAuth.env),
+        });
+
+        return redirectWithStatus(returnPath, {
+          notice: `Dismissed ${updated.length} open flag${updated.length === 1 ? "" : "s"}.`,
+        });
+      } catch (err: unknown) {
+        return redirectWithStatus(returnPath, {
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
-    } else if (parsed.action === "note") {
-      updateValues.adminNote = parsed.adminNote ?? null;
+    } else if (action === "bulk_hide_matches") {
+      try {
+        assertValidFormCsrf(modAuth.session, formData);
+        const matchIdsSelected = formData
+          .getAll("matchIds")
+          .map((v) => Number.parseInt(String(v), 10))
+          .filter((n) => Number.isInteger(n) && n > 0);
+        if (matchIdsSelected.length === 0) {
+          throw new Error("Select at least one match to hide.");
+        }
+        const updated = await modAuth.db
+          .update(matches)
+          .set({ isHidden: true })
+          .where(inArray(matches.id, matchIdsSelected))
+          .returning({ id: matches.id });
+
+        await writeAuditLog(modAuth.db, {
+          actorSteamId: modAuth.session.steamId,
+          actorRole: modAuth.session.role,
+          action: "match.bulk_hide",
+          targetType: "match",
+          targetId: updated.map((r) => r.id).join(",") || "none",
+          payload: { matchIds: updated.map((r) => r.id) },
+          ipAddress: getAdminClientIp(Astro, modAuth.env),
+        });
+
+        return redirectWithStatus(returnPath, {
+          notice: `Hid ${updated.length} match${updated.length === 1 ? "" : "es"}.`,
+        });
+      } catch (err: unknown) {
+        return redirectWithStatus(returnPath, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } else {
+      try {
+        assertValidFormCsrf(modAuth.session, formData);
+        const matchId = Number.parseInt(formString(formData, "matchId"), 10);
+        if (!Number.isInteger(matchId) || matchId <= 0) {
+          throw new Error("Invalid matchId.");
+        }
+
+        const hasAdminNoteField = formData.has("adminNote");
+        const parsed = matchModerationSchema.parse({
+          action,
+          ...(hasAdminNoteField
+            ? { adminNote: formString(formData, "adminNote") || null }
+            : {}),
+        });
+
+        const triggerRecalculate =
+          parsed.action === "void" &&
+          formBoolean(formData, "triggerRecalculate") &&
+          hasPermission(modAuth.session.role, "ratings:recalculate");
+
+        const updateValues: Partial<typeof matches.$inferInsert> = {};
+        if (parsed.action === "void") {
+          updateValues.isRanked = false;
+          updateValues.unrankedReason = "admin_voided";
+          if (parsed.adminNote !== undefined) {
+            updateValues.adminNote = parsed.adminNote;
+          }
+        } else if (parsed.action === "restore") {
+          const [targetMatch] = await modAuth.db
+            .select({
+              id: matches.id,
+              matchUuid: matches.matchUuid,
+              unrankedReason: matches.unrankedReason,
+              rawJson: matches.rawJson,
+            })
+            .from(matches)
+            .where(eq(matches.id, matchId))
+            .limit(1);
+
+          if (!targetMatch) {
+            throw new Error(`Match #${matchId} not found.`);
+          }
+          if (targetMatch.unrankedReason !== "admin_voided") {
+            throw new Error(
+              `Only matches previously voided by staff (admin_voided) can be restored to ranked (current reason: ${targetMatch.unrankedReason ?? "none"}).`,
+            );
+          }
+
+          const parsedRaw = matchLogSchema.safeParse(targetMatch.rawJson);
+          if (!parsedRaw.success) {
+            throw new Error(
+              `Cannot restore match #${matchId}: stored match log is invalid.`,
+            );
+          }
+          const eligibility = evaluateDuelEligibility(parsedRaw.data);
+          if (!eligibility.isRanked) {
+            throw new Error(
+              `Cannot restore match #${matchId}: match is not eligible for ranked Duel (${eligibility.unrankedReason ?? "ineligible"}).`,
+            );
+          }
+
+          const targetParticipants = await modAuth.db
+            .select({
+              steamId: matchParticipants.steamId,
+              isBot: matchParticipants.isBot,
+            })
+            .from(matchParticipants)
+            .where(eq(matchParticipants.matchId, matchId));
+
+          if (
+            targetParticipants.length !== 2 ||
+            targetParticipants.some((p) => p.isBot || p.steamId === null)
+          ) {
+            throw new Error(
+              `Cannot restore match #${matchId}: ranked Duel requires exactly 2 human participants with valid SteamID64.`,
+            );
+          }
+
+          updateValues.isRanked = true;
+          updateValues.unrankedReason = null;
+          if (parsed.adminNote !== undefined) {
+            updateValues.adminNote = parsed.adminNote;
+          }
+        } else if (parsed.action === "hide") {
+          updateValues.isHidden = true;
+          if (parsed.adminNote !== undefined) {
+            updateValues.adminNote = parsed.adminNote;
+          }
+        } else if (parsed.action === "unhide") {
+          updateValues.isHidden = false;
+          if (parsed.adminNote !== undefined) {
+            updateValues.adminNote = parsed.adminNote;
+          }
+        } else if (parsed.action === "note") {
+          updateValues.adminNote = parsed.adminNote ?? null;
+        }
+
+        const updated = await modAuth.db
+          .update(matches)
+          .set(updateValues)
+          .where(eq(matches.id, matchId))
+          .returning({ id: matches.id, matchUuid: matches.matchUuid });
+
+        if (!updated[0]) {
+          throw new Error(`Match #${matchId} not found.`);
+        }
+
+        let recalcJobId: number | null = null;
+        if (triggerRecalculate) {
+          const [job] = await modAuth.db
+            .insert(adminJobs)
+            .values({
+              type: "rating.recalculate",
+              status: "pending",
+              requestedBySteamId: modAuth.session.steamId,
+              paramsJson: { gametype: "duel", seasonId: "all-time" },
+            })
+            .returning({ id: adminJobs.id });
+          recalcJobId = job?.id ?? null;
+        }
+
+        const ip = getAdminClientIp(Astro, modAuth.env);
+        await writeAuditLog(modAuth.db, {
+          actorSteamId: modAuth.session.steamId,
+          actorRole: modAuth.session.role,
+          action: `match.${parsed.action}`,
+          targetType: "match",
+          targetId: String(matchId),
+          payload: {
+            matchUuid: updated[0].matchUuid,
+            adminNote: parsed.adminNote ?? null,
+            recalcJobId,
+          },
+          ipAddress: ip,
+        });
+
+        if (recalcJobId !== null) {
+          await writeAuditLog(modAuth.db, {
+            actorSteamId: modAuth.session.steamId,
+            actorRole: modAuth.session.role,
+            action: "rating.recalculate",
+            targetType: "rating",
+            targetId: "duel:all-time",
+            payload: { jobId: recalcJobId, viaMatchId: matchId },
+            ipAddress: ip,
+          });
+        }
+
+        return redirectWithStatus(returnPath, {
+          notice:
+            recalcJobId !== null
+              ? `Voided match #${matchId} and queued rating replay job #${recalcJobId}.`
+              : `Updated match #${matchId} (${parsed.action}). Run Rating Replay if ranked status changed.`,
+        });
+      } catch (err: unknown) {
+        return redirectWithStatus(returnPath, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
-
-    const updated = await modAuth.db
-      .update(matches)
-      .set(updateValues)
-      .where(eq(matches.id, matchId))
-      .returning({ id: matches.id, matchUuid: matches.matchUuid });
-
-    if (!updated[0]) {
-      throw new Error(`Match #${matchId} not found.`);
-    }
-
-    await writeAuditLog(modAuth.db, {
-      actorSteamId: modAuth.session.steamId,
-      actorRole: modAuth.session.role,
-      action: `match.${parsed.action}`,
-      targetType: "match",
-      targetId: String(matchId),
-      payload: {
-        matchUuid: updated[0].matchUuid,
-        adminNote: parsed.adminNote ?? null,
-      },
-      ipAddress: getAdminClientIp(Astro, modAuth.env),
-    });
-
-    return redirectWithStatus("/admin/matches", {
-      notice: `Updated match #${matchId} (${parsed.action}). Run Rating Replay if ranked status changed.`,
-    });
-  } catch (err: unknown) {
-    return redirectWithStatus("/admin/matches", {
-      error: err instanceof Error ? err.message : String(err),
-    });
   }
 }
 
@@ -492,6 +783,8 @@ const flagStatusFilter =
 const q = sanitizeSearchQuery(Astro.url.searchParams.get("q"));
 const regionFilter = Astro.url.searchParams.get("region")?.trim().toLowerCase() ?? "";
 const visibilityFilter = Astro.url.searchParams.get("visibility")?.trim() ?? "";
+const page = parseIntParam(Astro.url.searchParams.get("page"), 1, 1, 500);
+const offset = (page - 1) * PAGE_SIZE;
 
 const conditions = [];
 if (regionFilter) {
@@ -528,34 +821,59 @@ if (q) {
   );
 }
 
-const [matchRows, serverList, mapList, recentReplayJobs, openFlagCountRows, flagRows] = auth.ok
+const flagWhere =
+  flagStatusFilter === "all"
+    ? undefined
+    : eq(matchReviewFlags.status, flagStatusFilter);
+
+const [
+  matchCountRows,
+  matchRows,
+  serverList,
+  mapList,
+  recentReplayJobs,
+  openFlagCountRows,
+  flagCountRows,
+  flagRows,
+] = auth.ok
   ? await Promise.all([
       auth.db
-        .select({
-          id: matches.id,
-          matchUuid: matches.matchUuid,
-          region: matches.region,
-          mapName: matches.mapName,
-          endedAt: matches.endedAt,
-          durationSeconds: matches.durationSeconds,
-          winnerTeam: matches.winnerTeam,
-          isRanked: matches.isRanked,
-          unrankedReason: matches.unrankedReason,
-          isHidden: matches.isHidden,
-          adminNote: matches.adminNote,
-          serverSlug: servers.slug,
-        })
+        .select({ total: count() })
         .from(matches)
-        .innerJoin(servers, eq(matches.serverId, servers.id))
-        .where(conditions.length > 0 ? and(...conditions) : undefined)
-        .orderBy(desc(matches.endedAt), desc(matches.id))
-        .limit(50),
+        .where(conditions.length > 0 ? and(...conditions) : undefined),
+      activeTab === "matches"
+        ? auth.db
+            .select({
+              id: matches.id,
+              matchUuid: matches.matchUuid,
+              region: matches.region,
+              mapName: matches.mapName,
+              endedAt: matches.endedAt,
+              durationSeconds: matches.durationSeconds,
+              winnerTeam: matches.winnerTeam,
+              isRanked: matches.isRanked,
+              unrankedReason: matches.unrankedReason,
+              isHidden: matches.isHidden,
+              adminNote: matches.adminNote,
+              serverSlug: servers.slug,
+            })
+            .from(matches)
+            .innerJoin(servers, eq(matches.serverId, servers.id))
+            .where(conditions.length > 0 ? and(...conditions) : undefined)
+            .orderBy(desc(matches.endedAt), desc(matches.id))
+            .limit(PAGE_SIZE)
+            .offset(offset)
+        : Promise.resolve([]),
       auth.db
         .select({ slug: servers.slug, name: servers.name })
         .from(servers)
         .where(isNull(servers.archivedAt))
         .orderBy(asc(servers.slug)),
-      auth.db.select({ slug: maps.slug }).from(maps).where(eq(maps.isActive, true)).orderBy(asc(maps.slug)),
+      auth.db
+        .select({ slug: maps.slug })
+        .from(maps)
+        .where(eq(maps.isActive, true))
+        .orderBy(asc(maps.slug)),
       auth.db
         .select()
         .from(adminJobs)
@@ -581,6 +899,12 @@ const [matchRows, serverList, mapList, recentReplayJobs, openFlagCountRows, flag
         .select({ total: count() })
         .from(matchReviewFlags)
         .where(eq(matchReviewFlags.status, "open")),
+      activeTab === "flags"
+        ? auth.db
+            .select({ total: count() })
+            .from(matchReviewFlags)
+            .where(flagWhere)
+        : Promise.resolve([{ total: 0 }]),
       activeTab === "flags"
         ? auth.db
             .select({
@@ -613,17 +937,16 @@ const [matchRows, serverList, mapList, recentReplayJobs, openFlagCountRows, flag
               playerProfiles,
               eq(matchReviewFlags.reporterSteamId, playerProfiles.steamId),
             )
-            .where(
-              flagStatusFilter === "all"
-                ? undefined
-                : eq(matchReviewFlags.status, flagStatusFilter),
-            )
+            .where(flagWhere)
             .orderBy(desc(matchReviewFlags.createdAt), desc(matchReviewFlags.id))
-            .limit(100)
+            .limit(PAGE_SIZE)
+            .offset(offset)
         : Promise.resolve([]),
     ])
-  : [[], [], [], [], [{ total: 0 }], []];
+  : [[{ total: 0 }], [], [], [], [], [{ total: 0 }], [{ total: 0 }], []];
 
+const totalMatches = Number(matchCountRows[0]?.total ?? 0);
+const totalFlags = Number(flagCountRows[0]?.total ?? 0);
 const openFlagCount = Number(openFlagCountRows[0]?.total ?? 0);
 
 const matchIds = matchRows.map((m) => m.id);
@@ -650,10 +973,14 @@ for (const p of participantRows) {
 }
 ---
 
-<AdminLayout title="Matches" session={auth.session}>
+<AdminLayout title="Matches" session={auth.session} openFlagCount={openFlagCount}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        hasSession={Boolean(auth.session)}
+      />
     ) : (
       <div class="space-y-6">
         <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
@@ -667,22 +994,44 @@ for (const p of participantRows) {
           </div>
           {canRecalculate && (
             <div class="flex flex-wrap items-center gap-2">
-              <form method="post" action="/admin/matches">
+              <form
+                method="post"
+                action="/admin/matches"
+                data-confirm="Queue a full deterministic OpenSkill rating replay across all ranked matches?"
+                data-confirm-tone="warning"
+              >
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                 <input type="hidden" name="action" value="recalculate" />
+                <input type="hidden" name="returnTab" value={activeTab} />
+                <input type="hidden" name="returnFlagStatus" value={flagStatusFilter} />
+                <input type="hidden" name="returnQ" value={q} />
+                <input type="hidden" name="returnRegion" value={regionFilter} />
+                <input type="hidden" name="returnVisibility" value={visibilityFilter} />
+                <input type="hidden" name="returnPage" value={String(page)} />
                 <button
                   type="submit"
-                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
                 >
                   Trigger OpenSkill Rating Replay
                 </button>
               </form>
-              <form method="post" action="/admin/matches">
+              <form
+                method="post"
+                action="/admin/matches"
+                data-confirm="Queue a full deterministic XP recalculation across all matches and cups?"
+                data-confirm-tone="warning"
+              >
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                 <input type="hidden" name="action" value="recalculate_xp" />
+                <input type="hidden" name="returnTab" value={activeTab} />
+                <input type="hidden" name="returnFlagStatus" value={flagStatusFilter} />
+                <input type="hidden" name="returnQ" value={q} />
+                <input type="hidden" name="returnRegion" value={regionFilter} />
+                <input type="hidden" name="returnVisibility" value={visibilityFilter} />
+                <input type="hidden" name="returnPage" value={String(page)} />
                 <button
                   type="submit"
-                  class="border-border-strong bg-surface-alt text-ink hover:border-fork hover:text-fork cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
+                  class="border-border-strong bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
                 >
                   Recalculate XP
                 </button>
@@ -692,28 +1041,21 @@ for (const p of participantRows) {
         </div>
 
         {/* Sub-navigation tabs: Matches vs Review Flags */}
-        <nav aria-label="Match admin views" class="border-border flex items-center gap-2 border-b pb-2">
+        <nav aria-label="Match admin views" class="wf-subtabs">
           <a
             href="/admin/matches"
             aria-current={activeTab === "matches" ? "page" : undefined}
-            class:list={[
-              "border px-3 py-1.5 text-xs font-semibold no-underline hover:no-underline",
-              activeTab === "matches"
-                ? "border-fork bg-fork/15 text-fork"
-                : "border-border bg-surface text-muted hover:text-ink",
-            ]}
+            class="wf-subtab"
           >
-            All Matches
+            <span>All Matches</span>
+            <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.25 text-[11px]">
+              {totalMatches}
+            </span>
           </a>
           <a
             href="/admin/matches?tab=flags"
             aria-current={activeTab === "flags" ? "page" : undefined}
-            class:list={[
-              "inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-semibold no-underline hover:no-underline",
-              activeTab === "flags"
-                ? "border-fork bg-fork/15 text-fork"
-                : "border-border bg-surface text-muted hover:text-ink",
-            ]}
+            class="wf-subtab"
           >
             <span>Review Flags</span>
             {openFlagCount > 0 && (
@@ -728,13 +1070,17 @@ for (const p of participantRows) {
           <section class="space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-                Match Review Flags ({flagRows.length})
+                Match Review Flags ({totalFlags})
               </h2>
-              <form method="get" action="/admin/matches" class="flex items-center gap-2">
+              <form method="get" action="/admin/matches" class="flex flex-wrap items-center gap-2">
                 <input type="hidden" name="tab" value="flags" />
+                <label for="flag-status-filter" class="sr-only">
+                  Flag status
+                </label>
                 <select
+                  id="flag-status-filter"
                   name="flagStatus"
-                  class="border-border bg-canvas text-ink border px-2.5 py-1 text-xs"
+                  class="wf-control bg-canvas text-ink border px-2.5 py-1 text-xs"
                 >
                   <option value="open" selected={flagStatusFilter === "open"}>Open</option>
                   <option value="resolved" selected={flagStatusFilter === "resolved"}>Resolved</option>
@@ -743,241 +1089,334 @@ for (const p of participantRows) {
                 </select>
                 <button
                   type="submit"
-                  class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs"
+                  class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1 text-xs"
                 >
                   Filter
                 </button>
               </form>
             </div>
 
-            <div class="border-border bg-surface overflow-x-auto border">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">Flag / Status</th>
-                    <th class="text-left">Reporter</th>
-                    <th class="text-left">Match &amp; Demo</th>
-                    <th class="text-left">Reason &amp; Details</th>
-                    <th class="text-left">Staff Triage</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {flagRows.length === 0 ? (
+            {canModerate && flagRows.some((f) => f.status === "open") && (
+              <form
+                id="bulk-flags-form"
+                method="post"
+                action="/admin/matches"
+                data-bulk-form="flags"
+                data-confirm="Dismiss selected open flags?"
+                data-confirm-tone="warning"
+                class="border-border bg-surface flex flex-wrap items-center justify-between gap-2 border px-3 py-2 text-xs"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="bulk_dismiss_flags" />
+                <input type="hidden" name="returnTab" value="flags" />
+                <input type="hidden" name="returnFlagStatus" value={flagStatusFilter} />
+                <input type="hidden" name="returnPage" value={String(page)} />
+                <label class="wf-check-target text-muted">
+                  <input type="checkbox" data-bulk-select-all="flags" />
+                  <span>Select all open flags on page</span>
+                </label>
+                <button
+                  type="submit"
+                  class="border-border bg-surface-alt text-ink hover:border-war hover:text-war wf-touch-target cursor-pointer border px-3 py-1 text-xs font-medium"
+                >
+                  Dismiss Selected
+                </button>
+              </form>
+            )}
+
+            <div class="border-border bg-surface overflow-hidden border">
+              <ScrollTable label="Match review flags">
+                <table class="wf-table">
+                  <thead>
                     <tr>
-                      <td colspan={5} class="text-muted py-6 text-center text-sm">
-                        No match review flags match the selected status.
-                      </td>
+                      {canModerate && (
+                        <th scope="col" class="w-8 text-center">
+                          <span class="sr-only">Select</span>
+                        </th>
+                      )}
+                      <th scope="col" class="text-left">Flag / Status</th>
+                      <th scope="col" class="text-left">Reporter</th>
+                      <th scope="col" class="text-left">Match &amp; Demo</th>
+                      <th scope="col" class="text-left">Reason &amp; Details</th>
+                      <th scope="col" class="text-left">Staff Triage</th>
                     </tr>
-                  ) : (
-                    flagRows.map((flag) => {
-                      const demoUrl = buildR2PublicUrl(flag.demoR2Key);
-                      const reasonLabel =
-                        MATCH_REVIEW_REASON_LABELS[
-                          flag.reason as MatchReviewReason
-                        ] ?? flag.reason;
-                      const reporterName =
-                        flag.reporterPreferredName ||
-                        flag.reporterLatestName ||
-                        "(Unplayed account)";
-                      return (
-                        <tr>
-                          <td class="tabular-mono text-xs whitespace-nowrap">
-                            <div class="flex items-center gap-1.5">
-                              <span class="text-dim">#{flag.id}</span>
-                              <span
-                                class:list={[
-                                  "border px-1.5 py-0.25 text-[11px] uppercase",
-                                  flag.status === "open"
-                                    ? "border-war/70 text-war"
-                                    : flag.status === "resolved"
-                                      ? "border-positive/60 text-positive"
-                                      : "border-border text-muted",
-                                ]}
-                              >
-                                {flag.status}
-                              </span>
-                            </div>
-                            <div class="text-dim mt-1">
-                              {formatUtcTimestamp(flag.createdAt)}
-                            </div>
-                            {flag.resolvedAt && (
-                              <div class="text-dim mt-0.5 text-[11px]">
-                                Triaged {formatUtcTimestamp(flag.resolvedAt)}
-                                {flag.resolvedBySteamId
-                                  ? ` by ${flag.resolvedBySteamId}`
-                                  : ""}
-                              </div>
+                  </thead>
+                  <tbody>
+                    {flagRows.length === 0 ? (
+                      <tr>
+                        <td colspan={canModerate ? 6 : 5} class="text-muted py-6 text-center text-sm">
+                          No match review flags match the selected status.
+                        </td>
+                      </tr>
+                    ) : (
+                      flagRows.map((flag) => {
+                        const demoUrl = buildR2PublicUrl(flag.demoR2Key);
+                        const reasonLabel =
+                          MATCH_REVIEW_REASON_LABELS[
+                            flag.reason as MatchReviewReason
+                          ] ?? flag.reason;
+                        const reporterName =
+                          flag.reporterPreferredName ||
+                          flag.reporterLatestName ||
+                          "(Unplayed account)";
+                        return (
+                          <tr>
+                            {canModerate && (
+                              <td class="text-center">
+                                {flag.status === "open" ? (
+                                  <input
+                                    type="checkbox"
+                                    form="bulk-flags-form"
+                                    name="flagIds"
+                                    value={flag.id}
+                                    data-bulk-item="flags"
+                                    aria-label={`Select flag #${flag.id}`}
+                                    class="h-4 w-4"
+                                  />
+                                ) : null}
+                              </td>
                             )}
-                          </td>
-                          <td class="text-xs">
-                            <div class="flex flex-wrap items-center gap-1.5">
-                              <span class="text-ink font-medium">{reporterName}</span>
-                              {flag.isParticipant && (
-                                <span class="border-fork/60 bg-fork/10 text-fork tabular-mono border px-1 py-0.25 text-[10px] uppercase">
-                                  Participant
-                                </span>
-                              )}
-                            </div>
-                            <div class="tabular-mono text-dim mt-0.5">
-                              {flag.reporterSteamId}
-                            </div>
-                          </td>
-                          <td class="tabular-mono text-xs">
-                            <div class="flex flex-wrap items-center gap-1.5">
-                              <a
-                                href={`/matches/${flag.matchId}`}
-                                class="text-fork font-semibold hover:underline"
-                              >
-                                Match #{flag.matchId}
-                              </a>
-                              <span class="text-ink">{flag.matchMapName.toLowerCase()}</span>
-                              <span class="text-dim">
-                                ({getRegionLabel(flag.matchRegion)})
-                              </span>
-                            </div>
-                            <div class="mt-0.5">
-                              {flag.matchIsRanked ? (
-                                <span class="text-positive">RANKED</span>
-                              ) : (
-                                <span class="text-war">
-                                  UNRANKED ({formatUnrankedReason(flag.matchUnrankedReason)})
-                                </span>
-                              )}
-                              {flag.matchIsHidden && (
-                                <span class="text-negative ml-1.5">HIDDEN</span>
-                              )}
-                            </div>
-                            {demoUrl && flag.demoFilename && (
-                              <div class="mt-1">
-                                <a
-                                  href={demoUrl}
-                                  download={flag.demoFilename}
-                                  rel="noopener noreferrer"
-                                  class="border-fork/50 text-fork hover:bg-fork/10 inline-block border px-1.5 py-0.5 text-[11px] no-underline hover:no-underline"
+                            <td class="tabular-mono text-xs whitespace-nowrap">
+                              <div class="flex items-center gap-1.5">
+                                <span class="text-dim">#{flag.id}</span>
+                                <span
+                                  class:list={[
+                                    "border px-1.5 py-0.25 text-[11px] uppercase",
+                                    flag.status === "open"
+                                      ? "border-war/70 text-war"
+                                      : flag.status === "resolved"
+                                        ? "border-positive/60 text-positive"
+                                        : "border-border text-muted",
+                                  ]}
                                 >
-                                  Download .wfdz22
-                                </a>
+                                  {flag.status}
+                                </span>
                               </div>
-                            )}
-                          </td>
-                          <td class="max-w-xs text-xs">
-                            <div class="text-ink font-semibold">{reasonLabel}</div>
-                            {flag.details ? (
-                              <p class="text-muted mt-1 whitespace-pre-wrap break-words">
-                                {flag.details}
-                              </p>
-                            ) : (
-                              <div class="text-dim mt-0.5 italic">No details provided</div>
-                            )}
-                          </td>
-                          <td class="min-w-[230px]">
-                            {canModerate && flag.status === "open" ? (
-                              <form method="post" action="/admin/matches" class="space-y-1.5">
-                                <input
-                                  type="hidden"
-                                  name="_csrf"
-                                  value={auth.session.csrfToken}
-                                />
-                                <input type="hidden" name="action" value="flag_triage" />
-                                <input type="hidden" name="flagId" value={flag.id} />
-                                <input
-                                  type="hidden"
-                                  name="returnFlagStatus"
-                                  value={flagStatusFilter}
-                                />
-                                <input
-                                  name="resolutionNote"
-                                  value={flag.resolutionNote ?? ""}
-                                  maxlength={1000}
-                                  placeholder="Private staff resolution note..."
-                                  class="border-border bg-canvas text-ink w-full border px-2 py-1 text-xs"
-                                />
-                                {canRecalculate && flag.matchIsRanked && (
-                                  <label class="text-muted flex cursor-pointer items-center gap-1.5 text-[11px]">
-                                    <input
-                                      type="checkbox"
-                                      name="triggerRecalculate"
-                                      value="true"
-                                      class="accent-fork"
-                                    />
-                                    <span>Also queue rating replay on void</span>
-                                  </label>
+                              <div class="text-dim mt-1">
+                                {formatUtcTimestamp(flag.createdAt)}
+                              </div>
+                              {flag.resolvedAt && (
+                                <div class="text-dim mt-0.5 text-[11px]">
+                                  Triaged {formatUtcTimestamp(flag.resolvedAt)}
+                                  {flag.resolvedBySteamId
+                                    ? ` by ${flag.resolvedBySteamId}`
+                                    : ""}
+                                </div>
+                              )}
+                            </td>
+                            <td class="text-xs">
+                              <div class="flex flex-wrap items-center gap-1.5">
+                                <span class="text-ink font-medium">{reporterName}</span>
+                                {flag.isParticipant && (
+                                  <span class="border-fork/60 bg-fork/10 text-fork tabular-mono border px-1 py-0.25 text-[10px] uppercase">
+                                    Participant
+                                  </span>
                                 )}
-                                <div class="flex flex-wrap gap-1.5">
-                                  <button
-                                    type="submit"
-                                    name="triageAction"
-                                    value="resolve"
-                                    class="border-positive/60 text-positive hover:bg-positive/10 cursor-pointer border px-2 py-0.5 text-xs"
+                              </div>
+                              <div class="tabular-mono text-dim mt-0.5">
+                                {flag.reporterSteamId}
+                              </div>
+                            </td>
+                            <td class="tabular-mono text-xs">
+                              <div class="flex flex-wrap items-center gap-1.5">
+                                <a
+                                  href={`/matches/${flag.matchId}`}
+                                  class="text-fork font-semibold hover:underline"
+                                >
+                                  Match #{flag.matchId}
+                                </a>
+                                <span class="text-ink">{flag.matchMapName.toLowerCase()}</span>
+                                <span class="text-dim">
+                                  ({getRegionLabel(flag.matchRegion)})
+                                </span>
+                              </div>
+                              <div class="mt-0.5">
+                                {flag.matchIsRanked ? (
+                                  <span class="text-positive">RANKED</span>
+                                ) : (
+                                  <span class="text-war">
+                                    UNRANKED ({formatUnrankedReason(flag.matchUnrankedReason)})
+                                  </span>
+                                )}
+                                {flag.matchIsHidden && (
+                                  <span class="text-negative ml-1.5">HIDDEN</span>
+                                )}
+                              </div>
+                              {demoUrl && flag.demoFilename && (
+                                <div class="mt-1">
+                                  <a
+                                    href={demoUrl}
+                                    download={flag.demoFilename}
+                                    rel="noopener noreferrer"
+                                    class="border-fork/50 text-fork hover:bg-fork/10 inline-block border px-1.5 py-0.5 text-[11px] no-underline hover:no-underline"
                                   >
-                                    Resolve
-                                  </button>
-                                  <button
-                                    type="submit"
-                                    name="triageAction"
-                                    value="dismiss"
-                                    class="border-border text-muted hover:text-ink cursor-pointer border px-2 py-0.5 text-xs"
-                                  >
-                                    Dismiss
-                                  </button>
-                                  {flag.matchIsRanked ? (
+                                    Download .wfdz22
+                                  </a>
+                                </div>
+                              )}
+                            </td>
+                            <td class="max-w-xs text-xs">
+                              <div class="text-ink font-semibold">{reasonLabel}</div>
+                              {flag.details ? (
+                                <p class="text-muted mt-1 whitespace-pre-wrap break-words">
+                                  {flag.details}
+                                </p>
+                              ) : (
+                                <div class="text-dim mt-0.5 italic">No details provided</div>
+                              )}
+                            </td>
+                            <td class="min-w-[230px]">
+                              {canModerate && flag.status === "open" ? (
+                                <form method="post" action="/admin/matches" class="space-y-1.5">
+                                  <input
+                                    type="hidden"
+                                    name="_csrf"
+                                    value={auth.session.csrfToken}
+                                  />
+                                  <input type="hidden" name="action" value="flag_triage" />
+                                  <input type="hidden" name="flagId" value={flag.id} />
+                                  <input type="hidden" name="returnTab" value="flags" />
+                                  <input
+                                    type="hidden"
+                                    name="returnFlagStatus"
+                                    value={flagStatusFilter}
+                                  />
+                                  <input type="hidden" name="returnPage" value={String(page)} />
+                                  <input
+                                    name="resolutionNote"
+                                    value={flag.resolutionNote ?? ""}
+                                    maxlength={1000}
+                                    aria-label={`Staff resolution note for flag #${flag.id}`}
+                                    placeholder="Private staff resolution note..."
+                                    class="wf-control bg-canvas text-ink w-full border px-2 py-1 text-xs"
+                                  />
+                                  {canRecalculate && flag.matchIsRanked && (
+                                    <label class="wf-check-target text-muted text-[11px]">
+                                      <input
+                                        type="checkbox"
+                                        name="triggerRecalculate"
+                                        value="true"
+                                      />
+                                      <span>Also queue rating replay on void</span>
+                                    </label>
+                                  )}
+                                  <div class="flex flex-wrap gap-1.5">
                                     <button
                                       type="submit"
                                       name="triageAction"
-                                      value="void_and_resolve"
-                                      data-confirm={`Void match #${flag.matchId} (set unranked: admin_voided) and resolve flag #${flag.id}?`}
-                                      class="border-war/70 bg-war/10 text-war hover:bg-war/20 cursor-pointer border px-2 py-0.5 text-xs font-medium"
+                                      value="resolve"
+                                      class="border-positive/60 text-positive hover:bg-positive/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                                     >
-                                      Void Match &amp; Resolve
+                                      Resolve
                                     </button>
-                                  ) : (
-                                    <span
-                                      class="border-border text-dim border px-2 py-0.5 text-xs"
-                                      title="Match is already unranked"
+                                    <button
+                                      type="submit"
+                                      name="triageAction"
+                                      value="dismiss"
+                                      class="border-border text-muted hover:text-ink wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                                     >
-                                      Already Unranked
-                                    </span>
-                                  )}
-                                </div>
-                              </form>
-                            ) : (
-                              <div class="space-y-1.5 text-xs">
-                                <div class="text-muted whitespace-pre-wrap break-words">
-                                  {flag.resolutionNote ?? (canModerate ? "Closed" : "Read-only")}
-                                </div>
-                                {canRecalculate &&
-                                  flag.matchUnrankedReason === "admin_voided" && (
-                                    <form method="post" action="/admin/matches">
-                                      <input
-                                        type="hidden"
-                                        name="_csrf"
-                                        value={auth.session.csrfToken}
-                                      />
-                                      <input type="hidden" name="action" value="recalculate" />
-                                      <input type="hidden" name="returnTab" value="flags" />
-                                      <input
-                                        type="hidden"
-                                        name="returnFlagStatus"
-                                        value={flagStatusFilter}
-                                      />
+                                      Dismiss
+                                    </button>
+                                    {flag.matchIsRanked ? (
                                       <button
                                         type="submit"
-                                        class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 cursor-pointer border px-2 py-0.5 text-xs font-medium"
+                                        name="triageAction"
+                                        value="void_and_resolve"
+                                        data-confirm={`Void match #${flag.matchId} (set unranked: admin_voided) and resolve flag #${flag.id}?`}
+                                        data-confirm-tone="warning"
+                                        class="border-war/70 bg-war/10 text-war hover:bg-war/20 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs font-medium"
                                       >
-                                        Replay Ratings
+                                        Void Match &amp; Resolve
                                       </button>
-                                    </form>
-                                  )}
-                              </div>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
+                                    ) : (
+                                      <span
+                                        class="border-border text-dim border px-2 py-0.5 text-xs"
+                                        title="Match is already unranked"
+                                      >
+                                        Already Unranked
+                                      </span>
+                                    )}
+                                  </div>
+                                </form>
+                              ) : (
+                                <div class="space-y-1.5 text-xs">
+                                  <div class="text-muted whitespace-pre-wrap break-words">
+                                    {flag.resolutionNote ?? (canModerate ? "Closed" : "Read-only")}
+                                  </div>
+                                  <div class="flex flex-wrap gap-1.5">
+                                    {canModerate && flag.status !== "open" && (
+                                      <form
+                                        method="post"
+                                        action="/admin/matches"
+                                        data-confirm={`Reopen flag #${flag.id}?`}
+                                      >
+                                        <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                        <input type="hidden" name="action" value="flag_reopen" />
+                                        <input type="hidden" name="flagId" value={flag.id} />
+                                        <input type="hidden" name="returnTab" value="flags" />
+                                        <input type="hidden" name="returnFlagStatus" value={flagStatusFilter} />
+                                        <input type="hidden" name="returnPage" value={String(page)} />
+                                        <button
+                                          type="submit"
+                                          class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
+                                        >
+                                          Reopen
+                                        </button>
+                                      </form>
+                                    )}
+                                    {canRecalculate &&
+                                      flag.matchUnrankedReason === "admin_voided" && (
+                                        <form
+                                          method="post"
+                                          action="/admin/matches"
+                                          data-confirm="Queue a full OpenSkill rating replay?"
+                                          data-confirm-tone="warning"
+                                        >
+                                          <input
+                                            type="hidden"
+                                            name="_csrf"
+                                            value={auth.session.csrfToken}
+                                          />
+                                          <input type="hidden" name="action" value="recalculate" />
+                                          <input type="hidden" name="returnTab" value="flags" />
+                                          <input
+                                            type="hidden"
+                                            name="returnFlagStatus"
+                                            value={flagStatusFilter}
+                                          />
+                                          <input type="hidden" name="returnPage" value={String(page)} />
+                                          <button
+                                            type="submit"
+                                            class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs font-medium"
+                                          >
+                                            Replay Ratings
+                                          </button>
+                                        </form>
+                                      )}
+                                  </div>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </ScrollTable>
             </div>
+
+            <Pagination
+              basePath="/admin/matches"
+              currentPage={page}
+              totalItems={totalFlags}
+              pageSize={PAGE_SIZE}
+              unitLabel="flags"
+              queryParams={{
+                tab: "flags",
+                flagStatus: flagStatusFilter,
+              }}
+            />
           </section>
         ) : (
         <div class="space-y-6">
@@ -987,18 +1426,26 @@ for (const p of participantRows) {
           class="border-border bg-surface grid gap-3 border p-3 sm:grid-cols-12 sm:items-center"
         >
           <div class="sm:col-span-5">
+            <label for="m-filter-q" class="sr-only">
+              Search matches by UUID, map, player name, or SteamID64
+            </label>
             <input
+              id="m-filter-q"
               name="q"
               type="search"
               value={q}
               placeholder="Search match_uuid, map, player name, or SteamID64..."
-              class="border-border bg-canvas text-ink w-full border px-2.5 py-1.5 text-sm"
+              class="wf-control bg-canvas text-ink w-full border px-2.5 py-1.5 text-sm"
             />
           </div>
           <div class="sm:col-span-3">
+            <label for="m-filter-region" class="sr-only">
+              Region
+            </label>
             <select
+              id="m-filter-region"
               name="region"
-              class="border-border bg-canvas text-ink w-full border px-2.5 py-1.5 text-sm"
+              class="wf-control bg-canvas text-ink w-full border px-2.5 py-1.5 text-sm"
             >
               <option value="">All regions</option>
               {ENABLED_REGIONS.map((r) => (
@@ -1009,9 +1456,13 @@ for (const p of participantRows) {
             </select>
           </div>
           <div class="sm:col-span-2">
+            <label for="m-filter-visibility" class="sr-only">
+              Visibility status
+            </label>
             <select
+              id="m-filter-visibility"
               name="visibility"
-              class="border-border bg-canvas text-ink w-full border px-2.5 py-1.5 text-sm"
+              class="wf-control bg-canvas text-ink w-full border px-2.5 py-1.5 text-sm"
             >
               <option value="">All statuses</option>
               <option value="hidden" selected={visibilityFilter === "hidden"}>
@@ -1025,14 +1476,14 @@ for (const p of participantRows) {
           <div class="flex justify-end gap-2 sm:col-span-2">
             <button
               type="submit"
-              class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-sm"
+              class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1.5 text-sm"
             >
               Filter
             </button>
             {(q || regionFilter || visibilityFilter) && (
               <a
                 href="/admin/matches"
-                class="text-muted hover:text-ink px-2 py-1.5 text-sm"
+                class="text-muted hover:text-ink wf-touch-target px-2 py-1.5 text-sm"
               >
                 Reset
               </a>
@@ -1040,16 +1491,51 @@ for (const p of participantRows) {
           </div>
         </form>
 
+        {canModerate && matchRows.length > 0 && (
+          <form
+            id="bulk-matches-form"
+            method="post"
+            action="/admin/matches"
+            data-bulk-form="matches"
+            data-confirm="Hide selected matches from public views?"
+            data-confirm-tone="danger"
+            class="border-border bg-surface flex flex-wrap items-center justify-between gap-2 border px-3 py-2 text-xs"
+          >
+            <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+            <input type="hidden" name="action" value="bulk_hide_matches" />
+            <input type="hidden" name="returnTab" value="matches" />
+            <input type="hidden" name="returnQ" value={q} />
+            <input type="hidden" name="returnRegion" value={regionFilter} />
+            <input type="hidden" name="returnVisibility" value={visibilityFilter} />
+            <input type="hidden" name="returnPage" value={String(page)} />
+            <label class="wf-check-target text-muted">
+              <input type="checkbox" data-bulk-select-all="matches" />
+              <span>Select all matches on page</span>
+            </label>
+            <button
+              type="submit"
+              class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 wf-touch-target cursor-pointer border px-3 py-1 text-xs font-medium"
+            >
+              Hide Selected
+            </button>
+          </form>
+        )}
+
         <section class="border-border bg-surface overflow-hidden border">
-          <div class="overflow-x-auto">
+          <ScrollTable label="All matches">
             <table class="wf-table">
               <thead>
                 <tr>
-                  <th class="text-left">ID / UUID</th>
-                  <th class="text-left">Matchup</th>
-                  <th class="text-left">Map / Server</th>
-                  <th class="text-left">State</th>
-                  <th class="text-left">Note &amp; Moderate</th>
+                  {canModerate && (
+                    <th scope="col" class="w-8 text-center">
+                      <span class="sr-only">Select</span>
+                    </th>
+                  )}
+                  <th scope="col" class="text-left">ID / UUID</th>
+                  <th scope="col" class="text-left">Matchup</th>
+                  <th scope="col" class="text-left">Map / Server</th>
+                  <th scope="col" class="text-left">State</th>
+                  <th scope="col" class="text-left">Note &amp; Moderate</th>
                 </tr>
               </thead>
               <tbody>
@@ -1059,6 +1545,19 @@ for (const p of participantRows) {
                   const p1 = ps[1];
                   return (
                     <tr>
+                      {canModerate && (
+                        <td class="text-center">
+                          <input
+                            type="checkbox"
+                            form="bulk-matches-form"
+                            name="matchIds"
+                            value={m.id}
+                            data-bulk-item="matches"
+                            aria-label={`Select match #${m.id}`}
+                            class="h-4 w-4"
+                          />
+                        </td>
+                      )}
                       <td class="tabular-mono text-xs">
                         <a href={`/matches/${m.id}`} class="text-fork hover:underline">
                           #{m.id}
@@ -1113,20 +1612,38 @@ for (const p of participantRows) {
                               value={auth.session.csrfToken}
                             />
                             <input type="hidden" name="matchId" value={m.id} />
+                            <input type="hidden" name="returnTab" value="matches" />
+                            <input type="hidden" name="returnQ" value={q} />
+                            <input type="hidden" name="returnRegion" value={regionFilter} />
+                            <input type="hidden" name="returnVisibility" value={visibilityFilter} />
+                            <input type="hidden" name="returnPage" value={String(page)} />
                             <input
                               name="adminNote"
                               value={m.adminNote ?? ""}
                               maxlength={500}
+                              aria-label={`Moderation note for match #${m.id}`}
                               placeholder="Moderation note..."
-                              class="border-border bg-canvas text-ink w-full border px-2 py-1 text-xs"
+                              class="wf-control bg-canvas text-ink w-full border px-2 py-1 text-xs"
                             />
+                            {canRecalculate && m.isRanked && (
+                              <label class="wf-check-target text-muted text-[11px]">
+                                <input
+                                  type="checkbox"
+                                  name="triggerRecalculate"
+                                  value="true"
+                                />
+                                <span>Also queue rating replay on Void</span>
+                              </label>
+                            )}
                             <div class="flex flex-wrap gap-1.5">
                               {m.isRanked ? (
                                 <button
                                   type="submit"
                                   name="action"
                                   value="void"
-                                  class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                                  data-confirm={`Void match #${m.id} (mark unranked: admin_voided)?`}
+                                  data-confirm-tone="warning"
+                                  class="border-war/60 text-war hover:bg-war/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                                 >
                                   Void
                                 </button>
@@ -1135,7 +1652,8 @@ for (const p of participantRows) {
                                   type="submit"
                                   name="action"
                                   value="restore"
-                                  class="border-positive/60 text-positive hover:bg-positive/10 cursor-pointer border px-2 py-0.5 text-xs"
+                                  data-confirm={`Restore match #${m.id} to ranked status?`}
+                                  class="border-positive/60 text-positive hover:bg-positive/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                                 >
                                   Restore
                                 </button>
@@ -1145,7 +1663,8 @@ for (const p of participantRows) {
                                   type="submit"
                                   name="action"
                                   value="unhide"
-                                  class="border-border text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
+                                  data-confirm={`Unhide match #${m.id} on public views?`}
+                                  class="border-border text-ink hover:border-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                                 >
                                   Unhide
                                 </button>
@@ -1154,7 +1673,9 @@ for (const p of participantRows) {
                                   type="submit"
                                   name="action"
                                   value="hide"
-                                  class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-2 py-0.5 text-xs"
+                                  data-confirm={`Hide match #${m.id} from public leaderboards and history?`}
+                                  data-confirm-tone="danger"
+                                  class="border-negative/60 text-negative hover:bg-negative/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                                 >
                                   Hide
                                 </button>
@@ -1163,7 +1684,7 @@ for (const p of participantRows) {
                                 type="submit"
                                 name="action"
                                 value="note"
-                                class="border-border text-muted hover:text-ink cursor-pointer border px-2 py-0.5 text-xs"
+                                class="border-border text-muted hover:text-ink wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                               >
                                 Save Note
                               </button>
@@ -1176,8 +1697,21 @@ for (const p of participantRows) {
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollTable>
         </section>
+
+        <Pagination
+          basePath="/admin/matches"
+          currentPage={page}
+          totalItems={totalMatches}
+          pageSize={PAGE_SIZE}
+          unitLabel="matches"
+          queryParams={{
+            q: q || undefined,
+            region: regionFilter || undefined,
+            visibility: visibilityFilter || undefined,
+          }}
+        />
 
         {canImport && (
           <div class="grid gap-6 lg:grid-cols-2">
@@ -1220,24 +1754,38 @@ for (const p of participantRows) {
                 </div>
                 <button
                   type="submit"
-                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
                 >
                   Validate &amp; Import Match
                 </button>
               </form>
             </section>
 
-            <section class="border-border bg-surface border p-4">
+            <section id="manual-match-entry" class="border-border bg-surface border p-4">
               <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
                 Manual Match Entry (admin_manual)
               </h2>
+              {manualError && (
+                <div
+                  role="alert"
+                  class="border-negative/60 bg-negative/10 text-negative mt-3 border px-3 py-2 text-xs"
+                >
+                  {manualError}
+                </div>
+              )}
               <form
                 method="post"
-                action="/admin/matches/import"
+                action="/admin/matches#manual-match-entry"
                 class="mt-3 space-y-3"
               >
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                <input type="hidden" name="mode" value="manual" />
+                <input type="hidden" name="action" value="manual_import" />
+                <input type="hidden" name="returnTab" value={activeTab} />
+                <input type="hidden" name="returnQ" value={q} />
+                <input type="hidden" name="returnRegion" value={regionFilter} />
+                <input type="hidden" name="returnVisibility" value={visibilityFilter} />
+                <input type="hidden" name="returnPage" value={String(page)} />
+
                 <div class="grid gap-2 sm:grid-cols-2">
                   <div>
                     <label for="m-srv" class="text-muted block text-xs">
@@ -1246,10 +1794,12 @@ for (const p of participantRows) {
                     <select
                       id="m-srv"
                       name="serverSlug"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
                     >
                       {serverList.map((s) => (
-                        <option value={s.slug}>{s.slug}</option>
+                        <option value={s.slug} selected={s.slug === manualValues.serverSlug}>
+                          {s.slug}
+                        </option>
                       ))}
                     </select>
                   </div>
@@ -1260,10 +1810,12 @@ for (const p of participantRows) {
                     <select
                       id="m-map"
                       name="map"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
                     >
                       {mapList.map((mp) => (
-                        <option value={mp.slug}>{mp.slug}</option>
+                        <option value={mp.slug} selected={mp.slug === manualValues.map}>
+                          {mp.slug}
+                        </option>
                       ))}
                     </select>
                   </div>
@@ -1277,8 +1829,9 @@ for (const p of participantRows) {
                       id="m-start"
                       name="startedAt"
                       required
+                      value={manualValues.startedAt}
                       placeholder="2026-12-15T01:00:00Z"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
                     />
                   </div>
                   <div>
@@ -1289,56 +1842,181 @@ for (const p of participantRows) {
                       id="m-end"
                       name="endedAt"
                       required
+                      value={manualValues.endedAt}
                       placeholder="2026-12-15T01:10:00Z"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
                     />
                   </div>
                 </div>
+                <div class="grid gap-2 sm:grid-cols-2 sm:items-end">
+                  <label class="wf-check-target text-ink text-xs">
+                    <input
+                      type="checkbox"
+                      name="forfeit"
+                      value="true"
+                      checked={manualValues.forfeit}
+                    />
+                    <span>Match ended by forfeit</span>
+                  </label>
+                  <div>
+                    <label for="m-forfeit-winner" class="text-muted block text-xs">
+                      Forfeit Winner (if forfeit)
+                    </label>
+                    <select
+                      id="m-forfeit-winner"
+                      name="forfeitWinnerTeam"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    >
+                      <option value="" selected={manualValues.forfeitWinnerTeam === ""}>
+                        Not applicable
+                      </option>
+                      <option value="0" selected={manualValues.forfeitWinnerTeam === "0"}>
+                        Team 0 (Player 1)
+                      </option>
+                      <option value="1" selected={manualValues.forfeitWinnerTeam === "1"}>
+                        Team 1 (Player 2)
+                      </option>
+                    </select>
+                  </div>
+                </div>
                 <div class="grid gap-2 sm:grid-cols-2">
-                  <div class="border-border border p-2">
+                  <div class="border-border space-y-2 border p-2.5">
                     <div class="text-fork text-xs font-semibold">Player 1 (Team 0)</div>
-                    <input
-                      name="p0SteamId"
-                      required
-                      placeholder="7656119..."
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
-                    />
-                    <input
-                      name="p0Name"
-                      required
-                      placeholder="Player 1 name"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
-                    />
-                    <div class="mt-1 grid grid-cols-3 gap-1">
-                      <input name="p0Score" type="number" required placeholder="Score" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
-                      <input name="p0Frags" type="number" required placeholder="Frags" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
-                      <input name="p0Deaths" type="number" required placeholder="Deaths" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
+                    <div class="relative">
+                      <label for="m-p0-search" class="text-muted block text-[11px]">
+                        Search Player 1
+                      </label>
+                      <input
+                        id="m-p0-search"
+                        type="search"
+                        autocomplete="off"
+                        placeholder="Name or SteamID64..."
+                        data-wf-combobox
+                        data-search-url="/admin/moderation/players"
+                        data-target-input="m-p0-steam"
+                        data-results-id="m-p0-results"
+                        data-status-id="m-p0-status"
+                        class="wf-control bg-canvas text-ink mt-0.5 w-full border px-2 py-1 text-xs"
+                      />
+                      <div
+                        id="m-p0-results"
+                        hidden
+                        class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
+                      ></div>
+                      <div id="m-p0-status" role="status" aria-live="polite" class="sr-only"></div>
+                    </div>
+                    <div>
+                      <label for="m-p0-steam" class="text-muted block text-[11px]">
+                        Player 1 SteamID64
+                      </label>
+                      <input
+                        id="m-p0-steam"
+                        name="p0SteamId"
+                        required
+                        value={manualValues.p0SteamId}
+                        placeholder="7656119..."
+                        class="wf-control bg-canvas text-ink tabular-mono mt-0.5 w-full border px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label for="m-p0-name" class="text-muted block text-[11px]">
+                        Player 1 Display Name
+                      </label>
+                      <input
+                        id="m-p0-name"
+                        name="p0Name"
+                        required
+                        value={manualValues.p0Name}
+                        placeholder="Player 1 name"
+                        class="wf-control bg-canvas text-ink mt-0.5 w-full border px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div class="grid grid-cols-3 gap-1">
+                      <div>
+                        <label for="m-p0-score" class="text-muted block text-[10px]">Score</label>
+                        <input id="m-p0-score" name="p0Score" type="number" required value={manualValues.p0Score} class="wf-control bg-canvas text-ink mt-0.5 w-full border px-1.5 py-1 text-xs" />
+                      </div>
+                      <div>
+                        <label for="m-p0-frags" class="text-muted block text-[10px]">Frags</label>
+                        <input id="m-p0-frags" name="p0Frags" type="number" required value={manualValues.p0Frags} class="wf-control bg-canvas text-ink mt-0.5 w-full border px-1.5 py-1 text-xs" />
+                      </div>
+                      <div>
+                        <label for="m-p0-deaths" class="text-muted block text-[10px]">Deaths</label>
+                        <input id="m-p0-deaths" name="p0Deaths" type="number" required value={manualValues.p0Deaths} class="wf-control bg-canvas text-ink mt-0.5 w-full border px-1.5 py-1 text-xs" />
+                      </div>
                     </div>
                   </div>
-                  <div class="border-border border p-2">
+
+                  <div class="border-border space-y-2 border p-2.5">
                     <div class="text-war text-xs font-semibold">Player 2 (Team 1)</div>
-                    <input
-                      name="p1SteamId"
-                      required
-                      placeholder="7656119..."
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
-                    />
-                    <input
-                      name="p1Name"
-                      required
-                      placeholder="Player 2 name"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
-                    />
-                    <div class="mt-1 grid grid-cols-3 gap-1">
-                      <input name="p1Score" type="number" required placeholder="Score" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
-                      <input name="p1Frags" type="number" required placeholder="Frags" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
-                      <input name="p1Deaths" type="number" required placeholder="Deaths" class="border-border bg-canvas text-ink border px-1.5 py-1 text-xs" />
+                    <div class="relative">
+                      <label for="m-p1-search" class="text-muted block text-[11px]">
+                        Search Player 2
+                      </label>
+                      <input
+                        id="m-p1-search"
+                        type="search"
+                        autocomplete="off"
+                        placeholder="Name or SteamID64..."
+                        data-wf-combobox
+                        data-search-url="/admin/moderation/players"
+                        data-target-input="m-p1-steam"
+                        data-results-id="m-p1-results"
+                        data-status-id="m-p1-status"
+                        class="wf-control bg-canvas text-ink mt-0.5 w-full border px-2 py-1 text-xs"
+                      />
+                      <div
+                        id="m-p1-results"
+                        hidden
+                        class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
+                      ></div>
+                      <div id="m-p1-status" role="status" aria-live="polite" class="sr-only"></div>
+                    </div>
+                    <div>
+                      <label for="m-p1-steam" class="text-muted block text-[11px]">
+                        Player 2 SteamID64
+                      </label>
+                      <input
+                        id="m-p1-steam"
+                        name="p1SteamId"
+                        required
+                        value={manualValues.p1SteamId}
+                        placeholder="7656119..."
+                        class="wf-control bg-canvas text-ink tabular-mono mt-0.5 w-full border px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label for="m-p1-name" class="text-muted block text-[11px]">
+                        Player 2 Display Name
+                      </label>
+                      <input
+                        id="m-p1-name"
+                        name="p1Name"
+                        required
+                        value={manualValues.p1Name}
+                        placeholder="Player 2 name"
+                        class="wf-control bg-canvas text-ink mt-0.5 w-full border px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div class="grid grid-cols-3 gap-1">
+                      <div>
+                        <label for="m-p1-score" class="text-muted block text-[10px]">Score</label>
+                        <input id="m-p1-score" name="p1Score" type="number" required value={manualValues.p1Score} class="wf-control bg-canvas text-ink mt-0.5 w-full border px-1.5 py-1 text-xs" />
+                      </div>
+                      <div>
+                        <label for="m-p1-frags" class="text-muted block text-[10px]">Frags</label>
+                        <input id="m-p1-frags" name="p1Frags" type="number" required value={manualValues.p1Frags} class="wf-control bg-canvas text-ink mt-0.5 w-full border px-1.5 py-1 text-xs" />
+                      </div>
+                      <div>
+                        <label for="m-p1-deaths" class="text-muted block text-[10px]">Deaths</label>
+                        <input id="m-p1-deaths" name="p1Deaths" type="number" required value={manualValues.p1Deaths} class="wf-control bg-canvas text-ink mt-0.5 w-full border px-1.5 py-1 text-xs" />
+                      </div>
                     </div>
                   </div>
                 </div>
                 <button
                   type="submit"
-                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
                 >
                   Submit Manual Match
                 </button>
@@ -1352,39 +2030,53 @@ for (const p of participantRows) {
             <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
               Recent Match Import &amp; Replay Jobs
             </h2>
-            <div class="border-border bg-surface overflow-x-auto border">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">ID</th>
-                    <th class="text-left">Type</th>
-                    <th class="text-left">Status</th>
-                    <th class="text-left">Result / Error</th>
-                    <th class="text-right">Created</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {recentReplayJobs.map((j) => (
+            <div class="border-border bg-surface overflow-hidden border">
+              <ScrollTable label="Recent match import and replay jobs">
+                <table class="wf-table">
+                  <thead>
                     <tr>
-                      <td class="tabular-mono text-dim">#{j.id}</td>
-                      <td class="tabular-mono text-xs">{j.type}</td>
-                      <td class="tabular-mono text-xs uppercase">{j.status}</td>
-                      <td class="text-xs">
-                        {j.errorText ? (
-                          <span class="text-negative">{j.errorText}</span>
-                        ) : (
-                          <code class="tabular-mono text-muted">
-                            {JSON.stringify(j.resultJson ?? {})}
-                          </code>
-                        )}
-                      </td>
-                      <td class="tabular-mono text-dim text-right text-xs">
-                        {formatUtcTimestamp(j.createdAt)}
-                      </td>
+                      <th scope="col" class="text-left">Action</th>
+                      <th scope="col" class="text-left">Status</th>
+                      <th scope="col" class="text-left">Summary</th>
+                      <th scope="col" class="text-right">Created</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {recentReplayJobs.map((j) => {
+                      const view = formatAdminJobSummary(j);
+                      return (
+                        <tr>
+                          <td class="text-ink text-xs font-medium whitespace-nowrap">
+                            {view.label} <span class="tabular-mono text-dim">#{j.id}</span>
+                          </td>
+                          <td class="tabular-mono text-xs uppercase">
+                            <span
+                              class:list={[
+                                "border px-1.5 py-0.5 text-[11px]",
+                                j.status === "succeeded"
+                                  ? "border-positive/60 text-positive"
+                                  : j.status === "failed"
+                                    ? "border-negative/60 text-negative"
+                                    : "border-fork/60 text-fork",
+                              ]}
+                            >
+                              {j.status}
+                            </span>
+                          </td>
+                          <td class="max-w-lg text-xs">
+                            <span class={j.errorText ? "text-negative" : "text-muted"}>
+                              {view.summary}
+                            </span>
+                          </td>
+                          <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                            {formatUtcTimestamp(j.createdAt)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </ScrollTable>
             </div>
           </section>
         )}

@@ -1,5 +1,5 @@
 ---
-import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { adminJobs, competitions, maps, pickupMappools, servers } from "@warfork-ranked/db";
 import {
   ACTIVE_COMPETITION_MAPPOOL_STATUSES,
@@ -8,6 +8,7 @@ import {
   pickupMappoolUpsertSchema,
 } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import ScrollTable from "../../../components/ScrollTable.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import { formatAdminJobSummary } from "../../../lib/admin/jobSummary.js";
@@ -28,17 +29,33 @@ if (!auth.ok) {
   Astro.response.status = auth.status;
 }
 
+const rawTab = Astro.url.searchParams.get("tab")?.trim().toLowerCase() ?? "";
+const hasEditPoolParam = Boolean(Astro.url.searchParams.get("editPool")?.trim());
+const defaultTab =
+  rawTab === "mappools" || (!rawTab && hasEditPoolParam) ? "mappools" : "catalog";
+
 if (Astro.request.method === "POST") {
   const writeAuth = await requireAdminAuth(Astro, "maps:write");
   if (!writeAuth.ok) {
     return new Response(writeAuth.reason, { status: writeAuth.status });
   }
 
+  let redirectTab = defaultTab;
   try {
     const formData = await Astro.request.formData();
     assertValidFormCsrf(writeAuth.session, formData);
     const action = formString(formData, "action");
     const ip = getAdminClientIp(Astro, writeAuth.env);
+    if (
+      action === "mappool_upsert" ||
+      action === "mappool_toggle_active" ||
+      action === "mappool_delete" ||
+      formString(formData, "returnTab") === "mappools"
+    ) {
+      redirectTab = "mappools";
+    } else {
+      redirectTab = "catalog";
+    }
 
     if (action === "push_map_fleet") {
       const deployAuth = await requireAdminAuth(Astro, "servers:deploy");
@@ -117,7 +134,7 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/maps", {
+      return redirectWithStatus(`/admin/maps?tab=${redirectTab}`, {
         notice: `Queued "${mapRow.pk3Filename}" push to ${targetServers.length} game server${targetServers.length === 1 ? "" : "s"} (auto-reloads when empty).`,
       });
     }
@@ -143,7 +160,7 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/maps", {
+      return redirectWithStatus(`/admin/maps?tab=${redirectTab}`, {
         notice: `Queued Cloudflare R2 map sync (job #${job?.id}). Refresh in a few seconds to see linked .pk3s and R2 thumbnails.`,
       });
     }
@@ -200,7 +217,7 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/maps", {
+      return redirectWithStatus(`/admin/maps?tab=${redirectTab}`, {
         notice: `Saved map "${parsed.slug}".`,
       });
     }
@@ -232,7 +249,7 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/maps", {
+      return redirectWithStatus(`/admin/maps?tab=${redirectTab}`, {
         notice: `Map "${slug}" marked ${nextActive ? "active" : "disabled"}.`,
       });
     }
@@ -316,7 +333,7 @@ if (Astro.request.method === "POST") {
         return creating;
       });
 
-      return redirectWithStatus("/admin/maps", {
+      return redirectWithStatus("/admin/maps?tab=mappools", {
         notice: `${isCreate ? "Created" : "Updated"} pickup mappool "${parsed.slug}" (${parsed.mapSlugs.length} maps).`,
       });
     }
@@ -354,7 +371,7 @@ if (Astro.request.method === "POST") {
         });
       });
 
-      return redirectWithStatus("/admin/maps", {
+      return redirectWithStatus("/admin/maps?tab=mappools", {
         notice: `Pickup mappool "${slug}" marked ${nextActive ? "active" : "disabled"}.`,
       });
     }
@@ -396,28 +413,31 @@ if (Astro.request.method === "POST") {
         return row;
       });
 
-      return redirectWithStatus("/admin/maps", {
+      return redirectWithStatus("/admin/maps?tab=mappools", {
         notice: `Deleted pickup mappool "${removed.slug}".`,
       });
     }
 
     throw new Error(`Unknown action "${action}".`);
   } catch (err: unknown) {
-    return redirectWithStatus("/admin/maps", {
+    return redirectWithStatus(`/admin/maps?tab=${redirectTab}`, {
       error: err instanceof Error ? err.message : String(err),
     });
   }
 }
 
+const activeTab = defaultTab;
 const canWrite = auth.ok && hasPermission(auth.session.role, "maps:write");
 const canDeploy = auth.ok && hasPermission(auth.session.role, "servers:deploy");
+const canManageCups =
+  auth.ok && hasPermission(auth.session.role, "competitions:manage");
 const canViewAllJobs =
   auth.ok && hasPermission(auth.session.role, "admin:audit_read");
 const editSlug = Astro.url.searchParams.get("edit")?.trim().toLowerCase() ?? "";
 const editPoolSlug =
   Astro.url.searchParams.get("editPool")?.trim().toLowerCase() ?? "";
 
-const [mapRows, mappoolRows, liveCupRows, uploadJobs] = auth.ok
+const [mapRows, mappoolRows, liveCupRows, uploadJobs, sftpServerCountRows] = auth.ok
   ? await Promise.all([
       auth.db.select().from(maps).orderBy(asc(maps.slug)),
       auth.db.select().from(pickupMappools).orderBy(asc(pickupMappools.slug)),
@@ -458,9 +478,21 @@ const [mapRows, mappoolRows, liveCupRows, uploadJobs] = auth.ok
         )
         .orderBy(desc(adminJobs.createdAt))
         .limit(15),
+      auth.db
+        .select({ total: count() })
+        .from(servers)
+        .where(
+          and(
+            eq(servers.isActive, true),
+            isNull(servers.archivedAt),
+            eq(servers.sftpEnabled, true),
+            isNotNull(servers.sftpHostKeyFingerprint),
+          ),
+        ),
     ])
-  : [[], [], [], []];
+  : [[], [], [], [], [{ total: 0 }]];
 
+const sftpVerifiedServerCount = Number(sftpServerCountRows[0]?.total ?? 0);
 const editingMap = editSlug
   ? (mapRows.find((m) => m.slug === editSlug) ?? null)
   : null;
@@ -476,7 +508,11 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
 <AdminLayout title="Maps" session={auth.session}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        hasSession={Boolean(auth.session)}
+      />
     ) : (
       <div class="space-y-6">
         <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
@@ -493,16 +529,17 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
               <form method="post" action="/admin/maps">
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                 <input type="hidden" name="action" value="sync_r2" />
+                <input type="hidden" name="returnTab" value={activeTab} />
                 <button
                   type="submit"
-                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
                 >
                   Sync with Cloudflare R2
                 </button>
               </form>
               <a
-                href="/admin/maps"
-                class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+                href={`/admin/maps?tab=${activeTab}`}
+                class="border-border bg-surface text-muted hover:border-fork hover:text-fork wf-touch-target border px-3 py-1.5 text-xs no-underline hover:no-underline"
               >
                 Refresh
               </a>
@@ -510,35 +547,94 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
           )}
         </div>
 
+        {!canWrite && (
+          <div
+            role="status"
+            class="border-border bg-surface-alt text-muted border px-4 py-2 text-xs"
+          >
+            Read-only view: your role ({auth.session.role}) can inspect maps and pickup mappools but cannot edit metadata, upload assets, or modify pools.
+          </div>
+        )}
+
+        <nav aria-label="Maps admin sections" class="wf-subtabs">
+          <a
+            href="/admin/maps?tab=catalog"
+            aria-current={activeTab === "catalog" ? "page" : undefined}
+            class="wf-subtab"
+          >
+            <span>Map Catalog</span>
+            <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.25 text-[11px]">
+              {mapRows.length}
+            </span>
+          </a>
+          <a
+            href="/admin/maps?tab=mappools"
+            aria-current={activeTab === "mappools" ? "page" : undefined}
+            class="wf-subtab"
+          >
+            <span>Pickup Mappools</span>
+            <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.25 text-[11px]">
+              {mappoolRows.length}
+            </span>
+          </a>
+        </nav>
+
+        {activeTab === "catalog" && (
+          <div class="space-y-6">
         <section class="border-border bg-surface overflow-hidden border">
-          <div class="overflow-x-auto">
+          <ScrollTable label="Map catalog">
             <table class="wf-table">
               <thead>
                 <tr>
-                  <th class="text-left">Preview</th>
-                  <th class="text-left">Map</th>
-                  <th class="text-left">Status</th>
-                  <th class="text-left">Thumbnail (R2)</th>
-                  <th class="text-left">Map File (.pk3)</th>
-                  <th class="text-right">Actions</th>
+                  <th scope="col" class="text-left">Preview</th>
+                  <th scope="col" class="text-left">Map</th>
+                  <th scope="col" class="text-left">Status</th>
+                  <th scope="col" class="text-left">Thumbnail (R2)</th>
+                  <th scope="col" class="text-left">Map File (.pk3)</th>
+                  {canWrite && <th scope="col" class="text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody>
                 {mapRows.map((m) => {
-                  const previewUrl = resolveMapImageUrl(m.slug, m.thumbnailR2Key);
+                  const previewUrl = resolveMapImageUrl(
+                    m.slug,
+                    m.thumbnailR2Key,
+                    auth.env,
+                  );
                   const r2ThumbUrl = buildR2PublicUrl(m.thumbnailR2Key, auth.env);
                   const r2Pk3Url = buildR2PublicUrl(m.pk3R2Key, auth.env);
+                  const usedInCups = liveCupRows.filter((cup) =>
+                    cup.mappoolSlugs.some((s) => s.toLowerCase() === m.slug.toLowerCase()),
+                  );
+                  const usedInPools = mappoolRows.filter(
+                    (pool) =>
+                      pool.isActive &&
+                      pool.mapSlugs.some((s) => s.toLowerCase() === m.slug.toLowerCase()),
+                  );
+                  const usageWarnings: string[] = [];
+                  if (usedInCups.length > 0) {
+                    usageWarnings.push(`${usedInCups.length} active cup(s)`);
+                  }
+                  if (usedInPools.length > 0) {
+                    usageWarnings.push(`${usedInPools.length} active mappool(s)`);
+                  }
+                  const disableConfirmMsg =
+                    usageWarnings.length > 0
+                      ? `Disable map "${m.slug}"? Currently referenced by ${usageWarnings.join(" and ")}.`
+                      : `Disable map "${m.slug}"?`;
                   return (
                     <tr>
                       <td>
                         {previewUrl ? (
                           <img
                             src={previewUrl}
-                            alt={m.slug}
+                            alt=""
                             class="border-border h-10 w-18 border object-cover"
                           />
                         ) : (
-                          <span class="text-dim text-xs">—</span>
+                          <span class="border-border bg-canvas text-dim inline-flex h-10 w-18 items-center justify-center border border-dashed text-[10px]">
+                            Not uploaded
+                          </span>
                         )}
                       </td>
                       <td>
@@ -556,21 +652,19 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                         )}
                       </td>
                       <td class="text-xs">
-                        {m.thumbnailR2Key ? (
-                          r2ThumbUrl ? (
-                            <a
-                              href={r2ThumbUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              class="text-positive hover:underline"
-                            >
-                              Hosted on R2
-                            </a>
-                          ) : (
-                            <span class="text-positive">Hosted on R2</span>
-                          )
+                        {!previewUrl ? (
+                          <span class="text-dim">Not uploaded</span>
+                        ) : m.thumbnailR2Key && r2ThumbUrl ? (
+                          <a
+                            href={r2ThumbUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="text-positive hover:underline"
+                          >
+                            Hosted on R2
+                          </a>
                         ) : (
-                          <span class="text-dim">Local image</span>
+                          <span class="text-muted">Local image</span>
                         )}
                       </td>
                       <td class="tabular-mono text-xs">
@@ -599,11 +693,17 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                           <span class="text-war">Missing .pk3</span>
                         )}
                       </td>
-                      <td class="text-right whitespace-nowrap">
-                        {canWrite && (
+                      {canWrite && (
+                        <td class="text-right whitespace-nowrap">
                           <div class="flex justify-end gap-1.5">
                             {canDeploy && m.isActive && m.pk3Filename && m.pk3R2Key && (
-                              <form method="post" action="/admin/maps" class="inline">
+                              <form
+                                method="post"
+                                action="/admin/maps"
+                                class="inline"
+                                data-confirm={`Push "${m.pk3Filename}" to ${sftpVerifiedServerCount} active SFTP-verified server(s) and queue fs_restart?`}
+                                data-confirm-tone="warning"
+                              >
                                 <input
                                   type="hidden"
                                   name="_csrf"
@@ -617,19 +717,25 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                                 <input type="hidden" name="slug" value={m.slug} />
                                 <button
                                   type="submit"
-                                  class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 cursor-pointer border px-2.5 py-1 text-xs"
+                                  class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
                                 >
                                   Push to Servers
                                 </button>
                               </form>
                             )}
                             <a
-                              href={`/admin/maps?edit=${encodeURIComponent(m.slug)}#map-editor`}
-                              class="border-border bg-surface-alt text-ink hover:border-fork border px-2.5 py-1 text-xs no-underline hover:no-underline"
+                              href={`/admin/maps?tab=catalog&edit=${encodeURIComponent(m.slug)}#map-editor`}
+                              class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target border px-2.5 py-1 text-xs no-underline hover:no-underline"
                             >
                               Edit
                             </a>
-                            <form method="post" action="/admin/maps" class="inline">
+                            <form
+                              method="post"
+                              action="/admin/maps"
+                              class="inline"
+                              data-confirm={m.isActive ? disableConfirmMsg : undefined}
+                              data-confirm-tone={usageWarnings.length > 0 ? "danger" : "warning"}
+                            >
                               <input
                                 type="hidden"
                                 name="_csrf"
@@ -644,20 +750,20 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                               />
                               <button
                                 type="submit"
-                                class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs"
+                                class="border-border bg-surface-alt text-muted hover:border-war hover:text-war wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
                               >
                                 {m.isActive ? "Disable" : "Enable"}
                               </button>
                             </form>
                           </div>
-                        )}
-                      </td>
+                        </td>
+                      )}
                     </tr>
                   );
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollTable>
         </section>
 
         {canWrite && (
@@ -668,7 +774,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                   {editingMap ? `Edit Map: ${editingMap.slug}` : "Add New Map"}
                 </h2>
                 {editingMap && (
-                  <a href="/admin/maps" class="text-muted hover:text-fork text-xs underline">
+                  <a href="/admin/maps?tab=catalog" class="text-muted hover:text-fork text-xs underline">
                     Clear selection
                   </a>
                 )}
@@ -676,6 +782,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
               <form method="post" action="/admin/maps" class="mt-3 space-y-3">
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                 <input type="hidden" name="action" value="upsert" />
+                <input type="hidden" name="returnTab" value="catalog" />
                 <div class="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label for="map-slug" class="text-muted block text-xs">
@@ -686,9 +793,10 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                       name="slug"
                       required
                       maxlength={64}
+                      readonly={Boolean(editingMap)}
                       value={editingMap?.slug ?? ""}
                       placeholder="wfdm12"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm read-only:opacity-75"
                     />
                   </div>
                   <div>
@@ -702,7 +810,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                       maxlength={120}
                       value={editingMap?.displayName ?? ""}
                       placeholder="courtyard"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
                   </div>
                 </div>
@@ -716,7 +824,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                       name="author"
                       maxlength={120}
                       value={editingMap?.author ?? ""}
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
                   </div>
                   <div>
@@ -727,7 +835,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                       id="map-gametypes"
                       name="gametypes"
                       value={editingMap?.gametypes?.join(", ") ?? "duel"}
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
                   </div>
                 </div>
@@ -740,34 +848,32 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                     name="notes"
                     maxlength={1000}
                     value={editingMap?.notes ?? ""}
-                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                   />
                 </div>
                 <div class="flex flex-wrap items-center gap-4 text-sm">
-                  <label class="text-muted flex items-center gap-2">
+                  <label class="wf-check-target text-muted">
                     <input
                       type="checkbox"
                       name="isStock"
                       value="true"
                       checked={editingMap ? editingMap.isStock : false}
-                      class="accent-fork"
                     />
                     <span>Built-in stock map</span>
                   </label>
-                  <label class="text-muted flex items-center gap-2">
+                  <label class="wf-check-target text-muted">
                     <input
                       type="checkbox"
                       name="isActive"
                       value="true"
                       checked={editingMap ? editingMap.isActive : true}
-                      class="accent-fork"
                     />
                     <span>Visible on /maps</span>
                   </label>
                 </div>
                 <button
                   type="submit"
-                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
                 >
                   Save Map
                 </button>
@@ -782,9 +888,11 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                 Custom <code>.pk3</code> uploads are stored under <code>basewf/</code> so players can auto-download them via FastDL.
               </p>
               <form
+                id="map-upload-form"
                 method="post"
                 action="/admin/maps/upload"
                 enctype="multipart/form-data"
+                data-map-upload-form
                 class="mt-3 space-y-3"
               >
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
@@ -796,7 +904,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                     id="upload-slug"
                     name="slug"
                     required
-                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                   >
                     {mapRows.map((m) => (
                       <option value={m.slug} selected={m.slug === editingMap?.slug}>
@@ -829,14 +937,18 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                     class="text-muted mt-1 block w-full text-xs"
                   />
                 </div>
+                <div
+                  data-upload-client-error
+                  role="alert"
+                  class="border-negative/60 bg-negative/10 text-negative hidden border px-3 py-2 text-xs"
+                ></div>
                 {canDeploy && (
-                  <label class="text-muted flex items-center gap-2 text-xs">
+                  <label class="wf-check-target text-muted text-xs">
                     <input
                       type="checkbox"
                       name="pushToServers"
                       value="true"
                       checked
-                      class="accent-fork"
                     />
                     <span>
                       Push uploaded <code>.pk3</code> to all active game servers (auto-reloads when empty)
@@ -845,7 +957,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                 )}
                 <button
                   type="submit"
-                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
                 >
                   Upload to R2
                 </button>
@@ -859,54 +971,59 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
             <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
               Recent R2 Upload &amp; Sync Activity
             </h2>
-            <div class="border-border bg-surface overflow-x-auto border">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">Action</th>
-                    <th class="text-left">Status</th>
-                    <th class="text-left">Summary</th>
-                    <th class="text-right">Time</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {uploadJobs.map((j) => {
-                    const view = formatAdminJobSummary(j);
-                    return (
-                      <tr>
-                        <td class="text-ink text-xs font-medium whitespace-nowrap">
-                          {view.label} <span class="tabular-mono text-dim">#{j.id}</span>
-                        </td>
-                        <td class="tabular-mono text-xs uppercase">
-                          <span
-                            class:list={[
-                              j.status === "succeeded"
-                                ? "text-positive"
-                                : j.status === "failed"
-                                  ? "text-negative"
-                                  : "text-fork",
-                            ]}
-                          >
-                            {j.status}
-                          </span>
-                        </td>
-                        <td class="text-xs">
-                          <span class={j.errorText ? "text-negative" : "text-muted"}>
-                            {view.summary}
-                          </span>
-                        </td>
-                        <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
-                          {formatUtcTimestamp(j.createdAt)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+            <div class="border-border bg-surface overflow-hidden border">
+              <ScrollTable label="Recent R2 upload and sync activity">
+                <table class="wf-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="text-left">Action</th>
+                      <th scope="col" class="text-left">Status</th>
+                      <th scope="col" class="text-left">Summary</th>
+                      <th scope="col" class="text-right">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {uploadJobs.map((j) => {
+                      const view = formatAdminJobSummary(j);
+                      return (
+                        <tr>
+                          <td class="text-ink text-xs font-medium whitespace-nowrap">
+                            {view.label} <span class="tabular-mono text-dim">#{j.id}</span>
+                          </td>
+                          <td class="tabular-mono text-xs uppercase">
+                            <span
+                              class:list={[
+                                j.status === "succeeded"
+                                  ? "text-positive"
+                                  : j.status === "failed"
+                                    ? "text-negative"
+                                    : "text-fork",
+                              ]}
+                            >
+                              {j.status}
+                            </span>
+                          </td>
+                          <td class="text-xs">
+                            <span class={j.errorText ? "text-negative" : "text-muted"}>
+                              {view.summary}
+                            </span>
+                          </td>
+                          <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                            {formatUtcTimestamp(j.createdAt)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </ScrollTable>
             </div>
           </section>
         )}
+          </div>
+        )}
 
+        {activeTab === "mappools" && (
         <section id="pickup-mappools" class="space-y-4">
           <div class="border-border flex flex-wrap items-baseline justify-between gap-2 border-b pb-2">
             <div>
@@ -914,7 +1031,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                 Pickup Mappools (Discord Cup Modifiers)
               </h2>
               <p class="text-muted mt-0.5 text-xs">
-                The built-in Default pool uses all active Duel maps listed above, and open/upcoming/live Duel cups are auto-exposed by slug. Add optional named custom modifiers below for Discord queues (e.g. <code>duel eu wintercup</code>).
+                The built-in Default pool uses all active Duel maps listed in Map Catalog, and open/upcoming/live Duel cups are auto-exposed by slug. Add optional named custom modifiers below for Discord queues (e.g. <code>duel eu wintercup</code>).
               </p>
             </div>
             <span class="tabular-mono text-dim text-xs">
@@ -923,16 +1040,18 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
           </div>
 
           <div class="border-border bg-surface overflow-hidden border">
-            <div class="overflow-x-auto">
+            <ScrollTable label="Pickup mappools">
               <table class="wf-table">
                 <thead>
                   <tr>
-                    <th class="text-left">Pool</th>
-                    <th class="text-left">Status</th>
-                    <th class="text-left">Active Maps</th>
-                    <th class="text-left">Maps</th>
-                    <th class="text-right">Updated</th>
-                    <th class="text-right">Actions</th>
+                    <th scope="col" class="text-left">Pool</th>
+                    <th scope="col" class="text-left">Status</th>
+                    <th scope="col" class="text-left">Active Maps</th>
+                    <th scope="col" class="text-left">Maps</th>
+                    <th scope="col" class="text-right">Updated</th>
+                    {(canWrite || canManageCups) && (
+                      <th scope="col" class="text-right">Actions</th>
+                    )}
                   </tr>
                 </thead>
                 <tbody>
@@ -972,9 +1091,11 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                     <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
                       Auto-synced
                     </td>
-                    <td class="text-dim text-right text-xs whitespace-nowrap">
-                      Managed above
-                    </td>
+                    {(canWrite || canManageCups) && (
+                      <td class="text-dim text-right text-xs whitespace-nowrap">
+                        Managed in Map Catalog
+                      </td>
+                    )}
                   </tr>
                   {liveCupRows.map((cup) => {
                     const activeCount = cup.mappoolSlugs.filter((s) =>
@@ -1031,20 +1152,31 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                         <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
                           {formatUtcTimestamp(cup.updatedAt)}
                         </td>
-                        <td class="text-right whitespace-nowrap">
-                          <a
-                            href={`/competitions/${encodeURIComponent(cup.slug)}`}
-                            class="border-border bg-surface-alt text-ink hover:border-fork border px-2.5 py-1 text-xs no-underline hover:no-underline"
-                          >
-                            Manage cup
-                          </a>
-                        </td>
+                        {(canWrite || canManageCups) && (
+                          <td class="text-right whitespace-nowrap">
+                            {canManageCups ? (
+                              <a
+                                href={`/competitions/${encodeURIComponent(cup.slug)}/manage`}
+                                class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target border px-2.5 py-1 text-xs no-underline hover:no-underline"
+                              >
+                                Manage cup
+                              </a>
+                            ) : (
+                              <a
+                                href={`/competitions/${encodeURIComponent(cup.slug)}`}
+                                class="border-border bg-surface-alt text-muted hover:border-fork wf-touch-target border px-2.5 py-1 text-xs no-underline hover:no-underline"
+                              >
+                                View cup
+                              </a>
+                            )}
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
                   {mappoolRows.length === 0 ? (
                     <tr>
-                      <td colspan="6" class="text-dim py-4 text-center text-xs">
+                      <td colspan={(canWrite || canManageCups) ? 6 : 5} class="text-dim py-4 text-center text-xs">
                         No custom cup mappools configured yet.
                       </td>
                     </tr>
@@ -1106,68 +1238,86 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                           <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
                             {formatUtcTimestamp(pool.updatedAt)}
                           </td>
-                          <td class="text-right whitespace-nowrap">
-                            {canWrite && (
-                              <div class="flex justify-end gap-1.5">
-                                <a
-                                  href={`/admin/maps?editPool=${encodeURIComponent(pool.slug)}#mappool-editor`}
-                                  class="border-border bg-surface-alt text-ink hover:border-fork border px-2.5 py-1 text-xs no-underline hover:no-underline"
-                                >
-                                  Edit
-                                </a>
-                                <form method="post" action="/admin/maps" class="inline">
-                                  <input
-                                    type="hidden"
-                                    name="_csrf"
-                                    value={auth.session.csrfToken}
-                                  />
-                                  <input
-                                    type="hidden"
-                                    name="action"
-                                    value="mappool_toggle_active"
-                                  />
-                                  <input type="hidden" name="slug" value={pool.slug} />
-                                  <input
-                                    type="hidden"
-                                    name="nextActive"
-                                    value={pool.isActive ? "false" : "true"}
-                                  />
-                                  <button
-                                    type="submit"
-                                    class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs"
+                          {(canWrite || canManageCups) && (
+                            <td class="text-right whitespace-nowrap">
+                              {canWrite && (
+                                <div class="flex justify-end gap-1.5">
+                                  <a
+                                    href={`/admin/maps?tab=mappools&editPool=${encodeURIComponent(pool.slug)}#mappool-editor`}
+                                    class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target border px-2.5 py-1 text-xs no-underline hover:no-underline"
                                   >
-                                    {pool.isActive ? "Disable" : "Enable"}
-                                  </button>
-                                </form>
-                                <form method="post" action="/admin/maps" class="inline">
-                                  <input
-                                    type="hidden"
-                                    name="_csrf"
-                                    value={auth.session.csrfToken}
-                                  />
-                                  <input
-                                    type="hidden"
-                                    name="action"
-                                    value="mappool_delete"
-                                  />
-                                  <input type="hidden" name="slug" value={pool.slug} />
-                                  <button
-                                    type="submit"
-                                    class="border-border bg-surface-alt text-negative hover:border-negative cursor-pointer border px-2.5 py-1 text-xs"
+                                    Edit
+                                  </a>
+                                  <form
+                                    method="post"
+                                    action="/admin/maps"
+                                    class="inline"
+                                    data-confirm={
+                                      pool.isActive
+                                        ? `Disable pickup mappool "${pool.slug}"?`
+                                        : undefined
+                                    }
+                                    data-confirm-tone="warning"
                                   >
-                                    Delete
-                                  </button>
-                                </form>
-                              </div>
-                            )}
-                          </td>
+                                    <input
+                                      type="hidden"
+                                      name="_csrf"
+                                      value={auth.session.csrfToken}
+                                    />
+                                    <input
+                                      type="hidden"
+                                      name="action"
+                                      value="mappool_toggle_active"
+                                    />
+                                    <input type="hidden" name="slug" value={pool.slug} />
+                                    <input
+                                      type="hidden"
+                                      name="nextActive"
+                                      value={pool.isActive ? "false" : "true"}
+                                    />
+                                    <button
+                                      type="submit"
+                                      class="border-border bg-surface-alt text-muted hover:border-war hover:text-war wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
+                                    >
+                                      {pool.isActive ? "Disable" : "Enable"}
+                                    </button>
+                                  </form>
+                                  <form
+                                    method="post"
+                                    action="/admin/maps"
+                                    class="inline"
+                                    data-confirm={`Delete pickup mappool "${pool.slug}"? This cannot be undone.`}
+                                    data-confirm-tone="danger"
+                                  >
+                                    <input
+                                      type="hidden"
+                                      name="_csrf"
+                                      value={auth.session.csrfToken}
+                                    />
+                                    <input
+                                      type="hidden"
+                                      name="action"
+                                      value="mappool_delete"
+                                    />
+                                    <input type="hidden" name="slug" value={pool.slug} />
+                                    <button
+                                      type="submit"
+                                      class="border-border bg-surface-alt text-negative hover:border-negative wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
+                                    >
+                                      Delete
+                                    </button>
+                                  </form>
+                                </div>
+                              )}
+                            </td>
+                          )}
                         </tr>
                       );
                     })
                   )}
                 </tbody>
               </table>
-            </div>
+            </ScrollTable>
           </div>
 
           {canWrite && (
@@ -1183,7 +1333,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                 </h3>
                 {editingPool && (
                   <a
-                    href="/admin/maps#pickup-mappools"
+                    href="/admin/maps?tab=mappools#pickup-mappools"
                     class="text-muted hover:text-fork text-xs underline"
                   >
                     Clear selection
@@ -1193,6 +1343,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
               <form method="post" action="/admin/maps" class="mt-3 space-y-3">
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                 <input type="hidden" name="action" value="mappool_upsert" />
+                <input type="hidden" name="returnTab" value="mappools" />
                 <div class="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label for="pool-slug" class="text-muted block text-xs">
@@ -1206,7 +1357,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                       readonly={Boolean(editingPool)}
                       value={editingPool?.slug ?? ""}
                       placeholder="wintercup"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm read-only:opacity-75"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm read-only:opacity-75"
                     />
                   </div>
                   <div>
@@ -1220,17 +1371,35 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                       maxlength={64}
                       value={editingPool?.displayName ?? ""}
                       placeholder="Winter Cup 2026"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
                   </div>
                 </div>
-                <div>
-                  <span class="text-muted block text-xs">
-                    Select Active Duel Maps ({activeDuelMaps.length} available)
-                  </span>
+                <div data-mappool-checkbox-group>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-muted block text-xs">
+                      Select Active Duel Maps ({activeDuelMaps.length} available)
+                    </span>
+                    <div class="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-mappool-select-all
+                        class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        data-mappool-clear-all
+                        class="border-border bg-surface-alt text-muted hover:border-war hover:text-war wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
                   <div class="mt-1.5 grid gap-1.5 sm:grid-cols-3 lg:grid-cols-4">
                     {activeDuelMaps.map((m) => (
-                      <label class="border-border bg-canvas text-ink hover:border-fork flex cursor-pointer items-center gap-2 border px-2.5 py-1.5 text-xs">
+                      <label class="wf-check-target border-border bg-canvas text-ink hover:border-fork border px-2.5 py-1.5 text-xs">
                         <input
                           type="checkbox"
                           name="mapSlugs"
@@ -1240,7 +1409,6 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                               ? editingPool.mapSlugs.includes(m.slug)
                               : false
                           }
-                          class="accent-fork"
                         />
                         <span class="tabular-mono font-medium">{m.slug}</span>
                         <span class="text-dim truncate">{m.displayName}</span>
@@ -1249,19 +1417,18 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
                   </div>
                 </div>
                 <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <label class="text-muted flex items-center gap-2 text-sm">
+                  <label class="wf-check-target text-muted text-sm">
                     <input
                       type="checkbox"
                       name="isActive"
                       value="true"
                       checked={editingPool ? editingPool.isActive : true}
-                      class="accent-fork"
                     />
                     <span>Active in Discord queues</span>
                   </label>
                   <button
                     type="submit"
-                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
                   >
                     {editingPool ? "Update Mappool" : "Create Mappool"}
                   </button>
@@ -1270,6 +1437,7 @@ const activeDuelSlugSet = new Set(activeDuelMaps.map((m) => m.slug));
             </section>
           )}
         </section>
+        )}
       </div>
     )
   }

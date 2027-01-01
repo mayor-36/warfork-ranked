@@ -1,28 +1,100 @@
 ---
-import { and, desc, eq, gte, ilike, lte } from "drizzle-orm";
-import { adminAuditLogs } from "@warfork-ranked/db";
+import { and, count, desc, eq, gte, ilike, lt } from "drizzle-orm";
+import { adminAuditLogs, adminUsers, players } from "@warfork-ranked/db";
+import { stripWarforkColors } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import Pagination from "../../../components/Pagination.astro";
+import ScrollTable from "../../../components/ScrollTable.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
-import { AUDIT_TARGET_TYPES } from "../../../lib/admin/audit.js";
+import {
+  AUDIT_TARGET_TYPES,
+  buildAuditCsv,
+  parseAuditDateRange,
+} from "../../../lib/admin/audit.js";
 import { requireAdminAuth } from "../../../lib/admin/session.js";
 import {
   escapeLikePattern,
   formatUtcTimestamp,
+  parseIntParam,
   sanitizeSearchQuery,
 } from "../../../lib/format.js";
+
+const AUDIT_PAGE_SIZE = 50;
+const AUDIT_CSV_MAX_ROWS = 5000;
+
+function getTargetHref(targetType: string, targetId: string): string | null {
+  if (!targetId) return null;
+  if (
+    targetType === "server" &&
+    targetId !== "all_active" &&
+    targetId !== "all_sftp_active" &&
+    !/[\s,/]/.test(targetId)
+  ) {
+    return `/admin/servers/${encodeURIComponent(targetId)}`;
+  }
+  if (targetType === "match" && /^\d+$/.test(targetId)) {
+    return `/matches/${encodeURIComponent(targetId)}`;
+  }
+  if (targetType === "player" && /^7656119\d{10}$/.test(targetId)) {
+    return `/players/${encodeURIComponent(targetId)}`;
+  }
+  if (targetType === "competition" && !/[\s,/]/.test(targetId)) {
+    return `/competitions/${encodeURIComponent(targetId)}/manage`;
+  }
+  return null;
+}
+
+function formatPayloadChipValue(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "string") {
+    return value.length > 32 ? `${value.slice(0, 29)}...` : value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.length}]`;
+  }
+  return "{...}";
+}
+
+function getPayloadSummaryChips(
+  payload: Record<string, unknown> | null | undefined,
+): Array<{ key: string; value: string }> {
+  if (!payload || typeof payload !== "object") return [];
+  return Object.entries(payload)
+    .slice(0, 3)
+    .map(([key, val]) => ({
+      key,
+      value: formatPayloadChipValue(val),
+    }));
+}
 
 const auth = await requireAdminAuth(Astro, "admin:audit_read");
 if (!auth.ok) {
   Astro.response.status = auth.status;
 }
 
-const actorFilter = sanitizeSearchQuery(Astro.url.searchParams.get("actor"));
-const actionFilter = sanitizeSearchQuery(Astro.url.searchParams.get("action"));
-const targetTypeFilter = sanitizeSearchQuery(
-  Astro.url.searchParams.get("targetType"),
+const params = Astro.url.searchParams;
+const actorFilter = sanitizeSearchQuery(params.get("actor"));
+const actionFilter = sanitizeSearchQuery(params.get("action"));
+const targetTypeFilter = sanitizeSearchQuery(params.get("targetType"));
+const targetIdFilter = sanitizeSearchQuery(params.get("targetId"));
+const fromRaw = params.get("from")?.trim() ?? "";
+const toRaw = params.get("to")?.trim() ?? "";
+const formatParam = params.get("format")?.trim().toLowerCase() ?? "";
+const requestedPage = parseIntParam(params.get("page"), 1, 1, 10000);
+
+const dateRange = parseAuditDateRange(fromRaw, toRaw);
+const dateValidationError = dateRange.fromError ?? dateRange.toError ?? null;
+const hasActiveFilters = Boolean(
+  actorFilter ||
+    actionFilter ||
+    targetTypeFilter ||
+    targetIdFilter ||
+    fromRaw ||
+    toRaw,
 );
-const fromRaw = Astro.url.searchParams.get("from")?.trim() ?? "";
-const toRaw = Astro.url.searchParams.get("to")?.trim() ?? "";
 
 const conditions = [];
 if (actorFilter) {
@@ -36,50 +108,163 @@ if (actionFilter) {
 if (targetTypeFilter) {
   conditions.push(eq(adminAuditLogs.targetType, targetTypeFilter));
 }
-if (fromRaw) {
-  const fromDate = new Date(fromRaw);
-  if (!Number.isNaN(fromDate.getTime())) {
-    conditions.push(gte(adminAuditLogs.createdAt, fromDate));
-  }
+if (targetIdFilter) {
+  conditions.push(
+    ilike(adminAuditLogs.targetId, `%${escapeLikePattern(targetIdFilter)}%`),
+  );
 }
-if (toRaw) {
-  const toDate = new Date(toRaw);
-  if (!Number.isNaN(toDate.getTime())) {
-    conditions.push(lte(adminAuditLogs.createdAt, toDate));
-  }
+if (dateRange.fromDate) {
+  conditions.push(gte(adminAuditLogs.createdAt, dateRange.fromDate));
 }
+if (dateRange.toExclusiveDate) {
+  conditions.push(lt(adminAuditLogs.createdAt, dateRange.toExclusiveDate));
+}
+
+const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+
+if (formatParam === "csv") {
+  if (!auth.ok) {
+    return new Response(auth.reason, { status: auth.status });
+  }
+  const csvRows = await auth.db
+    .select({
+      id: adminAuditLogs.id,
+      createdAt: adminAuditLogs.createdAt,
+      actorSteamId: adminAuditLogs.actorSteamId,
+      actorRole: adminAuditLogs.actorRole,
+      actorLabel: adminUsers.label,
+      actorPlayerName: players.latestName,
+      action: adminAuditLogs.action,
+      targetType: adminAuditLogs.targetType,
+      targetId: adminAuditLogs.targetId,
+      payloadJson: adminAuditLogs.payloadJson,
+      ipAddress: adminAuditLogs.ipAddress,
+    })
+    .from(adminAuditLogs)
+    .leftJoin(adminUsers, eq(adminUsers.steamId, adminAuditLogs.actorSteamId))
+    .leftJoin(players, eq(players.steamId, adminAuditLogs.actorSteamId))
+    .where(whereClause)
+    .orderBy(desc(adminAuditLogs.createdAt), desc(adminAuditLogs.id))
+    .limit(AUDIT_CSV_MAX_ROWS);
+
+  const csvBody = buildAuditCsv(
+    csvRows.map((row) => ({
+      id: row.id,
+      createdAt: row.createdAt,
+      actorSteamId: row.actorSteamId,
+      actorRole: row.actorRole,
+      actorName:
+        row.actorLabel ||
+        (row.actorPlayerName ? stripWarforkColors(row.actorPlayerName) : null),
+      action: row.action,
+      targetType: row.targetType,
+      targetId: row.targetId,
+      payloadJson: (row.payloadJson ?? {}) as Record<string, unknown>,
+      ipAddress: row.ipAddress,
+    })),
+  );
+
+  return new Response(csvBody, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": 'attachment; filename="warfork-admin-audit.csv"',
+      "Cache-Control": "no-store, private",
+    },
+  });
+}
+
+const totalCount = auth.ok
+  ? (
+      await auth.db
+        .select({ total: count() })
+        .from(adminAuditLogs)
+        .where(whereClause)
+    )[0]?.total ?? 0
+  : 0;
+
+const totalPages = Math.max(1, Math.ceil(totalCount / AUDIT_PAGE_SIZE));
+const currentPage = Math.min(totalPages, requestedPage);
 
 const logRows = auth.ok
   ? await auth.db
-      .select()
+      .select({
+        id: adminAuditLogs.id,
+        createdAt: adminAuditLogs.createdAt,
+        actorSteamId: adminAuditLogs.actorSteamId,
+        actorRole: adminAuditLogs.actorRole,
+        actorLabel: adminUsers.label,
+        actorPlayerName: players.latestName,
+        action: adminAuditLogs.action,
+        targetType: adminAuditLogs.targetType,
+        targetId: adminAuditLogs.targetId,
+        payloadJson: adminAuditLogs.payloadJson,
+        ipAddress: adminAuditLogs.ipAddress,
+      })
       .from(adminAuditLogs)
-      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .leftJoin(adminUsers, eq(adminUsers.steamId, adminAuditLogs.actorSteamId))
+      .leftJoin(players, eq(players.steamId, adminAuditLogs.actorSteamId))
+      .where(whereClause)
       .orderBy(desc(adminAuditLogs.createdAt), desc(adminAuditLogs.id))
-      .limit(100)
+      .limit(AUDIT_PAGE_SIZE)
+      .offset((currentPage - 1) * AUDIT_PAGE_SIZE)
   : [];
+
+const csvExportParams = new URLSearchParams();
+if (actorFilter) csvExportParams.set("actor", actorFilter);
+if (actionFilter) csvExportParams.set("action", actionFilter);
+if (targetTypeFilter) csvExportParams.set("targetType", targetTypeFilter);
+if (targetIdFilter) csvExportParams.set("targetId", targetIdFilter);
+if (fromRaw) csvExportParams.set("from", fromRaw);
+if (toRaw) csvExportParams.set("to", toRaw);
+csvExportParams.set("format", "csv");
+const csvExportHref = `/admin/audit?${csvExportParams.toString()}`;
 ---
 
 <AdminLayout title="Audit Log" session={auth.session}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        requiredRole="owner"
+        hasSession={Boolean(auth.session)}
+      />
     ) : (
       <div class="space-y-6">
-        <div class="border-border border-b pb-3">
-          <h1 class="text-ink text-xl font-semibold tracking-tight">
-            Admin Audit Log
-          </h1>
-          <p class="text-muted mt-0.5 text-sm">
-            Immutable sanitized record of authentication, moderation, deployment, and RBAC events.
-          </p>
+        <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+          <div>
+            <h1 class="text-ink text-xl font-semibold tracking-tight">
+              Admin Audit Log
+            </h1>
+            <p class="text-muted mt-0.5 text-sm">
+              Immutable sanitized record of authentication, moderation, deployment, and RBAC events.
+              Showing {totalCount} matching {totalCount === 1 ? "entry" : "entries"}.
+            </p>
+          </div>
+          <a
+            href={csvExportHref}
+            class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 border px-3 py-1.5 text-xs font-medium no-underline hover:no-underline"
+          >
+            Export CSV (max 5,000)
+          </a>
         </div>
+
+        {dateValidationError && (
+          <div
+            role="alert"
+            class="border-negative/60 bg-negative/10 text-negative border px-3 py-2 text-xs"
+          >
+            {dateValidationError}
+          </div>
+        )}
 
         <form
           method="get"
           action="/admin/audit"
           class="border-border bg-surface grid gap-3 border p-3 sm:grid-cols-12 sm:items-end"
         >
-          <div class="sm:col-span-3">
+          <div class="sm:col-span-2">
             <label for="a-actor" class="text-muted block text-xs">
               Actor SteamID64
             </label>
@@ -88,7 +273,7 @@ const logRows = auth.ok
               name="actor"
               value={actorFilter}
               placeholder="7656119..."
-              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+              class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2 py-1 text-xs"
             />
           </div>
           <div class="sm:col-span-2">
@@ -100,7 +285,7 @@ const logRows = auth.ok
               name="action"
               value={actionFilter}
               placeholder="server.deploy"
-              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+              class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2 py-1 text-xs"
             />
           </div>
           <div class="sm:col-span-2">
@@ -110,7 +295,7 @@ const logRows = auth.ok
             <select
               id="a-target"
               name="targetType"
-              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+              class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2 py-1 text-xs"
             >
               <option value="">All</option>
               {AUDIT_TARGET_TYPES.map(
@@ -123,49 +308,69 @@ const logRows = auth.ok
             </select>
           </div>
           <div class="sm:col-span-2">
+            <label for="a-target-id" class="text-muted block text-xs">
+              Target ID
+            </label>
+            <input
+              id="a-target-id"
+              name="targetId"
+              value={targetIdFilter}
+              placeholder="slug / ID..."
+              class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2 py-1 text-xs"
+            />
+          </div>
+          <div class="sm:col-span-2">
             <label for="a-from" class="text-muted block text-xs">
-              From (ISO)
+              From (UTC date)
             </label>
             <input
               id="a-from"
+              type="date"
               name="from"
               value={fromRaw}
-              placeholder="2026-12-01"
-              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+              class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2 py-1 text-xs"
             />
           </div>
           <div class="sm:col-span-2">
             <label for="a-to" class="text-muted block text-xs">
-              To (ISO)
+              To (UTC date, inclusive)
             </label>
             <input
               id="a-to"
+              type="date"
               name="to"
               value={toRaw}
-              placeholder="2026-12-31"
-              class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+              class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2 py-1 text-xs"
             />
           </div>
-          <div class="flex justify-end gap-2 sm:col-span-1">
+          <div class="flex items-center justify-end gap-2 sm:col-span-12">
+            {hasActiveFilters && (
+              <a
+                href="/admin/audit"
+                class="text-muted hover:text-fork text-xs underline"
+              >
+                Reset
+              </a>
+            )}
             <button
               type="submit"
-              class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs"
+              class="border-border bg-surface-alt text-ink hover:border-fork wf-control cursor-pointer border px-3 py-1 text-xs"
             >
               Filter
             </button>
           </div>
         </form>
 
-        <section class="border-border bg-surface overflow-x-auto border">
+        <ScrollTable label="Admin audit log entries" class="border-border bg-surface border">
           <table class="wf-table">
             <thead>
               <tr>
-                <th class="text-left">Time</th>
-                <th class="text-left">Actor</th>
-                <th class="text-left">Action</th>
-                <th class="text-left">Target</th>
-                <th class="text-left">Sanitized Payload</th>
-                <th class="text-right">IP</th>
+                <th scope="col" class="text-left">Time</th>
+                <th scope="col" class="text-left">Actor</th>
+                <th scope="col" class="text-left">Action</th>
+                <th scope="col" class="text-left">Target</th>
+                <th scope="col" class="text-left">Sanitized Payload</th>
+                <th scope="col" class="text-right">IP</th>
               </tr>
             </thead>
             <tbody>
@@ -176,42 +381,93 @@ const logRows = auth.ok
                   </td>
                 </tr>
               ) : (
-                logRows.map((row) => (
-                  <tr>
-                    <td class="tabular-mono text-dim text-xs whitespace-nowrap">
-                      {formatUtcTimestamp(row.createdAt)}
-                    </td>
-                    <td class="tabular-mono text-xs">
-                      <div class="text-ink">{row.actorSteamId}</div>
-                      <div
-                        class={
-                          row.actorRole === "denied"
-                            ? "text-negative uppercase"
-                            : "text-fork uppercase"
-                        }
-                      >
-                        {row.actorRole}
-                      </div>
-                    </td>
-                    <td class="tabular-mono text-ink text-xs">{row.action}</td>
-                    <td class="tabular-mono text-xs">
-                      <span class="text-muted">{row.targetType}</span>:
-                      <span class="text-ink">{row.targetId}</span>
-                    </td>
-                    <td class="max-w-md text-xs break-all">
-                      <code class="tabular-mono text-muted">
-                        {JSON.stringify(row.payloadJson)}
-                      </code>
-                    </td>
-                    <td class="tabular-mono text-dim text-right text-xs">
-                      {row.ipAddress ?? "—"}
-                    </td>
-                  </tr>
-                ))
+                logRows.map((row) => {
+                  const actorDisplay =
+                    row.actorLabel ||
+                    (row.actorPlayerName
+                      ? stripWarforkColors(row.actorPlayerName)
+                      : null);
+                  const targetHref = getTargetHref(row.targetType, row.targetId);
+                  const payloadObj = (row.payloadJson ?? {}) as Record<string, unknown>;
+                  const chips = getPayloadSummaryChips(payloadObj);
+                  return (
+                    <tr>
+                      <td class="tabular-mono text-dim text-xs whitespace-nowrap">
+                        {formatUtcTimestamp(row.createdAt)}
+                      </td>
+                      <td class="tabular-mono text-xs">
+                        {actorDisplay && (
+                          <div class="text-ink font-sans font-medium">{actorDisplay}</div>
+                        )}
+                        <div class="text-muted">{row.actorSteamId}</div>
+                        <div
+                          class={
+                            row.actorRole === "denied"
+                              ? "text-negative uppercase"
+                              : "text-fork uppercase"
+                          }
+                        >
+                          {row.actorRole}
+                        </div>
+                      </td>
+                      <td class="tabular-mono text-ink text-xs">{row.action}</td>
+                      <td class="tabular-mono text-xs">
+                        <span class="text-muted">{row.targetType}</span>:
+                        {targetHref ? (
+                          <a href={targetHref} class="text-fork hover:underline">
+                            {row.targetId}
+                          </a>
+                        ) : (
+                          <span class="text-ink">{row.targetId}</span>
+                        )}
+                      </td>
+                      <td class="max-w-md text-xs">
+                        {chips.length > 0 ? (
+                          <div class="flex flex-wrap gap-1">
+                            {chips.map((c) => (
+                              <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 text-[11px]">
+                                {c.key}={c.value}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span class="text-dim">—</span>
+                        )}
+                        <details class="mt-1">
+                          <summary class="text-fork cursor-pointer text-[11px]">
+                            JSON
+                          </summary>
+                          <pre class="border-border bg-canvas text-muted tabular-mono mt-1 max-h-48 overflow-auto border p-2 text-[11px] whitespace-pre-wrap break-all">
+                            {JSON.stringify(payloadObj, null, 2)}
+                          </pre>
+                        </details>
+                      </td>
+                      <td class="tabular-mono text-dim text-right text-xs">
+                        {row.ipAddress ?? "—"}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
-        </section>
+        </ScrollTable>
+
+        <Pagination
+          basePath="/admin/audit"
+          currentPage={currentPage}
+          totalItems={totalCount}
+          pageSize={AUDIT_PAGE_SIZE}
+          unitLabel="entries"
+          queryParams={{
+            actor: actorFilter || undefined,
+            action: actionFilter || undefined,
+            targetType: targetTypeFilter || undefined,
+            targetId: targetIdFilter || undefined,
+            from: fromRaw || undefined,
+            to: toRaw || undefined,
+          }}
+        />
       </div>
     )
   }

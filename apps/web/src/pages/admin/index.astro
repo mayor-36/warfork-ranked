@@ -1,15 +1,21 @@
 ---
-import { and, count, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   adminJobs,
+  clipRenderJobs,
+  competitions,
+  cupVods,
+  liveServerSnapshots,
   maps,
   matches,
   matchReviewFlags,
   playerBans,
   servers,
+  slurRules,
 } from "@warfork-ranked/db";
 import { hasPermission } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../components/AdminAccessGate.astro";
+import ScrollTable from "../../components/ScrollTable.astro";
 import AdminLayout from "../../layouts/AdminLayout.astro";
 import { formatAdminJobSummary } from "../../lib/admin/jobSummary.js";
 import { requireAdminAuth } from "../../lib/admin/session.js";
@@ -21,39 +27,58 @@ if (!auth.ok) {
 }
 
 const session = auth.ok ? auth.session : auth.session;
+const canManageServers =
+  auth.ok && hasPermission(auth.session.role, "servers:manage");
+const canManageCompetitions =
+  auth.ok && hasPermission(auth.session.role, "competitions:manage");
+const canManageClips =
+  auth.ok && hasPermission(auth.session.role, "clips:manage");
 const canViewAllJobs =
   auth.ok && hasPermission(auth.session.role, "admin:audit_read");
 
-const [serverStats, mapStats, matchStats, openFlagStats, activeBanStats, recentJobs] = auth.ok
+const STALE_HEARTBEAT_MS = 5 * 60 * 1000;
+
+const [
+  fleetRows,
+  mapStats,
+  matchStats,
+  openFlagStats,
+  activeBanStats,
+  activeCupStats,
+  vodQueueStats,
+  clipQueueStats,
+  slurRuleStats,
+  recentJobs,
+] = auth.ok
   ? await Promise.all([
       auth.db
         .select({
-          total: count(),
+          id: servers.id,
+          isActive: servers.isActive,
+          isOnline: liveServerSnapshots.isOnline,
+          polledAt: liveServerSnapshots.polledAt,
+          playerCount: liveServerSnapshots.playerCount,
         })
         .from(servers)
+        .leftJoin(
+          liveServerSnapshots,
+          eq(servers.id, liveServerSnapshots.serverId),
+        )
         .where(isNull(servers.archivedAt)),
       auth.db
-        .select({
-          total: count(),
-        })
+        .select({ total: count() })
         .from(maps)
         .where(eq(maps.isActive, true)),
       auth.db
-        .select({
-          total: count(),
-        })
+        .select({ total: count() })
         .from(matches)
         .where(eq(matches.isHidden, false)),
       auth.db
-        .select({
-          total: count(),
-        })
+        .select({ total: count() })
         .from(matchReviewFlags)
         .where(eq(matchReviewFlags.status, "open")),
       auth.db
-        .select({
-          total: count(),
-        })
+        .select({ total: count() })
         .from(playerBans)
         .where(
           and(
@@ -61,6 +86,30 @@ const [serverStats, mapStats, matchStats, openFlagStats, activeBanStats, recentJ
             or(isNull(playerBans.expiresAt), sql`${playerBans.expiresAt} > NOW()`),
           ),
         ),
+      auth.db
+        .select({ total: count() })
+        .from(competitions)
+        .where(
+          inArray(competitions.status, [
+            "registration",
+            "check_in",
+            "check_in_closed",
+            "ceremonial_dm",
+            "in_progress",
+          ]),
+        ),
+      auth.db
+        .select({ total: count() })
+        .from(cupVods)
+        .where(inArray(cupVods.status, ["queued", "rendering"])),
+      auth.db
+        .select({ total: count() })
+        .from(clipRenderJobs)
+        .where(inArray(clipRenderJobs.status, ["queued", "running"])),
+      auth.db
+        .select({ total: count() })
+        .from(slurRules)
+        .where(eq(slurRules.isActive, true)),
       auth.db
         .select({
           id: adminJobs.id,
@@ -83,16 +132,51 @@ const [serverStats, mapStats, matchStats, openFlagStats, activeBanStats, recentJ
         .orderBy(desc(adminJobs.createdAt), desc(adminJobs.id))
         .limit(20),
     ])
-  : [[{ total: 0 }], [{ total: 0 }], [{ total: 0 }], [{ total: 0 }], [{ total: 0 }], []];
+  : [
+      [],
+      [{ total: 0 }],
+      [{ total: 0 }],
+      [{ total: 0 }],
+      [{ total: 0 }],
+      [{ total: 0 }],
+      [{ total: 0 }],
+      [{ total: 0 }],
+      [{ total: 0 }],
+      [],
+    ];
+
+const nowMs = Date.now();
+const activeFleetRows = fleetRows.filter((s) => s.isActive);
+const totalActiveServers = activeFleetRows.length;
+const onlineServers = activeFleetRows.filter((s) => s.isOnline === true).length;
+const staleOrOfflineServers = activeFleetRows.filter(
+  (s) =>
+    s.isOnline !== true ||
+    !s.polledAt ||
+    nowMs - s.polledAt.getTime() > STALE_HEARTBEAT_MS,
+).length;
+const livePlayersCount = activeFleetRows.reduce(
+  (acc, s) => acc + (s.isOnline === true ? (s.playerCount ?? 0) : 0),
+  0,
+);
 
 const openFlagCount = Number(openFlagStats[0]?.total ?? 0);
+const activeCupCount = Number(activeCupStats[0]?.total ?? 0);
+const vodQueueCount = Number(vodQueueStats[0]?.total ?? 0);
+const clipQueueCount = Number(clipQueueStats[0]?.total ?? 0);
+const activeSlurCount = Number(slurRuleStats[0]?.total ?? 0);
 const visibleJobs = auth.ok ? recentJobs : [];
+const failedJobsCount = visibleJobs.filter((j) => j.status === "failed").length;
 ---
 
-<AdminLayout title="Overview" session={session}>
+<AdminLayout title="Overview" session={session} openFlagCount={openFlagCount}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        hasSession={Boolean(session)}
+      />
     ) : (
       <div class="space-y-6">
         <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
@@ -109,15 +193,17 @@ const visibleJobs = auth.ok ? recentJobs : [];
             </p>
           </div>
           <div class="flex flex-wrap gap-2">
-            <a
-              href="/admin/servers/connect"
-              class="border-fork bg-fork/15 text-fork hover:bg-fork/25 border px-3 py-1.5 text-xs font-semibold no-underline hover:no-underline"
-            >
-              + Add Community Server
-            </a>
+            {canManageServers && (
+              <a
+                href="/admin/servers/connect"
+                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target border px-3 py-1.5 text-xs font-semibold no-underline hover:no-underline"
+              >
+                + Add Community Server
+              </a>
+            )}
             <a
               href="/admin"
-              class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+              class="border-border bg-surface text-muted hover:border-fork hover:text-fork wf-touch-target border px-3 py-1.5 text-xs no-underline hover:no-underline"
             >
               Refresh
             </a>
@@ -127,18 +213,34 @@ const visibleJobs = auth.ok ? recentJobs : [];
         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <a
             href="/admin/servers"
-            class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
+            class:list={[
+              "bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline",
+              staleOrOfflineServers > 0 ? "border-war/70" : "border-border",
+            ]}
           >
-            <div class="text-muted text-xs font-semibold uppercase tracking-wider">
-              Game Servers
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-muted text-xs font-semibold uppercase tracking-wider">
+                Fleet Health
+              </span>
+              {staleOrOfflineServers > 0 ? (
+                <span class="border-war/70 bg-war/15 text-war tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                  {staleOrOfflineServers} attention
+                </span>
+              ) : (
+                <span class="border-positive/60 bg-positive/10 text-positive tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                  Healthy
+                </span>
+              )}
             </div>
             <div class="tabular-mono text-ink mt-1 text-2xl font-bold">
-              {Number(serverStats[0]?.total ?? 0)}
+              {onlineServers} / {totalActiveServers}{" "}
+              <span class="text-muted text-sm font-normal">online</span>
             </div>
             <div class="text-dim mt-1 text-xs">
-              Restart, test, edit, or retire nodes &rarr;
+              {livePlayersCount} active players · {fleetRows.length} total nodes &rarr;
             </div>
           </a>
+
           <a
             href="/admin/maps"
             class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
@@ -153,9 +255,13 @@ const visibleJobs = auth.ok ? recentJobs : [];
               Sync R2 thumbnails &amp; custom .pk3 files &rarr;
             </div>
           </a>
+
           <a
             href={openFlagCount > 0 ? "/admin/matches?tab=flags" : "/admin/matches"}
-            class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
+            class:list={[
+              "bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline",
+              openFlagCount > 0 ? "border-war/70" : "border-border",
+            ]}
           >
             <div class="flex items-center justify-between gap-2">
               <span class="text-muted text-xs font-semibold uppercase tracking-wider">
@@ -174,6 +280,7 @@ const visibleJobs = auth.ok ? recentJobs : [];
               Void, hide, triage flags, or replay ratings &rarr;
             </div>
           </a>
+
           <a
             href="/admin/moderation"
             class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
@@ -190,31 +297,121 @@ const visibleJobs = auth.ok ? recentJobs : [];
           </a>
         </div>
 
+        <div class="grid gap-4 sm:grid-cols-3">
+          {canManageCompetitions ? (
+            <a
+              href="/admin/competitions?tab=competitions"
+              class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
+            >
+              <div class="text-muted text-xs font-semibold uppercase tracking-wider">
+                Active Cups &amp; VOD Queue
+              </div>
+              <div class="tabular-mono text-ink mt-1 text-xl font-bold">
+                {activeCupCount} cups · {vodQueueCount} VODs queued
+              </div>
+              <div class="text-dim mt-1 text-xs">
+                Manage hosts, brackets, and stitched VOD jobs &rarr;
+              </div>
+            </a>
+          ) : (
+            <div class="border-border bg-surface border p-4">
+              <div class="text-muted text-xs font-semibold uppercase tracking-wider">
+                Active Cups &amp; VOD Queue
+              </div>
+              <div class="tabular-mono text-ink mt-1 text-xl font-bold">
+                {activeCupCount} cups · {vodQueueCount} VODs queued
+              </div>
+            </div>
+          )}
+
+          {canManageClips ? (
+            <a
+              href="/admin/clips?tab=queue"
+              class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
+            >
+              <div class="text-muted text-xs font-semibold uppercase tracking-wider">
+                Clip Render Queue
+              </div>
+              <div class="tabular-mono text-ink mt-1 text-xl font-bold">
+                {clipQueueCount} active {clipQueueCount === 1 ? "job" : "jobs"}
+              </div>
+              <div class="text-dim mt-1 text-xs">
+                Permissions, render queue, presets &amp; R2 budget &rarr;
+              </div>
+            </a>
+          ) : (
+            <div class="border-border bg-surface border p-4">
+              <div class="text-muted text-xs font-semibold uppercase tracking-wider">
+                Clip Render Queue
+              </div>
+              <div class="tabular-mono text-ink mt-1 text-xl font-bold">
+                {clipQueueCount} active {clipQueueCount === 1 ? "job" : "jobs"}
+              </div>
+            </div>
+          )}
+
+          <a
+            href="/admin/slurs"
+            class="border-border bg-surface hover:border-fork border p-4 no-underline transition-colors hover:no-underline"
+          >
+            <div class="text-muted text-xs font-semibold uppercase tracking-wider">
+              Active Slur Rules
+            </div>
+            <div class="tabular-mono text-ink mt-1 text-xl font-bold">
+              {activeSlurCount}
+            </div>
+            <div class="text-dim mt-1 text-xs">
+              Live text tester, filter rules &amp; allowlist &rarr;
+            </div>
+          </a>
+        </div>
+
         <section class="space-y-2">
-          <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-            Recent Background Activity
-          </h2>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                Recent Background Activity
+              </h2>
+              <span class="border-border bg-surface-alt text-muted tabular-mono border px-2 py-0.5 text-[11px]">
+                {canViewAllJobs ? "All Staff Jobs" : "Your Recent Jobs"}
+              </span>
+              {failedJobsCount > 0 && (
+                <span class="border-negative/70 bg-negative/15 text-negative tabular-mono border px-2 py-0.5 text-[11px] font-semibold">
+                  {failedJobsCount} failed
+                </span>
+              )}
+            </div>
+            {canViewAllJobs && (
+              <a
+                href="/admin/audit"
+                class="text-fork text-xs hover:underline"
+              >
+                View Audit Log &rarr;
+              </a>
+            )}
+          </div>
           <div class="border-border bg-surface overflow-hidden border">
             {visibleJobs.length === 0 ? (
               <div class="text-muted px-4 py-6 text-center text-sm">
                 No recent background actions yet.
               </div>
             ) : (
-              <div class="overflow-x-auto">
+              <ScrollTable label="Recent background activity">
                 <table class="wf-table">
                   <thead>
                     <tr>
-                      <th class="text-left">Action</th>
-                      <th class="text-left">Status</th>
-                      <th class="text-left">Summary</th>
-                      <th class="text-right">Time</th>
+                      <th scope="col" class="text-left">Action</th>
+                      <th scope="col" class="text-left">Status</th>
+                      <th scope="col" class="text-left">Summary</th>
+                      <th scope="col" class="text-right">Time</th>
                     </tr>
                   </thead>
                   <tbody>
                     {visibleJobs.map((job) => {
                       const view = formatAdminJobSummary(job);
+                      const isFailed = job.status === "failed";
                       return (
-                        <tr>
+                        <tr class:list={[isFailed && "border-l-2 border-l-negative bg-negative/5"]}>
                           <td class="text-ink text-xs font-medium whitespace-nowrap">
                             {view.label}{" "}
                             <span class="tabular-mono text-dim">#{job.id}</span>
@@ -225,8 +422,8 @@ const visibleJobs = auth.ok ? recentJobs : [];
                                 "border px-1.5 py-0.5 text-xs uppercase",
                                 job.status === "succeeded"
                                   ? "border-positive/60 text-positive"
-                                  : job.status === "failed"
-                                    ? "border-negative/60 text-negative"
+                                  : isFailed
+                                    ? "border-negative bg-negative/15 text-negative font-semibold"
                                     : "border-fork/60 text-fork",
                               ]}
                             >
@@ -234,7 +431,7 @@ const visibleJobs = auth.ok ? recentJobs : [];
                             </span>
                           </td>
                           <td class="max-w-md text-xs">
-                            <span class={job.errorText ? "text-negative" : "text-muted"}>
+                            <span class={job.errorText || isFailed ? "text-negative" : "text-muted"}>
                               {view.summary}
                             </span>
                           </td>
@@ -246,7 +443,7 @@ const visibleJobs = auth.ok ? recentJobs : [];
                     })}
                   </tbody>
                 </table>
-              </div>
+              </ScrollTable>
             )}
           </div>
         </section>

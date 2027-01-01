@@ -16,6 +16,7 @@ import {
   serverEntrySchema,
 } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import ScrollTable from "../../../components/ScrollTable.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import { formatAdminJobSummary } from "../../../lib/admin/jobSummary.js";
@@ -90,6 +91,129 @@ if (Astro.request.method === "POST") {
 
       return redirectWithStatus("/admin/servers", {
         notice: `Connection test queued for "${rows[0].slug}". Refresh in a few seconds for results.`,
+      });
+    } catch (err: unknown) {
+      return redirectWithStatus("/admin/servers", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  if (action === "test_all") {
+    const testAuth = await requireAdminAuth(Astro, "servers:test");
+    if (!testAuth.ok) {
+      return new Response(testAuth.reason, { status: testAuth.status });
+    }
+    try {
+      assertValidFormCsrf(testAuth.session, formData);
+      const targets = await testAuth.db
+        .select({ id: servers.id, slug: servers.slug })
+        .from(servers)
+        .where(and(eq(servers.isActive, true), isNull(servers.archivedAt)))
+        .orderBy(asc(servers.id));
+
+      if (targets.length === 0) {
+        throw new Error("No active servers found to test.");
+      }
+
+      const inserted = await testAuth.db
+        .insert(adminJobs)
+        .values(
+          targets.map((srv) => ({
+            type: "server.test",
+            status: "pending",
+            requestedBySteamId: testAuth.session.steamId,
+            targetServerId: srv.id,
+            paramsJson: { slug: srv.slug },
+          })),
+        )
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(testAuth.db, {
+        actorSteamId: testAuth.session.steamId,
+        actorRole: testAuth.session.role,
+        action: "server.test_all",
+        targetType: "server",
+        targetId: "all_active",
+        payload: {
+          servers: targets.map((s) => s.slug),
+          jobIds: inserted.map((j) => j.id),
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/servers", {
+        notice: `Queued connection tests for ${targets.length} active server${targets.length === 1 ? "" : "s"}.`,
+      });
+    } catch (err: unknown) {
+      return redirectWithStatus("/admin/servers", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  if (action === "deploy_all_duel") {
+    const deployAuth = await requireAdminAuth(Astro, "servers:deploy");
+    if (!deployAuth.ok) {
+      return new Response(deployAuth.reason, { status: deployAuth.status });
+    }
+    try {
+      assertValidFormCsrf(deployAuth.session, formData);
+      const targets = await deployAuth.db
+        .select({ id: servers.id, slug: servers.slug })
+        .from(servers)
+        .where(
+          and(
+            eq(servers.isActive, true),
+            isNull(servers.archivedAt),
+            eq(servers.sftpEnabled, true),
+            isNotNull(servers.sftpHostKeyFingerprint),
+          ),
+        )
+        .orderBy(asc(servers.id));
+
+      if (targets.length === 0) {
+        throw new Error(
+          "No active SFTP-verified servers are configured for bulk deployment.",
+        );
+      }
+
+      const runFsRestart = formBoolean(formData, "runFsRestart");
+      const inserted = await deployAuth.db
+        .insert(adminJobs)
+        .values(
+          targets.map((srv) => ({
+            type: "server.deploy",
+            status: "pending",
+            requestedBySteamId: deployAuth.session.steamId,
+            targetServerId: srv.id,
+            paramsJson: {
+              gametypeVariant: "duel_ranked",
+              configFiles: [],
+              mapSlugs: [],
+              runFsRestart,
+            },
+          })),
+        )
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(deployAuth.db, {
+        actorSteamId: deployAuth.session.steamId,
+        actorRole: deployAuth.session.role,
+        action: "server.deploy_all_duel",
+        targetType: "server",
+        targetId: "all_sftp_active",
+        payload: {
+          gametypeVariant: "duel_ranked",
+          runFsRestart,
+          servers: targets.map((s) => s.slug),
+          jobIds: inserted.map((j) => j.id),
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/servers", {
+        notice: `Queued duel_ranked push to ${targets.length} SFTP-verified server${targets.length === 1 ? "" : "s"}.`,
       });
     } catch (err: unknown) {
       return redirectWithStatus("/admin/servers", {
@@ -635,8 +759,10 @@ const [
           archivedAt: servers.archivedAt,
           isOnline: liveServerSnapshots.isOnline,
           mapName: liveServerSnapshots.mapName,
+          gametype: liveServerSnapshots.gametype,
           playerCount: liveServerSnapshots.playerCount,
           maxPlayers: liveServerSnapshots.maxPlayers,
+          polledAt: liveServerSnapshots.polledAt,
         })
         .from(servers)
         .leftJoin(
@@ -737,12 +863,55 @@ for (const j of recentServerJobs) {
 }
 
 const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
+const activeRows = activeOrRetiredRows.filter((s) => s.isActive);
+const sftpVerifiedServers = activeOrRetiredRows.filter(
+  (s) => s.sftpEnabled && Boolean(s.sftpHostKeyFingerprint),
+);
+const activeSftpVerifiedServers = activeRows.filter(
+  (s) => s.sftpEnabled && Boolean(s.sftpHostKeyFingerprint),
+);
+const nowMs = Date.now();
+const STALE_SNAPSHOT_MS = 3 * 60 * 1000;
+
+function formatSnapshotAge(polledAt: Date | null): { label: string; isStale: boolean } {
+  if (!polledAt) {
+    return { label: "Never polled", isStale: true };
+  }
+  const ageMs = Math.max(0, nowMs - polledAt.getTime());
+  const isStale = ageMs > STALE_SNAPSHOT_MS;
+  const mins = Math.floor(ageMs / 60_000);
+  const secs = Math.floor((ageMs % 60_000) / 1000);
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    return { label: `${hrs}h ${mins % 60}m ago`, isStale };
+  }
+  if (mins > 0) {
+    return { label: `${mins}m ago`, isStale };
+  }
+  return { label: `${secs}s ago`, isStale };
+}
+
+const fleetOnlineCount = activeRows.filter((s) => s.isOnline === true).length;
+const fleetStaleCount = activeRows.filter(
+  (s) => !s.polledAt || nowMs - s.polledAt.getTime() > STALE_SNAPSHOT_MS,
+).length;
+const fleetRconReadyCount = activeRows.filter(
+  (s) => Boolean(s.rconHost && s.hasRconPassword),
+).length;
+const fleetPlayerTotal = activeRows.reduce(
+  (sum, s) => sum + (s.isOnline === true ? (s.playerCount ?? 0) : 0),
+  0,
+);
 ---
 
 <AdminLayout title="Servers" session={auth.session}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        hasSession={Boolean(auth.session)}
+      />
     ) : (
       <div class="space-y-6">
         <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
@@ -755,20 +924,117 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <a
-              href="/admin/servers/connect"
-              class="border-fork bg-fork/15 text-fork hover:bg-fork/25 border px-3.5 py-1.5 text-xs font-semibold no-underline hover:no-underline"
-            >
-              + Add Community Server
-            </a>
+            {canManage && (
+              <a
+                href="/admin/servers/connect"
+                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target border px-3.5 py-1.5 text-xs font-semibold no-underline hover:no-underline"
+              >
+                + Add Community Server
+              </a>
+            )}
             <a
               href={showArchived ? "/admin/servers?showArchived=1" : "/admin/servers"}
-              class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+              class="border-border bg-surface text-muted hover:border-fork hover:text-fork wf-touch-target border px-3 py-1.5 text-xs no-underline hover:no-underline"
             >
               Refresh
             </a>
           </div>
         </div>
+
+        {/* Fleet Health Strip */}
+        <section
+          aria-label="Fleet health summary"
+          class="border-border bg-surface grid gap-4 border p-4 sm:grid-cols-2 lg:grid-cols-5"
+        >
+          <div>
+            <div class="text-muted text-xs uppercase">UDP Status</div>
+            <div class="tabular-mono mt-1 text-sm font-semibold">
+              <span class={fleetOnlineCount === activeRows.length ? "text-positive" : "text-war"}>
+                {fleetOnlineCount} / {activeRows.length} ONLINE
+              </span>
+            </div>
+          </div>
+          <div>
+            <div class="text-muted text-xs uppercase">Heartbeat Freshness</div>
+            <div class="tabular-mono mt-1 text-sm font-semibold">
+              {fleetStaleCount > 0 ? (
+                <span class="text-war">STALE &gt; 3m ({fleetStaleCount})</span>
+              ) : (
+                <span class="text-positive">All fresh (&le; 3m)</span>
+              )}
+            </div>
+          </div>
+          <div>
+            <div class="text-muted text-xs uppercase">Sidecar / SFTP</div>
+            <div class="tabular-mono text-ink mt-1 text-sm">
+              {activeRows.filter((s) => Boolean(s.hasApiToken)).length} sidecar ·{" "}
+              {activeSftpVerifiedServers.length} SFTP
+            </div>
+          </div>
+          <div>
+            <div class="text-muted text-xs uppercase">RCON Ready</div>
+            <div class="tabular-mono text-ink mt-1 text-sm">
+              {fleetRconReadyCount} / {activeRows.length} nodes
+            </div>
+          </div>
+          <div>
+            <div class="text-muted text-xs uppercase">Active Players</div>
+            <div class="tabular-mono text-ink mt-1 text-sm">
+              {fleetPlayerTotal} in-game
+            </div>
+          </div>
+        </section>
+
+        {/* Bulk Fleet Actions */}
+        {(canTest || canDeploy) && activeRows.length > 0 && (
+          <section class="border-border bg-surface flex flex-wrap items-center justify-between gap-3 border px-4 py-3">
+            <div class="text-muted text-xs font-semibold tracking-wider uppercase">
+              Bulk Fleet Actions
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              {canTest && (
+                <form
+                  method="post"
+                  action="/admin/servers"
+                  data-confirm={`Queue connection tests for all ${activeRows.length} active server(s)?`}
+                >
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <input type="hidden" name="action" value="test_all" />
+                  <button
+                    type="submit"
+                    class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                  >
+                    Test All Active ({activeRows.length})
+                  </button>
+                </form>
+              )}
+              {canDeploy && (
+                <form
+                  method="post"
+                  action="/admin/servers"
+                  data-confirm={`Push duel_ranked gametype files to ${activeSftpVerifiedServers.length} active SFTP-verified server(s)?`}
+                  data-confirm-tone="warning"
+                >
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <input type="hidden" name="action" value="deploy_all_duel" />
+                  <input type="hidden" name="runFsRestart" value="true" />
+                  <button
+                    type="submit"
+                    disabled={activeSftpVerifiedServers.length === 0}
+                    class:list={[
+                      "wf-touch-target border px-3 py-1.5 text-xs font-medium",
+                      activeSftpVerifiedServers.length === 0
+                        ? "border-border-control bg-canvas text-muted cursor-not-allowed"
+                        : "border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer",
+                    ]}
+                  >
+                    Push duel_ranked to All ({activeSftpVerifiedServers.length})
+                  </button>
+                </form>
+              )}
+            </div>
+          </section>
+        )}
 
         {/* 1-Click Trust & Pin SSH Key Banner */}
         {canManage && pendingPinCandidates.length > 0 && (
@@ -803,14 +1069,14 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
         )}
 
         <section class="border-border bg-surface overflow-hidden border">
-          <div class="overflow-x-auto">
+          <ScrollTable label="Game servers">
             <table class="wf-table">
               <thead>
                 <tr>
-                  <th class="text-left">Server</th>
-                  <th class="text-left">Live Status</th>
-                  <th class="text-left">Connection Mode</th>
-                  <th class="text-right">Actions</th>
+                  <th scope="col" class="text-left">Server</th>
+                  <th scope="col" class="text-left">Live Status &amp; Heartbeat</th>
+                  <th scope="col" class="text-left">Connection Mode</th>
+                  <th scope="col" class="text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -818,25 +1084,30 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                   <tr>
                     <td colspan={4} class="text-muted py-6 text-center text-sm">
                       No servers registered yet.{" "}
-                      <a href="/admin/servers/connect" class="text-fork underline">
-                        Add your first server &rarr;
-                      </a>
+                      {canManage && (
+                        <a href="/admin/servers/connect" class="text-fork underline">
+                          Add your first server &rarr;
+                        </a>
+                      )}
                     </td>
                   </tr>
                 ) : (
                   serverRows.map((srv) => {
                     const matchCount = matchCountByServer.get(srv.id) ?? 0;
+                    const isRconReady = Boolean(srv.rconHost && srv.hasRconPassword);
                     const canRemoteRestart =
                       srv.isActive &&
                       !srv.archivedAt &&
                       ((auth.env.restartSshEnabled &&
                         srv.sftpEnabled &&
                         Boolean(srv.sftpHostKeyFingerprint)) ||
-                        Boolean(srv.rconHost && srv.hasRconPassword));
+                        isRconReady);
                     const isArchived = Boolean(srv.archivedAt);
+                    const activePlayers = srv.isOnline === true ? (srv.playerCount ?? 0) : 0;
+                    const heartbeat = formatSnapshotAge(srv.polledAt);
 
                     return (
-                      <tr class:list={[isArchived && "opacity-65"]}>
+                      <tr class:list={[isArchived && "opacity-75"]}>
                         <td>
                           <a
                             href={`/admin/servers/${srv.slug}`}
@@ -865,31 +1136,48 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                               <span class="text-ink">
                                 {srv.playerCount ?? 0}/{srv.maxPlayers ?? 0}
                               </span>
-                              <div class="text-dim">{srv.mapName ?? "—"}</div>
+                              <div class="text-dim">
+                                {srv.mapName ?? "—"}
+                                {srv.gametype ? ` · ${srv.gametype}` : ""}
+                              </div>
                             </div>
                           ) : (
-                            <span class="text-dim">OFFLINE</span>
+                            <span class="text-muted">OFFLINE</span>
                           )}
+                          <div class="mt-0.5">
+                            {srv.isActive && !isArchived && heartbeat.isStale ? (
+                              <span class="border-war/70 bg-war/10 text-war border px-1 py-0.25 text-[10px] font-semibold">
+                                STALE &gt; 3m ({heartbeat.label})
+                              </span>
+                            ) : (
+                              <span class="text-dim text-[11px]">{heartbeat.label}</span>
+                            )}
+                          </div>
                         </td>
                         <td class="text-xs">
                           <div class="flex flex-wrap gap-1.5">
                             {srv.hasApiToken && (
-                              <span class="border-positive/50 bg-positive/10 text-positive border px-1.5 py-0.5 text-[11px]">
+                              <span class="border-positive/50 bg-positive/10 text-positive border px-1.5 py-0.5 text-[11px] whitespace-nowrap">
                                 Sidecar Token
                               </span>
                             )}
                             {srv.sftpEnabled && srv.sftpHostKeyFingerprint && (
-                              <span class="border-fork/50 bg-fork/10 text-fork border px-1.5 py-0.5 text-[11px]">
+                              <span class="border-fork/50 bg-fork/10 text-fork border px-1.5 py-0.5 text-[11px] whitespace-nowrap">
                                 SFTP Verified
                               </span>
                             )}
                             {srv.sftpEnabled && !srv.sftpHostKeyFingerprint && (
-                              <span class="border-war/60 bg-war/10 text-war border px-1.5 py-0.5 text-[11px]">
+                              <span class="border-war/60 bg-war/10 text-war border px-1.5 py-0.5 text-[11px] whitespace-nowrap">
                                 Needs Key Pin
                               </span>
                             )}
-                            {!srv.sftpEnabled && !srv.hasApiToken && (
-                              <span class="text-dim">Not linked</span>
+                            {isRconReady && (
+                              <span class="border-positive/50 bg-positive/10 text-positive border px-1.5 py-0.5 text-[11px] whitespace-nowrap">
+                                RCON Ready
+                              </span>
+                            )}
+                            {!srv.sftpEnabled && !srv.hasApiToken && !isRconReady && (
+                              <span class="text-dim whitespace-nowrap">Not linked</span>
                             )}
                           </div>
                         </td>
@@ -897,7 +1185,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                           <div class="flex flex-wrap justify-end gap-1.5">
                             <a
                               href={`/admin/servers/${srv.slug}`}
-                              class="border-fork/60 text-fork hover:bg-fork/10 border px-2.5 py-1 text-xs no-underline hover:no-underline"
+                              class="border-fork/60 text-fork hover:bg-fork/10 wf-touch-target border px-2.5 py-1 text-xs no-underline hover:no-underline"
                             >
                               Manage
                             </a>
@@ -908,7 +1196,8 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                                   method="post"
                                   action="/admin/servers"
                                   class="inline"
-                                  data-confirm={`Restart "${srv.name}"? Any players currently connected will be disconnected.`}
+                                  data-confirm={`Restart "${srv.name}"?${activePlayers > 0 ? ` ${activePlayers} player(s) currently connected will be disconnected.` : " Any players currently connected will be disconnected."}`}
+                                  data-confirm-tone="danger"
                                 >
                                   <input
                                     type="hidden"
@@ -919,7 +1208,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                                   <input type="hidden" name="serverId" value={srv.id} />
                                   <button
                                     type="submit"
-                                    class="border-war/60 bg-war/10 text-war hover:bg-war/20 cursor-pointer border px-2.5 py-1 text-xs font-medium"
+                                    class="border-war/60 bg-war/10 text-war hover:bg-war/20 wf-touch-target cursor-pointer border px-2.5 py-1 text-xs font-medium"
                                   >
                                     Restart
                                   </button>
@@ -929,7 +1218,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                                   type="button"
                                   disabled
                                   title="Self-hosted server — restart is managed by the server host"
-                                  class="border-border bg-canvas text-dim cursor-not-allowed border px-2.5 py-1 text-xs opacity-60"
+                                  class="border-border-control bg-canvas text-muted wf-touch-target cursor-not-allowed border px-2.5 py-1 text-xs"
                                 >
                                   Restart
                                 </button>
@@ -947,7 +1236,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                                 <input type="hidden" name="serverId" value={srv.id} />
                                 <button
                                   type="submit"
-                                  class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2.5 py-1 text-xs"
+                                  class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
                                 >
                                   Test
                                 </button>
@@ -955,7 +1244,17 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                             )}
 
                             {canManage && !isArchived && (
-                              <form method="post" action="/admin/servers" class="inline">
+                              <form
+                                method="post"
+                                action="/admin/servers"
+                                class="inline"
+                                data-confirm={
+                                  srv.isActive
+                                    ? `Retire server "${srv.name}"?${activePlayers > 0 ? ` ${activePlayers} player(s) are currently online.` : ""} Ingestion and SFTP polling will stop immediately.`
+                                    : undefined
+                                }
+                                data-confirm-tone="warning"
+                              >
                                 <input
                                   type="hidden"
                                   name="_csrf"
@@ -974,7 +1273,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                                 />
                                 <button
                                   type="submit"
-                                  class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs"
+                                  class="border-border bg-surface-alt text-muted hover:border-war hover:text-war wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
                                 >
                                   {srv.isActive ? "Retire" : "Enable"}
                                 </button>
@@ -991,6 +1290,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                                     ? `Permanently delete retired server "${srv.name}"? This cannot be undone.`
                                     : `Remove "${srv.name}" from the Servers list? Its ${matchCount} historical matches and ratings will be preserved.`
                                 }
+                                data-confirm-tone="danger"
                               >
                                 <input
                                   type="hidden"
@@ -1006,7 +1306,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                                       ? "Permanently deletes this unused server"
                                       : `Archives server and hides it from this list while keeping its ${matchCount} historical matches`
                                   }
-                                  class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 cursor-pointer border px-2.5 py-1 text-xs"
+                                  class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
                                 >
                                   {matchCount === 0 ? "Delete" : "Remove"}
                                 </button>
@@ -1024,7 +1324,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                                 <input type="hidden" name="serverId" value={srv.id} />
                                 <button
                                   type="submit"
-                                  class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2.5 py-1 text-xs"
+                                  class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
                                 >
                                   Restore
                                 </button>
@@ -1038,7 +1338,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                 )}
               </tbody>
             </table>
-          </div>
+          </ScrollTable>
         </section>
 
         {archivedCount > 0 && (
@@ -1067,7 +1367,18 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                   Push Gametype / Map Updates (SFTP Deploy)
                 </summary>
                 <div class="border-border border-t p-4">
-                  <form method="post" action="/admin/servers" class="space-y-3">
+                  {sftpVerifiedServers.length === 0 ? (
+                    <p class="text-muted text-xs">
+                      No SFTP-verified servers are currently available. Pin an SSH host key fingerprint first.
+                    </p>
+                  ) : null}
+                  <form
+                    method="post"
+                    action="/admin/servers"
+                    data-confirm="Push selected gametype/map files via SFTP to this server?"
+                    data-confirm-tone="warning"
+                    class="space-y-3"
+                  >
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                     <input type="hidden" name="action" value="deploy" />
                     <div class="grid gap-3 sm:grid-cols-2">
@@ -1078,15 +1389,14 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                         <select
                           id="d-srv"
                           name="serverId"
-                          class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                          disabled={sftpVerifiedServers.length === 0}
+                          class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                         >
-                          {activeOrRetiredRows
-                            .filter((s) => s.sftpHostKeyFingerprint)
-                            .map((s) => (
-                              <option value={s.id}>
-                                {s.name} ({s.slug})
-                              </option>
-                            ))}
+                          {sftpVerifiedServers.map((s) => (
+                            <option value={s.id}>
+                              {s.name} ({s.slug})
+                            </option>
+                          ))}
                         </select>
                       </div>
                       <div>
@@ -1096,7 +1406,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                         <select
                           id="d-gt"
                           name="gametypeVariant"
-                          class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                          class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                         >
                           <option value="duel_ranked">duel_ranked (latest)</option>
                           <option value="">Skip gametype files</option>
@@ -1111,7 +1421,7 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                         id="d-cfg"
                         name="configFiles"
                         placeholder="ranked_duel_items.cfg"
-                        class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-xs"
+                        class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-xs"
                       />
                     </div>
                     {r2Pk3Maps.length > 0 && (
@@ -1121,12 +1431,11 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                         </div>
                         <div class="flex flex-wrap gap-3 text-xs">
                           {r2Pk3Maps.map((mp) => (
-                            <label class="text-ink flex items-center gap-1.5">
+                            <label class="wf-check-target text-ink">
                               <input
                                 type="checkbox"
                                 name="mapSlugs"
                                 value={mp.slug}
-                                class="accent-fork"
                               />
                               <span class="tabular-mono">{mp.slug}</span>
                             </label>
@@ -1134,9 +1443,26 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                         </div>
                       </div>
                     )}
+                    <label class="wf-check-target text-muted text-xs">
+                      <input
+                        type="checkbox"
+                        name="runFsRestart"
+                        value="true"
+                        checked
+                      />
+                      <span>
+                        Run <code>fs_restart</code> after upload (auto-reloads when server is empty)
+                      </span>
+                    </label>
                     <button
                       type="submit"
-                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                      disabled={sftpVerifiedServers.length === 0}
+                      class:list={[
+                        "wf-touch-target border px-4 py-1.5 text-sm font-medium",
+                        sftpVerifiedServers.length === 0
+                          ? "border-border-control bg-canvas text-muted cursor-not-allowed"
+                          : "border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer",
+                      ]}
                     >
                       Push Updates
                     </button>
@@ -1150,10 +1476,19 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                 Advanced: Manual Server Form &amp; RCON Credentials
               </summary>
               <div class="border-border grid gap-6 border-t p-4 lg:grid-cols-2">
-                <form method="post" action="/admin/servers" class="space-y-3">
+                <form
+                  method="post"
+                  action="/admin/servers"
+                  data-server-upsert-form
+                  data-existing-slugs={JSON.stringify(activeOrRetiredRows.map((s) => s.slug))}
+                  class="space-y-3"
+                >
                   <div class="text-ink text-xs font-semibold uppercase">
                     Manual Add / Update Server
                   </div>
+                  <p class="text-dim text-xs">
+                    Entering an existing slug overwrites its settings and unarchives it if archived.
+                  </p>
                   <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                   <input type="hidden" name="action" value="upsert" />
                   <div class="grid gap-2 sm:grid-cols-2">
@@ -1229,14 +1564,34 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                     <input type="hidden" name="action" value="pin_fingerprint" />
                     <div class="grid gap-2 sm:grid-cols-2">
-                      <select name="serverId" class="border-border bg-canvas text-ink border px-2 py-1 text-sm">
-                        {activeOrRetiredRows.map((s) => (
-                          <option value={s.id}>{s.slug}</option>
-                        ))}
-                      </select>
-                      <input name="fingerprint" required placeholder="SHA256:..." class="border-border bg-canvas text-ink border px-2 py-1 text-xs" />
+                      <div>
+                        <label for="pin-srv" class="text-muted block text-xs">
+                          Server
+                        </label>
+                        <select
+                          id="pin-srv"
+                          name="serverId"
+                          class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                        >
+                          {activeOrRetiredRows.map((s) => (
+                            <option value={s.id}>{s.slug}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label for="pin-fp" class="text-muted block text-xs">
+                          SSH Host-Key Fingerprint
+                        </label>
+                        <input
+                          id="pin-fp"
+                          name="fingerprint"
+                          required
+                          placeholder="SHA256:..."
+                          class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                        />
+                      </div>
                     </div>
-                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs">
+                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1 text-xs">
                       Pin SSH Fingerprint
                     </button>
                   </form>
@@ -1248,18 +1603,46 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                     <input type="hidden" name="action" value="set_rcon_secret" />
                     <div class="grid gap-2 sm:grid-cols-2">
-                      <select name="serverId" class="border-border bg-canvas text-ink border px-2 py-1 text-sm">
-                        {activeOrRetiredRows.map((s) => (
-                          <option value={s.id}>{s.slug}</option>
-                        ))}
-                      </select>
-                      <input name="rconPassword" type="password" autocomplete="new-password" placeholder="New RCON password" class="border-border bg-canvas text-ink border px-2 py-1 text-sm" />
+                      <div>
+                        <label for="rcon-srv" class="text-muted block text-xs">
+                          Server
+                        </label>
+                        <select
+                          id="rcon-srv"
+                          name="serverId"
+                          class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                        >
+                          {activeOrRetiredRows.map((s) => (
+                            <option value={s.id}>{s.slug}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label for="rcon-pw" class="text-muted block text-xs">
+                          New RCON Password
+                        </label>
+                        <input
+                          id="rcon-pw"
+                          name="rconPassword"
+                          type="password"
+                          autocomplete="new-password"
+                          placeholder="New RCON password"
+                          class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                        />
+                      </div>
                     </div>
-                    <div class="flex items-center gap-3">
-                      <button type="submit" class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3 py-1 text-xs font-medium">
+                    <div class="flex flex-wrap items-center gap-3">
+                      <button type="submit" class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3 py-1 text-xs font-medium">
                         Save RCON Password
                       </button>
-                      <button type="submit" name="clear" value="true" class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-3 py-1 text-xs">
+                      <button
+                        type="submit"
+                        name="clear"
+                        value="true"
+                        data-confirm="Clear the encrypted RCON password for the selected server? Live RCON controls will be disabled until re-configured."
+                        data-confirm-tone="danger"
+                        class="border-negative/60 text-negative hover:bg-negative/10 wf-touch-target cursor-pointer border px-3 py-1 text-xs"
+                      >
                         Clear Password
                       </button>
                     </div>
@@ -1275,16 +1658,17 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
             <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
               Recent Server Activity
             </h2>
-            <div class="border-border bg-surface overflow-x-auto border">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">Action</th>
-                    <th class="text-left">Status</th>
-                    <th class="text-left">Summary</th>
-                    <th class="text-right">Time</th>
-                  </tr>
-                </thead>
+            <div class="border-border bg-surface overflow-hidden border">
+              <ScrollTable label="Recent server activity">
+                <table class="wf-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="text-left">Action</th>
+                      <th scope="col" class="text-left">Status</th>
+                      <th scope="col" class="text-left">Summary</th>
+                      <th scope="col" class="text-right">Time</th>
+                    </tr>
+                  </thead>
                 <tbody>
                   {recentServerJobs.map((j) => {
                     const view = formatAdminJobSummary(j);
@@ -1335,7 +1719,8 @@ const activeOrRetiredRows = serverRows.filter((s) => !s.archivedAt);
                     );
                   })}
                 </tbody>
-              </table>
+                </table>
+              </ScrollTable>
             </div>
           </section>
         )}

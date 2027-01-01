@@ -9,6 +9,7 @@ const JOB_TYPE_LABELS: Readonly<Record<string, string>> = {
   "asset.sync_maps_r2": "R2 Map Sync",
   "rating.recalculate": "Rating Replay",
   "xp.recalculate": "XP Replay",
+  "player.merge": "Player Account Merge",
   "match.ingest_manual": "Match Import",
   "server.test": "Connection Test",
   "server.deploy": "SFTP Asset Push",
@@ -197,6 +198,25 @@ export function formatAdminJobSummary(job: {
       const status = typeof res.status === "string" ? res.status : "done";
       const id = res.matchId ? ` (#${res.matchId})` : "";
       return { label, summary: `Match ${status}${id}` };
+    }
+
+    case "player.merge": {
+      const params = job.paramsJson ?? {};
+      const altId = typeof params.altSteamId === "string" ? params.altSteamId : "alt";
+      const primaryId =
+        typeof params.primarySteamId === "string" ? params.primarySteamId : "primary";
+      const matchesMoved =
+        typeof res.matchesMoved === "number" ? res.matchesMoved : 0;
+      const cupRegsMoved =
+        typeof res.cupRegistrationsMoved === "number"
+          ? res.cupRegistrationsMoved
+          : 0;
+      const matchesReplayed =
+        typeof res.matchesReplayed === "number" ? res.matchesReplayed : 0;
+      return {
+        label,
+        summary: `Merged ${altId} -> ${primaryId} (${matchesMoved} matches, ${cupRegsMoved} cup regs, ${matchesReplayed} replayed)`,
+      };
     }
 
     default:

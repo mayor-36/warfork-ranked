@@ -1,8 +1,15 @@
 ---
-import { asc, eq } from "drizzle-orm";
-import { adminUsers } from "@warfork-ranked/db";
-import { ADMIN_ROLES, adminUserUpsertSchema } from "@warfork-ranked/shared";
+import { asc, eq, inArray } from "drizzle-orm";
+import { adminUsers, players } from "@warfork-ranked/db";
+import {
+  ADMIN_PERMISSIONS,
+  ADMIN_ROLES,
+  ROLE_PERMISSIONS,
+  adminUserUpsertSchema,
+  stripWarforkColors,
+} from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import ScrollTable from "../../../components/ScrollTable.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import {
@@ -136,12 +143,39 @@ const staffRows = auth.ok
   ? await auth.db.select().from(adminUsers).orderBy(asc(adminUsers.steamId))
   : [];
 const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
+const allStaffAndOwnerIds = Array.from(
+  new Set([...envOwners, ...staffRows.map((s) => s.steamId)]),
+);
+const linkedPlayers =
+  auth.ok && allStaffAndOwnerIds.length > 0
+    ? await auth.db
+        .select({
+          steamId: players.steamId,
+          latestName: players.latestName,
+        })
+        .from(players)
+        .where(inArray(players.steamId, allStaffAndOwnerIds))
+    : [];
+const playerNameBySteamId = new Map(
+  linkedPlayers.map((p) => [
+    p.steamId,
+    p.latestName ? stripWarforkColors(p.latestName) : null,
+  ]),
+);
+const existingStaffMap = Object.fromEntries(
+  staffRows.map((s) => [s.steamId, { role: s.role, isActive: s.isActive }]),
+);
 ---
 
 <AdminLayout title="Staff & Roles" session={auth.session}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        requiredRole="owner"
+        hasSession={Boolean(auth.session)}
+      />
     ) : (
       <div class="space-y-6">
         <div class="border-border border-b pb-3">
@@ -159,11 +193,14 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
             Bootstrap Owners (ADMIN_OWNER_STEAM_IDS — Immutable)
           </h2>
           <div class="mt-2 flex flex-wrap gap-2">
-            {envOwners.map((id) => (
-              <span class="tabular-mono border-fork/50 bg-canvas text-fork border px-2.5 py-1 text-xs">
-                {id} (owner)
-              </span>
-            ))}
+            {envOwners.map((id) => {
+              const playerName = playerNameBySteamId.get(id);
+              return (
+                <span class="tabular-mono border-fork/50 bg-canvas text-fork border px-2.5 py-1 text-xs">
+                  {playerName ? `${playerName} (${id})` : id} (owner)
+                </span>
+              );
+            })}
           </div>
         </section>
 
@@ -171,9 +208,37 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
           <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
             Add / Update Staff Member
           </h2>
+          <div class="relative mt-3 max-w-md">
+            <label for="u-player-search" class="text-muted block text-xs">
+              Search Player by Name or SteamID64
+            </label>
+            <input
+              id="u-player-search"
+              type="search"
+              autocomplete="off"
+              data-wf-combobox
+              data-search-url="/admin/moderation/players"
+              data-target-input="u-steam"
+              data-results-id="u-player-results"
+              data-status-id="u-player-status"
+              placeholder="Search name or 7656119..."
+              class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2.5 py-1.5 text-sm"
+            />
+            <div
+              id="u-player-results"
+              hidden
+              class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
+            ></div>
+            <div id="u-player-status" role="status" aria-live="polite" class="sr-only"></div>
+          </div>
+
           <form
+            id="staff-upsert-form"
             method="post"
             action="/admin/users"
+            data-staff-upsert-form
+            data-existing-staff={JSON.stringify(existingStaffMap)}
+            data-confirm="Save staff account changes?"
             class="mt-3 grid gap-3 sm:grid-cols-12 sm:items-end"
           >
             <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
@@ -187,7 +252,7 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
                 name="steamId"
                 required
                 placeholder="7656119..."
-                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2.5 py-1.5 text-sm"
               />
             </div>
             <div class="sm:col-span-2">
@@ -197,7 +262,7 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
               <select
                 id="u-role"
                 name="role"
-                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2.5 py-1.5 text-sm"
               >
                 {ADMIN_ROLES.map((r) => (
                   <option value={r}>{r}</option>
@@ -213,12 +278,13 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
                 name="label"
                 maxlength={120}
                 placeholder="Staff note"
-                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                class="border-border bg-canvas text-ink wf-control mt-1 w-full border px-2.5 py-1.5 text-sm"
               />
             </div>
             <div class="sm:col-span-1">
-              <label class="text-muted flex items-center gap-1.5 pb-1.5 text-xs">
+              <label class="text-muted wf-check-target flex items-center gap-1.5 pb-1.5 text-xs">
                 <input
+                  id="u-active"
                   type="checkbox"
                   name="isActive"
                   value="true"
@@ -231,7 +297,7 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
             <div class="sm:col-span-2">
               <button
                 type="submit"
-                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 w-full cursor-pointer border px-3 py-1.5 text-sm font-medium"
+                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-control w-full cursor-pointer border px-3 py-1.5 text-sm font-medium"
               >
                 Save User
               </button>
@@ -239,16 +305,16 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
           </form>
         </section>
 
-        <section class="border-border bg-surface overflow-hidden border">
+        <ScrollTable label="Admin staff accounts" class="border-border bg-surface border">
           <table class="wf-table">
             <thead>
               <tr>
-                <th class="text-left">SteamID64</th>
-                <th class="text-left">Role</th>
-                <th class="text-left">Label</th>
-                <th class="text-left">Status</th>
-                <th class="text-left">Updated</th>
-                <th class="text-right">Action</th>
+                <th scope="col" class="text-left">SteamID64</th>
+                <th scope="col" class="text-left">Role</th>
+                <th scope="col" class="text-left">Label</th>
+                <th scope="col" class="text-left">Status</th>
+                <th scope="col" class="text-left">Updated</th>
+                <th scope="col" class="text-right">Action</th>
               </tr>
             </thead>
             <tbody>
@@ -261,9 +327,15 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
               ) : (
                 staffRows.map((u) => {
                   const isEnvOwner = auth.env.adminOwnerSteamIds.has(u.steamId);
+                  const playerName = playerNameBySteamId.get(u.steamId);
                   return (
                     <tr>
-                      <td class="tabular-mono text-ink text-xs">{u.steamId}</td>
+                      <td class="tabular-mono text-ink text-xs">
+                        <div>{u.steamId}</div>
+                        {playerName && (
+                          <div class="text-dim font-sans">{playerName}</div>
+                        )}
+                      </td>
                       <td class="tabular-mono text-fork text-xs uppercase">
                         {isEnvOwner ? "owner (env)" : u.role}
                       </td>
@@ -279,28 +351,52 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
                         {formatUtcTimestamp(u.updatedAt)}
                       </td>
                       <td class="text-right">
-                        {!isEnvOwner && (
-                          <form method="post" action="/admin/users" class="inline">
-                            <input
-                              type="hidden"
-                              name="_csrf"
-                              value={auth.session.csrfToken}
-                            />
-                            <input type="hidden" name="action" value="toggle_active" />
-                            <input type="hidden" name="steamId" value={u.steamId} />
-                            <input
-                              type="hidden"
-                              name="nextActive"
-                              value={u.isActive ? "false" : "true"}
-                            />
-                            <button
-                              type="submit"
-                              class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs"
-                            >
-                              {u.isActive ? "Revoke" : "Restore"}
-                            </button>
-                          </form>
-                        )}
+                        <div class="flex flex-wrap justify-end gap-1.5">
+                          {!isEnvOwner && (
+                            <>
+                              <button
+                                type="button"
+                                data-edit-staff-steamid={u.steamId}
+                                data-edit-staff-role={u.role}
+                                data-edit-staff-label={u.label ?? ""}
+                                data-edit-staff-active={u.isActive ? "true" : "false"}
+                                class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork cursor-pointer border px-2.5 py-1 text-xs"
+                              >
+                                Edit
+                              </button>
+                              <form
+                                method="post"
+                                action="/admin/users"
+                                class="inline"
+                                data-confirm={
+                                  u.isActive
+                                    ? `Revoke admin access for ${u.steamId} (${u.label ?? u.role}) and terminate all active sessions?`
+                                    : `Restore admin access for ${u.steamId} (${u.role})?`
+                                }
+                                data-confirm-tone={u.isActive ? "danger" : "default"}
+                              >
+                                <input
+                                  type="hidden"
+                                  name="_csrf"
+                                  value={auth.session.csrfToken}
+                                />
+                                <input type="hidden" name="action" value="toggle_active" />
+                                <input type="hidden" name="steamId" value={u.steamId} />
+                                <input
+                                  type="hidden"
+                                  name="nextActive"
+                                  value={u.isActive ? "false" : "true"}
+                                />
+                                <button
+                                  type="submit"
+                                  class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs"
+                                >
+                                  {u.isActive ? "Revoke" : "Restore"}
+                                </button>
+                              </form>
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -308,7 +404,48 @@ const envOwners = auth.ok ? [...auth.env.adminOwnerSteamIds] : [];
               )}
             </tbody>
           </table>
-        </section>
+        </ScrollTable>
+
+        <details class="border-border bg-surface border p-4">
+          <summary class="text-ink cursor-pointer text-sm font-semibold tracking-wider uppercase">
+            Role Permissions Matrix
+          </summary>
+          <p class="text-dim mt-1 text-xs">
+            Effective capabilities enforced across all Admin Console endpoints from
+            <code>ROLE_PERMISSIONS</code>.
+          </p>
+          <ScrollTable label="Role permissions matrix" class="border-border mt-3 border">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th scope="col" class="text-left">Permission</th>
+                  {ADMIN_ROLES.map((role) => (
+                    <th scope="col" class="text-center uppercase">{role}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {ADMIN_PERMISSIONS.map((perm) => (
+                  <tr>
+                    <td class="tabular-mono text-ink text-xs">{perm}</td>
+                    {ADMIN_ROLES.map((role) => {
+                      const allowed = ROLE_PERMISSIONS[role].includes(perm);
+                      return (
+                        <td class="text-center text-xs">
+                          {allowed ? (
+                            <span class="text-positive font-semibold" aria-label="Allowed">&#10003;</span>
+                          ) : (
+                            <span class="text-dim" aria-label="Denied">&mdash;</span>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </ScrollTable>
+        </details>
       </div>
     )
   }

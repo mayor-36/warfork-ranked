@@ -55,6 +55,7 @@ import {
   type SlurRuleLike,
 } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import ScrollTable from "../../../components/ScrollTable.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import {
@@ -70,6 +71,70 @@ import {
   formatUtcTimestamp,
   sanitizeSearchQuery,
 } from "../../../lib/format.js";
+
+const MODERATION_TABS = ["bans", "names", "profiles", "smurfs", "events"] as const;
+type ModerationTab = (typeof MODERATION_TABS)[number];
+
+function resolveModerationTab(searchParams: URLSearchParams): ModerationTab {
+  const raw = searchParams.get("tab")?.trim().toLowerCase() ?? "";
+  if ((MODERATION_TABS as readonly string[]).includes(raw)) {
+    return raw as ModerationTab;
+  }
+  if (searchParams.get("inspectSteamId")?.trim()) {
+    return "profiles";
+  }
+  if (
+    searchParams.get("eventType")?.trim() ||
+    searchParams.get("serverId")?.trim() ||
+    searchParams.get("eventSteamId")?.trim() ||
+    searchParams.get("since")?.trim()
+  ) {
+    return "events";
+  }
+  return "bans";
+}
+
+function buildModerationReturnPath(
+  formData: FormData,
+  fallbackTab: ModerationTab,
+  extraParams?: Record<string, string | undefined>,
+  hash?: string,
+): string {
+  const rawTab = formString(formData, "returnTab");
+  const tab: ModerationTab = (MODERATION_TABS as readonly string[]).includes(rawTab)
+    ? (rawTab as ModerationTab)
+    : fallbackTab;
+  const qs = new URLSearchParams({ tab });
+
+  if (tab === "bans") {
+    const banStatus = formString(formData, "returnBanStatus");
+    const q = formString(formData, "returnQ");
+    if (banStatus && banStatus !== "active") qs.set("banStatus", banStatus);
+    if (q) qs.set("q", q);
+  } else if (tab === "events") {
+    const eventType = formString(formData, "returnEventType");
+    const serverId = formString(formData, "returnServerId");
+    const eventSteamId = formString(formData, "returnEventSteamId");
+    const since = formString(formData, "returnSince");
+    if (eventType) qs.set("eventType", eventType);
+    if (serverId) qs.set("serverId", serverId);
+    if (eventSteamId) qs.set("eventSteamId", eventSteamId);
+    if (since) qs.set("since", since);
+  } else if (tab === "profiles" || tab === "smurfs") {
+    const inspect = formString(formData, "returnInspectSteamId");
+    if (inspect) qs.set("inspectSteamId", inspect);
+  }
+
+  if (extraParams) {
+    for (const [k, v] of Object.entries(extraParams)) {
+      if (v !== undefined && v !== "") {
+        qs.set(k, v);
+      }
+    }
+  }
+
+  return `/admin/moderation?${qs.toString()}${hash ? `#${hash}` : ""}`;
+}
 
 const auth = await requireAdminAuth(Astro, "players:moderate");
 if (!auth.ok) {
@@ -179,17 +244,38 @@ if (Astro.request.method === "POST") {
     return new Response(auth.reason, { status: auth.status });
   }
 
+  let fallbackTab: ModerationTab = resolveModerationTab(Astro.url.searchParams);
+  let capturedFormData: FormData | null = null;
   try {
     const formData = await Astro.request.formData();
+    capturedFormData = formData;
     assertValidFormCsrf(auth.session, formData);
     const action = formString(formData, "action");
     const ip = getAdminClientIp(Astro, auth.env);
 
+    if (action === "ban" || action === "ban_update" || action === "unban") {
+      fallbackTab = "bans";
+    } else if (action === "moderation_upsert") {
+      fallbackTab = "names";
+    } else if (
+      action === "profile_clear" ||
+      action === "profile_locks" ||
+      action === "discord_unlink"
+    ) {
+      fallbackTab = "profiles";
+    } else if (action === "merge_accounts" || action === "unlink_account") {
+      fallbackTab = "smurfs";
+    }
+
     if (action === "ban") {
+      const rawCustomExpires = formString(formData, "customExpiresAt");
+      const normalizedCustomExpires = rawCustomExpires
+        ? parseUtcDateInput(rawCustomExpires)?.toISOString() ?? null
+        : null;
       const parsed = playerBanCreateSchema.parse({
         steamId: formString(formData, "steamId"),
         durationPreset: formString(formData, "durationPreset") || "permanent",
-        expiresAt: formString(formData, "customExpiresAt") || null,
+        expiresAt: normalizedCustomExpires,
         hideProfile: formBoolean(formData, "hideProfile"),
         obscureName: formBoolean(formData, "obscureName"),
         displayNameOverride: formString(formData, "displayNameOverride") || null,
@@ -280,22 +366,24 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/moderation", {
+      return redirectWithStatus(buildModerationReturnPath(formData, "bans"), {
         notice: `Banned SteamID ${parsed.steamId} (${expiresAt ? `expires ${formatUtcTimestamp(expiresAt)}` : "permanent"}).`,
       });
     }
 
     if (action === "ban_update") {
       const banId = Number.parseInt(formString(formData, "banId"), 10);
+      const rawExp = formString(formData, "expiresAt");
+      const parsedExp = rawExp ? parseUtcDateInput(rawExp) : null;
       const parsed = playerBanUpdateSchema.parse({
         banId,
-        expiresAt: formString(formData, "expiresAt") || null,
+        expiresAt: parsedExp ? parsedExp.toISOString() : null,
         hideProfile: formBoolean(formData, "hideProfile"),
         reason: formString(formData, "reason") || null,
         adminNote: formString(formData, "adminNote") || null,
       });
 
-      const expiresAt = parseUtcDateInput(parsed.expiresAt);
+      const expiresAt = parsedExp;
       if (expiresAt !== null && expiresAt.getTime() <= Date.now()) {
         throw new Error(
           "Ban expiration must be a future UTC date/time (or leave blank for permanent).",
@@ -340,7 +428,7 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/moderation", {
+      return redirectWithStatus(buildModerationReturnPath(formData, "bans"), {
         notice: `Updated ban #${updated[0].id} for ${updated[0].steamId}.`,
       });
     }
@@ -381,17 +469,19 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/moderation", {
+      return redirectWithStatus(buildModerationReturnPath(formData, "bans"), {
         notice: `Unbanned SteamID ${updated[0].steamId} (ban #${updated[0].id} revoked).`,
       });
     }
 
     if (action === "moderation_upsert") {
+      const clearNote = formBoolean(formData, "clearNote");
+      const rawNote = formString(formData, "note");
       const parsed = playerModerationUpsertSchema.parse({
         steamId: formString(formData, "steamId"),
         obscureName: formBoolean(formData, "obscureName"),
         displayNameOverride: formString(formData, "displayNameOverride") || null,
-        note: formString(formData, "note") || null,
+        note: rawNote || null,
       });
 
       if (parsed.displayNameOverride) {
@@ -399,13 +489,24 @@ if (Astro.request.method === "POST") {
       }
 
       const now = new Date();
+      const existingRows = await auth.db
+        .select({ note: playerModeration.note })
+        .from(playerModeration)
+        .where(eq(playerModeration.steamId, parsed.steamId))
+        .limit(1);
+      const effectiveNote = clearNote
+        ? null
+        : rawNote.length > 0
+          ? parsed.note
+          : (existingRows[0]?.note ?? null);
+
       await auth.db
         .insert(playerModeration)
         .values({
           steamId: parsed.steamId,
           obscureName: parsed.obscureName,
           displayNameOverride: parsed.displayNameOverride,
-          note: parsed.note,
+          note: effectiveNote,
           updatedBySteamId: auth.session.steamId,
           updatedAt: now,
         })
@@ -414,7 +515,7 @@ if (Astro.request.method === "POST") {
           set: {
             obscureName: parsed.obscureName,
             displayNameOverride: parsed.displayNameOverride,
-            note: parsed.note,
+            note: effectiveNote,
             updatedBySteamId: auth.session.steamId,
             updatedAt: now,
           },
@@ -426,11 +527,11 @@ if (Astro.request.method === "POST") {
         action: "player.moderation_update",
         targetType: "player",
         targetId: parsed.steamId,
-        payload: parsed,
+        payload: { ...parsed, note: effectiveNote, clearNote },
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/moderation", {
+      return redirectWithStatus(buildModerationReturnPath(formData, "names"), {
         notice: `Updated name obscuring for ${parsed.steamId} (obscure=${parsed.obscureName}).`,
       });
     }
@@ -565,7 +666,12 @@ if (Astro.request.method === "POST") {
       }
 
       return redirectWithStatus(
-        `/admin/moderation?inspectSteamId=${encodeURIComponent(parsed.steamId)}#profile-discord-section`,
+        buildModerationReturnPath(
+          formData,
+          "profiles",
+          { inspectSteamId: parsed.steamId },
+          "profile-discord-section",
+        ),
         {
           notice: `Updated profile moderation (${summaryParts.join("; ")}) for ${parsed.steamId}.`,
         },
@@ -632,7 +738,12 @@ if (Astro.request.method === "POST") {
       });
 
       return redirectWithStatus(
-        `/admin/moderation?inspectSteamId=${encodeURIComponent(parsed.steamId)}#profile-discord-section`,
+        buildModerationReturnPath(
+          formData,
+          "profiles",
+          { inspectSteamId: parsed.steamId },
+          "profile-discord-section",
+        ),
         {
           notice: `Updated profile locks for ${parsed.steamId} (socials=${parsed.lockSocials}, profile=${parsed.lockProfile}).`,
         },
@@ -678,7 +789,12 @@ if (Astro.request.method === "POST") {
           : "";
 
       return redirectWithStatus(
-        `/admin/moderation?inspectSteamId=${encodeURIComponent(parsed.steamId)}#profile-discord-section`,
+        buildModerationReturnPath(
+          formData,
+          "profiles",
+          { inspectSteamId: parsed.steamId },
+          "profile-discord-section",
+        ),
         {
           notice:
             unlinkResult.status === "unlinked"
@@ -986,9 +1102,17 @@ if (Astro.request.method === "POST") {
       if (altBannedNow) extras.push("alt SteamID banned");
       const extraNote = extras.length > 0 ? ` (${extras.join(", ")}).` : ".";
 
-      return redirectWithStatus("/admin/moderation#merge-accounts-section", {
-        notice: `Queued account merge job #${queuedJob?.id ?? "?"}: ${altSteamId} -> ${primarySteamId}${extraNote} Matches, cup entries, ratings, achievements, and XP are being recalculated.`,
-      });
+      return redirectWithStatus(
+        buildModerationReturnPath(
+          formData,
+          "smurfs",
+          undefined,
+          "merge-accounts-section",
+        ),
+        {
+          notice: `Queued account merge job #${queuedJob?.id ?? "?"}: ${altSteamId} -> ${primarySteamId}${extraNote} Matches, cup entries, ratings, achievements, and XP are being recalculated.`,
+        },
+      );
     }
 
     if (action === "unlink_account") {
@@ -1020,14 +1144,25 @@ if (Astro.request.method === "POST") {
         ipAddress: ip,
       });
 
-      return redirectWithStatus("/admin/moderation#merge-accounts-section", {
-        notice: `Unlinked ${parsed.altSteamId} from ${prevPrimary}. Future matches and /players/${parsed.altSteamId} will no longer redirect (already-merged historical matches remain on ${prevPrimary}).`,
-      });
+      return redirectWithStatus(
+        buildModerationReturnPath(
+          formData,
+          "smurfs",
+          undefined,
+          "merge-accounts-section",
+        ),
+        {
+          notice: `Unlinked ${parsed.altSteamId} from ${prevPrimary}. Future matches and /players/${parsed.altSteamId} will no longer redirect (already-merged historical matches remain on ${prevPrimary}).`,
+        },
+      );
     }
 
     throw new Error(`Unknown action "${action}".`);
   } catch (err: unknown) {
-    return redirectWithStatus("/admin/moderation", {
+    const errPath = capturedFormData
+      ? buildModerationReturnPath(capturedFormData, fallbackTab)
+      : `/admin/moderation?tab=${fallbackTab}`;
+    return redirectWithStatus(errPath, {
       error: err instanceof Error ? err.message : String(err),
     });
   }
@@ -1035,6 +1170,7 @@ if (Astro.request.method === "POST") {
 
 // Query filters
 const params = Astro.url.searchParams;
+const activeTab = resolveModerationTab(params);
 const banStatusFilter = params.get("banStatus")?.trim() || "active";
 const banSearch = sanitizeSearchQuery(params.get("q"));
 const prefillSteamId = params.get("banSteamId")?.trim() || "";
@@ -1116,6 +1252,7 @@ const [
   activeBanSteamRows,
   priorityClientSettingsRes,
   recentClientSettingsRes,
+  totalClientSettingsPlayersRes,
   accountLinkRows,
   recentMergeJobs,
 ] = auth.ok
@@ -1302,6 +1439,9 @@ const [
         ORDER BY latest."collectedAt" DESC
         LIMIT 250
       `),
+      auth.db.execute(sql`
+        SELECT COUNT(DISTINCT steam_id)::int AS total FROM player_client_settings
+      `),
       auth.db
         .select({
           altSteamId: playerAccountLinks.altSteamId,
@@ -1332,7 +1472,7 @@ const [
         .orderBy(desc(adminJobs.createdAt))
         .limit(15),
     ])
-  : [[], [], [], [], [], [], [], [], [], [], [], [], [], null, null, [], []];
+  : [[], [], [], [], [], [], [], [], [], [], [], [], [], null, null, null, [], []];
 
 interface ClientSettingsQueryRow {
   steamId: string;
@@ -1451,6 +1591,12 @@ const inspectedCountrySummary = inspectedProfileCountry
       ? `${inspectedSteamCountry} (inherited from Steam)`
       : "—";
 
+const totalClientSettingsPlayers =
+  Number(
+    extractExecuteRows<{ total: number }>(totalClientSettingsPlayersRes)[0]?.total ?? 0,
+  ) || latestClientSettingsBySteam.size;
+const isClientSettingsTruncated = totalClientSettingsPlayers > 250;
+
 const banSteamIds = banRows.map((b) => b.steamId);
 const banModLookupRows =
   auth.ok && banSteamIds.length > 0
@@ -1477,9 +1623,13 @@ const nowMs = Date.now();
 <AdminLayout title="Player Moderation" session={auth.session}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        hasSession={Boolean(auth.session)}
+      />
     ) : (
-      <div class="space-y-8">
+      <div class="space-y-6">
         <div class="border-border flex flex-wrap items-center justify-between gap-3 border-b pb-3">
           <div>
             <h1 class="text-ink text-xl font-semibold tracking-tight">
@@ -1492,12 +1642,66 @@ const nowMs = Date.now();
           </div>
           <a
             href="/admin/slurs"
-            class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+            class="border-border bg-surface text-muted hover:border-fork hover:text-fork wf-touch-target border px-3 py-1.5 text-xs no-underline hover:no-underline"
           >
             Manage Slur Filter &rarr;
           </a>
         </div>
 
+        <nav aria-label="Moderation sections" class="wf-subtabs">
+          <a
+            href="/admin/moderation?tab=bans"
+            aria-current={activeTab === "bans" ? "page" : undefined}
+            class="wf-subtab"
+          >
+            <span>Bans</span>
+            <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.25 text-[11px]">
+              {banRows.length}
+            </span>
+          </a>
+          <a
+            href="/admin/moderation?tab=names"
+            aria-current={activeTab === "names" ? "page" : undefined}
+            class="wf-subtab"
+          >
+            <span>Name Obscuring</span>
+            <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.25 text-[11px]">
+              {moderationRows.length}
+            </span>
+          </a>
+          <a
+            href="/admin/moderation?tab=profiles"
+            aria-current={activeTab === "profiles" ? "page" : undefined}
+            class="wf-subtab"
+          >
+            <span>Profiles &amp; Discord</span>
+          </a>
+          <a
+            href="/admin/moderation?tab=smurfs"
+            aria-current={activeTab === "smurfs" ? "page" : undefined}
+            class="wf-subtab"
+          >
+            <span>Smurfs &amp; Merge</span>
+            {fingerprintMatches.length > 0 && (
+              <span class="border-war/70 bg-war/15 text-war tabular-mono border px-1.5 py-0.25 text-[11px]">
+                {fingerprintMatches.length}
+              </span>
+            )}
+          </a>
+          <a
+            href="/admin/moderation?tab=events"
+            aria-current={activeTab === "events" ? "page" : undefined}
+            class="wf-subtab"
+          >
+            <span>Event Log</span>
+            <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.25 text-[11px]">
+              {eventRows.length}
+            </span>
+          </a>
+        </nav>
+
+        {activeTab === "bans" && (
+        <div class="space-y-6">
         {/* 1. Ban Player Form */}
         <section id="ban-player-section" class="border-border bg-surface border p-4">
           <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
@@ -1516,23 +1720,36 @@ const nowMs = Date.now();
               id="ban-player-search"
               type="search"
               autocomplete="off"
-              data-player-search-input
+              data-wf-combobox
+              data-search-url="/admin/moderation/players"
+              data-target-input="ban-steam-id"
+              data-results-id="ban-player-results"
+              data-status-id="ban-player-status"
               placeholder="Type player name or SteamID64..."
-              class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+              class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
             />
             <div
-              data-player-search-results
-              class="border-border bg-surface absolute z-20 mt-1 hidden max-h-56 w-full overflow-y-auto border shadow-lg"
+              id="ban-player-results"
+              hidden
+              class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
             />
+            <div id="ban-player-status" role="status" aria-live="polite" class="sr-only"></div>
           </div>
 
           <form
+            id="ban-player-form"
             method="post"
             action="/admin/moderation"
+            data-ban-form
+            data-confirm="Issue permanent ban?"
+            data-confirm-tone="danger"
             class="mt-3 grid gap-3 sm:grid-cols-12"
           >
             <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
             <input type="hidden" name="action" value="ban" />
+            <input type="hidden" name="returnTab" value="bans" />
+            <input type="hidden" name="returnBanStatus" value={banStatusFilter} />
+            <input type="hidden" name="returnQ" value={banSearch} />
 
             <div class="sm:col-span-4">
               <label for="ban-steam-id" class="text-muted block text-xs">
@@ -1544,7 +1761,7 @@ const nowMs = Date.now();
                 required
                 value={prefillSteamId}
                 placeholder="7656119..."
-                class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
               />
             </div>
 
@@ -1556,7 +1773,7 @@ const nowMs = Date.now();
                 id="ban-duration"
                 name="durationPreset"
                 data-ban-duration-select
-                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
               >
                 <option value="permanent">Permanent</option>
                 <option value="24h">24 hours</option>
@@ -1569,14 +1786,15 @@ const nowMs = Date.now();
 
             <div class="hidden sm:col-span-4" data-ban-custom-expires>
               <label for="ban-custom-expires" class="text-muted block text-xs">
-                Expires At (UTC ISO, e.g. 2027-01-15T00:00:00Z)
+                Expires At (UTC)
               </label>
               <input
                 id="ban-custom-expires"
                 name="customExpiresAt"
-                placeholder="2027-01-15T00:00:00Z"
-                class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                type="datetime-local"
+                class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
               />
+              <div class="text-dim mt-0.5 text-[11px]">Interpreted as UTC time.</div>
             </div>
 
             <div class="sm:col-span-6">
@@ -1588,7 +1806,7 @@ const nowMs = Date.now();
                 name="reason"
                 maxlength={500}
                 placeholder="e.g. Slur abuse, match fixing, cheating..."
-                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
               />
             </div>
 
@@ -1601,37 +1819,40 @@ const nowMs = Date.now();
                 name="adminNote"
                 maxlength={500}
                 placeholder="Evidence links, demo notes, etc."
-                class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
               />
             </div>
 
             <div class="flex flex-wrap items-center gap-5 sm:col-span-8">
-              <label class="text-ink flex cursor-pointer items-center gap-2 text-xs">
+              <label class="wf-check-target text-ink text-xs">
                 <input
+                  id="ban-hide-profile"
                   type="checkbox"
                   name="hideProfile"
                   value="true"
-                  class="accent-fork"
                 />
                 <span>Hide profile on site (404)</span>
               </label>
-              <label class="text-ink flex cursor-pointer items-center gap-2 text-xs">
+              <label class="wf-check-target text-ink text-xs">
                 <input
                   id="ban-obscure-name"
                   type="checkbox"
                   name="obscureName"
                   value="true"
                   checked={prefillObscure}
-                  class="accent-fork"
                 />
                 <span>Obscure player name</span>
               </label>
               <div class="min-w-[180px] flex-1">
+                <label for="ban-display-override" class="sr-only">
+                  Replacement label when obscuring name
+                </label>
                 <input
+                  id="ban-display-override"
                   name="displayNameOverride"
                   maxlength={32}
                   placeholder={`Replacement label (default ${REDACTED_NAME})`}
-                  class="border-border bg-canvas text-ink w-full border px-2 py-1 text-xs"
+                  class="wf-control bg-canvas text-ink w-full border px-2 py-1 text-xs"
                 />
               </div>
             </div>
@@ -1639,7 +1860,7 @@ const nowMs = Date.now();
             <div class="flex items-end justify-end sm:col-span-4">
               <button
                 type="submit"
-                class="border-negative/70 bg-negative/15 text-negative hover:bg-negative/25 cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                class="border-negative/70 bg-negative/15 text-negative hover:bg-negative/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
               >
                 Issue Ban
               </button>
@@ -1654,227 +1875,254 @@ const nowMs = Date.now();
               Bans ({banRows.length})
             </h2>
             <form method="get" action="/admin/moderation" class="flex flex-wrap items-center gap-2">
+              <input type="hidden" name="tab" value="bans" />
+              <label for="ban-status-filter" class="sr-only">Ban status</label>
               <select
+                id="ban-status-filter"
                 name="banStatus"
-                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                class="wf-control bg-canvas text-ink border px-2 py-1 text-xs"
               >
                 <option value="active" selected={banStatusFilter === "active"}>Active</option>
                 <option value="expired" selected={banStatusFilter === "expired"}>Expired</option>
                 <option value="revoked" selected={banStatusFilter === "revoked"}>Revoked</option>
                 <option value="all" selected={banStatusFilter === "all"}>All</option>
               </select>
+              <label for="ban-search-filter" class="sr-only">Search bans</label>
               <input
+                id="ban-search-filter"
                 name="q"
                 type="search"
                 value={banSearch}
                 placeholder="SteamID64, player, or reason..."
-                class="border-border bg-canvas text-ink border px-2.5 py-1 text-xs"
+                class="wf-control bg-canvas text-ink border px-2.5 py-1 text-xs"
               />
               <button
                 type="submit"
-                class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs"
+                class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1 text-xs"
               >
                 Filter
               </button>
+              {(banStatusFilter !== "active" || banSearch) && (
+                <a
+                  href="/admin/moderation?tab=bans"
+                  class="text-muted hover:text-ink wf-touch-target px-2 py-1 text-xs"
+                >
+                  Reset
+                </a>
+              )}
             </form>
           </div>
 
-          <div class="border-border bg-surface overflow-x-auto border">
-            <table class="wf-table">
-              <thead>
-                <tr>
-                  <th class="text-left">Player / SteamID64</th>
-                  <th class="text-left">Status &amp; Expiry</th>
-                  <th class="text-left">Visibility</th>
-                  <th class="text-left">Reason &amp; Note (Staff-only)</th>
-                  <th class="text-left">Actor</th>
-                  <th class="text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {banRows.length === 0 ? (
+          <div class="border-border bg-surface overflow-hidden border">
+            <ScrollTable label="Player bans">
+              <table class="wf-table">
+                <thead>
                   <tr>
-                    <td colspan={6} class="text-muted py-6 text-center text-sm">
-                      No bans match the current filter.
-                    </td>
+                    <th scope="col" class="text-left">Player / SteamID64</th>
+                    <th scope="col" class="text-left">Status &amp; Expiry</th>
+                    <th scope="col" class="text-left">Visibility</th>
+                    <th scope="col" class="text-left">Reason &amp; Note (Staff-only)</th>
+                    <th scope="col" class="text-left">Actor</th>
+                    <th scope="col" class="text-right">Actions</th>
                   </tr>
-                ) : (
-                  banRows.map((b) => {
-                    const isRevoked = b.revokedAt !== null;
-                    const isExpired =
-                      !isRevoked && b.expiresAt !== null && b.expiresAt.getTime() <= nowMs;
-                    const isActive = !isRevoked && !isExpired;
-                    const mod = modBySteam.get(b.steamId);
-                    const hasSlurName =
-                      b.playerLatestNameRaw !== null &&
-                      containsSlur(b.playerLatestNameRaw, slurMatcherRules, allowTerms);
+                </thead>
+                <tbody>
+                  {banRows.length === 0 ? (
+                    <tr>
+                      <td colspan={6} class="text-muted py-6 text-center text-sm">
+                        No bans match the current filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    banRows.map((b) => {
+                      const isRevoked = b.revokedAt !== null;
+                      const isExpired =
+                        !isRevoked && b.expiresAt !== null && b.expiresAt.getTime() <= nowMs;
+                      const isActive = !isRevoked && !isExpired;
+                      const mod = modBySteam.get(b.steamId);
+                      const hasSlurName =
+                        b.playerLatestNameRaw !== null &&
+                        containsSlur(b.playerLatestNameRaw, slurMatcherRules, allowTerms);
 
-                    return (
-                      <tr>
-                        <td class="text-xs">
-                          <div class="text-ink font-medium">
-                            {b.playerLatestName ?? "(Pre-emptive / unseen)"}
-                          </div>
-                          <div class="tabular-mono text-dim">{b.steamId}</div>
-                          <div class="mt-0.5 flex flex-wrap gap-1">
-                            {mod?.obscureName && (
-                              <span class="border-war/60 text-war tabular-mono border px-1 text-[10px]">
-                                OBSCURED: {mod.displayNameOverride || REDACTED_NAME}
-                              </span>
-                            )}
-                            {hasSlurName && (
-                              <span class="border-negative/60 text-negative tabular-mono border px-1 text-[10px]">
-                                AUTO-SLUR REDACTED
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td class="tabular-mono text-xs">
-                          {isActive ? (
-                            <span class="text-negative font-semibold">ACTIVE</span>
-                          ) : isRevoked ? (
-                            <span class="text-muted">REVOKED</span>
-                          ) : (
-                            <span class="text-dim">EXPIRED</span>
-                          )}
-                          <div class="text-muted mt-0.5">
-                            {formatExpiryCountdown(b.expiresAt, nowMs)}
-                          </div>
-                          {isRevoked && b.revokedAt && (
-                            <div class="text-dim">
-                              Revoked {formatUtcTimestamp(b.revokedAt)}
-                              {b.revokeReason ? ` (${b.revokeReason})` : ""}
+                      return (
+                        <tr>
+                          <td class="text-xs">
+                            <div class="text-ink font-medium">
+                              {b.playerLatestName ?? "(Pre-emptive / unseen)"}
                             </div>
-                          )}
-                        </td>
-                        <td class="tabular-mono text-xs">
-                          {b.hideProfile ? (
-                            <span class="border-negative/60 text-negative border px-1.5 py-0.5 text-[11px]">
-                              Profile Hidden
-                            </span>
-                          ) : (
-                            <span class="border-border text-muted border px-1.5 py-0.5 text-[11px]">
-                              Profile Visible
-                            </span>
-                          )}
-                        </td>
-                        <td class="max-w-xs text-xs">
-                          <div class="text-ink">{b.reason ?? "—"}</div>
-                          {b.adminNote && (
-                            <div class="text-dim mt-0.5">Note: {b.adminNote}</div>
-                          )}
-                        </td>
-                        <td class="tabular-mono text-dim text-xs">
-                          <div>{b.createdBySteamId}</div>
-                          <div>{formatUtcTimestamp(b.createdAt)}</div>
-                        </td>
-                        <td class="text-right text-xs">
-                          <div class="flex flex-col items-end gap-1.5">
-                            <div class="flex flex-wrap justify-end gap-1.5">
-                              {b.playerLatestName && (
-                                <a
-                                  href={`/players/${b.steamId}`}
-                                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork border px-2 py-0.5 no-underline hover:no-underline"
-                                >
-                                  View Profile
-                                </a>
+                            <div class="tabular-mono text-dim">{b.steamId}</div>
+                            <div class="mt-0.5 flex flex-wrap gap-1">
+                              {mod?.obscureName && (
+                                <span class="border-war/60 text-war tabular-mono border px-1 text-[10px]">
+                                  OBSCURED: {mod.displayNameOverride || REDACTED_NAME}
+                                </span>
                               )}
-                              {isActive && (
-                                <form
-                                  method="post"
-                                  action="/admin/moderation"
-                                  class="inline-flex items-center gap-1"
-                                  data-confirm={`Unban SteamID ${b.steamId}?`}
-                                >
-                                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                                  <input type="hidden" name="action" value="unban" />
-                                  <input type="hidden" name="banId" value={b.id} />
-                                  <input
-                                    name="revokeReason"
-                                    maxlength={200}
-                                    placeholder="Revoke reason"
-                                    class="border-border bg-canvas text-ink w-28 border px-1.5 py-0.5 text-xs"
-                                  />
-                                  <button
-                                    type="submit"
-                                    class="border-positive/60 text-positive hover:bg-positive/10 cursor-pointer border px-2 py-0.5"
+                              {hasSlurName && (
+                                <span class="border-negative/60 text-negative tabular-mono border px-1 text-[10px]">
+                                  AUTO-SLUR REDACTED
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td class="tabular-mono text-xs">
+                            {isActive ? (
+                              <span class="text-negative font-semibold">ACTIVE</span>
+                            ) : isRevoked ? (
+                              <span class="text-muted">REVOKED</span>
+                            ) : (
+                              <span class="text-dim">EXPIRED</span>
+                            )}
+                            <div class="text-muted mt-0.5">
+                              {formatExpiryCountdown(b.expiresAt, nowMs)}
+                            </div>
+                            {isRevoked && b.revokedAt && (
+                              <div class="text-dim">
+                                Revoked {formatUtcTimestamp(b.revokedAt)}
+                                {b.revokeReason ? ` (${b.revokeReason})` : ""}
+                              </div>
+                            )}
+                          </td>
+                          <td class="tabular-mono text-xs">
+                            {b.hideProfile ? (
+                              <span class="border-negative/60 text-negative border px-1.5 py-0.5 text-[11px]">
+                                Profile Hidden
+                              </span>
+                            ) : (
+                              <span class="border-border text-muted border px-1.5 py-0.5 text-[11px]">
+                                Profile Visible
+                              </span>
+                            )}
+                          </td>
+                          <td class="max-w-xs text-xs">
+                            <div class="text-ink">{b.reason ?? "—"}</div>
+                            {b.adminNote && (
+                              <div class="text-dim mt-0.5">Note: {b.adminNote}</div>
+                            )}
+                          </td>
+                          <td class="tabular-mono text-dim text-xs">
+                            <div>{b.createdBySteamId}</div>
+                            <div>{formatUtcTimestamp(b.createdAt)}</div>
+                          </td>
+                          <td class="text-right text-xs">
+                            <div class="flex flex-col items-end gap-1.5">
+                              <div class="flex flex-wrap justify-end gap-1.5">
+                                {b.playerLatestName && (
+                                  <a
+                                    href={`/players/${b.steamId}`}
+                                    class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork wf-touch-target border px-2 py-0.5 no-underline hover:no-underline"
                                   >
-                                    Unban
-                                  </button>
-                                </form>
-                              )}
-                            </div>
+                                    View Profile
+                                  </a>
+                                )}
+                                {isActive && (
+                                  <form
+                                    method="post"
+                                    action="/admin/moderation"
+                                    class="inline-flex items-center gap-1"
+                                    data-confirm={`Unban SteamID ${b.steamId}?`}
+                                  >
+                                    <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                    <input type="hidden" name="action" value="unban" />
+                                    <input type="hidden" name="banId" value={b.id} />
+                                    <input type="hidden" name="returnTab" value="bans" />
+                                    <input type="hidden" name="returnBanStatus" value={banStatusFilter} />
+                                    <input type="hidden" name="returnQ" value={banSearch} />
+                                    <input
+                                      name="revokeReason"
+                                      maxlength={200}
+                                      aria-label={`Revoke reason for ban #${b.id}`}
+                                      placeholder="Revoke reason"
+                                      class="wf-control bg-canvas text-ink w-28 border px-1.5 py-0.5 text-xs"
+                                    />
+                                    <button
+                                      type="submit"
+                                      class="border-positive/60 text-positive hover:bg-positive/10 wf-touch-target cursor-pointer border px-2 py-0.5"
+                                    >
+                                      Unban
+                                    </button>
+                                  </form>
+                                )}
+                              </div>
 
-                            {isActive && (
-                              <details class="w-full max-w-xs text-left">
-                                <summary class="text-fork cursor-pointer text-right text-xs">
-                                  Edit Ban
-                                </summary>
-                                <form
-                                  method="post"
-                                  action="/admin/moderation"
-                                  class="border-border bg-canvas mt-1.5 space-y-1.5 border p-2"
-                                >
-                                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                                  <input type="hidden" name="action" value="ban_update" />
-                                  <input type="hidden" name="banId" value={b.id} />
-                                  <div>
-                                    <label class="text-muted block text-[11px]">
-                                      Expires At (blank = Permanent)
+                              {isActive && (
+                                <details class="w-full max-w-xs text-left">
+                                  <summary class="text-fork cursor-pointer text-right text-xs">
+                                    Edit Ban
+                                  </summary>
+                                  <form
+                                    method="post"
+                                    action="/admin/moderation"
+                                    class="border-border bg-canvas mt-1.5 space-y-1.5 border p-2"
+                                  >
+                                    <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                    <input type="hidden" name="action" value="ban_update" />
+                                    <input type="hidden" name="banId" value={b.id} />
+                                    <input type="hidden" name="returnTab" value="bans" />
+                                    <input type="hidden" name="returnBanStatus" value={banStatusFilter} />
+                                    <input type="hidden" name="returnQ" value={banSearch} />
+                                    <div>
+                                      <label for={`ban-edit-exp-${b.id}`} class="text-muted block text-[11px]">
+                                        Expires At UTC (blank = Permanent)
+                                      </label>
+                                      <input
+                                        id={`ban-edit-exp-${b.id}`}
+                                        name="expiresAt"
+                                        value={b.expiresAt ? b.expiresAt.toISOString() : ""}
+                                        placeholder="2027-01-15T00:00:00Z"
+                                        class="wf-control bg-surface text-ink tabular-mono mt-0.5 w-full border px-1.5 py-1 text-xs"
+                                      />
+                                    </div>
+                                    <label class="wf-check-target text-ink text-[11px]">
+                                      <input
+                                        type="checkbox"
+                                        name="hideProfile"
+                                        value="true"
+                                        checked={b.hideProfile}
+                                      />
+                                      <span>Hide profile on site (404)</span>
                                     </label>
                                     <input
-                                      name="expiresAt"
-                                      value={b.expiresAt ? b.expiresAt.toISOString() : ""}
-                                      placeholder="2027-01-15T00:00:00Z"
-                                      class="border-border bg-surface text-ink tabular-mono mt-0.5 w-full border px-1.5 py-1 text-xs"
+                                      name="reason"
+                                      value={b.reason ?? ""}
+                                      maxlength={500}
+                                      aria-label={`Edit reason for ban #${b.id}`}
+                                      placeholder="Staff-only reason"
+                                      class="wf-control bg-surface text-ink w-full border px-1.5 py-1 text-xs"
                                     />
-                                  </div>
-                                  <label class="text-ink flex items-center gap-1.5 text-[11px]">
                                     <input
-                                      type="checkbox"
-                                      name="hideProfile"
-                                      value="true"
-                                      checked={b.hideProfile}
-                                      class="accent-fork"
+                                      name="adminNote"
+                                      value={b.adminNote ?? ""}
+                                      maxlength={500}
+                                      aria-label={`Edit staff note for ban #${b.id}`}
+                                      placeholder="Staff-only note"
+                                      class="wf-control bg-surface text-ink w-full border px-1.5 py-1 text-xs"
                                     />
-                                    <span>Hide profile on site (404)</span>
-                                  </label>
-                                  <input
-                                    name="reason"
-                                    value={b.reason ?? ""}
-                                    maxlength={500}
-                                    placeholder="Staff-only reason"
-                                    class="border-border bg-surface text-ink w-full border px-1.5 py-1 text-xs"
-                                  />
-                                  <input
-                                    name="adminNote"
-                                    value={b.adminNote ?? ""}
-                                    maxlength={500}
-                                    placeholder="Staff-only note"
-                                    class="border-border bg-surface text-ink w-full border px-1.5 py-1 text-xs"
-                                  />
-                                  <button
-                                    type="submit"
-                                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-2.5 py-1 text-xs font-medium"
-                                  >
-                                    Save Changes
-                                  </button>
-                                </form>
-                              </details>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
+                                    <button
+                                      type="submit"
+                                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-2.5 py-1 text-xs font-medium"
+                                    >
+                                      Save Changes
+                                    </button>
+                                  </form>
+                                </details>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </ScrollTable>
           </div>
         </section>
+        </div>
+        )}
 
         {/* 3. Standalone Name Obscuring Section */}
-        <section class="space-y-3">
+        {activeTab === "names" && (
+        <section class="space-y-4">
           <div class="border-border bg-surface border p-4">
             <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
               Standalone Name Obscuring
@@ -1884,6 +2132,30 @@ const nowMs = Date.now();
               Persists independently of ban expiry until cleared.
             </p>
 
+            <div class="relative mt-3 max-w-md">
+              <label for="mod-player-search" class="text-muted block text-xs">
+                Search tracked player (optional)
+              </label>
+              <input
+                id="mod-player-search"
+                type="search"
+                autocomplete="off"
+                data-wf-combobox
+                data-search-url="/admin/moderation/players"
+                data-target-input="mod-steam"
+                data-results-id="mod-player-results"
+                data-status-id="mod-player-status"
+                placeholder="Type player name or SteamID64..."
+                class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+              />
+              <div
+                id="mod-player-results"
+                hidden
+                class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
+              />
+              <div id="mod-player-status" role="status" aria-live="polite" class="sr-only"></div>
+            </div>
+
             <form
               method="post"
               action="/admin/moderation"
@@ -1891,6 +2163,7 @@ const nowMs = Date.now();
             >
               <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
               <input type="hidden" name="action" value="moderation_upsert" />
+              <input type="hidden" name="returnTab" value="names" />
 
               <div class="sm:col-span-3">
                 <label for="mod-steam" class="text-muted block text-xs">SteamID64</label>
@@ -1899,7 +2172,7 @@ const nowMs = Date.now();
                   name="steamId"
                   required
                   placeholder="7656119..."
-                  class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
                 />
               </div>
               <div class="sm:col-span-3">
@@ -1911,35 +2184,40 @@ const nowMs = Date.now();
                   name="displayNameOverride"
                   maxlength={32}
                   placeholder={REDACTED_NAME}
-                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                 />
               </div>
               <div class="sm:col-span-3">
-                <label for="mod-note" class="text-muted block text-xs">Staff Note</label>
+                <label for="mod-note" class="text-muted block text-xs">
+                  Staff Note (blank preserves existing)
+                </label>
                 <input
                   id="mod-note"
                   name="note"
                   maxlength={500}
                   placeholder="Why name is obscured..."
-                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
                 />
               </div>
-              <div class="sm:col-span-1">
-                <label class="text-ink flex items-center gap-1.5 pb-1.5 text-xs">
-                  <input
-                    type="checkbox"
-                    name="obscureName"
-                    value="true"
-                    checked
-                    class="accent-fork"
-                  />
-                  <span>Obscure</span>
-                </label>
-              </div>
-              <div class="sm:col-span-2">
+              <div class="sm:col-span-3 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-col gap-0.5">
+                  <label class="wf-check-target text-ink text-xs">
+                    <input
+                      type="checkbox"
+                      name="obscureName"
+                      value="true"
+                      checked
+                    />
+                    <span>Obscure</span>
+                  </label>
+                  <label class="wf-check-target text-muted text-[11px]">
+                    <input type="checkbox" name="clearNote" value="true" />
+                    <span>Clear note</span>
+                  </label>
+                </div>
                 <button
                   type="submit"
-                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 w-full cursor-pointer border px-3 py-1.5 text-sm font-medium"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3 py-1.5 text-sm font-medium"
                 >
                   Save Override
                 </button>
@@ -1948,89 +2226,104 @@ const nowMs = Date.now();
           </div>
 
           {moderationRows.length > 0 && (
-            <div class="border-border bg-surface overflow-x-auto border">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">Player / SteamID64</th>
-                    <th class="text-left">Obscured</th>
-                    <th class="text-left">Public Label</th>
-                    <th class="text-left">Staff Note</th>
-                    <th class="text-left">Updated</th>
-                    <th class="text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {moderationRows.map((m) => (
+            <div class="border-border bg-surface overflow-hidden border">
+              <ScrollTable label="Name obscuring overrides">
+                <table class="wf-table">
+                  <thead>
                     <tr>
-                      <td class="text-xs">
-                        <div class="text-ink font-medium">
-                          {m.playerLatestName ?? "(Unseen)"}
-                        </div>
-                        <div class="tabular-mono text-dim">{m.steamId}</div>
-                      </td>
-                      <td class="tabular-mono text-xs">
-                        <div class="flex flex-wrap gap-1">
-                          {m.obscureName ? (
-                            <span class="text-war font-semibold">OBSCURED</span>
-                          ) : (
-                            <span class="text-dim">OFF</span>
-                          )}
-                          {m.lockSocials && (
-                            <span class="border-war/60 text-war border px-1 text-[10px]">
-                              SOCIALS LOCKED
-                            </span>
-                          )}
-                          {m.lockProfile && (
-                            <span class="border-negative/60 text-negative border px-1 text-[10px]">
-                              PROFILE LOCKED
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td class="tabular-mono text-ink text-xs">
-                        {m.obscureName
-                          ? m.displayNameOverride || REDACTED_NAME
-                          : "—"}
-                      </td>
-                      <td class="text-muted max-w-xs text-xs">{m.note ?? "—"}</td>
-                      <td class="tabular-mono text-dim text-xs">
-                        <div>{m.updatedBySteamId}</div>
-                        <div>{formatUtcTimestamp(m.updatedAt)}</div>
-                      </td>
-                      <td class="text-right">
-                        <form method="post" action="/admin/moderation" class="inline">
-                          <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                          <input type="hidden" name="action" value="moderation_upsert" />
-                          <input type="hidden" name="steamId" value={m.steamId} />
-                          <input
-                            type="hidden"
-                            name="displayNameOverride"
-                            value={m.displayNameOverride ?? ""}
-                          />
-                          <input type="hidden" name="note" value={m.note ?? ""} />
-                          <input
-                            type="hidden"
-                            name="obscureName"
-                            value={m.obscureName ? "false" : "true"}
-                          />
-                          <button
-                            type="submit"
-                            class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork cursor-pointer border px-2 py-0.5 text-xs"
-                          >
-                            {m.obscureName ? "Clear Obscure" : "Re-enable"}
-                          </button>
-                        </form>
-                      </td>
+                      <th scope="col" class="text-left">Player / SteamID64</th>
+                      <th scope="col" class="text-left">Obscured</th>
+                      <th scope="col" class="text-left">Public Label</th>
+                      <th scope="col" class="text-left">Staff Note</th>
+                      <th scope="col" class="text-left">Updated</th>
+                      <th scope="col" class="text-right">Action</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {moderationRows.map((m) => (
+                      <tr>
+                        <td class="text-xs">
+                          <div class="text-ink font-medium">
+                            {m.playerLatestName ?? "(Unseen)"}
+                          </div>
+                          <div class="tabular-mono text-dim">{m.steamId}</div>
+                        </td>
+                        <td class="tabular-mono text-xs">
+                          <div class="flex flex-wrap gap-1">
+                            {m.obscureName ? (
+                              <span class="text-war font-semibold">OBSCURED</span>
+                            ) : (
+                              <span class="text-dim">OFF</span>
+                            )}
+                            {m.lockSocials && (
+                              <span class="border-war/60 text-war border px-1 text-[10px]">
+                                SOCIALS LOCKED
+                              </span>
+                            )}
+                            {m.lockProfile && (
+                              <span class="border-negative/60 text-negative border px-1 text-[10px]">
+                                PROFILE LOCKED
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td class="tabular-mono text-ink text-xs">
+                          {m.obscureName
+                            ? m.displayNameOverride || REDACTED_NAME
+                            : "—"}
+                        </td>
+                        <td class="text-muted max-w-xs text-xs">{m.note ?? "—"}</td>
+                        <td class="tabular-mono text-dim text-xs">
+                          <div>{m.updatedBySteamId}</div>
+                          <div>{formatUtcTimestamp(m.updatedAt)}</div>
+                        </td>
+                        <td class="text-right">
+                          <form
+                            method="post"
+                            action="/admin/moderation"
+                            class="inline"
+                            data-confirm={
+                              m.obscureName
+                                ? `Clear name obscuring for ${m.steamId}? Their raw name and aliases will become public.`
+                                : undefined
+                            }
+                            data-confirm-tone="warning"
+                          >
+                            <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                            <input type="hidden" name="action" value="moderation_upsert" />
+                            <input type="hidden" name="returnTab" value="names" />
+                            <input type="hidden" name="steamId" value={m.steamId} />
+                            <input
+                              type="hidden"
+                              name="displayNameOverride"
+                              value={m.displayNameOverride ?? ""}
+                            />
+                            <input type="hidden" name="note" value={m.note ?? ""} />
+                            <input
+                              type="hidden"
+                              name="obscureName"
+                              value={m.obscureName ? "false" : "true"}
+                            />
+                            <button
+                              type="submit"
+                              class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
+                            >
+                              {m.obscureName ? "Clear Obscure" : "Re-enable"}
+                            </button>
+                          </form>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </ScrollTable>
             </div>
           )}
         </section>
+        )}
 
         {/* 3b. Player Profiles & Discord Links (Phase 3) */}
+        {activeTab === "profiles" && (
         <section id="profile-discord-section" class="space-y-4">
           <div class="border-border bg-surface border p-4">
             <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
@@ -2040,11 +2333,36 @@ const nowMs = Date.now();
               Inspect any SteamID64&apos;s customized profile fields or private Discord binding, clear abusive preferred names or social links, or force-unlink a Discord account (all actions audited).
             </p>
 
+            <div class="relative mt-3 max-w-md">
+              <label for="inspect-player-search" class="text-muted block text-xs">
+                Search tracked player (optional)
+              </label>
+              <input
+                id="inspect-player-search"
+                type="search"
+                autocomplete="off"
+                data-wf-combobox
+                data-search-url="/admin/moderation/players"
+                data-target-input="inspect-steam-id"
+                data-results-id="inspect-player-results"
+                data-status-id="inspect-player-status"
+                placeholder="Type player name or SteamID64..."
+                class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+              />
+              <div
+                id="inspect-player-results"
+                hidden
+                class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
+              />
+              <div id="inspect-player-status" role="status" aria-live="polite" class="sr-only"></div>
+            </div>
+
             <form
               method="get"
               action="/admin/moderation#profile-discord-section"
               class="mt-3 flex flex-wrap items-end gap-2"
             >
+              <input type="hidden" name="tab" value="profiles" />
               <div class="min-w-[240px] flex-1 max-w-sm">
                 <label for="inspect-steam-id" class="text-muted block text-xs">
                   Inspect SteamID64
@@ -2054,19 +2372,19 @@ const nowMs = Date.now();
                   name="inspectSteamId"
                   value={rawInspectSteamId}
                   placeholder="7656119..."
-                  class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
                 />
               </div>
               <button
                 type="submit"
-                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
+                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3.5 py-1.5 text-sm font-medium"
               >
                 Inspect
               </button>
               {rawInspectSteamId && (
                 <a
-                  href="/admin/moderation#profile-discord-section"
-                  class="text-muted hover:text-ink px-2 py-1.5 text-xs"
+                  href="/admin/moderation?tab=profiles#profile-discord-section"
+                  class="text-muted hover:text-ink wf-touch-target px-2 py-1.5 text-xs"
                 >
                   Clear
                 </a>
@@ -2117,29 +2435,29 @@ const nowMs = Date.now();
                       >
                         <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                         <input type="hidden" name="action" value="profile_clear" />
+                        <input type="hidden" name="returnTab" value="profiles" />
                         <input type="hidden" name="steamId" value={inspectSteamId} />
                         <input
                           name="note"
                           maxlength={500}
+                          aria-label="Audit note for clearing profile fields"
                           placeholder="Audit note (optional)..."
-                          class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
+                          class="wf-control bg-surface text-ink w-full border px-2 py-1 text-xs"
                         />
                         <div class="flex flex-wrap gap-3 text-[11px]">
-                          <label class="text-ink flex cursor-pointer items-center gap-1.5">
+                          <label class="wf-check-target text-ink">
                             <input
                               type="checkbox"
                               name="lockSocials"
                               value="true"
-                              class="accent-fork"
                             />
                             <span>Also lock socials</span>
                           </label>
-                          <label class="text-ink flex cursor-pointer items-center gap-1.5">
+                          <label class="wf-check-target text-ink">
                             <input
                               type="checkbox"
                               name="lockProfile"
                               value="true"
-                              class="accent-fork"
                             />
                             <span>Also lock entire profile</span>
                           </label>
@@ -2149,7 +2467,9 @@ const nowMs = Date.now();
                             type="submit"
                             name="clearPreferredName"
                             value="true"
-                            class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                            data-confirm={`Clear preferred name for ${inspectSteamId}?`}
+                            data-confirm-tone="warning"
+                            class="border-war/60 text-war hover:bg-war/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                           >
                             Clear Preferred Name
                           </button>
@@ -2157,7 +2477,9 @@ const nowMs = Date.now();
                             type="submit"
                             name="clearCountry"
                             value="true"
-                            class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                            data-confirm={`Clear/hide country for ${inspectSteamId}?`}
+                            data-confirm-tone="warning"
+                            class="border-war/60 text-war hover:bg-war/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                           >
                             Clear / Hide Country
                           </button>
@@ -2165,7 +2487,9 @@ const nowMs = Date.now();
                             type="submit"
                             name="clearSocials"
                             value="true"
-                            class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                            data-confirm={`Clear social links (Twitch/YouTube) for ${inspectSteamId}?`}
+                            data-confirm-tone="warning"
+                            class="border-war/60 text-war hover:bg-war/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                           >
                             Clear Socials
                           </button>
@@ -2174,7 +2498,8 @@ const nowMs = Date.now();
                             name="clearAll"
                             value="true"
                             data-confirm={`Clear all profile fields for ${inspectSteamId}?`}
-                            class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-2 py-0.5 text-xs"
+                            data-confirm-tone="danger"
+                            class="border-negative/60 text-negative hover:bg-negative/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                           >
                             Clear All Fields
                           </button>
@@ -2197,19 +2522,23 @@ const nowMs = Date.now();
                       >
                         <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                         <input type="hidden" name="action" value="profile_clear" />
+                        <input type="hidden" name="returnTab" value="profiles" />
                         <input type="hidden" name="steamId" value={inspectSteamId} />
                         <input
                           name="note"
                           maxlength={500}
+                          aria-label="Audit note for clearing country"
                           placeholder="Audit note (optional)..."
-                          class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
+                          class="wf-control bg-surface text-ink w-full border px-2 py-1 text-xs"
                         />
                         <div class="flex flex-wrap gap-1.5">
                           <button
                             type="submit"
                             name="clearCountry"
                             value="true"
-                            class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-2 py-0.5 text-xs"
+                            data-confirm={`Clear/hide country for ${inspectSteamId}?`}
+                            data-confirm-tone="warning"
+                            class="border-war/60 text-war hover:bg-war/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
                           >
                             Clear / Hide Country
                           </button>
@@ -2228,25 +2557,24 @@ const nowMs = Date.now();
                     </div>
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                     <input type="hidden" name="action" value="profile_locks" />
+                    <input type="hidden" name="returnTab" value="profiles" />
                     <input type="hidden" name="steamId" value={inspectSteamId} />
                     <div class="flex flex-wrap gap-3 text-xs">
-                      <label class="text-ink flex cursor-pointer items-center gap-1.5">
+                      <label class="wf-check-target text-ink">
                         <input
                           type="checkbox"
                           name="lockSocials"
                           value="true"
                           checked={inspectedMod?.lockSocials === true}
-                          class="accent-fork"
                         />
                         <span>Lock socials (hides &amp; blocks Twitch/YouTube)</span>
                       </label>
-                      <label class="text-ink flex cursor-pointer items-center gap-1.5">
+                      <label class="wf-check-target text-ink">
                         <input
                           type="checkbox"
                           name="lockProfile"
                           value="true"
                           checked={inspectedMod?.lockProfile === true}
-                          class="accent-fork"
                         />
                         <span>Lock entire profile</span>
                       </label>
@@ -2254,12 +2582,13 @@ const nowMs = Date.now();
                     <input
                       name="note"
                       maxlength={500}
+                      aria-label="Audit note for profile edit locks"
                       placeholder="Audit note (optional)..."
-                      class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
+                      class="wf-control bg-surface text-ink w-full border px-2 py-1 text-xs"
                     />
                     <button
                       type="submit"
-                      class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 cursor-pointer border px-2.5 py-1 text-xs font-medium"
+                      class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 wf-touch-target cursor-pointer border px-2.5 py-1 text-xs font-medium"
                     >
                       Save Profile Locks
                     </button>
@@ -2290,20 +2619,23 @@ const nowMs = Date.now();
                         method="post"
                         action="/admin/moderation"
                         data-confirm={`Force-unlink Discord account ${inspectedDiscord.discordUserId} from ${inspectSteamId}?`}
+                        data-confirm-tone="danger"
                         class="border-border mt-2 space-y-2 border-t pt-2"
                       >
                         <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                         <input type="hidden" name="action" value="discord_unlink" />
+                        <input type="hidden" name="returnTab" value="profiles" />
                         <input type="hidden" name="steamId" value={inspectSteamId} />
                         <input
                           name="note"
                           maxlength={500}
+                          aria-label="Audit note for force-unlinking Discord"
                           placeholder="Audit note (optional)..."
-                          class="border-border bg-surface text-ink w-full border px-2 py-1 text-xs"
+                          class="wf-control bg-surface text-ink w-full border px-2 py-1 text-xs"
                         />
                         <button
                           type="submit"
-                          class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 cursor-pointer border px-2.5 py-1 text-xs font-medium"
+                          class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 wf-touch-target cursor-pointer border px-2.5 py-1 text-xs font-medium"
                         >
                           Force-Unlink Discord
                         </button>
@@ -2318,102 +2650,109 @@ const nowMs = Date.now();
           </div>
 
           {recentProfiles.length > 0 && (
-            <div class="border-border bg-surface overflow-x-auto border">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">Player / SteamID64</th>
-                    <th class="text-left">Preferred Name</th>
-                    <th class="text-left">Country / Region</th>
-                    <th class="text-left">Socials</th>
-                    <th class="text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {recentProfiles.map((p) => (
+            <div class="border-border bg-surface overflow-hidden border">
+              <ScrollTable label="Recent player profiles">
+                <table class="wf-table">
+                  <thead>
                     <tr>
-                      <td class="text-xs">
-                        <div class="text-ink font-medium">
-                          {p.playerLatestName ?? "(Unplayed)"}
-                        </div>
-                        <div class="tabular-mono text-dim">{p.steamId}</div>
-                      </td>
-                      <td class="tabular-mono text-ink text-xs">
-                        {p.preferredNameRaw ?? "—"}
-                      </td>
-                      <td class="tabular-mono text-muted text-xs">
-                        {p.countryCode
-                          ? p.countryCode
-                          : p.countryCodeOverridden
-                            ? "Hidden"
-                            : p.playerCountryCode
-                              ? `${p.playerCountryCode} (Steam)`
-                              : "—"}{" "}
-                        / {p.defaultRegion ?? "—"}
-                      </td>
-                      <td class="tabular-mono text-dim max-w-xs truncate text-xs">
-                        {[p.twitchHandle ? `twitch:${p.twitchHandle}` : null, p.youtubeUrl]
-                          .filter(Boolean)
-                          .join(" · ") || "—"}
-                      </td>
-                      <td class="text-right text-xs">
-                        <a
-                          href={`/admin/moderation?inspectSteamId=${encodeURIComponent(p.steamId)}#profile-discord-section`}
-                          class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork inline-block border px-2 py-0.5 no-underline hover:no-underline"
-                        >
-                          Inspect
-                        </a>
-                      </td>
+                      <th scope="col" class="text-left">Player / SteamID64</th>
+                      <th scope="col" class="text-left">Preferred Name</th>
+                      <th scope="col" class="text-left">Country / Region</th>
+                      <th scope="col" class="text-left">Socials</th>
+                      <th scope="col" class="text-right">Action</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {recentProfiles.map((p) => (
+                      <tr>
+                        <td class="text-xs">
+                          <div class="text-ink font-medium">
+                            {p.playerLatestName ?? "(Unplayed)"}
+                          </div>
+                          <div class="tabular-mono text-dim">{p.steamId}</div>
+                        </td>
+                        <td class="tabular-mono text-ink text-xs">
+                          {p.preferredNameRaw ?? "—"}
+                        </td>
+                        <td class="tabular-mono text-muted text-xs">
+                          {p.countryCode
+                            ? p.countryCode
+                            : p.countryCodeOverridden
+                              ? "Hidden"
+                              : p.playerCountryCode
+                                ? `${p.playerCountryCode} (Steam)`
+                                : "—"}{" "}
+                          / {p.defaultRegion ?? "—"}
+                        </td>
+                        <td class="tabular-mono text-dim max-w-xs truncate text-xs">
+                          {[p.twitchHandle ? `twitch:${p.twitchHandle}` : null, p.youtubeUrl]
+                            .filter(Boolean)
+                            .join(" · ") || "—"}
+                        </td>
+                        <td class="text-right text-xs">
+                          <a
+                            href={`/admin/moderation?tab=profiles&inspectSteamId=${encodeURIComponent(p.steamId)}#profile-discord-section`}
+                            class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork wf-touch-target inline-flex items-center border px-2 py-0.5 no-underline hover:no-underline"
+                          >
+                            Inspect
+                          </a>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </ScrollTable>
             </div>
           )}
 
           {recentDiscordLinks.length > 0 && (
-            <div class="border-border bg-surface overflow-x-auto border">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">Player / SteamID64</th>
-                    <th class="text-left">Discord User</th>
-                    <th class="text-left">Linked At</th>
-                    <th class="text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {recentDiscordLinks.map((d) => (
+            <div class="border-border bg-surface overflow-hidden border">
+              <ScrollTable label="Recent Discord links">
+                <table class="wf-table">
+                  <thead>
                     <tr>
-                      <td class="text-xs">
-                        <div class="text-ink font-medium">
-                          {d.preferredNameClean || d.playerLatestName || "(Unplayed)"}
-                        </div>
-                        <div class="tabular-mono text-dim">{d.steamId}</div>
-                      </td>
-                      <td class="tabular-mono text-xs">
-                        <div class="text-ink">{d.discordUsername ?? "—"}</div>
-                        <div class="text-dim">{d.discordUserId}</div>
-                      </td>
-                      <td class="tabular-mono text-dim text-xs">
-                        {formatUtcTimestamp(d.linkedAt)}
-                      </td>
-                      <td class="text-right text-xs">
-                        <a
-                          href={`/admin/moderation?inspectSteamId=${encodeURIComponent(d.steamId)}#profile-discord-section`}
-                          class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork inline-block border px-2 py-0.5 no-underline hover:no-underline"
-                        >
-                          Inspect
-                        </a>
-                      </td>
+                      <th scope="col" class="text-left">Player / SteamID64</th>
+                      <th scope="col" class="text-left">Discord User</th>
+                      <th scope="col" class="text-left">Linked At</th>
+                      <th scope="col" class="text-right">Action</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {recentDiscordLinks.map((d) => (
+                      <tr>
+                        <td class="text-xs">
+                          <div class="text-ink font-medium">
+                            {d.preferredNameClean || d.playerLatestName || "(Unplayed)"}
+                          </div>
+                          <div class="tabular-mono text-dim">{d.steamId}</div>
+                        </td>
+                        <td class="tabular-mono text-xs">
+                          <div class="text-ink">{d.discordUsername ?? "—"}</div>
+                          <div class="text-dim">{d.discordUserId}</div>
+                        </td>
+                        <td class="tabular-mono text-dim text-xs">
+                          {formatUtcTimestamp(d.linkedAt)}
+                        </td>
+                        <td class="text-right text-xs">
+                          <a
+                            href={`/admin/moderation?tab=profiles&inspectSteamId=${encodeURIComponent(d.steamId)}#profile-discord-section`}
+                            class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork wf-touch-target inline-flex items-center border px-2 py-0.5 no-underline hover:no-underline"
+                          >
+                            Inspect
+                          </a>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </ScrollTable>
             </div>
           )}
         </section>
+        )}
 
+        {activeTab === "smurfs" && (
+        <div class="space-y-6">
         {/* 4. Smurf & Ban-Evasion Fingerprints (Client Settings cvarcheck) */}
         <section id="fingerprint-section" class="space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2431,14 +2770,23 @@ const nowMs = Date.now();
                   Filtered: {inspectSteamId}
                 </span>
                 <a
-                  href="/admin/moderation#fingerprint-section"
-                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork border px-2 py-0.5 no-underline hover:no-underline"
+                  href="/admin/moderation?tab=smurfs#fingerprint-section"
+                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork wf-touch-target border px-2 py-0.5 no-underline hover:no-underline"
                 >
                   Show All
                 </a>
               </div>
             )}
           </div>
+
+          {isClientSettingsTruncated && (
+            <div
+              role="status"
+              class="border-war/60 bg-war/10 text-war border px-3 py-2 text-xs"
+            >
+              Comparing the 250 most recent client snapshots (out of {totalClientSettingsPlayers} tracked accounts) plus all actively banned accounts. Filter by SteamID64 to inspect an older account directly.
+            </div>
+          )}
 
           {inspectSteamId && inspectedClientSettings && (
             <div class="border-border bg-surface border p-3 text-xs">
@@ -2465,184 +2813,206 @@ const nowMs = Date.now();
             </div>
           )}
 
-          <div class="border-border bg-surface overflow-x-auto border">
-            <table class="wf-table">
-              <thead>
-                <tr>
-                  <th class="text-left">Account A (Suspect)</th>
-                  <th class="text-left">Account B (Linked)</th>
-                  <th class="text-left">Flags &amp; Match Score</th>
-                  <th class="text-left">Overlapping Non-Default Cvars</th>
-                  <th class="text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {fingerprintMatches.length === 0 ? (
+          <div class="border-border bg-surface overflow-hidden border">
+            <ScrollTable label="Smurf and ban-evasion fingerprints">
+              <table class="wf-table">
+                <thead>
                   <tr>
-                    <td colspan={5} class="text-muted py-6 text-center text-sm">
-                      {inspectSteamId
-                        ? `No suspicious fingerprint matches found for ${inspectSteamId}.`
-                        : "No high-confidence alt, smurf, or ban-evasion fingerprint links detected yet."}
-                    </td>
+                    <th scope="col" class="text-left">Account A (Suspect)</th>
+                    <th scope="col" class="text-left">Account B (Linked)</th>
+                    <th scope="col" class="text-left">Flags &amp; Match Score</th>
+                    <th scope="col" class="text-left">Overlapping Non-Default Cvars</th>
+                    <th scope="col" class="text-right">Actions</th>
                   </tr>
-                ) : (
-                  fingerprintMatches.map((m) => {
-                    const snapA = latestClientSettingsBySteam.get(m.steamIdA);
-                    const snapB = latestClientSettingsBySteam.get(m.steamIdB);
-                    const topCvars = m.informativeMatchedCvars.slice(0, 5);
-                    const banTargetSteamId = !m.isBannedA
-                      ? m.steamIdA
-                      : !m.isBannedB
-                        ? m.steamIdB
-                        : null;
-                    const linkedOtherSteamId =
-                      banTargetSteamId === m.steamIdA ? m.steamIdB : m.steamIdA;
-                    const banPrefillReason = m.isBanEvasion
-                      ? `Ban evasion fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""}) linked to banned ${linkedOtherSteamId}`
-                      : `Smurf/alt fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""}) with ${linkedOtherSteamId}`;
-                    const mergedTogether =
-                      linkedAltToPrimaryMap.get(m.steamIdA) === m.steamIdB ||
-                      linkedAltToPrimaryMap.get(m.steamIdB) === m.steamIdA;
-                    const eitherLinkedElsewhere =
-                      !mergedTogether &&
-                      (linkedAltToPrimaryMap.has(m.steamIdA) ||
-                        linkedAltToPrimaryMap.has(m.steamIdB));
-                    const mergePrefillReason = `Smurf/alt fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""})`;
+                </thead>
+                <tbody>
+                  {fingerprintMatches.length === 0 ? (
+                    <tr>
+                      <td colspan={5} class="text-muted py-6 text-center text-sm">
+                        {inspectSteamId
+                          ? `No suspicious fingerprint matches found for ${inspectSteamId}.`
+                          : "No high-confidence alt, smurf, or ban-evasion fingerprint links detected yet."}
+                      </td>
+                    </tr>
+                  ) : (
+                    fingerprintMatches.map((m) => {
+                      const snapA = latestClientSettingsBySteam.get(m.steamIdA);
+                      const snapB = latestClientSettingsBySteam.get(m.steamIdB);
+                      const topCvars = m.informativeMatchedCvars.slice(0, 5);
+                      const extraCvars = m.informativeMatchedCvars.slice(5);
+                      const banTargetSteamId = !m.isBannedA
+                        ? m.steamIdA
+                        : !m.isBannedB
+                          ? m.steamIdB
+                          : null;
+                      const linkedOtherSteamId =
+                        banTargetSteamId === m.steamIdA ? m.steamIdB : m.steamIdA;
+                      const banPrefillReason = m.isBanEvasion
+                        ? `Ban evasion fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""}) linked to banned ${linkedOtherSteamId}`
+                        : `Smurf/alt fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""}) with ${linkedOtherSteamId}`;
+                      const mergedTogether =
+                        linkedAltToPrimaryMap.get(m.steamIdA) === m.steamIdB ||
+                        linkedAltToPrimaryMap.get(m.steamIdB) === m.steamIdA;
+                      const eitherLinkedElsewhere =
+                        !mergedTogether &&
+                        (linkedAltToPrimaryMap.has(m.steamIdA) ||
+                          linkedAltToPrimaryMap.has(m.steamIdB));
+                      const mergePrefillReason = `Smurf/alt fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""})`;
 
-                    return (
-                      <tr>
-                        <td class="text-xs">
-                          <div class="flex flex-wrap items-center gap-1.5">
-                            <span class="text-ink font-medium">{m.playerNameCleanA}</span>
-                            {m.isBannedA && (
-                              <span class="border-negative/70 bg-negative/15 text-negative tabular-mono border px-1 py-0.25 text-[10px] font-semibold">
-                                BANNED
-                              </span>
-                            )}
-                          </div>
-                          <div class="tabular-mono text-dim">{m.steamIdA}</div>
-                          <div class="mt-1">
-                            <a
-                              href={`/admin/moderation?inspectSteamId=${encodeURIComponent(m.steamIdA)}#fingerprint-section`}
-                              class="text-fork text-[11px] hover:underline"
-                            >
-                              Inspect
-                            </a>
-                          </div>
-                        </td>
-                        <td class="text-xs">
-                          <div class="flex flex-wrap items-center gap-1.5">
-                            <span class="text-ink font-medium">{m.playerNameCleanB}</span>
-                            {m.isBannedB && (
-                              <span class="border-negative/70 bg-negative/15 text-negative tabular-mono border px-1 py-0.25 text-[10px] font-semibold">
-                                BANNED
-                              </span>
-                            )}
-                          </div>
-                          <div class="tabular-mono text-dim">{m.steamIdB}</div>
-                          <div class="mt-1">
-                            <a
-                              href={`/admin/moderation?inspectSteamId=${encodeURIComponent(m.steamIdB)}#fingerprint-section`}
-                              class="text-fork text-[11px] hover:underline"
-                            >
-                              Inspect
-                            </a>
-                          </div>
-                        </td>
-                        <td class="text-xs">
-                          <div class="flex flex-wrap items-center gap-1.5">
-                            {m.isBanEvasion && (
-                              <span class="border-negative bg-negative/15 text-negative tabular-mono border px-1.5 py-0.5 text-[11px] font-bold">
-                                BAN EVASION
-                              </span>
-                            )}
-                            {m.involvesBanned && !m.isBanEvasion && (
-                              <span class="border-war/70 bg-war/15 text-war tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
-                                BANNED PAIR
-                              </span>
-                            )}
-                            {m.discordMatch && (
-                              <span class="border-fork/70 bg-fork/15 text-fork tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
-                                DISCORD_ID MATCH
-                              </span>
-                            )}
-                            {mergedTogether && (
-                              <span class="border-positive/70 bg-positive/15 text-positive tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
-                                MERGED
-                              </span>
-                            )}
-                            {eitherLinkedElsewhere && (
-                              <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
-                                LINKED ALT
-                              </span>
-                            )}
-                          </div>
-                          <div class="tabular-mono text-ink mt-1 font-semibold">
-                            {m.similarityPct}% similarity
-                          </div>
-                          <div class="tabular-mono text-muted">
-                            {m.matchedCvars.length}/{m.totalCompared} cvars ({m.informativeMatches} non-default)
-                          </div>
-                          {m.discordMatch && m.discordIdValue && (
-                            <div class="tabular-mono text-fork mt-0.5 text-[11px]">
-                              discord_id: {m.discordIdValue}
+                      return (
+                        <tr>
+                          <td class="text-xs">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="text-ink font-medium">{m.playerNameCleanA}</span>
+                              {m.isBannedA && (
+                                <span class="border-negative/70 bg-negative/15 text-negative tabular-mono border px-1 py-0.25 text-[10px] font-semibold">
+                                  BANNED
+                                </span>
+                              )}
                             </div>
-                          )}
-                        </td>
-                        <td class="max-w-xs text-xs">
-                          {topCvars.length > 0 ? (
-                            <div class="tabular-mono flex flex-wrap gap-1">
-                              {topCvars.map((cvarName) => {
-                                const valA = snapA?.cvars[cvarName] ?? snapB?.cvars[cvarName] ?? "";
-                                return (
-                                  <span class="border-border bg-canvas text-ink border px-1.5 py-0.5 text-[11px]">
-                                    {cvarName}={valA}
-                                  </span>
-                                );
-                              })}
+                            <div class="tabular-mono text-dim">{m.steamIdA}</div>
+                            <div class="mt-1">
+                              <a
+                                href={`/admin/moderation?tab=smurfs&inspectSteamId=${encodeURIComponent(m.steamIdA)}#fingerprint-section`}
+                                class="text-fork text-[11px] hover:underline"
+                              >
+                                Inspect
+                              </a>
                             </div>
-                          ) : (
-                            <span class="text-dim">—</span>
-                          )}
-                        </td>
-                        <td class="text-right text-xs">
-                          <div class="flex flex-wrap justify-end gap-1.5">
-                            <a
-                              href={`/admin/moderation?inspectSteamId=${encodeURIComponent(banTargetSteamId ?? m.steamIdA)}#profile-discord-section`}
-                              class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork inline-block border px-2 py-1 no-underline hover:no-underline"
-                            >
-                              Inspect
-                            </a>
-                            {!mergedTogether && (
+                          </td>
+                          <td class="text-xs">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="text-ink font-medium">{m.playerNameCleanB}</span>
+                              {m.isBannedB && (
+                                <span class="border-negative/70 bg-negative/15 text-negative tabular-mono border px-1 py-0.25 text-[10px] font-semibold">
+                                  BANNED
+                                </span>
+                              )}
+                            </div>
+                            <div class="tabular-mono text-dim">{m.steamIdB}</div>
+                            <div class="mt-1">
                               <a
-                                href="#merge-accounts-section"
-                                data-prefill-merge-primary={m.steamIdA}
-                                data-prefill-merge-alt={m.steamIdB}
-                                data-prefill-merge-reason={mergePrefillReason}
-                                class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 inline-block border px-2.5 py-1 font-medium no-underline hover:no-underline"
+                                href={`/admin/moderation?tab=smurfs&inspectSteamId=${encodeURIComponent(m.steamIdB)}#fingerprint-section`}
+                                class="text-fork text-[11px] hover:underline"
                               >
-                                1-Click Merge
+                                Inspect
                               </a>
+                            </div>
+                          </td>
+                          <td class="text-xs">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              {m.isBanEvasion && (
+                                <span class="border-negative bg-negative/15 text-negative tabular-mono border px-1.5 py-0.5 text-[11px] font-bold">
+                                  BAN EVASION
+                                </span>
+                              )}
+                              {m.involvesBanned && !m.isBanEvasion && (
+                                <span class="border-war/70 bg-war/15 text-war tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                                  BANNED PAIR
+                                </span>
+                              )}
+                              {m.discordMatch && (
+                                <span class="border-fork/70 bg-fork/15 text-fork tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                                  DISCORD_ID MATCH
+                                </span>
+                              )}
+                              {mergedTogether && (
+                                <span class="border-positive/70 bg-positive/15 text-positive tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                                  MERGED
+                                </span>
+                              )}
+                              {eitherLinkedElsewhere && (
+                                <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                                  LINKED ALT
+                                </span>
+                              )}
+                            </div>
+                            <div class="tabular-mono text-ink mt-1 font-semibold">
+                              {m.similarityPct}% similarity
+                            </div>
+                            <div class="tabular-mono text-muted">
+                              {m.matchedCvars.length}/{m.totalCompared} cvars ({m.informativeMatches} non-default)
+                            </div>
+                            {m.discordMatch && m.discordIdValue && (
+                              <div class="tabular-mono text-fork mt-0.5 text-[11px]">
+                                discord_id: {m.discordIdValue}
+                              </div>
                             )}
-                            {banTargetSteamId && (
+                          </td>
+                          <td class="max-w-xs text-xs">
+                            {topCvars.length > 0 ? (
+                              <div class="space-y-1">
+                                <div class="tabular-mono flex flex-wrap gap-1">
+                                  {topCvars.map((cvarName) => {
+                                    const valA = snapA?.cvars[cvarName] ?? snapB?.cvars[cvarName] ?? "";
+                                    return (
+                                      <span class="border-border bg-canvas text-ink border px-1.5 py-0.5 text-[11px]">
+                                        {cvarName}={valA}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                                {extraCvars.length > 0 && (
+                                  <details>
+                                    <summary class="text-fork cursor-pointer text-[11px]">
+                                      +{extraCvars.length} more cvars
+                                    </summary>
+                                    <div class="tabular-mono mt-1 flex flex-wrap gap-1">
+                                      {extraCvars.map((cvarName) => {
+                                        const valA = snapA?.cvars[cvarName] ?? snapB?.cvars[cvarName] ?? "";
+                                        return (
+                                          <span class="border-border bg-canvas text-ink border px-1.5 py-0.5 text-[11px]">
+                                            {cvarName}={valA}
+                                          </span>
+                                        );
+                                      })}
+                                    </div>
+                                  </details>
+                                )}
+                              </div>
+                            ) : (
+                              <span class="text-dim">—</span>
+                            )}
+                          </td>
+                          <td class="text-right text-xs">
+                            <div class="flex flex-wrap justify-end gap-1.5">
                               <a
-                                href={`/admin/moderation?banSteamId=${encodeURIComponent(banTargetSteamId)}#ban-player-section`}
-                                data-prefill-ban-steamid={banTargetSteamId}
-                                data-prefill-ban-obscure="false"
-                                data-prefill-ban-reason={banPrefillReason}
-                                class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 inline-block border px-2.5 py-1 font-medium no-underline hover:no-underline"
+                                href={`/admin/moderation?tab=profiles&inspectSteamId=${encodeURIComponent(banTargetSteamId ?? m.steamIdA)}#profile-discord-section`}
+                                class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork wf-touch-target inline-flex items-center border px-2 py-1 no-underline hover:no-underline"
                               >
-                                1-Click Ban
+                                Inspect
                               </a>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
+                              {!mergedTogether && (
+                                <a
+                                  href="#merge-accounts-section"
+                                  data-prefill-merge-primary={m.steamIdA}
+                                  data-prefill-merge-alt={m.steamIdB}
+                                  data-prefill-merge-reason={mergePrefillReason}
+                                  class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 wf-touch-target inline-flex items-center border px-2.5 py-1 font-medium no-underline hover:no-underline"
+                                >
+                                  Prefill Merge
+                                </a>
+                              )}
+                              {banTargetSteamId && (
+                                <a
+                                  href={`/admin/moderation?tab=bans&banSteamId=${encodeURIComponent(banTargetSteamId)}#ban-player-section`}
+                                  data-prefill-ban-steamid={banTargetSteamId}
+                                  data-prefill-ban-obscure="false"
+                                  data-prefill-ban-reason={banPrefillReason}
+                                  class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 wf-touch-target inline-flex items-center border px-2.5 py-1 font-medium no-underline hover:no-underline"
+                                >
+                                  Prefill Ban Form
+                                </a>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </ScrollTable>
           </div>
         </section>
 
@@ -2662,24 +3032,51 @@ const nowMs = Date.now();
             action="/admin/moderation"
             class="border-border bg-surface space-y-3 border p-4"
             data-confirm="Merge this alt SteamID into the primary account? This moves all matches, aliases, clips, and cup entries to the primary account and triggers a full rating, achievement, and XP recalculation."
+            data-confirm-tone="danger"
           >
             <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
             <input type="hidden" name="action" value="merge_accounts" />
+            <input type="hidden" name="returnTab" value="smurfs" />
 
             <div class="grid gap-3 md:grid-cols-[1fr_auto_1fr]">
-              <div>
-                <label for="merge-primary-steam-id" class="text-muted block text-xs font-medium">
-                  Primary SteamID64 (Keep)
-                </label>
-                <input
-                  id="merge-primary-steam-id"
-                  name="primarySteamId"
-                  type="text"
-                  required
-                  pattern="[0-9]{17}"
-                  placeholder="7656119..."
-                  class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
-                />
+              <div class="space-y-2">
+                <div class="relative">
+                  <label for="merge-primary-search" class="text-muted block text-[11px]">
+                    Search Primary Player
+                  </label>
+                  <input
+                    id="merge-primary-search"
+                    type="search"
+                    autocomplete="off"
+                    data-wf-combobox
+                    data-search-url="/admin/moderation/players"
+                    data-target-input="merge-primary-steam-id"
+                    data-results-id="merge-primary-results"
+                    data-status-id="merge-primary-status"
+                    placeholder="Name or SteamID64..."
+                    class="wf-control bg-canvas text-ink mt-0.5 w-full border px-2 py-1 text-xs"
+                  />
+                  <div
+                    id="merge-primary-results"
+                    hidden
+                    class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
+                  />
+                  <div id="merge-primary-status" role="status" aria-live="polite" class="sr-only"></div>
+                </div>
+                <div>
+                  <label for="merge-primary-steam-id" class="text-muted block text-xs font-medium">
+                    Primary SteamID64 (Keep)
+                  </label>
+                  <input
+                    id="merge-primary-steam-id"
+                    name="primarySteamId"
+                    type="text"
+                    required
+                    pattern="[0-9]{17}"
+                    placeholder="7656119..."
+                    class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
+                  />
+                </div>
               </div>
 
               <div class="flex items-end">
@@ -2687,25 +3084,50 @@ const nowMs = Date.now();
                   type="button"
                   data-swap-merge-steamids
                   title="Swap Primary and Alt SteamIDs"
-                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork cursor-pointer border px-2.5 py-1.5 text-xs font-medium"
+                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork wf-touch-target cursor-pointer border px-2.5 py-1.5 text-xs font-medium"
                 >
                   &harr; Swap
                 </button>
               </div>
 
-              <div>
-                <label for="merge-alt-steam-id" class="text-muted block text-xs font-medium">
-                  Alt / Smurf SteamID64 (Merge into Primary)
-                </label>
-                <input
-                  id="merge-alt-steam-id"
-                  name="altSteamId"
-                  type="text"
-                  required
-                  pattern="[0-9]{17}"
-                  placeholder="7656119..."
-                  class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
-                />
+              <div class="space-y-2">
+                <div class="relative">
+                  <label for="merge-alt-search" class="text-muted block text-[11px]">
+                    Search Alt / Smurf Player
+                  </label>
+                  <input
+                    id="merge-alt-search"
+                    type="search"
+                    autocomplete="off"
+                    data-wf-combobox
+                    data-search-url="/admin/moderation/players"
+                    data-target-input="merge-alt-steam-id"
+                    data-results-id="merge-alt-results"
+                    data-status-id="merge-alt-status"
+                    placeholder="Name or SteamID64..."
+                    class="wf-control bg-canvas text-ink mt-0.5 w-full border px-2 py-1 text-xs"
+                  />
+                  <div
+                    id="merge-alt-results"
+                    hidden
+                    class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
+                  />
+                  <div id="merge-alt-status" role="status" aria-live="polite" class="sr-only"></div>
+                </div>
+                <div>
+                  <label for="merge-alt-steam-id" class="text-muted block text-xs font-medium">
+                    Alt / Smurf SteamID64 (Merge into Primary)
+                  </label>
+                  <input
+                    id="merge-alt-steam-id"
+                    name="altSteamId"
+                    type="text"
+                    required
+                    pattern="[0-9]{17}"
+                    placeholder="7656119..."
+                    class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
+                  />
+                </div>
               </div>
             </div>
 
@@ -2720,25 +3142,24 @@ const nowMs = Date.now();
                   type="text"
                   maxlength={500}
                   placeholder="Confirmed smurf / alt account"
-                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-xs"
+                  class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-xs"
                 />
               </div>
 
               <div class="flex items-end justify-between gap-3">
-                <label class="text-ink flex cursor-pointer items-center gap-2 text-xs">
+                <label class="wf-check-target text-ink text-xs">
                   <input
                     id="merge-ban-alt"
                     name="banAlt"
                     type="checkbox"
                     value="true"
-                    class="accent-fork"
                   />
                   <span>Also ban alt SteamID (optional)</span>
                 </label>
 
                 <button
                   type="submit"
-                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
                 >
                   Merge Alt into Primary
                 </button>
@@ -2747,268 +3168,297 @@ const nowMs = Date.now();
           </form>
 
           {recentMergeJobs.length > 0 && (
-            <div class="border-border bg-surface overflow-x-auto border">
+            <div class="border-border bg-surface overflow-hidden border">
               <div class="border-border text-muted border-b px-3 py-2 text-xs font-semibold uppercase tracking-wider">
                 Recent Account Merge Jobs
               </div>
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">Job / Time</th>
-                    <th class="text-left">Status</th>
-                    <th class="text-left">Alt &rarr; Primary</th>
-                    <th class="text-left">Summary / Error</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {recentMergeJobs.map((job) => {
-                    const p = (job.paramsJson ?? {}) as Record<string, unknown>;
-                    const r = (job.resultJson ?? {}) as Record<string, unknown>;
-                    const altId = typeof p.altSteamId === "string" ? p.altSteamId : "—";
-                    const primaryId =
-                      typeof p.primarySteamId === "string" ? p.primarySteamId : "—";
-                    return (
-                      <tr>
-                        <td class="tabular-mono text-xs whitespace-nowrap">
-                          <span class="text-ink font-semibold">#{job.id}</span>
-                          <div class="text-dim">{formatUtcTimestamp(job.createdAt)}</div>
-                        </td>
-                        <td class="tabular-mono text-xs">
-                          <span
-                            class:list={[
-                              "border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
-                              job.status === "succeeded"
-                                ? "border-positive/60 bg-positive/10 text-positive"
-                                : job.status === "failed"
-                                  ? "border-negative/60 bg-negative/10 text-negative"
-                                  : "border-war/60 bg-war/10 text-war",
-                            ]}
-                          >
-                            {job.status}
-                          </span>
-                        </td>
-                        <td class="tabular-mono text-xs">
-                          <span class="text-muted">{altId}</span>
-                          <span class="text-dim mx-1">&rarr;</span>
-                          <a
-                            href={`/players/${encodeURIComponent(primaryId)}`}
-                            class="text-fork hover:underline"
-                          >
-                            {primaryId}
-                          </a>
-                        </td>
-                        <td class="text-xs">
-                          {job.status === "failed" ? (
-                            <span class="text-negative break-words">{job.errorText ?? "Failed"}</span>
-                          ) : job.status === "succeeded" ? (
-                            <span class="tabular-mono text-muted">
-                              {Number(r.matchesMoved ?? 0)} matches moved ·{" "}
-                              {Number(r.cupRegistrationsMoved ?? 0)} cup regs moved ·{" "}
-                              {Number(r.matchesReplayed ?? 0)} matches replayed
+              <ScrollTable label="Recent account merge jobs">
+                <table class="wf-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="text-left">Job / Time</th>
+                      <th scope="col" class="text-left">Status</th>
+                      <th scope="col" class="text-left">Alt &rarr; Primary</th>
+                      <th scope="col" class="text-left">Summary / Error</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {recentMergeJobs.map((job) => {
+                      const p = (job.paramsJson ?? {}) as Record<string, unknown>;
+                      const r = (job.resultJson ?? {}) as Record<string, unknown>;
+                      const altId = typeof p.altSteamId === "string" ? p.altSteamId : "—";
+                      const primaryId =
+                        typeof p.primarySteamId === "string" ? p.primarySteamId : "—";
+                      return (
+                        <tr>
+                          <td class="tabular-mono text-xs whitespace-nowrap">
+                            <span class="text-ink font-semibold">#{job.id}</span>
+                            <div class="text-dim">{formatUtcTimestamp(job.createdAt)}</div>
+                          </td>
+                          <td class="tabular-mono text-xs">
+                            <span
+                              class:list={[
+                                "border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
+                                job.status === "succeeded"
+                                  ? "border-positive/60 bg-positive/10 text-positive"
+                                  : job.status === "failed"
+                                    ? "border-negative/60 bg-negative/10 text-negative"
+                                    : "border-war/60 bg-war/10 text-war",
+                              ]}
+                            >
+                              {job.status}
                             </span>
-                          ) : (
-                            <span class="text-dim">Processing in worker&hellip;</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                          </td>
+                          <td class="tabular-mono text-xs">
+                            <span class="text-muted">{altId}</span>
+                            <span class="text-dim mx-1">&rarr;</span>
+                            <a
+                              href={`/players/${encodeURIComponent(primaryId)}`}
+                              class="text-fork hover:underline"
+                            >
+                              {primaryId}
+                            </a>
+                          </td>
+                          <td class="text-xs">
+                            {job.status === "failed" ? (
+                              <span class="text-negative break-words">{job.errorText ?? "Failed"}</span>
+                            ) : job.status === "succeeded" ? (
+                              <span class="tabular-mono text-muted">
+                                {Number(r.matchesMoved ?? 0)} matches moved ·{" "}
+                                {Number(r.cupRegistrationsMoved ?? 0)} cup regs moved ·{" "}
+                                {Number(r.matchesReplayed ?? 0)} matches replayed
+                              </span>
+                            ) : (
+                              <span class="text-dim">Processing in worker&hellip;</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </ScrollTable>
             </div>
           )}
 
-          <div class="border-border bg-surface overflow-x-auto border">
-            <table class="wf-table">
-              <thead>
-                <tr>
-                  <th class="text-left">Alt SteamID64</th>
-                  <th class="text-left">Primary Account</th>
-                  <th class="text-left">Reason (Staff-only)</th>
-                  <th class="text-left">Linked By / At</th>
-                  <th class="text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {accountLinkRows.length === 0 ? (
+          <div class="border-border bg-surface overflow-hidden border">
+            <ScrollTable label="Linked alt accounts">
+              <table class="wf-table">
+                <thead>
                   <tr>
-                    <td colspan={5} class="text-muted py-6 text-center text-sm">
-                      No linked/merged alt accounts yet.
-                    </td>
+                    <th scope="col" class="text-left">Alt SteamID64</th>
+                    <th scope="col" class="text-left">Primary Account</th>
+                    <th scope="col" class="text-left">Reason (Staff-only)</th>
+                    <th scope="col" class="text-left">Linked By / At</th>
+                    <th scope="col" class="text-right">Action</th>
                   </tr>
-                ) : (
-                  accountLinkRows.map((link) => (
+                </thead>
+                <tbody>
+                  {accountLinkRows.length === 0 ? (
                     <tr>
-                      <td class="text-xs">
-                        <div class="tabular-mono text-ink font-medium">{link.altSteamId}</div>
-                        {link.altLastName && (
-                          <div class="text-dim text-[11px]">{link.altLastName}</div>
-                        )}
-                      </td>
-                      <td class="text-xs">
-                        <a
-                          href={`/players/${encodeURIComponent(link.primarySteamId)}`}
-                          class="text-fork font-medium hover:underline"
-                        >
-                          {link.primaryLatestName ?? link.primarySteamId}
-                        </a>
-                        <div class="tabular-mono text-dim">{link.primarySteamId}</div>
-                      </td>
-                      <td class="text-muted max-w-xs text-xs break-words">
-                        {link.reason ?? "—"}
-                      </td>
-                      <td class="tabular-mono text-dim text-xs whitespace-nowrap">
-                        <div>{link.linkedBySteamId}</div>
-                        <div>{formatUtcTimestamp(link.linkedAt)}</div>
-                      </td>
-                      <td class="text-right text-xs">
-                        <form
-                          method="post"
-                          action="/admin/moderation"
-                          class="inline"
-                          data-confirm="Unlink this alt SteamID? Future matches and /players/<alt> will no longer redirect to the primary account. Already-merged historical matches stay on the primary account."
-                        >
-                          <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                          <input type="hidden" name="action" value="unlink_account" />
-                          <input type="hidden" name="altSteamId" value={link.altSteamId} />
-                          <button
-                            type="submit"
-                            class="border-border bg-surface-alt text-muted hover:border-negative hover:text-negative cursor-pointer border px-2 py-1 text-xs"
-                          >
-                            Unlink
-                          </button>
-                        </form>
+                      <td colspan={5} class="text-muted py-6 text-center text-sm">
+                        No linked/merged alt accounts yet.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    accountLinkRows.map((link) => (
+                      <tr>
+                        <td class="text-xs">
+                          <div class="tabular-mono text-ink font-medium">{link.altSteamId}</div>
+                          {link.altLastName && (
+                            <div class="text-dim text-[11px]">{link.altLastName}</div>
+                          )}
+                        </td>
+                        <td class="text-xs">
+                          <a
+                            href={`/players/${encodeURIComponent(link.primarySteamId)}`}
+                            class="text-fork font-medium hover:underline"
+                          >
+                            {link.primaryLatestName ?? link.primarySteamId}
+                          </a>
+                          <div class="tabular-mono text-dim">{link.primarySteamId}</div>
+                        </td>
+                        <td class="text-muted max-w-xs text-xs break-words">
+                          {link.reason ?? "—"}
+                        </td>
+                        <td class="tabular-mono text-dim text-xs whitespace-nowrap">
+                          <div>{link.linkedBySteamId}</div>
+                          <div>{formatUtcTimestamp(link.linkedAt)}</div>
+                        </td>
+                        <td class="text-right text-xs">
+                          <form
+                            method="post"
+                            action="/admin/moderation"
+                            class="inline"
+                            data-confirm="Unlink this alt SteamID? Future matches and /players/<alt> will no longer redirect to the primary account. Already-merged historical matches stay on the primary account."
+                            data-confirm-tone="warning"
+                          >
+                            <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                            <input type="hidden" name="action" value="unlink_account" />
+                            <input type="hidden" name="returnTab" value="smurfs" />
+                            <input type="hidden" name="altSteamId" value={link.altSteamId} />
+                            <button
+                              type="submit"
+                              class="border-border bg-surface-alt text-muted hover:border-negative hover:text-negative wf-touch-target cursor-pointer border px-2 py-1 text-xs"
+                            >
+                              Unlink
+                            </button>
+                          </form>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </ScrollTable>
           </div>
         </section>
+        </div>
+        )}
 
         {/* 5. Auto-Moderation Event Log */}
+        {activeTab === "events" && (
         <section class="space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
               Auto-Moderation Event Log ({eventRows.length})
             </h2>
             <form method="get" action="/admin/moderation" class="flex flex-wrap items-center gap-2">
+              <input type="hidden" name="tab" value="events" />
+              <label for="ev-filter-type" class="sr-only">Event type</label>
               <select
+                id="ev-filter-type"
                 name="eventType"
-                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                class="wf-control bg-canvas text-ink border px-2 py-1 text-xs"
               >
                 <option value="">All event types</option>
                 {MODERATION_EVENT_TYPES.map((t) => (
                   <option value={t} selected={t === eventTypeFilter}>{t}</option>
                 ))}
               </select>
+              <label for="ev-filter-server" class="sr-only">Server</label>
               <select
+                id="ev-filter-server"
                 name="serverId"
-                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                class="wf-control bg-canvas text-ink border px-2 py-1 text-xs"
               >
                 <option value="">All servers</option>
                 {serverList.map((s) => (
                   <option value={s.id} selected={s.id === eventServerId}>{s.slug}</option>
                 ))}
               </select>
+              <label for="ev-filter-steam" class="sr-only">SteamID64</label>
               <input
+                id="ev-filter-steam"
                 name="eventSteamId"
                 type="search"
                 value={eventSteamFilter}
                 placeholder="SteamID64..."
-                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                class="wf-control bg-canvas text-ink border px-2 py-1 text-xs"
               />
+              <label for="ev-filter-since" class="sr-only">Since date</label>
               <input
+                id="ev-filter-since"
                 name="since"
                 type="date"
                 value={eventSinceRaw}
-                class="border-border bg-canvas text-ink border px-2 py-1 text-xs"
+                class="wf-control bg-canvas text-ink border px-2 py-1 text-xs"
               />
               <button
                 type="submit"
-                class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1 text-xs"
+                class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1 text-xs"
               >
                 Filter
               </button>
+              {(eventTypeFilter || eventServerId !== null || eventSteamFilter || eventSinceRaw) && (
+                <a
+                  href="/admin/moderation?tab=events"
+                  class="text-muted hover:text-ink wf-touch-target px-2 py-1 text-xs"
+                >
+                  Reset
+                </a>
+              )}
             </form>
           </div>
 
-          <div class="border-border bg-surface overflow-x-auto border">
-            <table class="wf-table">
-              <thead>
-                <tr>
-                  <th class="text-left">Time / Server</th>
-                  <th class="text-left">Event / Channel</th>
-                  <th class="text-left">Player / SteamID64</th>
-                  <th class="text-left">Offending Text (Staff-only)</th>
-                  <th class="text-left">Matched Rule</th>
-                  <th class="text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {eventRows.length === 0 ? (
+          <div class="border-border bg-surface overflow-hidden border">
+            <ScrollTable label="Auto-moderation event log">
+              <table class="wf-table">
+                <thead>
                   <tr>
-                    <td colspan={6} class="text-muted py-6 text-center text-sm">
-                      No automated moderation events recorded yet.
-                    </td>
+                    <th scope="col" class="text-left">Time / Server</th>
+                    <th scope="col" class="text-left">Event / Channel</th>
+                    <th scope="col" class="text-left">Player / SteamID64</th>
+                    <th scope="col" class="text-left">Offending Text (Staff-only)</th>
+                    <th scope="col" class="text-left">Matched Rule</th>
+                    <th scope="col" class="text-right">Action</th>
                   </tr>
-                ) : (
-                  eventRows.map((ev) => (
+                </thead>
+                <tbody>
+                  {eventRows.length === 0 ? (
                     <tr>
-                      <td class="tabular-mono text-xs whitespace-nowrap">
-                        <div class="text-dim">{formatUtcTimestamp(ev.occurredAt)}</div>
-                        <div class="text-fork">{ev.serverSlug}</div>
-                      </td>
-                      <td class="tabular-mono text-xs">
-                        <span
-                          class:list={[
-                            "border px-1.5 py-0.5 text-[11px]",
-                            ev.eventType === "ban_kick"
-                              ? "border-war/60 text-war"
-                              : "border-negative/60 text-negative",
-                          ]}
-                        >
-                          {ev.eventType}
-                        </span>
-                        <div class="text-dim mt-0.5">{ev.channel}</div>
-                      </td>
-                      <td class="text-xs">
-                        <div class="text-ink font-medium">{ev.playerNameClean}</div>
-                        <div class="tabular-mono text-dim">{ev.steamId ?? "unverified"}</div>
-                      </td>
-                      <td class="text-ink max-w-xs text-xs break-all">
-                        {ev.offendingText ?? "—"}
-                      </td>
-                      <td class="tabular-mono text-muted text-xs">
-                        {ev.matchedTerm
-                          ? `${ev.matchedTerm}${ev.matchedRuleId ? ` (#${ev.matchedRuleId})` : ""}`
-                          : "—"}
-                      </td>
-                      <td class="text-right">
-                        {ev.steamId ? (
-                          <a
-                            href={`/admin/moderation?banSteamId=${encodeURIComponent(ev.steamId)}${ev.eventType === "slur_name_kick" ? "&banObscure=1" : ""}#ban-player-section`}
-                            data-prefill-ban-steamid={ev.steamId}
-                            data-prefill-ban-obscure={
-                              ev.eventType === "slur_name_kick" ? "true" : "false"
-                            }
-                            data-prefill-ban-reason={`Auto-kick (${ev.eventType}) on ${ev.serverSlug}`}
-                            class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 inline-block border px-2.5 py-1 text-xs font-medium no-underline hover:no-underline"
-                          >
-                            1-Click Ban
-                          </a>
-                        ) : (
-                          <span class="text-dim text-xs">—</span>
-                        )}
+                      <td colspan={6} class="text-muted py-6 text-center text-sm">
+                        No automated moderation events recorded yet.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    eventRows.map((ev) => (
+                      <tr>
+                        <td class="tabular-mono text-xs whitespace-nowrap">
+                          <div class="text-dim">{formatUtcTimestamp(ev.occurredAt)}</div>
+                          <div class="text-fork">{ev.serverSlug}</div>
+                        </td>
+                        <td class="tabular-mono text-xs">
+                          <span
+                            class:list={[
+                              "border px-1.5 py-0.5 text-[11px]",
+                              ev.eventType === "ban_kick"
+                                ? "border-war/60 text-war"
+                                : "border-negative/60 text-negative",
+                            ]}
+                          >
+                            {ev.eventType}
+                          </span>
+                          <div class="text-dim mt-0.5">{ev.channel}</div>
+                        </td>
+                        <td class="text-xs">
+                          <div class="text-ink font-medium">{ev.playerNameClean}</div>
+                          <div class="tabular-mono text-dim">{ev.steamId ?? "unverified"}</div>
+                        </td>
+                        <td class="text-ink max-w-xs text-xs break-all">
+                          {ev.offendingText ?? "—"}
+                        </td>
+                        <td class="tabular-mono text-muted text-xs">
+                          {ev.matchedTerm
+                            ? `${ev.matchedTerm}${ev.matchedRuleId ? ` (#${ev.matchedRuleId})` : ""}`
+                            : "—"}
+                        </td>
+                        <td class="text-right">
+                          {ev.steamId ? (
+                            <a
+                              href={`/admin/moderation?tab=bans&banSteamId=${encodeURIComponent(ev.steamId)}${ev.eventType === "slur_name_kick" ? "&banObscure=1" : ""}#ban-player-section`}
+                              data-prefill-ban-steamid={ev.steamId}
+                              data-prefill-ban-obscure={
+                                ev.eventType === "slur_name_kick" ? "true" : "false"
+                              }
+                              data-prefill-ban-reason={`Auto-kick (${ev.eventType}) on ${ev.serverSlug}`}
+                              class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 wf-touch-target inline-flex items-center border px-2.5 py-1 text-xs font-medium no-underline hover:no-underline"
+                            >
+                              Prefill Ban Form
+                            </a>
+                          ) : (
+                            <span class="text-dim text-xs">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </ScrollTable>
           </div>
         </section>
+        )}
       </div>
     )
   }

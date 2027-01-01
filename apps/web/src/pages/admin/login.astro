@@ -1,14 +1,51 @@
 ---
 import AdminLayout from "../../layouts/AdminLayout.astro";
-import { resolveAdminSession } from "../../lib/admin/session.js";
+import {
+  getSessionCookieName,
+  parseCookies,
+  resolveAdminSession,
+  type AuthenticatedAdminSession,
+} from "../../lib/admin/session.js";
 import { getAdminDb } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
 
-const env = getWebEnv();
-const session = await resolveAdminSession(getAdminDb(), Astro.request, env);
-if (session) {
-  return Astro.redirect("/admin");
+function sanitizeAdminNextPath(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "/admin";
+  const value = raw.trim();
+  if (
+    value.length === 0 ||
+    value.length > 512 ||
+    !value.startsWith("/admin") ||
+    value.startsWith("//") ||
+    value.includes("\\") ||
+    value.includes("://") ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f]/.test(value)
+  ) {
+    return "/admin";
+  }
+  return value;
 }
+
+const env = getWebEnv();
+const safeNext = sanitizeAdminNextPath(Astro.url.searchParams.get("next"));
+
+const cookies = parseCookies(Astro.request.headers.get("cookie"));
+const rawToken = cookies[getSessionCookieName(env.publicSiteUrl)];
+let session: AuthenticatedAdminSession | null = null;
+if (rawToken && rawToken.length >= 32) {
+  try {
+    session = await resolveAdminSession(getAdminDb(), Astro.request, env);
+  } catch {
+    session = null;
+  }
+}
+
+if (session) {
+  return Astro.redirect(safeNext);
+}
+
+const steamLoginHref = `/auth/steam/login?next=${encodeURIComponent(safeNext)}`;
 ---
 
 <AdminLayout title="Sign In" session={null}>
@@ -20,16 +57,16 @@ if (session) {
       and fleet operations. Only authorized staff SteamID64 accounts are
       permitted.
     </p>
-    <div class="mt-6 flex items-center gap-3">
+    <div class="mt-6 flex flex-wrap items-center gap-3">
       <a
-        href="/auth/steam/login?next=/admin"
-        class="border-fork bg-fork/15 text-fork hover:bg-fork/25 inline-block border px-4 py-2 text-sm font-semibold no-underline hover:no-underline"
+        href={steamLoginHref}
+        class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline hover:no-underline"
       >
         Sign in with Steam
       </a>
       <a
         href="/leaderboard"
-        class="text-muted hover:text-ink text-sm no-underline hover:underline"
+        class="text-muted hover:text-ink wf-touch-target inline-flex items-center px-2 text-sm no-underline hover:underline"
       >
         Return to public site
       </a>

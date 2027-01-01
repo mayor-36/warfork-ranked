@@ -1,4 +1,6 @@
 ---
+import { unlink } from "node:fs/promises";
+import { resolve } from "node:path";
 import { and, asc, desc, eq } from "drizzle-orm";
 import {
   adminJobs,
@@ -14,6 +16,7 @@ import {
   serverEntrySchema,
 } from "@warfork-ranked/shared";
 import AdminAccessGate from "../../../components/AdminAccessGate.astro";
+import ScrollTable from "../../../components/ScrollTable.astro";
 import AdminLayout from "../../../layouts/AdminLayout.astro";
 import { writeAuditLog } from "../../../lib/admin/audit.js";
 import { formatAdminJobSummary } from "../../../lib/admin/jobSummary.js";
@@ -31,6 +34,7 @@ import {
   hashServerApiToken,
 } from "../../../lib/admin/serverTokens.js";
 import { requireAdminAuth } from "../../../lib/admin/session.js";
+import { stageUploadBuffer } from "../../../lib/admin/uploads.js";
 import { formatUtcTimestamp } from "../../../lib/format.js";
 
 const slug = Astro.params.slug?.trim().toLowerCase() ?? "";
@@ -54,7 +58,146 @@ if (Astro.request.method === "POST") {
   const action = formString(formData, "action");
   const ip = getAdminClientIp(Astro, auth.env);
 
-  if (action === "rotate_token" || action === "revoke_token" || action === "update_server") {
+  if (action === "test") {
+    const testAuth = await requireAdminAuth(Astro, "servers:test");
+    if (!testAuth.ok) {
+      return new Response(testAuth.reason, { status: testAuth.status });
+    }
+    try {
+      assertValidFormCsrf(testAuth.session, formData);
+      const [target] = await testAuth.db
+        .select({
+          id: servers.id,
+          slug: servers.slug,
+          archivedAt: servers.archivedAt,
+        })
+        .from(servers)
+        .where(eq(servers.slug, slug))
+        .limit(1);
+      if (!target) {
+        throw new Error(`Server "${slug}" not found.`);
+      }
+      if (target.archivedAt) {
+        throw new Error(`Server "${target.slug}" is archived. Unarchive it first.`);
+      }
+
+      const [job] = await testAuth.db
+        .insert(adminJobs)
+        .values({
+          type: "server.test",
+          status: "pending",
+          requestedBySteamId: testAuth.session.steamId,
+          targetServerId: target.id,
+          paramsJson: { slug: target.slug },
+        })
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(testAuth.db, {
+        actorSteamId: testAuth.session.steamId,
+        actorRole: testAuth.session.role,
+        action: "server.test",
+        targetType: "server",
+        targetId: target.slug,
+        payload: { jobId: job?.id },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus(`/admin/servers/${target.slug}`, {
+        notice: `Connection test queued for "${target.slug}" (job #${job?.id}). Refresh in a few seconds for results.`,
+      });
+    } catch (err: unknown) {
+      return redirectWithStatus(`/admin/servers/${slug}`, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  } else if (action === "deploy") {
+    const deployAuth = await requireAdminAuth(Astro, "servers:deploy");
+    if (!deployAuth.ok) {
+      return new Response(deployAuth.reason, { status: deployAuth.status });
+    }
+    try {
+      assertValidFormCsrf(deployAuth.session, formData);
+      const [target] = await deployAuth.db
+        .select({
+          id: servers.id,
+          slug: servers.slug,
+          archivedAt: servers.archivedAt,
+          sftpHostKeyFingerprint: servers.sftpHostKeyFingerprint,
+        })
+        .from(servers)
+        .where(eq(servers.slug, slug))
+        .limit(1);
+      if (!target) {
+        throw new Error(`Server "${slug}" not found.`);
+      }
+      if (target.archivedAt) {
+        throw new Error(`Server "${target.slug}" is archived. Unarchive it first.`);
+      }
+      if (!target.sftpHostKeyFingerprint) {
+        throw new Error(
+          `Pin SSH host-key fingerprint for "${target.slug}" before pushing files.`,
+        );
+      }
+
+      const gametypeVariant = formString(formData, "gametypeVariant") || null;
+      const configFilesRaw = formString(formData, "configFiles");
+      const configFiles = configFilesRaw
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const mapSlugs = formData
+        .getAll("mapSlugs")
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+      const runFsRestart = formBoolean(formData, "runFsRestart");
+
+      const [job] = await deployAuth.db
+        .insert(adminJobs)
+        .values({
+          type: "server.deploy",
+          status: "pending",
+          requestedBySteamId: deployAuth.session.steamId,
+          targetServerId: target.id,
+          paramsJson: {
+            gametypeVariant,
+            configFiles,
+            mapSlugs,
+            runFsRestart,
+          },
+        })
+        .returning({ id: adminJobs.id });
+
+      await writeAuditLog(deployAuth.db, {
+        actorSteamId: deployAuth.session.steamId,
+        actorRole: deployAuth.session.role,
+        action: "server.deploy",
+        targetType: "server",
+        targetId: target.slug,
+        payload: {
+          jobId: job?.id,
+          gametypeVariant,
+          configFiles,
+          mapSlugs,
+          runFsRestart,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus(`/admin/servers/${target.slug}`, {
+        notice: `Queued SFTP file push (job #${job?.id}) for "${target.slug}".`,
+      });
+    } catch (err: unknown) {
+      return redirectWithStatus(`/admin/servers/${slug}`, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  } else if (
+    action === "rotate_token" ||
+    action === "revoke_token" ||
+    action === "update_server" ||
+    action === "toggle_active" ||
+    action === "pin_fingerprint" ||
+    action === "set_rcon_secret"
+  ) {
     const manageAuth = await requireAdminAuth(Astro, "servers:manage");
     if (!manageAuth.ok) {
       return new Response(manageAuth.reason, { status: manageAuth.status });
@@ -123,6 +266,127 @@ if (Astro.request.method === "POST") {
         return redirectWithStatus(`/admin/servers/${target.slug}`, {
           notice: `Revoked sidecar API token for "${target.slug}".`,
         });
+      } else if (action === "toggle_active") {
+        const nextActive = formBoolean(formData, "nextActive");
+        await manageAuth.db
+          .update(servers)
+          .set(
+            nextActive
+              ? { isActive: true, updatedAt: new Date() }
+              : { isActive: false, sftpEnabled: false, updatedAt: new Date() },
+          )
+          .where(eq(servers.id, target.id));
+
+        await writeAuditLog(manageAuth.db, {
+          actorSteamId: manageAuth.session.steamId,
+          actorRole: manageAuth.session.role,
+          action: nextActive ? "server.enable" : "server.retire",
+          targetType: "server",
+          targetId: target.slug,
+          payload: { isActive: nextActive },
+          ipAddress: ip,
+        });
+
+        return redirectWithStatus(`/admin/servers/${target.slug}`, {
+          notice: `Server "${target.slug}" ${nextActive ? "re-enabled" : "retired"}.`,
+        });
+      } else if (action === "pin_fingerprint") {
+        const fingerprint = formString(formData, "fingerprint");
+        if (!/^SHA256:[A-Za-z0-9+/]{43}=?$/.test(fingerprint)) {
+          throw new Error("Invalid OpenSSH SHA256:<base64> fingerprint format.");
+        }
+        const normalized = fingerprint.replace(/=+$/, "");
+        await manageAuth.db
+          .update(servers)
+          .set({ sftpHostKeyFingerprint: normalized, updatedAt: new Date() })
+          .where(eq(servers.id, target.id));
+
+        await writeAuditLog(manageAuth.db, {
+          actorSteamId: manageAuth.session.steamId,
+          actorRole: manageAuth.session.role,
+          action: "server.pin_fingerprint",
+          targetType: "server",
+          targetId: target.slug,
+          payload: { sftpHostKeyFingerprint: normalized },
+          ipAddress: ip,
+        });
+
+        return redirectWithStatus(`/admin/servers/${target.slug}`, {
+          notice: `Trusted & pinned SSH key for "${target.slug}".`,
+        });
+      } else if (action === "set_rcon_secret") {
+        const clear = formBoolean(formData, "clear");
+        if (clear) {
+          const [job] = await manageAuth.db
+            .insert(adminJobs)
+            .values({
+              type: "server.rcon_secret",
+              status: "pending",
+              requestedBySteamId: manageAuth.session.steamId,
+              targetServerId: target.id,
+              paramsJson: { clear: true },
+            })
+            .returning({ id: adminJobs.id });
+
+          await writeAuditLog(manageAuth.db, {
+            actorSteamId: manageAuth.session.steamId,
+            actorRole: manageAuth.session.role,
+            action: "server.rcon_secret_clear",
+            targetType: "server",
+            targetId: target.slug,
+            payload: { jobId: job?.id },
+            ipAddress: ip,
+          });
+
+          return redirectWithStatus(`/admin/servers/${target.slug}`, {
+            notice: `Queued RCON password clear for "${target.slug}".`,
+          });
+        }
+
+        const plaintext = formString(formData, "rconPassword");
+        if (!plaintext) {
+          throw new Error("RCON password must not be empty.");
+        }
+        const secretStagedFile = await stageUploadBuffer(
+          manageAuth.env.adminUploadDir,
+          `rcon_${target.slug}`,
+          ".secret",
+          plaintext,
+          0o600,
+        );
+
+        let job: { id: number } | undefined;
+        try {
+          [job] = await manageAuth.db
+            .insert(adminJobs)
+            .values({
+              type: "server.rcon_secret",
+              status: "pending",
+              requestedBySteamId: manageAuth.session.steamId,
+              targetServerId: target.id,
+              paramsJson: { secretStagedFile },
+            })
+            .returning({ id: adminJobs.id });
+        } catch (dbErr: unknown) {
+          await unlink(
+            resolve(manageAuth.env.adminUploadDir, secretStagedFile),
+          ).catch(() => {});
+          throw dbErr;
+        }
+
+        await writeAuditLog(manageAuth.db, {
+          actorSteamId: manageAuth.session.steamId,
+          actorRole: manageAuth.session.role,
+          action: "server.rcon_secret_rotate",
+          targetType: "server",
+          targetId: target.slug,
+          payload: { jobId: job?.id, configured: true },
+          ipAddress: ip,
+        });
+
+        return redirectWithStatus(`/admin/servers/${target.slug}`, {
+          notice: `Queued encrypted RCON password update for "${target.slug}".`,
+        });
       } else if (action === "update_server") {
         const sftpPortRaw = formString(formData, "sftpPort");
         const validated = serverEntrySchema.parse({
@@ -175,6 +439,7 @@ if (Astro.request.method === "POST") {
       }
     } catch (err: unknown) {
       inlineError = err instanceof Error ? err.message : String(err);
+      Astro.response.status = 422;
     }
   } else {
     // RCON / Restart commands
@@ -284,6 +549,7 @@ const serverRow = auth.ok
           gametype: liveServerSnapshots.gametype,
           playerCount: liveServerSnapshots.playerCount,
           maxPlayers: liveServerSnapshots.maxPlayers,
+          playersJson: liveServerSnapshots.playersJson,
           polledAt: liveServerSnapshots.polledAt,
         })
         .from(servers)
@@ -302,6 +568,7 @@ if (auth.ok && !serverRow) {
 
 const canManage = auth.ok && hasPermission(auth.session.role, "servers:manage");
 const canTest = auth.ok && hasPermission(auth.session.role, "servers:test");
+const canDeploy = auth.ok && hasPermission(auth.session.role, "servers:deploy");
 const canRconBasic =
   auth.ok && hasPermission(auth.session.role, "servers:rcon_basic");
 const canRconRestart =
@@ -313,7 +580,12 @@ const [activeMaps, serverJobs] =
   auth.ok && serverRow
     ? await Promise.all([
         auth.db
-          .select({ slug: maps.slug, displayName: maps.displayName })
+          .select({
+            slug: maps.slug,
+            displayName: maps.displayName,
+            pk3Filename: maps.pk3Filename,
+            pk3R2Key: maps.pk3R2Key,
+          })
           .from(maps)
           .where(eq(maps.isActive, true))
           .orderBy(asc(maps.slug)),
@@ -341,12 +613,98 @@ const sshRestartReady = Boolean(
     serverRow?.sftpEnabled &&
     serverRow?.sftpHostKeyFingerprint,
 );
+const activePlayers = serverRow?.isOnline === true ? (serverRow?.playerCount ?? 0) : 0;
+const r2Pk3Maps = activeMaps.filter((m) => m.pk3R2Key && m.pk3Filename);
+
+const STALE_SNAPSHOT_MS = 3 * 60 * 1000;
+const nowMs = Date.now();
+const heartbeatAgeMs = serverRow?.polledAt
+  ? Math.max(0, nowMs - serverRow.polledAt.getTime())
+  : null;
+const isHeartbeatStale =
+  heartbeatAgeMs === null || heartbeatAgeMs > STALE_SNAPSHOT_MS;
+const heartbeatAgeLabel = (() => {
+  if (heartbeatAgeMs === null) return "Never polled";
+  const mins = Math.floor(heartbeatAgeMs / 60_000);
+  const secs = Math.floor((heartbeatAgeMs % 60_000) / 1000);
+  if (mins >= 60) return `${Math.floor(mins / 60)}h ${mins % 60}m ago`;
+  if (mins > 0) return `${mins}m ago`;
+  return `${secs}s ago`;
+})();
+
+interface ParsedRconPlayer {
+  slotId: number;
+  score: number;
+  ping: number;
+  name: string;
+}
+
+function parseRconStatusPlayers(rawResponse: string): ParsedRconPlayer[] {
+  const playersOut: ParsedRconPlayer[] = [];
+  for (const line of rawResponse.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(-?\d+)\s+(\d+)\s+(.+?)\s+\d+\s+\S+/.exec(line);
+    if (!match) continue;
+    const slotId = Number.parseInt(match[1]!, 10);
+    const score = Number.parseInt(match[2]!, 10);
+    const ping = Number.parseInt(match[3]!, 10);
+    const name = match[4]!.trim();
+    if (Number.isInteger(slotId) && slotId >= 0 && slotId <= 255) {
+      playersOut.push({ slotId, score, ping, name });
+    }
+  }
+  return playersOut;
+}
+
+const latestStatusJob = serverJobs.find(
+  (j) =>
+    j.type === "server.rcon" &&
+    j.status === "succeeded" &&
+    (j.paramsJson as Record<string, unknown> | null)?.command === "status" &&
+    typeof (j.resultJson as Record<string, unknown> | null)?.response === "string",
+);
+
+const rconStatusPlayers = latestStatusJob
+  ? parseRconStatusPlayers(
+      String((latestStatusJob.resultJson as Record<string, unknown>).response),
+    )
+  : [];
+const snapshotPlayers = Array.isArray(serverRow?.playersJson)
+  ? serverRow.playersJson
+  : [];
+
+// Detect unpinned SSH fingerprint from recent server.test job on this server
+let pendingPinFingerprint: string | null = null;
+if (
+  canManage &&
+  serverRow &&
+  serverRow.sftpEnabled &&
+  !serverRow.sftpHostKeyFingerprint &&
+  !isArchived
+) {
+  for (const j of serverJobs) {
+    if (j.type === "server.test" && j.status === "succeeded") {
+      const sftpRes = (j.resultJson?.sftp ?? null) as Record<string, unknown> | null;
+      const fp =
+        typeof sftpRes?.presentedFingerprint === "string"
+          ? sftpRes.presentedFingerprint
+          : null;
+      if (fp && /^SHA256:[A-Za-z0-9+/]{43}=?$/.test(fp)) {
+        pendingPinFingerprint = fp;
+        break;
+      }
+    }
+  }
+}
 ---
 
 <AdminLayout title={`Manage ${slug}`} session={auth.session}>
   {
     !auth.ok ? (
-      <AdminAccessGate status={auth.status} reason={auth.reason} />
+      <AdminAccessGate
+        status={auth.status}
+        reason={auth.reason}
+        hasSession={Boolean(auth.session)}
+      />
     ) : !serverRow ? (
       <section class="border-border bg-surface border p-6">
         <h1 class="text-ink text-lg font-semibold">Server not found</h1>
@@ -370,20 +728,62 @@ const sshRestartReady = Boolean(
             </h1>
             <p class="text-muted tabular-mono mt-0.5 text-xs">
               {serverRow.host}:{serverRow.udpPort} · {getRegionLabel(serverRow.region)}
+              {!serverRow.isActive && !isArchived && " · RETIRED"}
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
+            {canTest && !isArchived && (
+              <form method="post" action={`/admin/servers/${serverRow.slug}`}>
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="test" />
+                <button
+                  type="submit"
+                  class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                >
+                  Test Connection
+                </button>
+              </form>
+            )}
+            {canManage && !isArchived && (
+              <form
+                method="post"
+                action={`/admin/servers/${serverRow.slug}`}
+                data-server-active-players={String(activePlayers)}
+                data-confirm={
+                  serverRow.isActive
+                    ? `Retire "${serverRow.name}"? Ingestion and SFTP polling will stop immediately.`
+                    : undefined
+                }
+                data-confirm-tone="warning"
+              >
+                <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                <input type="hidden" name="action" value="toggle_active" />
+                <input
+                  type="hidden"
+                  name="nextActive"
+                  value={serverRow.isActive ? "false" : "true"}
+                />
+                <button
+                  type="submit"
+                  class="border-border bg-surface-alt text-muted hover:border-war hover:text-war wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                >
+                  {serverRow.isActive ? "Retire" : "Enable"}
+                </button>
+              </form>
+            )}
             {canRconRestart && serverRow.isActive && !isArchived && rconReady && (
               <form
                 method="post"
                 action={`/admin/servers/${serverRow.slug}`}
+                data-server-active-players={String(activePlayers)}
                 data-confirm={`Restart "${serverRow.name}" via RCON quit? Any players currently connected will be disconnected.`}
+                data-confirm-tone="danger"
               >
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                 <input type="hidden" name="command" value="quit" />
                 <button
                   type="submit"
-                  class="border-war/60 bg-war/10 text-war hover:bg-war/20 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
+                  class="border-war/60 bg-war/10 text-war hover:bg-war/20 wf-touch-target cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
                 >
                   Restart (RCON)
                 </button>
@@ -393,13 +793,15 @@ const sshRestartReady = Boolean(
               <form
                 method="post"
                 action={`/admin/servers/${serverRow.slug}`}
+                data-server-active-players={String(activePlayers)}
                 data-confirm={`Force-restart "${serverRow.name}" via SSH? Any players currently connected will be disconnected.`}
+                data-confirm-tone="danger"
               >
                 <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                 <input type="hidden" name="command" value="ssh_restart" />
                 <button
                   type="submit"
-                  class="border-war/60 bg-war/10 text-war hover:bg-war/20 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
+                  class="border-war/60 bg-war/10 text-war hover:bg-war/20 wf-touch-target cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
                 >
                   Force Restart (SSH)
                 </button>
@@ -407,7 +809,7 @@ const sshRestartReady = Boolean(
             )}
             <a
               href={`/admin/servers/${serverRow.slug}`}
-              class="border-border bg-surface text-muted hover:border-fork hover:text-fork border px-3 py-1.5 text-xs no-underline hover:no-underline"
+              class="border-border bg-surface text-muted hover:border-fork hover:text-fork wf-touch-target border px-3 py-1.5 text-xs no-underline hover:no-underline"
             >
               Refresh
             </a>
@@ -415,9 +817,32 @@ const sshRestartReady = Boolean(
         </div>
 
         {inlineError && (
-          <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+          <div
+            role="alert"
+            class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm"
+          >
             {inlineError}
           </div>
+        )}
+
+        {pendingPinFingerprint && (
+          <section class="border-war/60 bg-war/10 flex flex-wrap items-center justify-between gap-3 border p-4 text-xs">
+            <div class="text-ink">
+              SSH host key discovered for <span class="tabular-mono font-semibold">{serverRow.slug}</span>:{" "}
+              <code class="bg-canvas text-war tabular-mono px-1.5 py-0.5">{pendingPinFingerprint}</code>
+            </div>
+            <form method="post" action={`/admin/servers/${serverRow.slug}`}>
+              <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+              <input type="hidden" name="action" value="pin_fingerprint" />
+              <input type="hidden" name="fingerprint" value={pendingPinFingerprint} />
+              <button
+                type="submit"
+                class="border-positive/60 bg-positive/15 text-positive hover:bg-positive/25 wf-touch-target cursor-pointer border px-3 py-1 text-xs font-medium"
+              >
+                Trust &amp; Pin Key
+              </button>
+            </form>
+          </section>
         )}
 
         {mintedTokenHandoff && (
@@ -432,26 +857,32 @@ const sshRestartReady = Boolean(
               <div class="border-border bg-surface space-y-1.5 border p-3">
                 <div class="flex items-center justify-between">
                   <span class="text-ink text-xs font-semibold uppercase">API Token</span>
-                  <button
-                    type="button"
-                    data-copy-target="srv-minted-token"
-                    class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
-                  >
-                    Copy
-                  </button>
+                  <div class="wf-copy">
+                    <button
+                      type="button"
+                      data-copy-target="srv-minted-token"
+                      class="wf-copy-button border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
+                    >
+                      Copy
+                    </button>
+                    <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+                  </div>
                 </div>
                 <pre id="srv-minted-token" class="bg-canvas text-fork tabular-mono overflow-x-auto p-2 text-xs">{mintedTokenHandoff.apiToken}</pre>
               </div>
               <div class="border-border bg-surface space-y-1.5 border p-3">
                 <div class="flex items-center justify-between">
                   <span class="text-ink text-xs font-semibold uppercase">server.cfg Lines</span>
-                  <button
-                    type="button"
-                    data-copy-target="srv-minted-cfg"
-                    class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
-                  >
-                    Copy
-                  </button>
+                  <div class="wf-copy">
+                    <button
+                      type="button"
+                      data-copy-target="srv-minted-cfg"
+                      class="wf-copy-button border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
+                    >
+                      Copy
+                    </button>
+                    <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+                  </div>
                 </div>
                 <pre id="srv-minted-cfg" class="bg-canvas text-ink tabular-mono overflow-x-auto p-2 text-xs">{mintedTokenHandoff.serverCfg}</pre>
               </div>
@@ -459,23 +890,29 @@ const sshRestartReady = Boolean(
             <div class="border-border bg-surface space-y-1.5 border p-3">
               <div class="flex items-center justify-between">
                 <span class="text-ink text-xs font-semibold uppercase">sidecar.json</span>
-                <button
-                  type="button"
-                  data-copy-target="srv-minted-sidecar"
-                  class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
-                >
-                  Copy
-                </button>
+                <div class="wf-copy">
+                  <button
+                    type="button"
+                    data-copy-target="srv-minted-sidecar"
+                    class="wf-copy-button border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-2 py-0.5 text-xs"
+                  >
+                    Copy
+                  </button>
+                  <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+                </div>
               </div>
               <pre id="srv-minted-sidecar" class="bg-canvas text-ink tabular-mono overflow-x-auto p-2 text-xs">{mintedTokenHandoff.sidecarJson}</pre>
             </div>
           </section>
         )}
 
-        {/* Status Summary Cards */}
-        <section class="border-border bg-surface grid gap-4 border p-4 sm:grid-cols-4">
+        {/* Fleet Health Strip */}
+        <section
+          aria-label="Server health summary"
+          class="border-border bg-surface grid gap-4 border p-4 sm:grid-cols-2 lg:grid-cols-5"
+        >
           <div>
-            <div class="text-muted text-xs uppercase">Live Status</div>
+            <div class="text-muted text-xs uppercase">UDP &amp; Heartbeat</div>
             <div class="tabular-mono mt-1 text-sm font-semibold">
               {serverRow.isOnline ? (
                 <span class="text-positive">ONLINE</span>
@@ -483,11 +920,21 @@ const sshRestartReady = Boolean(
                 <span class="text-negative">OFFLINE</span>
               )}
             </div>
+            <div class="tabular-mono mt-0.5 text-xs">
+              {serverRow.isActive && !isArchived && isHeartbeatStale ? (
+                <span class="text-war font-semibold">STALE &gt; 3m ({heartbeatAgeLabel})</span>
+              ) : (
+                <span class="text-dim">{heartbeatAgeLabel}</span>
+              )}
+            </div>
           </div>
           <div>
-            <div class="text-muted text-xs uppercase">Map</div>
+            <div class="text-muted text-xs uppercase">Map / Gametype</div>
             <div class="tabular-mono text-ink mt-1 text-sm">
               {serverRow.mapName ?? "—"}
+            </div>
+            <div class="tabular-mono text-dim mt-0.5 text-xs">
+              {serverRow.gametype ?? "—"}
             </div>
           </div>
           <div>
@@ -497,12 +944,33 @@ const sshRestartReady = Boolean(
             </div>
           </div>
           <div>
-            <div class="text-muted text-xs uppercase">Sidecar API Token</div>
+            <div class="text-muted text-xs uppercase">Sidecar / SFTP</div>
+            <div class="tabular-mono mt-1 text-xs">
+              <div>
+                {serverRow.hasApiToken ? (
+                  <span class="text-positive">Sidecar Active</span>
+                ) : (
+                  <span class="text-dim">No Sidecar</span>
+                )}
+              </div>
+              <div>
+                {serverRow.sftpEnabled && serverRow.sftpHostKeyFingerprint ? (
+                  <span class="text-fork">SFTP Verified</span>
+                ) : serverRow.sftpEnabled ? (
+                  <span class="text-war">Needs SSH Pin</span>
+                ) : (
+                  <span class="text-dim">SFTP Off</span>
+                )}
+              </div>
+            </div>
+          </div>
+          <div>
+            <div class="text-muted text-xs uppercase">RCON Ready</div>
             <div class="tabular-mono mt-1 text-sm">
-              {serverRow.hasApiToken ? (
-                <span class="text-positive">Active</span>
+              {rconReady ? (
+                <span class="text-positive font-semibold">Ready</span>
               ) : (
-                <span class="text-dim">Not set</span>
+                <span class="text-dim">Not configured</span>
               )}
             </div>
           </div>
@@ -521,56 +989,108 @@ const sshRestartReady = Boolean(
         {/* Sidecar API Token + Edit Settings */}
         {canManage && !isArchived && (
           <div class="grid gap-6 lg:grid-cols-2">
-            <section class="border-border bg-surface space-y-3 border p-4">
-              <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
-                Sidecar API Token (Self-Hosted / Live Ratings)
-              </h2>
-              <p class="text-muted text-xs">
-                Used by the game-node sidecar daemon to push finished matches over HTTPS and sync live regional ratings. Rotating generates a new token and immediately invalidates the old one.
-              </p>
-              <div class="flex flex-wrap gap-2 pt-1">
-                <form
-                  method="post"
-                  action={`/admin/servers/${serverRow.slug}`}
-                  data-confirm={
-                    serverRow.hasApiToken
-                      ? `Generate a new API token for "${serverRow.slug}"? The previous token will stop working immediately.`
-                      : undefined
-                  }
-                >
-                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                  <input type="hidden" name="action" value="rotate_token" />
-                  <button
-                    type="submit"
-                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-xs font-medium"
-                  >
-                    {serverRow.hasApiToken ? "Rotate API Token" : "Generate API Token"}
-                  </button>
-                </form>
-
-                {serverRow.hasApiToken && (
+            <section class="border-border bg-surface space-y-4 border p-4">
+              <div class="space-y-3">
+                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Sidecar API Token (Self-Hosted / Live Ratings)
+                </h2>
+                <p class="text-muted text-xs">
+                  Used by the game-node sidecar daemon to push finished matches over HTTPS and sync live regional ratings. Rotating generates a new token and immediately invalidates the old one.
+                </p>
+                <div class="flex flex-wrap gap-2 pt-1">
                   <form
                     method="post"
                     action={`/admin/servers/${serverRow.slug}`}
-                    data-confirm={`Revoke API token for "${serverRow.slug}"? Its sidecar will no longer be able to submit matches.`}
+                    data-confirm={
+                      serverRow.hasApiToken
+                        ? `Generate a new API token for "${serverRow.slug}"? The previous token will stop working immediately.`
+                        : undefined
+                    }
+                    data-confirm-tone="warning"
                   >
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
-                    <input type="hidden" name="action" value="revoke_token" />
+                    <input type="hidden" name="action" value="rotate_token" />
                     <button
                       type="submit"
-                      class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-3 py-1.5 text-xs"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3.5 py-1.5 text-xs font-medium"
                     >
-                      Revoke Token
+                      {serverRow.hasApiToken ? "Rotate API Token" : "Generate API Token"}
                     </button>
                   </form>
-                )}
 
-                <a
-                  href="/admin/servers/kit"
-                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-ink border px-3 py-1.5 text-xs no-underline hover:no-underline"
+                  {serverRow.hasApiToken && (
+                    <form
+                      method="post"
+                      action={`/admin/servers/${serverRow.slug}`}
+                      data-confirm={`Revoke API token for "${serverRow.slug}"? Its sidecar will no longer be able to submit matches.`}
+                      data-confirm-tone="danger"
+                    >
+                      <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                      <input type="hidden" name="action" value="revoke_token" />
+                      <button
+                        type="submit"
+                        class="border-negative/60 text-negative hover:bg-negative/10 wf-touch-target cursor-pointer border px-3 py-1.5 text-xs"
+                      >
+                        Revoke Token
+                      </button>
+                    </form>
+                  )}
+
+                  <a
+                    href="/admin/servers/kit"
+                    class="border-border bg-surface-alt text-muted hover:border-fork hover:text-ink wf-touch-target border px-3 py-1.5 text-xs no-underline hover:no-underline"
+                  >
+                    Download Setup Kit
+                  </a>
+                </div>
+              </div>
+
+              <div class="border-border space-y-2 border-t pt-4">
+                <h3 class="text-ink text-xs font-semibold tracking-wider uppercase">
+                  RCON Password ({serverRow.hasRconPassword ? "Configured" : "Not Set"})
+                </h3>
+                <form
+                  method="post"
+                  action={`/admin/servers/${serverRow.slug}`}
+                  data-server-active-players={String(activePlayers)}
+                  class="space-y-2"
                 >
-                  Download Setup Kit
-                </a>
+                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                  <input type="hidden" name="action" value="set_rcon_secret" />
+                  <div>
+                    <label for="srv-rcon-pw" class="text-muted block text-xs">
+                      New Encrypted RCON Password
+                    </label>
+                    <input
+                      id="srv-rcon-pw"
+                      name="rconPassword"
+                      type="password"
+                      autocomplete="new-password"
+                      placeholder="New RCON password"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    />
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                    >
+                      Save RCON Password
+                    </button>
+                    {serverRow.hasRconPassword && (
+                      <button
+                        type="submit"
+                        name="clear"
+                        value="true"
+                        data-confirm={`Clear encrypted RCON password for "${serverRow.slug}"? Live RCON controls will be disabled immediately.`}
+                        data-confirm-tone="danger"
+                        class="border-negative/60 text-negative hover:bg-negative/10 wf-touch-target cursor-pointer border px-3 py-1.5 text-xs"
+                      >
+                        Clear Password
+                      </button>
+                    )}
+                  </div>
+                </form>
               </div>
             </section>
 
@@ -593,7 +1113,7 @@ const sshRestartReady = Boolean(
                     name="name"
                     required
                     value={serverRow.name}
-                    class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
                   />
                 </div>
                 <div class="grid gap-2 sm:grid-cols-3">
@@ -604,7 +1124,7 @@ const sshRestartReady = Boolean(
                       name="host"
                       required
                       value={serverRow.host}
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
                     />
                   </div>
                   <div>
@@ -615,7 +1135,7 @@ const sshRestartReady = Boolean(
                       type="number"
                       required
                       value={serverRow.udpPort}
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
                     />
                   </div>
                   <div>
@@ -623,7 +1143,7 @@ const sshRestartReady = Boolean(
                     <select
                       id="e-region"
                       name="region"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
                     >
                       {REGIONS.map((r) => (
                         <option value={r} selected={r === serverRow.region}>
@@ -640,7 +1160,7 @@ const sshRestartReady = Boolean(
                       id="e-user"
                       name="sftpUsername"
                       value={serverRow.sftpUsername ?? ""}
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
                     />
                   </div>
                   <div>
@@ -651,7 +1171,7 @@ const sshRestartReady = Boolean(
                       type="number"
                       value={serverRow.sftpPort ?? ""}
                       placeholder="22"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
                     />
                   </div>
                   <div>
@@ -661,7 +1181,7 @@ const sshRestartReady = Boolean(
                       name="rconHost"
                       value={serverRow.rconHost ?? ""}
                       placeholder="Optional"
-                      class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
+                      class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm"
                     />
                   </div>
                 </div>
@@ -671,7 +1191,7 @@ const sshRestartReady = Boolean(
                     id="e-base"
                     name="sftpBasePath"
                     value={serverRow.sftpBasePath ?? ""}
-                    class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
                   />
                 </div>
                 <div>
@@ -681,35 +1201,33 @@ const sshRestartReady = Boolean(
                     name="sftpHostKeyFingerprint"
                     value={serverRow.sftpHostKeyFingerprint ?? ""}
                     placeholder="SHA256:..."
-                    class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs"
                   />
                 </div>
                 <div class="flex flex-wrap items-center justify-between gap-3">
                   <div class="flex flex-wrap gap-4 text-xs">
-                    <label class="text-muted flex items-center gap-1.5">
+                    <label class="wf-check-target text-muted">
                       <input
                         type="checkbox"
                         name="sftpEnabled"
                         value="true"
                         checked={serverRow.sftpEnabled}
-                        class="accent-fork"
                       />
                       <span>SFTP Polling Enabled</span>
                     </label>
-                    <label class="text-muted flex items-center gap-1.5">
+                    <label class="wf-check-target text-muted">
                       <input
                         type="checkbox"
                         name="isActive"
                         value="true"
                         checked={serverRow.isActive}
-                        class="accent-fork"
                       />
                       <span>Active</span>
                     </label>
                   </div>
                   <button
                     type="submit"
-                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-xs font-medium"
+                    class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-xs font-medium"
                   >
                     Save Changes
                   </button>
@@ -717,6 +1235,79 @@ const sshRestartReady = Boolean(
               </form>
             </section>
           </div>
+        )}
+
+        {/* SFTP Deploy Panel (consolidated onto [slug]) */}
+        {canDeploy && !isArchived && serverRow.sftpEnabled && serverRow.sftpHostKeyFingerprint && (
+          <section class="border-border bg-surface space-y-3 border p-4">
+            <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+              SFTP Deploy to {serverRow.slug}
+            </h2>
+            <form
+              method="post"
+              action={`/admin/servers/${serverRow.slug}`}
+              data-server-active-players={String(activePlayers)}
+              data-confirm={`Push selected files via SFTP to "${serverRow.slug}"?`}
+              data-confirm-tone="warning"
+              class="space-y-3"
+            >
+              <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+              <input type="hidden" name="action" value="deploy" />
+              <div class="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label for="sd-gt" class="text-muted block text-xs">
+                    Gametype Files
+                  </label>
+                  <select
+                    id="sd-gt"
+                    name="gametypeVariant"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                  >
+                    <option value="duel_ranked">duel_ranked (latest)</option>
+                    <option value="">Skip gametype files</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="sd-cfg" class="text-muted block text-xs">
+                    Optional Config Files (comma-separated, from configs/server/)
+                  </label>
+                  <input
+                    id="sd-cfg"
+                    name="configFiles"
+                    placeholder="ranked_duel_items.cfg"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+              {r2Pk3Maps.length > 0 && (
+                <div>
+                  <div class="text-muted mb-1 text-xs">Push Custom R2 .pk3 Maps</div>
+                  <div class="flex flex-wrap gap-3 text-xs">
+                    {r2Pk3Maps.map((mp) => (
+                      <label class="wf-check-target text-ink">
+                        <input type="checkbox" name="mapSlugs" value={mp.slug} />
+                        <span class="tabular-mono">{mp.slug}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <label class="wf-check-target text-muted text-xs">
+                  <input type="checkbox" name="runFsRestart" value="true" checked />
+                  <span>
+                    Run <code>fs_restart</code> after upload (auto-reloads when empty)
+                  </span>
+                </label>
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-xs font-medium"
+                >
+                  SFTP Deploy
+                </button>
+              </div>
+            </form>
+          </section>
         )}
 
         {/* Live In-Game Controls (RCON) */}
@@ -735,39 +1326,143 @@ const sshRestartReady = Boolean(
                   <form method="post" action={`/admin/servers/${serverRow.slug}`}>
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                     <input type="hidden" name="command" value="status" />
-                    <button type="submit" class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3 py-1.5 text-xs font-medium">
+                    <button type="submit" class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-medium">
                       Check Status
                     </button>
                   </form>
-                  <form method="post" action={`/admin/servers/${serverRow.slug}`}>
+                  <form
+                    method="post"
+                    action={`/admin/servers/${serverRow.slug}`}
+                    data-server-active-players={String(activePlayers)}
+                    data-confirm={`Restart current match on "${serverRow.name}"?`}
+                    data-confirm-tone="warning"
+                  >
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                     <input type="hidden" name="command" value="match_restart" />
-                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs">
+                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1.5 text-xs">
                       Restart Current Match
                     </button>
                   </form>
-                  <form method="post" action={`/admin/servers/${serverRow.slug}`}>
+                  <form
+                    method="post"
+                    action={`/admin/servers/${serverRow.slug}`}
+                    data-server-active-players={String(activePlayers)}
+                    data-confirm={`Reload filesystem (fs_restart) on "${serverRow.name}"?`}
+                    data-confirm-tone="warning"
+                  >
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                     <input type="hidden" name="command" value="fs_restart" />
-                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs">
+                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1.5 text-xs">
                       Reload Filesystem
                     </button>
                   </form>
                 </div>
 
+                {/* Connected Players Table */}
+                <div class="border-border bg-canvas border p-3">
+                  <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="text-ink text-xs font-semibold tracking-wider uppercase">
+                      Connected Players
+                    </h3>
+                    <span class="text-dim tabular-mono text-[11px]">
+                      {rconStatusPlayers.length > 0
+                        ? `From RCON status job #${latestStatusJob?.id}`
+                        : snapshotPlayers.length > 0
+                          ? `From live UDP snapshot (${snapshotPlayers.length}) — run Check Status for slot IDs`
+                          : "No connected players"}
+                    </span>
+                  </div>
+                  {rconStatusPlayers.length > 0 ? (
+                    <ScrollTable label="Connected players (RCON status)">
+                      <table class="wf-table wf-table-compact">
+                        <thead>
+                          <tr>
+                            <th scope="col" class="text-left">Slot</th>
+                            <th scope="col" class="text-left">Player</th>
+                            <th scope="col" class="text-right">Score</th>
+                            <th scope="col" class="text-right">Ping</th>
+                            <th scope="col" class="text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rconStatusPlayers.map((p) => (
+                            <tr>
+                              <td class="tabular-mono text-fork font-semibold">{p.slotId}</td>
+                              <td class="text-ink">{p.name}</td>
+                              <td class="tabular-mono text-right">{p.score}</td>
+                              <td class="tabular-mono text-dim text-right">{p.ping}ms</td>
+                              <td class="text-right">
+                                <form
+                                  method="post"
+                                  action={`/admin/servers/${serverRow.slug}`}
+                                  class="inline"
+                                  data-confirm={`Kick player "${p.name}" (slot ${p.slotId}) from ${serverRow.slug}?`}
+                                  data-confirm-tone="danger"
+                                >
+                                  <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
+                                  <input type="hidden" name="command" value="kick" />
+                                  <input type="hidden" name="clientId" value={p.slotId} />
+                                  <button
+                                    type="submit"
+                                    class="border-negative/60 text-negative hover:bg-negative/10 wf-touch-target cursor-pointer border px-2 py-0.5 text-xs"
+                                  >
+                                    Kick
+                                  </button>
+                                </form>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </ScrollTable>
+                  ) : snapshotPlayers.length > 0 ? (
+                    <ScrollTable label="Connected players (live snapshot)">
+                      <table class="wf-table wf-table-compact">
+                        <thead>
+                          <tr>
+                            <th scope="col" class="text-left">Player</th>
+                            <th scope="col" class="text-right">Score</th>
+                            <th scope="col" class="text-right">Ping</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {snapshotPlayers.map((p) => (
+                            <tr>
+                              <td class="text-ink">{p.nameClean}</td>
+                              <td class="tabular-mono text-right">{p.score}</td>
+                              <td class="tabular-mono text-dim text-right">{p.ping}ms</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </ScrollTable>
+                  ) : (
+                    <p class="text-dim text-xs">
+                      No players reported online. Run <strong>Check Status</strong> to poll RCON slots directly.
+                    </p>
+                  )}
+                </div>
+
                 <div class="grid gap-4 lg:grid-cols-3">
-                  <form method="post" action={`/admin/servers/${serverRow.slug}`} class="flex items-end gap-2">
+                  <form
+                    method="post"
+                    action={`/admin/servers/${serverRow.slug}`}
+                    data-server-active-players={String(activePlayers)}
+                    data-confirm={`Change map on "${serverRow.name}"?`}
+                    data-confirm-tone="warning"
+                    class="flex items-end gap-2"
+                  >
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                     <input type="hidden" name="command" value="map" />
                     <div class="flex-1">
                       <label for="rcon-map" class="text-muted block text-xs">Change Map</label>
-                      <select id="rcon-map" name="mapSlug" class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm">
+                      <select id="rcon-map" name="mapSlug" class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm">
                         {activeMaps.map((m) => (
                           <option value={m.slug}>{m.slug} — {m.displayName}</option>
                         ))}
                       </select>
                     </div>
-                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs">
+                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1.5 text-xs">
                       Switch
                     </button>
                   </form>
@@ -777,21 +1472,27 @@ const sshRestartReady = Boolean(
                     <input type="hidden" name="command" value="say" />
                     <div class="flex-1">
                       <label for="rcon-say" class="text-muted block text-xs">Broadcast Message</label>
-                      <input id="rcon-say" name="message" required maxlength={180} placeholder="Admin message..." class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm" />
+                      <input id="rcon-say" name="message" required maxlength={180} placeholder="Admin message..." class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm" />
                     </div>
-                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs">
+                    <button type="submit" class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1.5 text-xs">
                       Send
                     </button>
                   </form>
 
-                  <form method="post" action={`/admin/servers/${serverRow.slug}`} class="flex items-end gap-2">
+                  <form
+                    method="post"
+                    action={`/admin/servers/${serverRow.slug}`}
+                    data-confirm={`Kick player in slot ID on "${serverRow.name}"?`}
+                    data-confirm-tone="danger"
+                    class="flex items-end gap-2"
+                  >
                     <input type="hidden" name="_csrf" value={auth.session.csrfToken} />
                     <input type="hidden" name="command" value="kick" />
                     <div class="flex-1">
                       <label for="rcon-kick" class="text-muted block text-xs">Kick Slot ID (0–255)</label>
-                      <input id="rcon-kick" name="clientId" type="number" min="0" max="255" required class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm" />
+                      <input id="rcon-kick" name="clientId" type="number" min="0" max="255" required class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-sm" />
                     </div>
-                    <button type="submit" class="border-war/60 text-war hover:bg-war/10 cursor-pointer border px-3 py-1.5 text-xs">
+                    <button type="submit" class="border-war/60 text-war hover:bg-war/10 wf-touch-target cursor-pointer border px-3 py-1.5 text-xs">
                       Kick
                     </button>
                   </form>
@@ -806,74 +1507,76 @@ const sshRestartReady = Boolean(
           <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
             Recent Server Activity
           </h2>
-          <div class="border-border bg-surface overflow-x-auto border">
-            <table class="wf-table">
-              <thead>
-                <tr>
-                  <th class="text-left">Action</th>
-                  <th class="text-left">Status</th>
-                  <th class="text-left">Summary</th>
-                  <th class="text-right">Time</th>
-                </tr>
-              </thead>
-              <tbody>
-                {serverJobs.length === 0 ? (
+          <div class="border-border bg-surface overflow-hidden border">
+            <ScrollTable label="Recent server activity">
+              <table class="wf-table">
+                <thead>
                   <tr>
-                    <td colspan={4} class="text-muted py-5 text-center text-xs">
-                      No recent jobs for this server.
-                    </td>
+                    <th scope="col" class="text-left">Action</th>
+                    <th scope="col" class="text-left">Status</th>
+                    <th scope="col" class="text-left">Summary</th>
+                    <th scope="col" class="text-right">Time</th>
                   </tr>
-                ) : (
-                  serverJobs.map((j) => {
-                    const view = formatAdminJobSummary(j);
-                    const canViewRawDetails =
-                      j.type === "server.rcon"
-                        ? canRconBasic
-                        : j.type === "server.test"
-                          ? canTest
-                          : true;
-                    return (
-                      <tr>
-                        <td class="text-ink text-xs font-medium whitespace-nowrap">
-                          {view.label} <span class="tabular-mono text-dim">#{j.id}</span>
-                        </td>
-                        <td class="tabular-mono text-xs uppercase">
-                          <span
-                            class:list={[
-                              j.status === "succeeded"
-                                ? "text-positive"
-                                : j.status === "failed"
-                                  ? "text-negative"
-                                  : "text-fork",
-                            ]}
-                          >
-                            {j.status}
-                          </span>
-                        </td>
-                        <td class="max-w-lg text-xs">
-                          <span class={j.errorText ? "text-negative" : "text-muted"}>
-                            {view.summary}
-                          </span>
-                          {j.resultJson && canViewRawDetails && (
-                            <details class="mt-1">
-                              <summary class="text-dim hover:text-muted cursor-pointer text-[11px]">
-                                Raw details
-                              </summary>
-                              <pre class="bg-canvas text-dim tabular-mono mt-1 overflow-x-auto p-2 text-[11px] whitespace-pre-wrap break-all">
-                                {JSON.stringify(j.resultJson, null, 2)}
-                              </pre>
-                            </details>
-                          )}
-                        </td>
-                        <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
-                          {formatUtcTimestamp(j.createdAt)}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {serverJobs.length === 0 ? (
+                    <tr>
+                      <td colspan={4} class="text-muted py-5 text-center text-xs">
+                        No recent jobs for this server.
+                      </td>
+                    </tr>
+                  ) : (
+                    serverJobs.map((j) => {
+                      const view = formatAdminJobSummary(j);
+                      const canViewRawDetails =
+                        j.type === "server.rcon"
+                          ? canRconBasic
+                          : j.type === "server.test"
+                            ? canTest
+                            : true;
+                      return (
+                        <tr>
+                          <td class="text-ink text-xs font-medium whitespace-nowrap">
+                            {view.label} <span class="tabular-mono text-dim">#{j.id}</span>
+                          </td>
+                          <td class="tabular-mono text-xs uppercase">
+                            <span
+                              class:list={[
+                                j.status === "succeeded"
+                                  ? "text-positive"
+                                  : j.status === "failed"
+                                    ? "text-negative"
+                                    : "text-fork",
+                              ]}
+                            >
+                              {j.status}
+                            </span>
+                          </td>
+                          <td class="max-w-lg text-xs">
+                            <span class={j.errorText ? "text-negative" : "text-muted"}>
+                              {view.summary}
+                            </span>
+                            {j.resultJson && canViewRawDetails && (
+                              <details class="mt-1">
+                                <summary class="text-dim hover:text-muted cursor-pointer text-[11px]">
+                                  Raw details
+                                </summary>
+                                <pre class="bg-canvas text-dim tabular-mono mt-1 overflow-x-auto p-2 text-[11px] whitespace-pre-wrap break-all">
+                                  {JSON.stringify(j.resultJson, null, 2)}
+                                </pre>
+                              </details>
+                            )}
+                          </td>
+                          <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                            {formatUtcTimestamp(j.createdAt)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </ScrollTable>
           </div>
         </section>
       </div>
