@@ -40,6 +40,7 @@ exports
 # Local-only game reference scripts, packaging scripts & test fixtures
 gametypes/reference
 scripts/*
+!scripts/build-veto-ui-pak.mjs
 !scripts/package-gametype.mjs
 !scripts/package-community-kit.mjs
 apps/worker/fixtures
