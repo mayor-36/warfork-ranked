@@ -128,16 +128,17 @@ run_gametype_check() {
     HOME="${TMP_HOME}" timeout --signal=TERM "${TIMEOUT_SEC}s" "${SERVER_BIN}" \
       +set fs_basepath "${SERVER_BASE_DIR}" \
       +set fs_usehomedir 1 \
-      +set net_port "${CHECK_PORT}" \
+      +set sv_ip "127.0.0.1" \
+      +set sv_port "${CHECK_PORT}" \
+      +set sv_port6 "${CHECK_PORT}" \
       +set sv_public 0 \
       +set sv_http 0 \
       +set sv_useSteamAuth 0 \
       +set sv_ip6 "" \
+      +set wf_ranked_random_startmap 0 \
       +set wf_ranked_server_slug "compile-check" \
       +set g_gametype "${gametype}" \
-      +map "${CHECK_MAP}" \
-      +wait 60 \
-      +quit >"${log_file}" 2>&1
+      +map "${CHECK_MAP}" >"${log_file}" 2>&1
   ) || rc=$?
 
   # Allow clean exit (0) or timeout termination (124 / 143)
