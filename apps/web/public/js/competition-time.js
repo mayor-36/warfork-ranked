@@ -1,4 +1,4 @@
-/* global document, window */
+/* global document, window, CustomEvent */
 // Strict-CSP local timezone formatting and countdown updates for /competitions pages.
 (() => {
   const formatter = (() => {
@@ -59,6 +59,15 @@
       const diff = targetMs - now;
       if (diff <= 0) {
         el.textContent = doneLabel;
+        if (!el.dataset.wfCountdownElapsedFired) {
+          el.dataset.wfCountdownElapsedFired = "1";
+          el.dispatchEvent(
+            new CustomEvent("wf:countdown-elapsed", {
+              bubbles: true,
+              detail: { targetIso },
+            }),
+          );
+        }
       } else {
         hasActive = true;
         const formatted = formatRemaining(diff);

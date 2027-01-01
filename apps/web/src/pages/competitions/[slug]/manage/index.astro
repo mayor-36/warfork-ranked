@@ -20,6 +20,7 @@ import {
   type CupBestOf,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../../../layouts/BaseLayout.astro";
+import ScrollTable from "../../../../components/ScrollTable.astro";
 import { writeAuditLog } from "../../../../lib/admin/audit.js";
 import { formBoolean, formString, getAdminClientIp } from "../../../../lib/admin/pageHelpers.js";
 import {
@@ -575,7 +576,8 @@ if (Astro.request.method === "POST") {
         region: p.seedRegionSnapshot,
         matchesPlayed: p.matchesPlayedSnapshot,
       }));
-      inlineNotice = "Preview computed below. Click Apply Auto-Seed or Save Manual Seed Order to apply it.";
+      inlineNotice =
+        "Preview computed below. Click Apply Auto-Seed to apply these seeds (Save Manual Seed Order saves the manual list below).";
     } else if (action === "apply_auto_seed") {
       activeTab = "roster";
       const res = await runAsCompetitionManager(auth.access, (tx) =>
@@ -932,9 +934,85 @@ if (detail) {
 }
 const roundGroups = [...roundsMap.values()];
 
+const nonByeMatches = detail ? detail.matches.filter((m) => m.status !== "bye") : [];
+const activeMatchCount = nonByeMatches.filter(
+  (m) => m.status === "ready" || m.status === "in_progress",
+).length;
+
+const SECTION_TITLES: Readonly<Record<string, string>> = {
+  winners: settings?.format === "double_elim" ? "Winners Bracket" : "Main Bracket",
+  losers: "Losers Bracket",
+  grand_final: "Grand Finals",
+  third_place: "3rd Place Decider",
+};
+
+interface ManageMatchRoundGroup {
+  roundKey: string;
+  stageLabel: string;
+  bestOf: number;
+  matches: typeof nonByeMatches;
+}
+interface ManageMatchSectionGroup {
+  sectionKey: string;
+  title: string;
+  rounds: ManageMatchRoundGroup[];
+}
+
+const groupedManageMatches: ManageMatchSectionGroup[] = [];
+{
+  const bySection = new Map<string, typeof nonByeMatches>();
+  for (const m of nonByeMatches) {
+    const arr = bySection.get(m.bracketSection) ?? [];
+    arr.push(m);
+    bySection.set(m.bracketSection, arr);
+  }
+  for (const [sectionKey, secMatches] of bySection.entries()) {
+    const byRound = new Map<number, typeof nonByeMatches>();
+    for (const m of secMatches) {
+      const arr = byRound.get(m.roundNumber) ?? [];
+      arr.push(m);
+      byRound.set(m.roundNumber, arr);
+    }
+    const rounds: ManageMatchRoundGroup[] = [...byRound.keys()]
+      .sort((a, b) => a - b)
+      .map((rn) => {
+        const list = (byRound.get(rn) ?? []).sort((a, b) => a.matchOrder - b.matchOrder);
+        return {
+          roundKey: `${sectionKey}:${rn}`,
+          stageLabel: list[0]?.stageLabel ?? `Round ${rn}`,
+          bestOf: list[0]?.bestOf ?? 3,
+          matches: list,
+        };
+      });
+    groupedManageMatches.push({
+      sectionKey,
+      title: SECTION_TITLES[sectionKey] ?? sectionKey,
+      rounds,
+    });
+  }
+}
+
+const preLockPromotion =
+  detail && settings
+    ? promoteWaitlistForBracket(detail.registrations, settings.maxPlayers)
+    : { promoted: [], overflowWaitlisted: [], notCheckedIn: [] };
+const preLockIncludedCount = preLockPromotion.promoted.length;
+const preLockOverflowCount = preLockPromotion.overflowWaitlisted.length;
+const preLockNotCheckedInCount = preLockPromotion.notCheckedIn.length;
+const preLockBracketSize =
+  preLockIncludedCount >= 2 ? 2 ** Math.ceil(Math.log2(preLockIncludedCount)) : 0;
+const preLockByeCount = Math.max(0, preLockBracketSize - preLockIncludedCount);
+
+const sortedCupMappool = comp ? [...comp.mappoolSlugs].sort((a, b) => a.localeCompare(b)) : [];
+const cupMappoolSet = new Set(sortedCupMappool);
+
 const vodEligibleMatches = detail
   ? detail.matches.filter((m) => m.games.some((g) => g.matchId !== null))
   : [];
+
+const externalVodMatches = nonByeMatches.filter(
+  (m) => Boolean(m.player1SteamId && m.player2SteamId),
+);
 
 const hasActiveVod = detail
   ? detail.vods.some((v) => v.status === "queued" || v.status === "rendering")
@@ -953,18 +1031,66 @@ const prevCheckInMins = settings
     )
   : 30;
 
-const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof settings>["bestOfRulesJson"]; label: string }> = [
-  { name: "bo_quarterFinals", key: "quarterFinals", label: "Quarter-Finals" },
-  { name: "bo_semiFinals", key: "semiFinals", label: "Semi-Finals (SE)" },
-  { name: "bo_thirdPlace", key: "thirdPlace", label: "3rd Place (SE)" },
-  { name: "bo_winnersSemiFinals", key: "winnersSemiFinals", label: "Winners Semis (DE)" },
-  { name: "bo_winnersFinal", key: "winnersFinal", label: "Winners Final (DE)" },
-  { name: "bo_losersEarly", key: "losersEarly", label: "Losers Early (DE)" },
-  { name: "bo_losersSemiFinal", key: "losersSemiFinal", label: "Losers Semis (DE)" },
-  { name: "bo_losersFinal", key: "losersFinal", label: "Losers Final (DE)" },
-  { name: "bo_grandFinal", key: "grandFinal", label: "Grand Final / Final" },
-  { name: "bo_grandFinalReset", key: "grandFinalReset", label: "GF Reset (DE)" },
+const stageRuleFields: Array<{
+  name: string;
+  key: keyof NonNullable<typeof settings>["bestOfRulesJson"];
+  label: string;
+  scope: "both" | "se" | "de";
+}> = [
+  { name: "bo_quarterFinals", key: "quarterFinals", label: "Quarter-Finals", scope: "both" },
+  { name: "bo_semiFinals", key: "semiFinals", label: "Semi-Finals (SE)", scope: "se" },
+  { name: "bo_thirdPlace", key: "thirdPlace", label: "3rd Place (SE)", scope: "se" },
+  { name: "bo_winnersSemiFinals", key: "winnersSemiFinals", label: "Winners Semis (DE)", scope: "de" },
+  { name: "bo_winnersFinal", key: "winnersFinal", label: "Winners Final (DE)", scope: "de" },
+  { name: "bo_losersEarly", key: "losersEarly", label: "Losers Early (DE)", scope: "de" },
+  { name: "bo_losersSemiFinal", key: "losersSemiFinal", label: "Losers Semis (DE)", scope: "de" },
+  { name: "bo_losersFinal", key: "losersFinal", label: "Losers Final (DE)", scope: "de" },
+  { name: "bo_grandFinal", key: "grandFinal", label: "Grand Final / Final", scope: "both" },
+  { name: "bo_grandFinalReset", key: "grandFinalReset", label: "GF Reset (DE)", scope: "de" },
 ];
+
+type StepperState = "completed" | "current" | "upcoming";
+const lifecycleSteps: Array<{
+  key: string;
+  label: string;
+  href: string;
+  state: StepperState;
+}> = (() => {
+  const status = comp?.status ?? "draft";
+  const stepIndex =
+    status === "draft"
+      ? 0
+      : status === "registration"
+        ? 1
+        : status === "check_in"
+          ? 2
+          : status === "check_in_closed" || status === "ceremonial_dm"
+            ? 3
+            : status === "in_progress"
+              ? 4
+              : status === "completed"
+                ? 5
+                : 0;
+  const defs = [
+    { key: "draft", label: "Draft", href: `${managePath}?tab=lifecycle` },
+    { key: "registration", label: "Registration", href: `${managePath}?tab=lifecycle` },
+    { key: "check_in", label: "Check-In", href: `${managePath}?tab=roster` },
+    { key: "seed_lock", label: "Seed & Lock", href: `${managePath}?tab=roster` },
+    { key: "live", label: "Live Bracket", href: `${managePath}?tab=matches` },
+    { key: "completed", label: "Completed", href: `${managePath}?tab=matches` },
+  ];
+  return defs.map((d, idx) => ({
+    ...d,
+    state:
+      status === "cancelled"
+        ? "upcoming"
+        : idx < stepIndex
+          ? "completed"
+          : idx === stepIndex
+            ? "current"
+            : "upcoming",
+  }));
+})();
 ---
 
 <BaseLayout title={comp ? `Manage: ${comp.title}` : "Manage Competition"}>
@@ -1002,12 +1128,12 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
     </div>
 
     {inlineNotice && (
-      <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+      <div role="status" class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
         {inlineNotice}
       </div>
     )}
     {inlineError && (
-      <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+      <div role="alert" class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
         {inlineError}{inlineDetail ? ` (${inlineDetail})` : ""}
       </div>
     )}
@@ -1170,22 +1296,44 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
           </span>
         </div>
 
+        {/* Cup Lifecycle Stepper */}
+        <nav aria-label="Cup lifecycle progress" class="border-border bg-surface overflow-x-auto border px-3 py-2.5">
+          <ol class="flex min-w-max items-center gap-2 text-xs">
+            {lifecycleSteps.map((step, idx) => (
+              <li class="flex items-center gap-2">
+                {idx > 0 && <span aria-hidden="true" class="text-dim">&rarr;</span>}
+                <a
+                  href={step.href}
+                  aria-current={step.state === "current" ? "step" : undefined}
+                  class:list={[
+                    "wf-touch-target border px-2.5 py-1 font-medium no-underline hover:no-underline",
+                    step.state === "current"
+                      ? "border-fork bg-fork/15 text-fork font-semibold"
+                      : step.state === "completed"
+                        ? "border-positive/50 bg-positive/10 text-positive"
+                        : "border-border bg-canvas text-dim hover:text-ink",
+                  ]}
+                >
+                  <span class="tabular-mono mr-1 text-[11px]">{idx + 1}.</span>
+                  {step.label}
+                </a>
+              </li>
+            ))}
+          </ol>
+        </nav>
+
         {/* Section Tabs */}
-        <nav aria-label="Manage competition sections" class="border-border flex flex-wrap gap-1 border-b">
+        <nav aria-label="Manage competition sections" class="wf-subtabs">
           {[
             { key: "lifecycle", label: "Lifecycle & Settings" },
             { key: "roster", label: `Roster, Admins & Seeding (${detail.registrations.length})` },
-            { key: "matches", label: `Matches & Overrides (${detail.matches.length})` },
+            { key: "matches", label: `Matches & Overrides (${nonByeMatches.length})` },
             { key: "vods", label: `VOD Manager (${detail.vods.length})` },
           ].map((tab) => (
             <a
               href={`${managePath}?tab=${tab.key}`}
-              class:list={[
-                "border-b-2 px-4 py-2 text-sm font-medium no-underline hover:no-underline",
-                activeTab === tab.key
-                  ? "border-fork text-ink"
-                  : "text-muted hover:text-ink border-transparent",
-              ]}
+              aria-current={activeTab === tab.key ? "page" : undefined}
+              class="wf-subtab wf-touch-target"
             >
               {tab.label}
             </a>
@@ -1228,12 +1376,18 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
 
                 {comp.status === "check_in" && (
                   <>
-                    <form method="post">
+                    <form
+                      method="post"
+                      data-confirm="Close check-in now? Players who have not checked in will be excluded from the bracket unless manually checked in."
+                      data-confirm-title="Close Check-In"
+                      data-confirm-tone="warning"
+                      data-confirm-label="Close Check-In"
+                    >
                       <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                       <input type="hidden" name="action" value="close_check_in" />
                       <button
                         type="submit"
-                        class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                        class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-semibold"
                       >
                         Close Check-In
                       </button>
@@ -1243,7 +1397,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                       <input type="hidden" name="action" value="reopen_registration" />
                       <button
                         type="submit"
-                        class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
+                        class="border-border text-muted hover:text-ink wf-touch-target cursor-pointer border px-3 py-1.5 text-xs"
                       >
                         Back to Registration
                       </button>
@@ -1346,22 +1500,21 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                           </form>
                         </>
                       )}
-                    <form method="post">
-                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                      <input type="hidden" name="action" value="generate_bracket" />
-                      <button
-                        type="submit"
-                        class="border-positive bg-positive/15 text-positive hover:bg-positive/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
-                      >
-                        Generate &amp; Lock Bracket ({checkedInCount} checked in)
-                      </button>
-                    </form>
+                    <button
+                      type="button"
+                      command="show-modal"
+                      commandfor="prelock-bracket-dialog"
+                      data-open-prelock-dialog
+                      class="border-positive bg-positive/15 text-positive hover:bg-positive/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                    >
+                      Generate &amp; Lock Bracket ({checkedInCount} checked in)
+                    </button>
                     <form method="post">
                       <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                       <input type="hidden" name="action" value="reopen_check_in" />
                       <button
                         type="submit"
-                        class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
+                        class="border-border text-muted hover:text-ink wf-touch-target cursor-pointer border px-3 py-1.5 text-xs"
                       >
                         Reopen Check-In
                       </button>
@@ -1381,22 +1534,21 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
 
                 {comp.status === "ceremonial_dm" && !locked && (
                   <>
-                    <form method="post">
-                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                      <input type="hidden" name="action" value="generate_bracket" />
-                      <button
-                        type="submit"
-                        class="border-positive bg-positive/15 text-positive hover:bg-positive/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold"
-                      >
-                        Generate &amp; Lock Bracket ({checkedInCount} checked in)
-                      </button>
-                    </form>
+                    <button
+                      type="button"
+                      command="show-modal"
+                      commandfor="prelock-bracket-dialog"
+                      data-open-prelock-dialog
+                      class="border-positive bg-positive/15 text-positive hover:bg-positive/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                    >
+                      Generate &amp; Lock Bracket ({checkedInCount} checked in)
+                    </button>
                     <form method="post" data-confirm="Skip the Ceremonial DM?">
                       <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                       <input type="hidden" name="action" value="skip_ceremonial_dm" />
                       <button
                         type="submit"
-                        class="border-border text-muted hover:text-ink cursor-pointer border px-3 py-1.5 text-xs"
+                        class="border-border text-muted hover:text-ink wf-touch-target cursor-pointer border px-3 py-1.5 text-xs"
                       >
                         Skip Ceremonial DM
                       </button>
@@ -1533,8 +1685,10 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                         type="datetime-local"
                         required
                         value={formatDateTimeLocalUtc(comp.startsAt)}
-                        class="border-border bg-canvas text-ink tabular-mono mt-1 border px-2 py-1 text-xs"
+                        data-utc-datetime-preview
+                        class="wf-control bg-canvas text-ink tabular-mono mt-1 border px-2 py-1 text-xs"
                       />
+                      <span data-local-preview class="wf-comp-field-help mt-1 block"></span>
                     </div>
                     <div>
                       <label for="delay-checkin-mins" class="text-muted block">Check-In Window (min)</label>
@@ -1612,17 +1766,17 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                 </div>
 
                 {detail.ceremonialDm && detail.ceremonialDm.results.length > 0 && (
-                  <div class="overflow-x-auto">
+                  <ScrollTable label="Ceremonial DM results">
                     <table class="wf-table text-left text-xs">
                       <thead>
                         <tr>
-                          <th>#</th>
-                          <th>Player</th>
-                          <th class="text-right">Score</th>
-                          <th class="text-right">Frags</th>
-                          <th class="text-right">Deaths</th>
-                          <th class="text-right">Damage</th>
-                          <th>Source</th>
+                          <th scope="col">#</th>
+                          <th scope="col">Player</th>
+                          <th scope="col" class="text-right">Score</th>
+                          <th scope="col" class="text-right">Frags</th>
+                          <th scope="col" class="text-right">Deaths</th>
+                          <th scope="col" class="text-right">Damage</th>
+                          <th scope="col">Source</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1642,7 +1796,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                         ))}
                       </tbody>
                     </table>
-                  </div>
+                  </ScrollTable>
                 )}
 
                 {!locked && (comp.status === "ceremonial_dm" || comp.status === "check_in_closed") && (
@@ -1812,8 +1966,10 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                       name="startsAt"
                       type="datetime-local"
                       value={formatDateTimeLocalUtc(comp.startsAt)}
-                      class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
+                      data-utc-datetime-preview
+                      class="wf-control bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-sm"
                     />
+                    <span data-local-preview class="wf-comp-field-help mt-1 block"></span>
                   </div>
                   <div>
                     <label for="edit-checkin-mins" class="text-muted block text-xs">Check-In Window (min)</label>
@@ -1948,9 +2104,9 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                       </select>
                     </div>
                     {stageRuleFields.map((field) => (
-                      <div>
+                      <div data-bo-stage={field.name} data-bo-scope={field.scope}>
                         <label for={`edit-${field.name}`} class="text-muted block text-xs">{field.label}</label>
-                        <select id={`edit-${field.name}`} name={field.name} class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs">
+                        <select id={`edit-${field.name}`} name={field.name} class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1 text-xs">
                           <option value="default" selected={settings.bestOfRulesJson[field.key] === null}>Default</option>
                           {CUP_BEST_OF_VALUES.map((v) => (
                             <option value={v} selected={settings.bestOfRulesJson[field.key] === v}>Bo{v}</option>
@@ -2260,24 +2416,47 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
               {detail.admins.length === 0 ? (
                 <p class="text-dim text-xs">No co-admins assigned.</p>
               ) : (
-                <ul class="flex flex-wrap gap-2 text-xs">
-                  {detail.admins.map((a) => (
-                    <li class="border-border bg-canvas flex items-center gap-2 border px-2.5 py-1">
-                      <span>{a.nameClean}</span>
-                      <span class="text-dim tabular-mono">{a.steamId}</span>
-                      {canManageAdmins && (
-                        <form method="post">
-                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                          <input type="hidden" name="action" value="remove_admin" />
-                          <input type="hidden" name="steamId" value={a.steamId} />
-                          <button type="submit" class="text-negative cursor-pointer text-[11px] hover:underline">
-                            Remove
-                          </button>
-                        </form>
-                      )}
-                    </li>
-                  ))}
-                </ul>
+                <ScrollTable label="Co-admins">
+                  <table class="wf-table text-left text-xs">
+                    <thead>
+                      <tr>
+                        <th scope="col">Player</th>
+                        <th scope="col">SteamID64</th>
+                        {canManageAdmins && <th scope="col" class="text-right">Action</th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {detail.admins.map((a) => (
+                        <tr>
+                          <td class="text-ink font-medium">{a.nameClean}</td>
+                          <td class="text-dim tabular-mono">{a.steamId}</td>
+                          {canManageAdmins && (
+                            <td class="text-right">
+                              <form
+                                method="post"
+                                data-confirm={`Remove co-admin ${a.nameClean}?`}
+                                data-confirm-title="Remove Co-Admin"
+                                data-confirm-tone="danger"
+                                data-confirm-label="Remove"
+                                class="inline-block"
+                              >
+                                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                <input type="hidden" name="action" value="remove_admin" />
+                                <input type="hidden" name="steamId" value={a.steamId} />
+                                <button
+                                  type="submit"
+                                  class="border-border text-negative hover:border-negative wf-touch-target cursor-pointer border px-3 py-1 text-xs"
+                                >
+                                  Remove
+                                </button>
+                              </form>
+                            </td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </ScrollTable>
               )}
             </section>
 
@@ -2302,17 +2481,23 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                           <input type="hidden" name="action" value="preview_dm_seed" />
                           <button
                             type="submit"
-                            class="border-war/60 bg-war/10 text-war hover:bg-war/20 cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                            class="border-war/60 bg-war/10 text-war hover:bg-war/20 wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-medium"
                           >
                             Preview DM Seeding
                           </button>
                         </form>
-                        <form method="post">
+                        <form
+                          method="post"
+                          data-confirm="Overwrite current seed order with Ceremonial DM standings?"
+                          data-confirm-title="Apply DM Seeding"
+                          data-confirm-tone="warning"
+                          data-confirm-label="Apply DM Seeds"
+                        >
                           <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                           <input type="hidden" name="action" value="apply_dm_seed" />
                           <button
                             type="submit"
-                            class="border-war bg-war/20 text-war hover:bg-war/30 cursor-pointer border px-3 py-1.5 text-xs font-semibold"
+                            class="border-war bg-war/20 text-war hover:bg-war/30 wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-semibold"
                           >
                             Auto-Seed from DM Results
                           </button>
@@ -2324,17 +2509,23 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                       <input type="hidden" name="action" value="preview_auto_seed" />
                       <button
                         type="submit"
-                        class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1.5 text-xs font-medium"
+                        class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-medium"
                       >
                         Preview Auto-Seed
                       </button>
                     </form>
-                    <form method="post">
+                    <form
+                      method="post"
+                      data-confirm="Overwrite current seed order with OpenSkill auto-seeding?"
+                      data-confirm-title="Apply Auto-Seed"
+                      data-confirm-tone="warning"
+                      data-confirm-label="Apply Auto-Seed"
+                    >
                       <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                       <input type="hidden" name="action" value="apply_auto_seed" />
                       <button
                         type="submit"
-                        class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3 py-1.5 text-xs font-semibold"
+                        class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-semibold"
                       >
                         Apply Auto-Seed
                       </button>
@@ -2349,23 +2540,23 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                         ? `Ceremonial DM Seeding Preview (${autoSeedPreview.length} players)`
                         : `Auto-Seed Preview (${autoSeedPreview.length} players)`}
                     </div>
-                    <div class="overflow-x-auto">
+                    <ScrollTable label="Auto-seed preview">
                       <table class="wf-table text-left text-xs">
                         <thead>
                           <tr>
-                            <th>Seed</th>
-                            <th>Player</th>
+                            <th scope="col">Seed</th>
+                            <th scope="col">Player</th>
                             {autoSeedPreviewSource === "ceremonial_dm" && (
                               <>
-                                <th>DM Score</th>
-                                <th>DM Damage</th>
-                                <th>DM Deaths</th>
+                                <th scope="col">DM Score</th>
+                                <th scope="col">DM Damage</th>
+                                <th scope="col">DM Deaths</th>
                               </>
                             )}
-                            <th>Ordinal</th>
-                            <th>Rating</th>
-                            <th>Region</th>
-                            <th>Matches</th>
+                            <th scope="col">Ordinal</th>
+                            <th scope="col">Rating</th>
+                            <th scope="col">Region</th>
+                            <th scope="col">Matches</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -2393,7 +2584,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                           ))}
                         </tbody>
                       </table>
-                    </div>
+                    </ScrollTable>
                   </div>
                 )}
 
@@ -2414,64 +2605,114 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                       <span data-seed-live role="status" aria-live="polite" class="text-fork tabular-mono"></span>
                     </div>
                     <ol class="wf-seed-list" data-seed-list>
-                      {seedableRegistrations.map((r, idx) => (
-                        <li
-                          class="wf-seed-item"
-                          data-seed-item
-                          data-steam-id={r.steamId}
-                          data-player-name={r.nameClean}
-                        >
-                          <button
-                            type="button"
-                            class="wf-seed-handle"
-                            aria-pressed="false"
-                            aria-label={`Reorder ${r.nameClean}`}
-                            data-seed-handle
-                          >
-                            &#x2630;
-                          </button>
-                          <span class="tabular-mono text-fork text-xs font-bold" data-seed-rank>
-                            #{idx + 1}
-                          </span>
-                          <div class="min-w-0">
-                            <div class="text-ink truncate text-sm font-medium">
-                              {r.nameClean}
-                              <span class="wf-seed-hint ml-2" aria-hidden="true" data-seed-hint>
-                                Space to reorder
+                      {seedableRegistrations.map((r, idx) => {
+                        const prev = seedableRegistrations[idx - 1];
+                        const showDivider =
+                          prev !== undefined &&
+                          prev.status === "checked_in" &&
+                          r.status !== "checked_in";
+                        return (
+                          <>
+                            {showDivider && (
+                              <li class="wf-seed-divider" role="separator">
+                                <span>Not Checked In / Waitlist (excluded from bracket unless checked in)</span>
+                              </li>
+                            )}
+                            <li
+                              class="wf-seed-item"
+                              data-seed-item
+                              data-steam-id={r.steamId}
+                              data-player-name={r.nameClean}
+                            >
+                              <button
+                                type="button"
+                                class="wf-seed-handle wf-touch-target"
+                                aria-pressed="false"
+                                aria-label={`Reorder ${r.nameClean}`}
+                                data-seed-handle
+                              >
+                                <svg
+                                  viewBox="0 0 16 16"
+                                  fill="currentColor"
+                                  class="h-4 w-4"
+                                  aria-hidden="true"
+                                >
+                                  <circle cx="5.5" cy="3.5" r="1.25" />
+                                  <circle cx="10.5" cy="3.5" r="1.25" />
+                                  <circle cx="5.5" cy="8" r="1.25" />
+                                  <circle cx="10.5" cy="8" r="1.25" />
+                                  <circle cx="5.5" cy="12.5" r="1.25" />
+                                  <circle cx="10.5" cy="12.5" r="1.25" />
+                                </svg>
+                              </button>
+                              <span class="tabular-mono text-fork text-xs font-bold" data-seed-rank>
+                                #{idx + 1}
                               </span>
-                            </div>
-                            <div class="text-dim tabular-mono text-[11px]">
-                              {r.steamId} · {getRegistrationStatusLabel(r.status)}
-                              {r.seedRatingSnapshot !== null ? ` · ${r.seedRatingSnapshot} (${r.seedRegionSnapshot ?? ""})` : ""}
-                            </div>
-                          </div>
-                          <div class="flex items-center gap-1">
-                            <button
-                              type="button"
-                              data-seed-move="up"
-                              aria-label={`Move ${r.nameClean} up`}
-                              class="border-border bg-surface text-muted hover:text-ink cursor-pointer border px-2 py-1 text-[11px]"
-                            >
-                              &uarr;
-                            </button>
-                            <button
-                              type="button"
-                              data-seed-move="down"
-                              aria-label={`Move ${r.nameClean} down`}
-                              class="border-border bg-surface text-muted hover:text-ink cursor-pointer border px-2 py-1 text-[11px]"
-                            >
-                              &darr;
-                            </button>
-                          </div>
-                        </li>
-                      ))}
+                              <div class="min-w-0">
+                                <div class="text-ink truncate text-sm font-medium">
+                                  {r.nameClean}
+                                  <span class="wf-seed-hint ml-2" aria-hidden="true" data-seed-hint>
+                                    Space to reorder
+                                  </span>
+                                </div>
+                                <div class="text-dim tabular-mono text-[11px]">
+                                  {r.steamId} · {getRegistrationStatusLabel(r.status)}
+                                  {r.seedRatingSnapshot !== null ? ` · ${r.seedRatingSnapshot} (${r.seedRegionSnapshot ?? ""})` : ""}
+                                </div>
+                              </div>
+                              <div class="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  data-seed-move="up"
+                                  aria-label={`Move ${r.nameClean} up`}
+                                  class="border-border bg-surface text-muted hover:text-ink wf-touch-target cursor-pointer border px-2 py-1 text-[11px]"
+                                >
+                                  &uarr;
+                                </button>
+                                <button
+                                  type="button"
+                                  data-seed-move="down"
+                                  aria-label={`Move ${r.nameClean} down`}
+                                  class="border-border bg-surface text-muted hover:text-ink wf-touch-target cursor-pointer border px-2 py-1 text-[11px]"
+                                >
+                                  &darr;
+                                </button>
+                              </div>
+                            </li>
+                          </>
+                        );
+                      })}
                     </ol>
-                    <button
-                      type="submit"
-                      class="border-positive bg-positive/15 text-positive hover:bg-positive/25 cursor-pointer border px-4 py-1.5 text-xs font-semibold"
-                    >
-                      Save Manual Seed Order
-                    </button>
+                    <div class="wf-seed-sticky-bar flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
+                      <div class="flex items-center gap-2">
+                        <span
+                          data-seed-dirty-badge
+                          hidden
+                          class="border-war/60 bg-war/15 text-war border px-2 py-0.5 font-semibold"
+                        >
+                          Unsaved seed order
+                        </span>
+                        <span data-seed-clean-label class="text-muted">
+                          Drag or move items to adjust manual seeds.
+                        </span>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <button
+                          type="button"
+                          data-seed-reset
+                          hidden
+                          class="border-border bg-canvas text-muted hover:text-ink wf-touch-target cursor-pointer border px-3 py-1.5 text-xs"
+                        >
+                          Reset
+                        </button>
+                        <button
+                          type="submit"
+                          class="border-positive bg-positive/15 text-positive hover:bg-positive/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-xs font-semibold"
+                        >
+                          Save Manual Seed Order
+                        </button>
+                      </div>
+                    </div>
                   </form>
                 )}
               </section>
@@ -2506,14 +2747,14 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                         data-target-input="add-roster-steamid"
                         data-results-id="add-roster-player-results"
                         data-status-id="add-roster-player-status"
-                        class="border-border bg-canvas text-ink w-full border px-2.5 py-1 text-xs"
+                        class="wf-control bg-canvas text-ink w-full border px-2.5 py-1.5 text-xs"
                       />
                       <div
                         id="add-roster-player-results"
                         role="listbox"
                         aria-label="Roster player suggestions"
                         hidden
-                        class="border-border bg-surface-alt absolute z-20 mt-1 max-h-56 w-full overflow-y-auto border shadow-lg"
+                        class="wf-combobox-list absolute z-20 mt-1 w-full shadow-lg"
                       ></div>
                       <span id="add-roster-player-status" role="status" aria-live="polite" class="sr-only"></span>
                     </div>
@@ -2527,27 +2768,27 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                       spellcheck="false"
                       placeholder="SteamID64"
                       aria-label="Add player SteamID64"
-                      class="border-border bg-canvas text-ink tabular-mono border px-2.5 py-1 text-xs"
+                      class="wf-control bg-canvas text-ink tabular-mono border px-2.5 py-1.5 text-xs"
                     />
                     <button
                       type="submit"
-                      class="border-fork bg-fork/15 text-fork cursor-pointer border px-3 py-1 text-xs font-medium"
+                      class="border-fork bg-fork/15 text-fork wf-touch-target cursor-pointer border px-3 py-1.5 text-xs font-medium"
                     >
                       Add Player
                     </button>
                   </form>
                 )}
               </div>
-              <div class="overflow-x-auto">
+              <ScrollTable label="Competition roster">
                 <table class="wf-table text-left text-xs">
                   <thead>
                     <tr>
-                      <th>Seed</th>
-                      <th>Player / SteamID64</th>
-                      <th>Status</th>
-                      <th>Ordinal / Rating</th>
-                      <th>Registered</th>
-                      <th>Actions</th>
+                      <th scope="col">Seed</th>
+                      <th scope="col">Player / SteamID64</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Ordinal / Rating</th>
+                      <th scope="col">Registered</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2560,7 +2801,12 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                         <tr>
                           <td class="tabular-mono">{r.seed ? `#${r.seed}` : "—"}</td>
                           <td>
-                            <div class="text-ink font-medium">{r.nameClean}</div>
+                            <a
+                              href={`/players/${encodeURIComponent(r.steamId)}`}
+                              class="text-ink hover:text-fork font-medium no-underline hover:underline"
+                            >
+                              {r.nameClean}
+                            </a>
                             <div class="text-dim tabular-mono text-[11px]">{r.steamId}</div>
                           </td>
                           <td class="tabular-mono uppercase">
@@ -2573,7 +2819,9 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                               : "—"}
                           </td>
                           <td class="tabular-mono text-dim">
-                            {formatUtcTimestamp(r.registeredAt)}
+                            <time datetime={r.registeredAt.toISOString()} data-local-time>
+                              {formatUtcTimestamp(r.registeredAt)}
+                            </time>
                           </td>
                           <td>
                             <div class="flex flex-wrap gap-1">
@@ -2582,7 +2830,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                                   <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                                   <input type="hidden" name="action" value="check_in_player" />
                                   <input type="hidden" name="steamId" value={r.steamId} />
-                                  <button type="submit" class="border-positive/60 text-positive cursor-pointer border px-2 py-0.5 text-[11px]">
+                                  <button type="submit" class="border-positive/60 text-positive wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
                                     Check In
                                   </button>
                                 </form>
@@ -2592,17 +2840,23 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                                   <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                                   <input type="hidden" name="action" value="uncheck_in_player" />
                                   <input type="hidden" name="steamId" value={r.steamId} />
-                                  <button type="submit" class="border-border text-muted cursor-pointer border px-2 py-0.5 text-[11px]">
+                                  <button type="submit" class="border-border text-muted wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
                                     Uncheck
                                   </button>
                                 </form>
                               )}
                               {r.status !== "disqualified" ? (
-                                <form method="post" data-confirm={`Disqualify ${r.nameClean}?`}>
+                                <form
+                                  method="post"
+                                  data-confirm={`Disqualify ${r.nameClean}?`}
+                                  data-confirm-title="Disqualify Player"
+                                  data-confirm-tone="danger"
+                                  data-confirm-label="Disqualify"
+                                >
                                   <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                                   <input type="hidden" name="action" value="dq_player" />
                                   <input type="hidden" name="steamId" value={r.steamId} />
-                                  <button type="submit" class="border-negative/60 text-negative cursor-pointer border px-2 py-0.5 text-[11px]">
+                                  <button type="submit" class="border-negative/60 text-negative wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
                                     DQ
                                   </button>
                                 </form>
@@ -2611,17 +2865,23 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                                   <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                                   <input type="hidden" name="action" value="reinstate_player" />
                                   <input type="hidden" name="steamId" value={r.steamId} />
-                                  <button type="submit" class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]">
+                                  <button type="submit" class="border-border text-fork wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
                                     Reinstate
                                   </button>
                                 </form>
                               )}
                               {!locked && (
-                                <form method="post" data-confirm={`Remove ${r.nameClean} from roster?`}>
+                                <form
+                                  method="post"
+                                  data-confirm={`Remove ${r.nameClean} from roster?`}
+                                  data-confirm-title="Remove Player"
+                                  data-confirm-tone="danger"
+                                  data-confirm-label="Remove"
+                                >
                                   <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                                   <input type="hidden" name="action" value="remove_player" />
                                   <input type="hidden" name="steamId" value={r.steamId} />
-                                  <button type="submit" class="border-border text-dim hover:text-negative cursor-pointer border px-2 py-0.5 text-[11px]">
+                                  <button type="submit" class="border-border text-dim hover:text-negative wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
                                     Remove
                                   </button>
                                 </form>
@@ -2633,14 +2893,14 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                     )}
                   </tbody>
                 </table>
-              </div>
+              </ScrollTable>
             </section>
           </div>
         )}
 
         {/* TAB 3: MATCHES & OVERRIDES */}
         {activeTab === "matches" && (
-          <div class="space-y-6">
+          <div class="space-y-6" data-manage-matches-root>
             {roundGroups.length > 0 && (
               <section class="border-border bg-surface border p-4">
                 <h2 class="text-ink mb-3 text-sm font-semibold uppercase tracking-wider">
@@ -2654,12 +2914,12 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                       <input type="hidden" name="bracketSection" value={rg.bracketSection} />
                       <input type="hidden" name="roundNumber" value={rg.roundNumber} />
                       <span class="text-ink font-medium">{rg.stageLabel}</span>
-                      <select name="bestOf" aria-label={`Best-of for ${rg.stageLabel}`} class="border-border bg-surface text-ink border px-1.5 py-0.5 text-xs">
+                      <select name="bestOf" aria-label={`Best-of for ${rg.stageLabel}`} class="wf-control bg-surface text-ink border px-1.5 py-1 text-xs">
                         {CUP_BEST_OF_VALUES.map((v) => (
                           <option value={v} selected={rg.bestOf === v}>Bo{v}</option>
                         ))}
                       </select>
-                      <button type="submit" class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]">
+                      <button type="submit" class="border-border text-fork wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
                         Set
                       </button>
                     </form>
@@ -2668,401 +2928,559 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
               </section>
             )}
 
-            <section class="space-y-3">
-              {detail.matches.length === 0 ? (
+            {nonByeMatches.length > 0 && (
+              <div
+                data-manage-matches-toolbar
+                class="border-border bg-surface flex flex-wrap items-center gap-2.5 border px-3 py-2.5 text-xs"
+              >
+                <label for="manage-match-search" class="sr-only">Search matches by player or key</label>
+                <input
+                  id="manage-match-search"
+                  type="search"
+                  data-manage-match-search
+                  placeholder="Filter by player or match key…"
+                  class="wf-control bg-canvas text-ink min-w-[12rem] flex-1 border px-2.5 py-1.5 text-xs"
+                />
+                <label for="manage-match-status" class="sr-only">Filter matches by status</label>
+                <select
+                  id="manage-match-status"
+                  data-manage-match-status
+                  class="wf-control bg-canvas text-ink border px-2 py-1.5 text-xs"
+                >
+                  <option value="">All statuses</option>
+                  <option value="in_progress">Live</option>
+                  <option value="ready">Ready</option>
+                  <option value="pending">Pending</option>
+                  <option value="completed">Final</option>
+                </select>
+                <button
+                  type="button"
+                  data-manage-expand-all
+                  class="border-border bg-canvas text-muted hover:border-fork hover:text-ink wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
+                >
+                  Expand All
+                </button>
+                <button
+                  type="button"
+                  data-manage-collapse-all
+                  class="border-border bg-canvas text-muted hover:border-fork hover:text-ink wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
+                >
+                  Collapse All
+                </button>
+                <span data-manage-match-count class="text-dim tabular-mono ml-auto">
+                  {nonByeMatches.length} match{nonByeMatches.length === 1 ? "" : "es"}
+                </span>
+              </div>
+            )}
+
+            <section class="space-y-6">
+              {nonByeMatches.length === 0 ? (
                 <div class="border-border bg-surface text-muted border p-6 text-center text-sm">
                   No bracket matches yet. Close check-in and generate the bracket from Lifecycle &amp; Settings.
                 </div>
               ) : (
-                detail.matches
-                  .filter((m) => m.status !== "bye")
-                  .map((m) => {
-                    const hasBothPlayers = Boolean(m.player1SteamId && m.player2SteamId);
-                    const safeExternalVod = getSafeExternalVodHref(m.externalVodUrl);
-                    return (
-                      <details class="border-border bg-surface border" open={m.status === "ready" || m.status === "in_progress"}>
-                        <summary class="hover:bg-surface-hover flex cursor-pointer flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm">
-                          <div class="flex flex-wrap items-center gap-2">
-                            <span class="tabular-mono text-fork font-bold">{m.matchKey}</span>
-                            <span class="text-muted text-xs">{m.stageLabel}</span>
-                            <span class="border-border bg-canvas text-ink tabular-mono border px-1.5 py-0.5 text-[11px]">
-                              Bo{m.bestOf}
-                            </span>
-                            {m.player1MapAdvantage === 1 && (
-                              <span class="border-positive/50 bg-positive/10 text-positive tabular-mono border px-1.5 py-0.5 text-[10px] font-semibold">
-                                1–0 (UB Adv)
-                              </span>
-                            )}
-                            <span class="border-border bg-canvas tabular-mono border px-1.5 py-0.5 text-[11px] uppercase">
-                              {getMatchStatusLabel(m.status)}
-                            </span>
-                            {m.isWalkover && (
-                              <span class="border-war/50 text-war tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">WO</span>
-                            )}
-                            {m.manualOverride && (
-                              <span class="border-fork/50 text-fork tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">Manual</span>
-                            )}
-                          </div>
-                          <div class="tabular-mono font-semibold">
-                            <span>{m.player1Name}</span>{" "}
-                            <span class="text-fork">{m.player1Wins} - {m.player2Wins}</span>{" "}
-                            <span>{m.player2Name}</span>
-                          </div>
-                        </summary>
+                groupedManageMatches.map((sectionGroup) => (
+                  <div class="space-y-4" data-manage-section-group={sectionGroup.sectionKey}>
+                    <h2 class="text-muted border-border border-b pb-1.5 text-xs font-bold uppercase tracking-wider">
+                      {sectionGroup.title}
+                    </h2>
+                    {sectionGroup.rounds.map((roundGroup) => (
+                      <div class="space-y-2.5" data-manage-round-group={roundGroup.roundKey}>
+                        <h3 class="text-ink flex items-center gap-2 text-xs font-semibold uppercase tracking-wider">
+                          <span>{roundGroup.stageLabel}</span>
+                          <span class="text-dim tabular-mono font-normal">Bo{roundGroup.bestOf}</span>
+                        </h3>
+                        <div class="space-y-2.5">
+                          {roundGroup.matches.map((m) => {
+                            const hasBothPlayers = Boolean(m.player1SteamId && m.player2SteamId);
+                            const safeExternalVod = getSafeExternalVodHref(m.externalVodUrl);
+                            const defaultOpen =
+                              activeMatchCount <= 4 &&
+                              (m.status === "ready" || m.status === "in_progress");
+                            const matchSearchText = [
+                              m.matchKey,
+                              m.stageLabel,
+                              m.player1Name,
+                              m.player2Name,
+                              m.player1SteamId ?? "",
+                              m.player2SteamId ?? "",
+                            ]
+                              .join(" ")
+                              .toLowerCase();
 
-                        <div class="border-border space-y-4 border-t p-4 text-xs">
-                          <div class="flex flex-wrap items-center gap-4">
-                            <form method="post" class="flex items-center gap-2">
-                              <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                              <input type="hidden" name="action" value="update_match_best_of" />
-                              <input type="hidden" name="cupMatchId" value={m.id} />
-                              <span class="text-muted">Series:</span>
-                              <select name="bestOf" aria-label={`Best-of for ${m.matchKey}`} class="border-border bg-canvas text-ink border px-2 py-0.5 text-xs">
-                                {CUP_BEST_OF_VALUES.map((v) => (
-                                  <option value={v} selected={m.bestOf === v}>Bo{v}</option>
-                                ))}
-                              </select>
-                              <button type="submit" class="border-border text-fork cursor-pointer border px-2 py-0.5 text-[11px]">
-                                Save
-                              </button>
-                            </form>
-
-                            {hasBothPlayers && (m.status === "ready" || m.status === "in_progress") && (
-                              <form method="post" class="flex items-center gap-2">
-                                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                                <input type="hidden" name="action" value="provision_match" />
-                                <input type="hidden" name="cupMatchId" value={m.id} />
-                                {m.serverName && (
-                                  <span class="text-positive tabular-mono">Server: {m.serverName}</span>
-                                )}
-                                <button
-                                  type="submit"
-                                  class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 cursor-pointer border px-2.5 py-0.5 text-[11px] font-medium"
-                                >
-                                  {m.serverName ? "Retry Server Assign" : "Provision Server"}
-                                </button>
-                              </form>
-                            )}
-                          </div>
-
-                          {/* Map Veto Log & Controls */}
-                          {settings.vetoMode !== "none" && (
-                            <div class="border-border bg-canvas space-y-2.5 border p-3" data-match-veto-panel={m.id}>
-                              <div class="flex flex-wrap items-center justify-between gap-2">
-                                <div class="flex flex-wrap items-center gap-2">
-                                  <span class="text-ink font-semibold uppercase tracking-wider">Map Veto</span>
-                                  <span class="border-border bg-surface text-muted tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">
-                                    {getVetoModeLabel(m.veto?.mode ?? settings.vetoMode)}
-                                  </span>
-                                  <span class="border-border bg-surface text-fork tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">
-                                    {m.veto ? getVetoRecordedVenueLabel(m.veto.venue) : "Pending"}
-                                  </span>
-                                  {m.veto && (
-                                    <span class="border-border bg-surface text-ink tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">
-                                      {m.veto.status}
+                            return (
+                              <details
+                                class="border-border bg-surface border"
+                                open={defaultOpen}
+                                data-manage-match-card
+                                data-match-status={m.status}
+                                data-match-search-text={matchSearchText}
+                              >
+                                <summary class="hover:bg-surface-hover flex cursor-pointer flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm">
+                                  <div class="flex flex-wrap items-center gap-2">
+                                    <span class="tabular-mono text-fork font-bold">{m.matchKey}</span>
+                                    <span class="text-muted text-xs">{m.stageLabel}</span>
+                                    <span class="border-border bg-canvas text-ink tabular-mono border px-1.5 py-0.5 text-[11px]">
+                                      Bo{m.bestOf}
                                     </span>
-                                  )}
-                                </div>
-                                {m.veto && (
-                                  <form
-                                    method="post"
-                                    data-confirm={`Reset map veto for ${m.matchKey} back to pending?`}
-                                  >
-                                    <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                                    <input type="hidden" name="action" value="reset_veto" />
-                                    <input type="hidden" name="cupMatchId" value={m.id} />
-                                    <button
-                                      type="submit"
-                                      class="border-negative/60 text-negative hover:bg-negative/10 cursor-pointer border px-2 py-0.5 text-[11px]"
-                                    >
-                                      Reset Veto
-                                    </button>
-                                  </form>
-                                )}
-                              </div>
-
-                              {m.veto ? (
-                                <div class="space-y-2">
-                                  {m.veto.coinTossWinnerName && (
-                                    <div class="text-muted">
-                                      Coin toss won by <strong class="text-ink">{m.veto.coinTossWinnerName}</strong>
-                                    </div>
-                                  )}
-                                  {m.veto.steps.length > 0 && (
-                                    <ol class="flex flex-wrap gap-1.5">
-                                      {m.veto.steps.map((st) => (
-                                        <li
-                                          class:list={[
-                                            "tabular-mono border px-1.5 py-0.5 text-[11px]",
-                                            st.action === "ban"
-                                              ? "border-negative/40 bg-negative/10 text-negative"
-                                              : st.action === "decider"
-                                                ? "border-war/50 bg-war/10 text-war"
-                                                : "border-positive/40 bg-positive/10 text-positive",
-                                          ]}
-                                        >
-                                          {st.action === "decider"
-                                            ? `Decider: ${st.mapSlug}`
-                                            : `${st.actorName ?? st.actor} ${st.action === "ban" ? "banned" : "picked"} ${st.mapSlug}`}
-                                        </li>
-                                      ))}
-                                    </ol>
-                                  )}
-                                  {m.veto.pickedMaps.length > 0 && (
-                                    <div class="text-ink tabular-mono">
-                                      <span class="text-muted">Map order:</span>{" "}
-                                      {m.veto.pickedMaps.map((slug, idx) => `M${idx + 1}: ${slug}`).join(" → ")}
-                                    </div>
-                                  )}
-                                </div>
-                              ) : (
-                                <p class="text-dim">Veto has not started yet.</p>
-                              )}
-
-                              <details class="border-border border-t pt-2">
-                                <summary class="text-muted hover:text-ink cursor-pointer">
-                                  Manual Veto Override (set ordered maps)
+                                    {m.player1MapAdvantage === 1 && (
+                                      <span class="border-positive/50 bg-positive/10 text-positive tabular-mono border px-1.5 py-0.5 text-[10px] font-semibold">
+                                        1–0 (UB Adv)
+                                      </span>
+                                    )}
+                                    <span class="border-border bg-canvas tabular-mono border px-1.5 py-0.5 text-[11px] uppercase">
+                                      {getMatchStatusLabel(m.status)}
+                                    </span>
+                                    {m.isWalkover && (
+                                      <span class="border-war/50 text-war tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">WO</span>
+                                    )}
+                                    {m.manualOverride && (
+                                      <span class="border-fork/50 text-fork tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">Manual</span>
+                                    )}
+                                  </div>
+                                  <div class="tabular-mono font-semibold">
+                                    <span>{m.player1Name}</span>{" "}
+                                    <span class="text-fork">{m.player1Wins} - {m.player2Wins}</span>{" "}
+                                    <span>{m.player2Name}</span>
+                                  </div>
                                 </summary>
-                                <form method="post" class="mt-2 flex flex-wrap items-end gap-2">
-                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                                  <input type="hidden" name="action" value="override_veto" />
-                                  <input type="hidden" name="cupMatchId" value={m.id} />
-                                  {Array.from(
-                                    {
-                                      length: getMaxMapsForMatch(
-                                        m.bestOf as CupBestOf,
-                                        m.player1MapAdvantage,
-                                      ),
-                                    },
-                                    (_, idx) => (
-                                      <div>
-                                        <label class="text-dim block text-[10px]">
-                                          Map {idx + 1}
-                                        </label>
-                                        <select
-                                          name="pickedMaps"
-                                          required
-                                          aria-label={`Override map ${idx + 1} for ${m.matchKey}`}
-                                          class="border-border bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
-                                        >
-                                          {[...comp.mappoolSlugs].sort((a, b) => a.localeCompare(b)).map((slug, _i, sortedPool) => (
-                                            <option
-                                              value={slug}
-                                              selected={(m.veto?.pickedMaps[idx] ?? sortedPool[idx]) === slug}
-                                            >
-                                              {slug}
-                                            </option>
-                                          ))}
-                                        </select>
-                                      </div>
-                                    ),
-                                  )}
-                                  <button
-                                    type="submit"
-                                    class="border-fork bg-fork/15 text-fork cursor-pointer border px-2.5 py-1 text-[11px] font-semibold"
-                                  >
-                                    Save Manual Veto
-                                  </button>
-                                </form>
-                              </details>
-                            </div>
-                          )}
 
-                          {/* Games list */}
-                          {m.games.length > 0 && (
-                            <div class="overflow-x-auto">
-                              <table class="wf-table text-left text-xs">
-                                <thead>
-                                  <tr>
-                                    <th>Game</th>
-                                    <th>Map</th>
-                                    <th>Score</th>
-                                    <th>Source</th>
-                                    <th>Match</th>
-                                    <th>Action</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {m.games.map((g) => (
-                                    <tr>
-                                      <td class="tabular-mono">#{g.gameNumber}</td>
-                                      <td class="tabular-mono">{g.mapName ?? "—"}</td>
-                                      <td class="tabular-mono">
-                                        {g.player1Score ?? "—"} : {g.player2Score ?? "—"}
-                                        {g.forfeit ? " (FF)" : ""}
-                                      </td>
-                                      <td class="tabular-mono">{getGameSourceLabel(g.source)}</td>
-                                      <td class="tabular-mono">
-                                        {g.matchId ? (
-                                          <a href={`/matches/${g.matchId}`} class="text-fork">#{g.matchId}</a>
-                                        ) : "—"}
-                                      </td>
-                                      <td>
-                                        <form method="post">
+                                <div class="border-border space-y-4 border-t p-4 text-xs">
+                                  <div class="flex flex-wrap items-center gap-4">
+                                    <form method="post" class="flex items-center gap-2">
+                                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                      <input type="hidden" name="action" value="update_match_best_of" />
+                                      <input type="hidden" name="cupMatchId" value={m.id} />
+                                      <span class="text-muted">Series:</span>
+                                      <select name="bestOf" aria-label={`Best-of for ${m.matchKey}`} class="wf-control bg-canvas text-ink border px-2 py-1 text-xs">
+                                        {CUP_BEST_OF_VALUES.map((v) => (
+                                          <option value={v} selected={m.bestOf === v}>Bo{v}</option>
+                                        ))}
+                                      </select>
+                                      <button type="submit" class="border-border text-fork wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
+                                        Save
+                                      </button>
+                                    </form>
+
+                                    {hasBothPlayers && (m.status === "ready" || m.status === "in_progress") && (
+                                      <form method="post" class="flex items-center gap-2">
+                                        <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                        <input type="hidden" name="action" value="provision_match" />
+                                        <input type="hidden" name="cupMatchId" value={m.id} />
+                                        {m.serverName && (
+                                          <span class="text-positive tabular-mono">Server: {m.serverName}</span>
+                                        )}
+                                        <button
+                                          type="submit"
+                                          class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px] font-medium"
+                                        >
+                                          {m.serverName ? "Retry Server Assign" : "Provision Server"}
+                                        </button>
+                                      </form>
+                                    )}
+                                  </div>
+
+                                  {/* Map Veto Log & Controls */}
+                                  {settings.vetoMode !== "none" && (
+                                    <div class="border-border bg-canvas space-y-2.5 border p-3" data-match-veto-panel={m.id}>
+                                      <div class="flex flex-wrap items-center justify-between gap-2">
+                                        <div class="flex flex-wrap items-center gap-2">
+                                          <span class="text-ink font-semibold uppercase tracking-wider">Map Veto</span>
+                                          <span class="border-border bg-surface text-muted tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">
+                                            {getVetoModeLabel(m.veto?.mode ?? settings.vetoMode)}
+                                          </span>
+                                          <span class="border-border bg-surface text-fork tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">
+                                            {m.veto ? getVetoRecordedVenueLabel(m.veto.venue) : "Pending"}
+                                          </span>
+                                          {m.veto && (
+                                            <span class="border-border bg-surface text-ink tabular-mono border px-1.5 py-0.5 text-[10px] uppercase">
+                                              {m.veto.status}
+                                            </span>
+                                          )}
+                                        </div>
+                                        {m.veto && (
+                                          <form
+                                            method="post"
+                                            data-confirm={`Reset map veto for ${m.matchKey} back to pending?`}
+                                            data-confirm-title="Reset Map Veto"
+                                            data-confirm-tone="danger"
+                                            data-confirm-label="Reset Veto"
+                                          >
+                                            <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                            <input type="hidden" name="action" value="reset_veto" />
+                                            <input type="hidden" name="cupMatchId" value={m.id} />
+                                            <button
+                                              type="submit"
+                                              class="border-negative/60 text-negative hover:bg-negative/10 wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]"
+                                            >
+                                              Reset Veto
+                                            </button>
+                                          </form>
+                                        )}
+                                      </div>
+
+                                      {m.veto ? (
+                                        <div class="space-y-2">
+                                          {m.veto.coinTossWinnerName && (
+                                            <div class="text-muted">
+                                              Coin toss won by <strong class="text-ink">{m.veto.coinTossWinnerName}</strong>
+                                            </div>
+                                          )}
+                                          {m.veto.steps.length > 0 && (
+                                            <ol class="flex flex-wrap gap-1.5">
+                                              {m.veto.steps.map((st) => (
+                                                <li
+                                                  class:list={[
+                                                    "tabular-mono border px-1.5 py-0.5 text-[11px]",
+                                                    st.action === "ban"
+                                                      ? "border-negative/40 bg-negative/10 text-negative"
+                                                      : st.action === "decider"
+                                                        ? "border-war/50 bg-war/10 text-war"
+                                                        : "border-positive/40 bg-positive/10 text-positive",
+                                                  ]}
+                                                >
+                                                  {st.action === "decider"
+                                                    ? `Decider: ${st.mapSlug}`
+                                                    : `${st.actorName ?? st.actor} ${st.action === "ban" ? "banned" : "picked"} ${st.mapSlug}`}
+                                                </li>
+                                              ))}
+                                            </ol>
+                                          )}
+                                          {m.veto.pickedMaps.length > 0 && (
+                                            <div class="text-ink tabular-mono">
+                                              <span class="text-muted">Map order:</span>{" "}
+                                              {m.veto.pickedMaps.map((slug, idx) => `M${idx + 1}: ${slug}`).join(" → ")}
+                                            </div>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <p class="text-dim">Veto has not started yet.</p>
+                                      )}
+
+                                      <details class="border-border border-t pt-2">
+                                        <summary class="text-muted hover:text-ink cursor-pointer">
+                                          Manual Veto Override (set ordered maps)
+                                        </summary>
+                                        <form method="post" class="mt-2 flex flex-wrap items-end gap-2">
                                           <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                                          <input type="hidden" name="action" value="unlink_game" />
+                                          <input type="hidden" name="action" value="override_veto" />
                                           <input type="hidden" name="cupMatchId" value={m.id} />
-                                          <input type="hidden" name="cupMatchGameId" value={g.id} />
-                                          <button type="submit" class="border-border text-negative cursor-pointer border px-2 py-0.5 text-[11px]">
-                                            Unlink
+                                          {Array.from(
+                                            {
+                                              length: getMaxMapsForMatch(
+                                                m.bestOf as CupBestOf,
+                                                m.player1MapAdvantage,
+                                              ),
+                                            },
+                                            (_, idx) => (
+                                              <div>
+                                                <label class="text-dim block text-[10px]">
+                                                  Map {idx + 1}
+                                                </label>
+                                                <select
+                                                  name="pickedMaps"
+                                                  required
+                                                  aria-label={`Override map ${idx + 1} for ${m.matchKey}`}
+                                                  class="wf-control bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
+                                                >
+                                                  {sortedCupMappool.map((slug) => (
+                                                    <option
+                                                      value={slug}
+                                                      selected={(m.veto?.pickedMaps[idx] ?? sortedCupMappool[idx]) === slug}
+                                                    >
+                                                      {slug}
+                                                    </option>
+                                                  ))}
+                                                </select>
+                                              </div>
+                                            ),
+                                          )}
+                                          <button
+                                            type="submit"
+                                            class="border-fork bg-fork/15 text-fork wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px] font-semibold"
+                                          >
+                                            Save Manual Veto
                                           </button>
                                         </form>
-                                      </td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          )}
-
-                          {hasBothPlayers && (
-                            <div class="grid gap-4 lg:grid-cols-2">
-                              {/* Manual Map Scores */}
-                              <form method="post" class="border-border bg-canvas space-y-2 border p-3">
-                                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                                <input type="hidden" name="action" value="manual_score" />
-                                <input type="hidden" name="cupMatchId" value={m.id} />
-                                <div class="text-ink font-semibold">Enter / Replace Map Scores</div>
-                                {[1, 2, 3, 4, 5, 6, 7]
-                                  .slice(
-                                    0,
-                                    getMaxMapsForMatch(
-                                      m.bestOf as CupBestOf,
-                                      m.player1MapAdvantage,
-                                    ),
-                                  )
-                                  .map((i) => {
-                                  const existingG = m.games[i - 1];
-                                  return (
-                                    <div class="grid grid-cols-5 items-center gap-1.5">
-                                      <input
-                                        name={`g${i}_map`}
-                                        value={existingG?.mapName ?? ""}
-                                        placeholder={`G${i} map`}
-                                        class="border-border bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
-                                      />
-                                      <input
-                                        name={`g${i}_p1`}
-                                        type="number"
-                                        value={existingG?.player1Score ?? ""}
-                                        placeholder="P1"
-                                        class="border-border bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
-                                      />
-                                      <input
-                                        name={`g${i}_p2`}
-                                        type="number"
-                                        value={existingG?.player2Score ?? ""}
-                                        placeholder="P2"
-                                        class="border-border bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
-                                      />
-                                      <select
-                                        name={`g${i}_winner`}
-                                        aria-label={`Game ${i} winner`}
-                                        class="border-border bg-surface text-ink border px-1 py-1 text-[11px]"
-                                      >
-                                        <option value="">Skip</option>
-                                        <option value="1" selected={existingG?.winnerSteamId === m.player1SteamId}>P1</option>
-                                        <option value="2" selected={existingG?.winnerSteamId === m.player2SteamId}>P2</option>
-                                      </select>
-                                      <label class="flex items-center gap-1 text-[11px]">
-                                        <input type="checkbox" name={`g${i}_forfeit`} value="true" checked={Boolean(existingG?.forfeit)} />
-                                        <span>FF</span>
-                                      </label>
+                                      </details>
                                     </div>
-                                  );
-                                })}
-                                <input
-                                  name="adminNote"
-                                  maxlength="500"
-                                  value={m.adminNote ?? ""}
-                                  placeholder="Optional organizer note"
-                                  class="border-border bg-surface text-ink w-full border px-2 py-1 text-[11px]"
-                                />
-                                <button type="submit" class="border-fork bg-fork/15 text-fork cursor-pointer border px-3 py-1 text-[11px] font-semibold">
-                                  Save Map Scores
-                                </button>
-                              </form>
-
-                              <div class="space-y-3">
-                                {/* Link Existing Match */}
-                                <form method="post" class="border-border bg-canvas space-y-2 border p-3">
-                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                                  <input type="hidden" name="action" value="link_match" />
-                                  <input type="hidden" name="cupMatchId" value={m.id} />
-                                  <div class="text-ink font-semibold">Link Existing /matches/[id]</div>
-                                  <div class="flex gap-2">
-                                    <input
-                                      name="matchId"
-                                      type="number"
-                                      min="1"
-                                      required
-                                      placeholder="Match ID"
-                                      class="border-border bg-surface text-ink tabular-mono w-32 border px-2 py-1 text-xs"
-                                    />
-                                    <button type="submit" class="border-border bg-surface-alt text-fork cursor-pointer border px-3 py-1 text-xs">
-                                      Link Match
-                                    </button>
-                                  </div>
-                                </form>
-
-                                {/* Walkover / DQ */}
-                                <div class="border-border bg-canvas space-y-2 border p-3">
-                                  <div class="text-ink font-semibold">Award Walkover / DQ</div>
-                                  <div class="flex flex-wrap gap-2">
-                                    <form method="post" data-confirm={`Award walkover in ${m.matchKey} to ${m.player1Name}?`}>
-                                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                                      <input type="hidden" name="action" value="walkover" />
-                                      <input type="hidden" name="cupMatchId" value={m.id} />
-                                      <input type="hidden" name="winnerSlot" value="1" />
-                                      <button type="submit" class="border-war/60 text-war cursor-pointer border px-2.5 py-1 text-[11px]">
-                                        WO: {m.player1Name}
-                                      </button>
-                                    </form>
-                                    <form method="post" data-confirm={`Award walkover in ${m.matchKey} to ${m.player2Name}?`}>
-                                      <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                                      <input type="hidden" name="action" value="walkover" />
-                                      <input type="hidden" name="cupMatchId" value={m.id} />
-                                      <input type="hidden" name="winnerSlot" value="2" />
-                                      <button type="submit" class="border-war/60 text-war cursor-pointer border px-2.5 py-1 text-[11px]">
-                                        WO: {m.player2Name}
-                                      </button>
-                                    </form>
-                                  </div>
-                                </div>
-
-                                {/* External VOD URL */}
-                                <form method="post" class="border-border bg-canvas space-y-2 border p-3">
-                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
-                                  <input type="hidden" name="action" value="save_external_vod" />
-                                  <input type="hidden" name="cupMatchId" value={m.id} />
-                                  <input type="hidden" name="returnTab" value="matches" />
-                                  <div class="text-ink font-semibold">Permanent External VOD URL (YouTube / Twitch / Vimeo)</div>
-                                  <div class="flex gap-2">
-                                    <input
-                                      name="externalVodUrl"
-                                      type="url"
-                                      value={m.externalVodUrl ?? ""}
-                                      placeholder="https://youtu.be/..."
-                                      class="border-border bg-surface text-ink min-w-0 flex-1 border px-2 py-1 text-xs"
-                                    />
-                                    <button type="submit" class="border-border text-ink cursor-pointer border px-3 py-1 text-xs">
-                                      Save
-                                    </button>
-                                  </div>
-                                  {safeExternalVod && (
-                                    <a href={safeExternalVod} target="_blank" rel="noopener noreferrer" class="text-fork inline-block text-[11px]">
-                                      Open saved VOD &rarr;
-                                    </a>
                                   )}
-                                </form>
-                              </div>
-                            </div>
-                          )}
+
+                                  {/* Games list */}
+                                  {m.games.length > 0 && (
+                                    <ScrollTable label={`Recorded games for ${m.matchKey}`}>
+                                      <table class="wf-table text-left text-xs">
+                                        <thead>
+                                          <tr>
+                                            <th scope="col">Game</th>
+                                            <th scope="col">Map</th>
+                                            <th scope="col">Score</th>
+                                            <th scope="col">Source</th>
+                                            <th scope="col">Match</th>
+                                            <th scope="col">Action</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody>
+                                          {m.games.map((g) => (
+                                            <tr>
+                                              <td class="tabular-mono">#{g.gameNumber}</td>
+                                              <td class="tabular-mono">{g.mapName ?? "—"}</td>
+                                              <td class="tabular-mono">
+                                                {g.player1Score ?? "—"} : {g.player2Score ?? "—"}
+                                                {g.forfeit ? " (FF)" : ""}
+                                              </td>
+                                              <td class="tabular-mono">{getGameSourceLabel(g.source)}</td>
+                                              <td class="tabular-mono">
+                                                {g.matchId ? (
+                                                  <a href={`/matches/${g.matchId}`} class="text-fork">#{g.matchId}</a>
+                                                ) : "—"}
+                                              </td>
+                                              <td>
+                                                <form
+                                                  method="post"
+                                                  data-confirm={`Unlink Game #${g.gameNumber} from ${m.matchKey} and recalculate series wins?`}
+                                                  data-confirm-title="Unlink Game"
+                                                  data-confirm-tone="danger"
+                                                  data-confirm-label="Unlink"
+                                                >
+                                                  <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                                  <input type="hidden" name="action" value="unlink_game" />
+                                                  <input type="hidden" name="cupMatchId" value={m.id} />
+                                                  <input type="hidden" name="cupMatchGameId" value={g.id} />
+                                                  <button type="submit" class="border-border text-negative wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
+                                                    Unlink
+                                                  </button>
+                                                </form>
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </ScrollTable>
+                                  )}
+
+                                  {hasBothPlayers && (
+                                    <div class="grid gap-4 lg:grid-cols-2">
+                                      {/* Manual Map Scores */}
+                                      <form
+                                        method="post"
+                                        class="border-border bg-canvas space-y-2 border p-3"
+                                        data-confirm={`Save manual map scores for ${m.matchKey}?`}
+                                        data-confirm-detail="This replaces any auto-pulled match links for this series."
+                                        data-confirm-title="Save Manual Map Scores"
+                                        data-confirm-tone="warning"
+                                        data-confirm-label="Save Scores"
+                                      >
+                                        <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                        <input type="hidden" name="action" value="manual_score" />
+                                        <input type="hidden" name="cupMatchId" value={m.id} />
+                                        <div class="text-ink font-semibold">Enter / Replace Map Scores</div>
+                                        <div class="text-dim grid grid-cols-5 gap-1.5 text-[10px] font-semibold uppercase tracking-wider">
+                                          <span>Map</span>
+                                          <span class="truncate" title={m.player1Name}>{m.player1Name}</span>
+                                          <span class="truncate" title={m.player2Name}>{m.player2Name}</span>
+                                          <span>Winner</span>
+                                          <span>Forfeit</span>
+                                        </div>
+                                        {[1, 2, 3, 4, 5, 6, 7]
+                                          .slice(
+                                            0,
+                                            getMaxMapsForMatch(
+                                              m.bestOf as CupBestOf,
+                                              m.player1MapAdvantage,
+                                            ),
+                                          )
+                                          .map((i) => {
+                                            const existingG = m.games[i - 1];
+                                            const existingMap = existingG?.mapName ?? "";
+                                            const isCustomMap =
+                                              existingMap !== "" && !cupMappoolSet.has(existingMap);
+                                            const fieldName = `g${i}_map`;
+                                            return (
+                                              <div class="grid grid-cols-5 items-start gap-1.5" data-map-select-group data-map-field-name={fieldName}>
+                                                <div class="space-y-1">
+                                                  <select
+                                                    name={isCustomMap ? undefined : fieldName}
+                                                    data-map-select
+                                                    aria-label={`${m.matchKey} game ${i} map`}
+                                                    class="wf-control bg-surface text-ink tabular-mono w-full border px-1 py-1 text-[11px]"
+                                                  >
+                                                    <option value="" selected={existingMap === ""}>— Map —</option>
+                                                    {sortedCupMappool.map((slug) => (
+                                                      <option value={slug} selected={existingMap === slug}>
+                                                        {slug}
+                                                      </option>
+                                                    ))}
+                                                    <option value="__other__" selected={isCustomMap}>Other…</option>
+                                                  </select>
+                                                  <input
+                                                    type="text"
+                                                    name={isCustomMap ? fieldName : undefined}
+                                                    value={isCustomMap ? existingMap : ""}
+                                                    hidden={!isCustomMap}
+                                                    data-map-other-input
+                                                    placeholder="Custom map slug"
+                                                    aria-label={`${m.matchKey} game ${i} custom map`}
+                                                    class="wf-control bg-surface text-ink tabular-mono w-full border px-1.5 py-1 text-[11px]"
+                                                  />
+                                                </div>
+                                                <input
+                                                  name={`g${i}_p1`}
+                                                  type="number"
+                                                  value={existingG?.player1Score ?? ""}
+                                                  placeholder="Score"
+                                                  aria-label={`${m.matchKey} game ${i} ${m.player1Name} score`}
+                                                  class="wf-control bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
+                                                />
+                                                <input
+                                                  name={`g${i}_p2`}
+                                                  type="number"
+                                                  value={existingG?.player2Score ?? ""}
+                                                  placeholder="Score"
+                                                  aria-label={`${m.matchKey} game ${i} ${m.player2Name} score`}
+                                                  class="wf-control bg-surface text-ink tabular-mono border px-1.5 py-1 text-[11px]"
+                                                />
+                                                <select
+                                                  name={`g${i}_winner`}
+                                                  aria-label={`${m.matchKey} game ${i} winner`}
+                                                  class="wf-control bg-surface text-ink border px-1 py-1 text-[11px]"
+                                                >
+                                                  <option value="">Skip</option>
+                                                  <option value="1" selected={existingG?.winnerSteamId === m.player1SteamId}>
+                                                    {m.player1Name}
+                                                  </option>
+                                                  <option value="2" selected={existingG?.winnerSteamId === m.player2SteamId}>
+                                                    {m.player2Name}
+                                                  </option>
+                                                </select>
+                                                <label class="wf-check-target min-h-8 text-[11px]">
+                                                  <input
+                                                    type="checkbox"
+                                                    name={`g${i}_forfeit`}
+                                                    value="true"
+                                                    checked={Boolean(existingG?.forfeit)}
+                                                    aria-label={`${m.matchKey} game ${i} forfeit`}
+                                                  />
+                                                  <span>FF</span>
+                                                </label>
+                                              </div>
+                                            );
+                                          })}
+                                        <input
+                                          name="adminNote"
+                                          maxlength="500"
+                                          value={m.adminNote ?? ""}
+                                          placeholder="Optional organizer note"
+                                          aria-label={`Organizer note for ${m.matchKey}`}
+                                          class="wf-control bg-surface text-ink w-full border px-2 py-1 text-[11px]"
+                                        />
+                                        <button type="submit" class="border-fork bg-fork/15 text-fork wf-touch-target cursor-pointer border px-3 py-1 text-[11px] font-semibold">
+                                          Save Map Scores
+                                        </button>
+                                      </form>
+
+                                      <div class="space-y-3">
+                                        {/* Link Existing Match */}
+                                        <form method="post" class="border-border bg-canvas space-y-2 border p-3">
+                                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                          <input type="hidden" name="action" value="link_match" />
+                                          <input type="hidden" name="cupMatchId" value={m.id} />
+                                          <div class="text-ink font-semibold">Link Existing /matches/[id]</div>
+                                          <div class="flex gap-2">
+                                            <input
+                                              name="matchId"
+                                              type="number"
+                                              min="1"
+                                              required
+                                              placeholder="Match ID"
+                                              aria-label={`Match ID to link to ${m.matchKey}`}
+                                              class="wf-control bg-surface text-ink tabular-mono w-32 border px-2 py-1 text-xs"
+                                            />
+                                            <button type="submit" class="border-border bg-surface-alt text-fork wf-touch-target cursor-pointer border px-3 py-1 text-xs">
+                                              Link Match
+                                            </button>
+                                          </div>
+                                        </form>
+
+                                        {/* Walkover / DQ */}
+                                        <div class="border-border bg-canvas space-y-2 border p-3">
+                                          <div class="text-ink font-semibold">Award Walkover / DQ</div>
+                                          <div class="flex flex-wrap gap-2">
+                                            <form
+                                              method="post"
+                                              data-confirm={`Award walkover in ${m.matchKey} to ${m.player1Name}?`}
+                                              data-confirm-title="Award Walkover"
+                                              data-confirm-tone="warning"
+                                              data-confirm-label="Award Walkover"
+                                            >
+                                              <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                              <input type="hidden" name="action" value="walkover" />
+                                              <input type="hidden" name="cupMatchId" value={m.id} />
+                                              <input type="hidden" name="winnerSlot" value="1" />
+                                              <button type="submit" class="border-war/60 text-war wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
+                                                WO: {m.player1Name}
+                                              </button>
+                                            </form>
+                                            <form
+                                              method="post"
+                                              data-confirm={`Award walkover in ${m.matchKey} to ${m.player2Name}?`}
+                                              data-confirm-title="Award Walkover"
+                                              data-confirm-tone="warning"
+                                              data-confirm-label="Award Walkover"
+                                            >
+                                              <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                              <input type="hidden" name="action" value="walkover" />
+                                              <input type="hidden" name="cupMatchId" value={m.id} />
+                                              <input type="hidden" name="winnerSlot" value="2" />
+                                              <button type="submit" class="border-war/60 text-war wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
+                                                WO: {m.player2Name}
+                                              </button>
+                                            </form>
+                                          </div>
+                                        </div>
+
+                                        {/* External VOD URL */}
+                                        <form method="post" class="border-border bg-canvas space-y-2 border p-3">
+                                          <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                                          <input type="hidden" name="action" value="save_external_vod" />
+                                          <input type="hidden" name="cupMatchId" value={m.id} />
+                                          <input type="hidden" name="returnTab" value="matches" />
+                                          <div class="text-ink font-semibold">Permanent External VOD URL (YouTube / Twitch / Vimeo)</div>
+                                          <div class="flex gap-2">
+                                            <input
+                                              name="externalVodUrl"
+                                              type="url"
+                                              value={m.externalVodUrl ?? ""}
+                                              placeholder="https://youtu.be/..."
+                                              aria-label={`External VOD URL for ${m.matchKey}`}
+                                              class="wf-control bg-surface text-ink min-w-0 flex-1 border px-2 py-1 text-xs"
+                                            />
+                                            <button type="submit" class="border-border text-ink wf-touch-target cursor-pointer border px-3 py-1 text-xs">
+                                              Save
+                                            </button>
+                                          </div>
+                                          {safeExternalVod && (
+                                            <a href={safeExternalVod} target="_blank" rel="noopener noreferrer ugc" class="text-fork inline-block text-[11px]">
+                                              Open saved VOD &rarr;
+                                            </a>
+                                          )}
+                                        </form>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              </details>
+                            );
+                          })}
                         </div>
-                      </details>
-                    );
-                  })
+                      </div>
+                    ))}
+                  </div>
+                ))
               )}
+              <div data-manage-matches-empty hidden class="border-border bg-surface text-muted border p-6 text-center text-sm">
+                No matches match your current filter.
+              </div>
             </section>
           </div>
         )}
@@ -3070,6 +3488,23 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
         {/* TAB 4: VOD MANAGER */}
         {activeTab === "vods" && (
           <div class="space-y-6">
+            <div
+              data-manage-vod-banner
+              role="status"
+              aria-live="polite"
+              hidden
+              class="border-fork/60 bg-fork/10 text-ink flex flex-wrap items-center justify-between gap-3 border px-4 py-2.5 text-sm"
+            >
+              <span>VOD render status updated — refresh to view completed downloads and chapters.</span>
+              <button
+                type="button"
+                data-manage-vod-refresh
+                class="border-fork text-fork hover:bg-fork/20 wf-touch-target cursor-pointer border px-3 py-1 text-xs font-semibold"
+              >
+                Refresh Page
+              </button>
+            </div>
+
             <section class="border-border bg-surface space-y-4 border p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -3100,9 +3535,13 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                   <input type="hidden" name="action" value="enqueue_vod" />
                   <div>
                     <label for="vod-match" class="text-muted block text-xs">Bracket Match</label>
-                    <select id="vod-match" name="cupMatchId" required class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
+                    <select id="vod-match" name="cupMatchId" required class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
                       {vodEligibleMatches.map((m) => (
-                        <option value={m.id}>
+                        <option
+                          value={m.id}
+                          data-p1-name={m.player1Name}
+                          data-p2-name={m.player2Name}
+                        >
                           {m.matchKey}: {m.player1Name} vs {m.player2Name} ({m.games.filter((g) => g.matchId).length} demos)
                         </option>
                       ))}
@@ -3110,22 +3549,26 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                   </div>
                   <div>
                     <label for="vod-pov" class="text-muted block text-xs">Camera / POV</label>
-                    <select id="vod-pov" name="povMode" class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
+                    <select id="vod-pov" name="povMode" class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
                       <option value="auto_chase">Warfork Auto-Chase</option>
-                      <option value="player1">Player 1 POV</option>
-                      <option value="player2">Player 2 POV</option>
+                      <option value="player1">
+                        {vodEligibleMatches[0] ? `${vodEligibleMatches[0].player1Name} POV` : "Player 1 POV"}
+                      </option>
+                      <option value="player2">
+                        {vodEligibleMatches[0] ? `${vodEligibleMatches[0].player2Name} POV` : "Player 2 POV"}
+                      </option>
                     </select>
                   </div>
                   <div>
                     <label for="vod-tier" class="text-muted block text-xs">Quality / Codec</label>
-                    <select id="vod-tier" name="tier" class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
+                    <select id="vod-tier" name="tier" class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
                       <option value="720p60">720p60 (H.264)</option>
                       <option value="1080p60">1080p60 (HEVC)</option>
                     </select>
                   </div>
                   <div>
                     <label for="vod-preset" class="text-muted block text-xs">Render Preset</label>
-                    <select id="vod-preset" name="presetId" class="border-border bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
+                    <select id="vod-preset" name="presetId" class="wf-control bg-canvas text-ink mt-1 w-full border px-2 py-1.5 text-xs">
                       <option value="">Default preset</option>
                       {detail.presets.map((p) => (
                         <option value={p.id} selected={p.isDefault}>
@@ -3135,18 +3578,77 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                     </select>
                   </div>
                   <div class="flex flex-wrap items-center justify-between gap-3 md:col-span-2 lg:col-span-4">
-                    <label class="flex cursor-pointer items-center gap-2 text-xs">
+                    <label class="wf-check-target text-xs">
                       <input type="checkbox" name="includeTitleCards" value="true" checked />
                       <span>Include 3-second map transition title cards</span>
                     </label>
                     <button
                       type="submit"
-                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-xs font-semibold"
+                      class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-xs font-semibold"
                     >
                       Queue VOD Render
                     </button>
                   </div>
                 </form>
+              )}
+            </section>
+
+            {/* Unified External VOD URL Management */}
+            <section class="border-border bg-surface border">
+              <div class="border-border border-b px-4 py-2.5">
+                <h2 class="text-ink text-sm font-semibold uppercase tracking-wider">
+                  External VOD URLs ({externalVodMatches.length} matches)
+                </h2>
+              </div>
+              {externalVodMatches.length === 0 ? (
+                <p class="text-dim p-6 text-center text-xs">
+                  No matches with two players yet.
+                </p>
+              ) : (
+                <div class="divide-border divide-y">
+                  {externalVodMatches.map((m) => {
+                    const safeExternalVod = getSafeExternalVodHref(m.externalVodUrl);
+                    return (
+                      <form method="post" class="flex flex-wrap items-center gap-3 px-4 py-3 text-xs">
+                        <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                        <input type="hidden" name="action" value="save_external_vod" />
+                        <input type="hidden" name="cupMatchId" value={m.id} />
+                        <input type="hidden" name="returnTab" value="vods" />
+                        <div class="min-w-[13rem]">
+                          <span class="tabular-mono text-fork font-bold">{m.matchKey}</span>{" "}
+                          <span class="text-muted">({m.stageLabel})</span>
+                          <div class="text-ink font-medium">
+                            {m.player1Name} vs {m.player2Name}
+                          </div>
+                        </div>
+                        <input
+                          name="externalVodUrl"
+                          type="url"
+                          value={m.externalVodUrl ?? ""}
+                          placeholder="https://youtu.be/..."
+                          aria-label={`External VOD URL for ${m.matchKey}`}
+                          class="wf-control bg-canvas text-ink min-w-[12rem] flex-1 border px-2.5 py-1.5 text-xs"
+                        />
+                        <button
+                          type="submit"
+                          class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-3 py-1 text-xs font-medium"
+                        >
+                          Save URL
+                        </button>
+                        {safeExternalVod && (
+                          <a
+                            href={safeExternalVod}
+                            target="_blank"
+                            rel="noopener noreferrer ugc"
+                            class="text-fork wf-touch-target px-2 text-xs font-medium"
+                          >
+                            Open &nearr;
+                          </a>
+                        )}
+                      </form>
+                    );
+                  })}
+                </div>
               )}
             </section>
 
@@ -3187,7 +3689,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                             {downloadUrl && (
                               <a
                                 href={downloadUrl}
-                                class="border-positive/60 bg-positive/10 text-positive border px-2.5 py-1 text-[11px] font-semibold no-underline hover:no-underline"
+                                class="border-positive/60 bg-positive/10 text-positive wf-touch-target border px-2.5 py-1 text-[11px] font-semibold no-underline hover:no-underline"
                               >
                                 Download MP4 {v.fileSizeBytes ? `(${formatBytes(v.fileSizeBytes)})` : ""}
                               </a>
@@ -3202,7 +3704,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                                 <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
                                 <input type="hidden" name="action" value="cancel_vod" />
                                 <input type="hidden" name="vodId" value={v.id} />
-                                <button type="submit" class="border-border text-negative cursor-pointer border px-2 py-0.5 text-[11px]">
+                                <button type="submit" class="border-border text-negative wf-touch-target cursor-pointer border px-2.5 py-1 text-[11px]">
                                   Cancel
                                 </button>
                               </form>
@@ -3216,6 +3718,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                               class="wf-progress"
                               max="100"
                               value={v.progressPct}
+                              aria-label={`VOD #${v.id} render progress`}
                               data-manage-vod-progress={v.id}
                             />
                             <div class="text-muted tabular-mono" data-manage-vod-stage={v.id}>
@@ -3237,7 +3740,7 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
                               <span class="wf-copy">
                                 <button
                                   type="button"
-                                  class="wf-copy-button border-border bg-surface text-fork hover:border-fork cursor-pointer border px-2 py-0.5 text-[11px]"
+                                  class="wf-copy-button border-border bg-surface text-fork hover:border-fork wf-touch-target cursor-pointer border px-2 py-0.5 text-[11px]"
                                   command="--copy"
                                   commandfor={chapterElId}
                                 >
@@ -3256,6 +3759,91 @@ const stageRuleFields: Array<{ name: string; key: keyof NonNullable<typeof setti
               )}
             </section>
           </div>
+        )}
+
+        {!locked && (comp.status === "check_in_closed" || comp.status === "ceremonial_dm") && (
+          <dialog
+            id="prelock-bracket-dialog"
+            class="wf-dialog"
+            aria-labelledby="prelock-title"
+          >
+            <div class="wf-dialog-header border-border bg-surface-alt flex items-center justify-between gap-3 border-b px-5 py-3.5">
+              <h1 id="prelock-title" class="text-ink text-base font-semibold">
+                Generate &amp; Lock Bracket
+              </h1>
+              <form method="dialog">
+                <button
+                  type="submit"
+                  value="cancel"
+                  aria-label="Close modal"
+                  class="border-border bg-canvas text-muted hover:border-fork hover:text-ink wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
+                >
+                  Close
+                </button>
+              </form>
+            </div>
+            <div class="space-y-4 px-5 py-4 text-sm">
+              <p class="text-ink leading-relaxed">
+                Generating the bracket permanently locks format, regions, mappool, seeding, and roster membership for <strong>{comp.title}</strong>.
+              </p>
+              <dl class="border-border bg-canvas grid grid-cols-2 gap-3 border p-3 text-xs sm:grid-cols-4">
+                <div>
+                  <dt class="text-dim uppercase">Checked In</dt>
+                  <dd class="text-positive tabular-mono mt-0.5 text-base font-bold">
+                    {preLockIncludedCount}
+                  </dd>
+                </div>
+                <div>
+                  <dt class="text-dim uppercase">Dropped</dt>
+                  <dd class="text-negative tabular-mono mt-0.5 text-base font-bold">
+                    {preLockNotCheckedInCount + preLockOverflowCount}
+                  </dd>
+                </div>
+                <div>
+                  <dt class="text-dim uppercase">Bracket Size</dt>
+                  <dd class="text-ink tabular-mono mt-0.5 text-base font-bold">
+                    {preLockBracketSize > 0 ? `${preLockBracketSize}-slot` : "—"}
+                  </dd>
+                </div>
+                <div>
+                  <dt class="text-dim uppercase">BYEs</dt>
+                  <dd class="text-muted tabular-mono mt-0.5 text-base font-bold">
+                    {preLockByeCount}
+                  </dd>
+                </div>
+              </dl>
+              <p class="wf-dialog-confirm-warning" data-tone="warning">
+                {preLockNotCheckedInCount > 0
+                  ? `${preLockNotCheckedInCount} registered/waitlisted player(s) have not checked in and will be dropped.`
+                  : "All registered players are checked in."}
+                {preLockOverflowCount > 0
+                  ? ` ${preLockOverflowCount} waitlisted overflow player(s) exceed Max Players (${settings.maxPlayers}) and will be dropped.`
+                  : ""}
+              </p>
+            </div>
+            <div class="border-border flex flex-wrap items-center justify-end gap-2.5 border-t px-5 py-3.5">
+              <form method="dialog">
+                <button
+                  type="submit"
+                  value="cancel"
+                  autofocus
+                  class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-medium"
+                >
+                  Cancel
+                </button>
+              </form>
+              <form method="post">
+                <input type="hidden" name="_csrf" value={auth.access.csrfToken} />
+                <input type="hidden" name="action" value="generate_bracket" />
+                <button
+                  type="submit"
+                  class="border-positive bg-positive/15 text-positive hover:bg-positive/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                >
+                  Confirm &amp; Lock Bracket
+                </button>
+              </form>
+            </div>
+          </dialog>
         )}
       </>
     )}

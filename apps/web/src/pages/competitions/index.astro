@@ -8,10 +8,14 @@ import {
   getRegionLabel,
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
+import Pagination from "../../components/Pagination.astro";
 import { getDb, getPlayerDb } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
 import { MAX_PAGE, formatUtcTimestamp, parseIntParam, sanitizeSearchQuery } from "../../lib/format.js";
-import { resolveViewerManageableCupIds } from "../../lib/competitions/manageAuth.js";
+import {
+  canAccessHostConsole,
+  resolveViewerManageableCupIds,
+} from "../../lib/competitions/manageAuth.js";
 import {
   getCompetitionStatusLabel,
   getCompetitionTypeLabel,
@@ -65,6 +69,10 @@ const [playerSession, manageInfo] = await Promise.all([
     : Promise.resolve(null),
   resolveViewerManageableCupIds(Astro.request, compIds, env),
 ]);
+const showHostConsole =
+  manageInfo.isStaff ||
+  manageInfo.manageableIds.size > 0 ||
+  (await canAccessHostConsole(Astro.request, env, playerSession));
 
 if (hasPlayerCookie && !playerSession) {
   appendClearPlayerCookies(Astro.response.headers, env);
@@ -93,8 +101,6 @@ if (hasPlayerCookie && !playerSession) {
     }
   }
 }
-
-const totalPages = Math.max(1, Math.ceil(result.total / limit));
 
 function buildFilterHref(overrides: Record<string, string | undefined>): string {
   const qs = new URLSearchParams();
@@ -142,6 +148,36 @@ const statusChoices = [
   { key: "live", label: "Live" },
   { key: "completed", label: "Completed" },
 ];
+
+function tokenizeSafeLinks(
+  text: string,
+): Array<{ type: "text" | "link"; value: string }> {
+  const regex = /https:\/\/[^\s<>"')]+/gi;
+  const tokens: Array<{ type: "text" | "link"; value: string }> = [];
+  let lastIdx = 0;
+  for (const match of text.matchAll(regex)) {
+    const start = match.index ?? 0;
+    let url = match[0];
+    while (/[.,;:!?]$/.test(url)) {
+      url = url.slice(0, -1);
+    }
+    if (start > lastIdx) {
+      tokens.push({ type: "text", value: text.slice(lastIdx, start) });
+    }
+    if (url.length > "https://".length) {
+      tokens.push({ type: "link", value: url });
+    } else {
+      tokens.push({ type: "text", value: match[0] });
+    }
+    lastIdx = start + url.length;
+  }
+  if (lastIdx < text.length) {
+    tokens.push({ type: "text", value: text.slice(lastIdx) });
+  }
+  return tokens;
+}
+
+const hasActiveFilter = Boolean(typeFilter || statusFilter || regionFilter);
 ---
 
 <BaseLayout
@@ -156,32 +192,36 @@ const statusChoices = [
           {result.total} event{result.total === 1 ? "" : "s"}
         </span>
       </div>
-      <a
-        href="/competitions/manage"
-        class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork border px-3 py-1 text-xs font-medium no-underline transition-colors hover:no-underline"
-      >
-        Host Console
-      </a>
+      {showHostConsole && (
+        <a
+          href="/competitions/manage"
+          class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork wf-touch-target border px-3 py-1.5 text-xs font-medium no-underline transition-colors hover:no-underline"
+        >
+          Host Console
+        </a>
+      )}
     </div>
 
     {noticeMessage && (
-      <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+      <div role="status" class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
         {noticeMessage}
       </div>
     )}
     {errorMessage && (
-      <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+      <div role="alert" class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
         {errorMessage}
       </div>
     )}
 
     <div class="border-border bg-surface flex flex-wrap items-center gap-x-6 gap-y-3 border px-4 py-3 text-sm">
-      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by type">
-        <span class="text-dim mr-1 text-xs font-semibold uppercase tracking-wider">Type</span>
+      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-labelledby="comp-filter-type-label">
+        <span id="comp-filter-type-label" class="text-dim mr-1 text-xs font-semibold uppercase tracking-wider">Type</span>
         <a
           href={buildFilterHref({ type: undefined, page: "1" })}
+          aria-label="Filter by type: All"
+          aria-current={!typeFilter ? "true" : undefined}
           class:list={[
-            "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+            "wf-touch-target border px-2.5 py-1 text-xs font-medium no-underline hover:no-underline",
             !typeFilter
               ? "border-fork bg-fork/15 text-fork"
               : "border-border text-muted hover:border-border-strong hover:text-ink",
@@ -192,8 +232,10 @@ const statusChoices = [
         {COMPETITION_TYPES.map((t) => (
           <a
             href={buildFilterHref({ type: t, page: "1" })}
+            aria-label={`Filter by type: ${getCompetitionTypeLabel(t)}s`}
+            aria-current={typeFilter === t ? "true" : undefined}
             class:list={[
-              "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+              "wf-touch-target border px-2.5 py-1 text-xs font-medium no-underline hover:no-underline",
               typeFilter === t
                 ? "border-fork bg-fork/15 text-fork"
                 : "border-border text-muted hover:border-border-strong hover:text-ink",
@@ -204,13 +246,15 @@ const statusChoices = [
         ))}
       </div>
 
-      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by status">
-        <span class="text-dim mr-1 text-xs font-semibold uppercase tracking-wider">Status</span>
+      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-labelledby="comp-filter-status-label">
+        <span id="comp-filter-status-label" class="text-dim mr-1 text-xs font-semibold uppercase tracking-wider">Status</span>
         {statusChoices.map((s) => (
           <a
             href={buildFilterHref({ status: s.key || undefined, page: "1" })}
+            aria-label={`Filter by status: ${s.label}`}
+            aria-current={statusFilter === s.key ? "true" : undefined}
             class:list={[
-              "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+              "wf-touch-target border px-2.5 py-1 text-xs font-medium no-underline hover:no-underline",
               statusFilter === s.key
                 ? "border-fork bg-fork/15 text-fork"
                 : "border-border text-muted hover:border-border-strong hover:text-ink",
@@ -221,12 +265,14 @@ const statusChoices = [
         ))}
       </div>
 
-      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by region">
-        <span class="text-dim mr-1 text-xs font-semibold uppercase tracking-wider">Region</span>
+      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-labelledby="comp-filter-region-label">
+        <span id="comp-filter-region-label" class="text-dim mr-1 text-xs font-semibold uppercase tracking-wider">Region</span>
         <a
           href={buildFilterHref({ super_region: undefined, page: "1" })}
+          aria-label="Filter by region: All"
+          aria-current={!regionFilter ? "true" : undefined}
           class:list={[
-            "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+            "wf-touch-target border px-2.5 py-1 text-xs font-medium no-underline hover:no-underline",
             !regionFilter
               ? "border-fork bg-fork/15 text-fork"
               : "border-border text-muted hover:border-border-strong hover:text-ink",
@@ -237,8 +283,10 @@ const statusChoices = [
         {COMPETITION_SUPER_REGIONS.map((sr) => (
           <a
             href={buildFilterHref({ super_region: sr, page: "1" })}
+            aria-label={`Filter by region: ${SUPER_REGION_LABELS[sr]}`}
+            aria-current={regionFilter === sr ? "true" : undefined}
             class:list={[
-              "border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline",
+              "wf-touch-target border px-2.5 py-1 text-xs font-medium no-underline hover:no-underline",
               regionFilter === sr
                 ? "border-fork bg-fork/15 text-fork"
                 : "border-border text-muted hover:border-border-strong hover:text-ink",
@@ -248,6 +296,15 @@ const statusChoices = [
           </a>
         ))}
       </div>
+
+      {hasActiveFilter && (
+        <a
+          href="/competitions"
+          class="wf-touch-target border-border text-muted hover:border-fork hover:text-fork ml-auto border px-2.5 py-1 text-xs no-underline hover:no-underline"
+        >
+          Reset filters
+        </a>
+      )}
     </div>
 
     {result.items.length === 0 ? (
@@ -339,7 +396,20 @@ const statusChoices = [
                     </h2>
                     {comp.description && (
                       <p class="text-muted mt-1 line-clamp-2 text-sm">
-                        {comp.description}
+                        {tokenizeSafeLinks(comp.description).map((tok) =>
+                          tok.type === "link" ? (
+                            <a
+                              href={tok.value}
+                              target="_blank"
+                              rel="noopener noreferrer ugc"
+                              class="text-fork break-all underline"
+                            >
+                              {tok.value}
+                            </a>
+                          ) : (
+                            tok.value
+                          ),
+                        )}
                       </p>
                     )}
                   </div>
@@ -381,11 +451,46 @@ const statusChoices = [
 
                 <div class="flex shrink-0 flex-wrap items-center gap-2">
                   {canWithdrawNow && myReg ? (
-                    comp.status === "registration" ? (
+                    <>
+                      {comp.status === "registration" ? (
+                        <a
+                          href={`/competitions/${comp.slug}`}
+                          class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline"
+                        >
+                          View Details &rarr;
+                        </a>
+                      ) : myReg.status === "checked_in" ? (
+                        <a
+                          href={`/competitions/${comp.slug}`}
+                          class="border-positive/50 bg-positive/10 text-positive hover:bg-positive/20 wf-touch-target inline-flex items-center border px-3 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline"
+                        >
+                          Checked In &rarr;
+                        </a>
+                      ) : (
+                        <a
+                          href={`/competitions/${comp.slug}`}
+                          class:list={[
+                            "wf-touch-target inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline",
+                            comp.status === "check_in"
+                              ? "border-war/70 bg-war/15 text-war hover:bg-war/25"
+                              : "border-border bg-surface-alt text-ink hover:border-fork hover:text-fork",
+                          ]}
+                        >
+                          {cta} &rarr;
+                        </a>
+                      )}
                       <form
                         method="post"
                         action={`/competitions/${comp.slug}/register`}
                         data-confirm={`Withdraw from "${comp.title}"?`}
+                        data-confirm-title="Withdraw from Competition"
+                        data-confirm-tone="danger"
+                        data-confirm-label="Withdraw"
+                        data-confirm-detail={
+                          myReg.status === "checked_in"
+                            ? "You are currently checked in. Withdrawing may forfeit your spot."
+                            : undefined
+                        }
                       >
                         <input type="hidden" name="_csrf" value={playerCsrfToken!} />
                         <input type="hidden" name="action" value="withdraw" />
@@ -393,56 +498,17 @@ const statusChoices = [
                         <button
                           type="submit"
                           aria-label={`Withdraw from ${comp.title}`}
-                          class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 inline-flex cursor-pointer items-center border px-4 py-2 text-sm font-semibold transition-colors"
+                          class="border-border text-muted hover:border-negative hover:text-negative wf-touch-target inline-flex cursor-pointer items-center border px-3 py-2 text-xs font-medium transition-colors"
                         >
                           Withdraw
                         </button>
                       </form>
-                    ) : (
-                      <>
-                        {myReg.status === "checked_in" ? (
-                          <a
-                            href={`/competitions/${comp.slug}`}
-                            class="border-positive/50 bg-positive/10 text-positive hover:bg-positive/20 inline-flex items-center border px-3 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline"
-                          >
-                            Checked In &rarr;
-                          </a>
-                        ) : (
-                          <a
-                            href={`/competitions/${comp.slug}`}
-                            class:list={[
-                              "inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline",
-                              comp.status === "check_in"
-                                ? "border-war/70 bg-war/15 text-war hover:bg-war/25"
-                                : "border-border bg-surface-alt text-ink hover:border-fork hover:text-fork",
-                            ]}
-                          >
-                            {cta} &rarr;
-                          </a>
-                        )}
-                        <form
-                          method="post"
-                          action={`/competitions/${comp.slug}/register`}
-                          data-confirm={`Withdraw from "${comp.title}"?`}
-                        >
-                          <input type="hidden" name="_csrf" value={playerCsrfToken!} />
-                          <input type="hidden" name="action" value="withdraw" />
-                          <input type="hidden" name="returnTo" value={currentReturnTo} />
-                          <button
-                            type="submit"
-                            aria-label={`Withdraw from ${comp.title}`}
-                            class="border-border text-muted hover:border-negative hover:text-negative inline-flex cursor-pointer items-center border px-3 py-2 text-xs font-medium transition-colors"
-                          >
-                            Withdraw
-                          </button>
-                        </form>
-                      </>
-                    )
+                    </>
                   ) : (
                     <a
                       href={`/competitions/${comp.slug}`}
                       class:list={[
-                        "inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline",
+                        "wf-touch-target inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline transition-colors hover:no-underline",
                         isHighlightCta
                           ? "border-fork/70 bg-fork/15 text-fork hover:bg-fork/25"
                           : "border-border bg-surface-alt text-ink hover:border-fork hover:text-fork",
@@ -455,7 +521,7 @@ const statusChoices = [
                     <a
                       href={`/competitions/${comp.slug}/manage`}
                       aria-label={`Manage ${comp.title}`}
-                      class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork inline-flex items-center border px-3 py-2 text-xs font-medium no-underline transition-colors hover:no-underline"
+                      class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork wf-touch-target inline-flex items-center border px-3 py-2 text-xs font-medium no-underline transition-colors hover:no-underline"
                     >
                       Manage
                     </a>
@@ -468,30 +534,18 @@ const statusChoices = [
       </div>
     )}
 
-    {totalPages > 1 && (
-      <nav aria-label="Pagination" class="flex items-center justify-center gap-2 text-sm">
-        {page > 1 && (
-          <a
-            href={buildFilterHref({ page: String(page - 1) })}
-            class="border-border bg-surface text-ink hover:border-fork border px-3 py-1 no-underline"
-          >
-            &larr; Prev
-          </a>
-        )}
-        <span class="text-muted tabular-mono px-2 text-xs">
-          Page {page} of {totalPages}
-        </span>
-        {page < totalPages && (
-          <a
-            href={buildFilterHref({ page: String(page + 1) })}
-            class="border-border bg-surface text-ink hover:border-fork border px-3 py-1 no-underline"
-          >
-            Next &rarr;
-          </a>
-        )}
-      </nav>
-    )}
+    <Pagination
+      basePath="/competitions"
+      currentPage={page}
+      totalItems={result.total}
+      pageSize={limit}
+      unitLabel="events"
+      queryParams={{
+        type: typeFilter || undefined,
+        status: statusFilter || undefined,
+        super_region: regionFilter || undefined,
+      }}
+    />
   </div>
   <script src="/js/competition-time.js" defer></script>
-  <script src="/js/competition-list.js" defer></script>
 </BaseLayout>

@@ -586,6 +586,70 @@ export function redirectManage(
   if (params.tab) qs.set("tab", params.tab);
   if (params.notice) qs.set("notice", params.notice);
   if (params.error) qs.set("error", params.error);
+  if (params.detail) {
+    const clamped = params.detail.trim().slice(0, 300);
+    if (clamped) qs.set("detail", clamped);
+  }
   const suffix = qs.toString();
   return redirectWithStatus(suffix ? `${path}?${suffix}` : path, {});
+}
+
+export async function canAccessHostConsole(
+  request: Request,
+  env: WebEnv = getWebEnv(),
+  existingPlayerSession?: AuthenticatedPlayerSession | null,
+): Promise<boolean> {
+  const cookies = parseCookies(request.headers.get("cookie"));
+  const adminCookieName = getSessionCookieName(env.publicSiteUrl);
+  if (cookies[adminCookieName]) {
+    const adminSession = await resolveAdminSession(getAdminDb(), request, env);
+    if (adminSession && hasPermission(adminSession.role, "competitions:manage")) {
+      return true;
+    }
+  }
+
+  let playerSteamId: string | null = existingPlayerSession?.steamId ?? null;
+  if (
+    playerSteamId === null &&
+    existingPlayerSession === undefined &&
+    hasPlayerSessionCookie(request, env)
+  ) {
+    const playerSession = await resolvePlayerSession(getPlayerDb(), request, env);
+    playerSteamId = playerSession?.steamId ?? null;
+  }
+
+  if (!playerSteamId) {
+    return false;
+  }
+
+  const activeBan = await getActivePlayerBan(getDb(), playerSteamId);
+  if (activeBan) {
+    return false;
+  }
+
+  const playerDb = getPlayerDb();
+  return withPlayerScope(playerDb, playerSteamId, async (tx) => {
+    const [permRows, coAdminRows, createdRows] = await Promise.all([
+      tx
+        .select({ isActive: competitionHostPermissions.isActive })
+        .from(competitionHostPermissions)
+        .where(eq(competitionHostPermissions.steamId, playerSteamId))
+        .limit(1),
+      tx
+        .select({ competitionId: competitionAdmins.competitionId })
+        .from(competitionAdmins)
+        .where(eq(competitionAdmins.steamId, playerSteamId))
+        .limit(1),
+      tx
+        .select({ id: competitions.id })
+        .from(competitions)
+        .where(eq(competitions.createdBySteamId, playerSteamId))
+        .limit(1),
+    ]);
+    return (
+      Boolean(permRows[0]?.isActive) ||
+      coAdminRows.length > 0 ||
+      createdRows.length > 0
+    );
+  });
 }

@@ -1,97 +1,117 @@
-/* global document, window, fetch, navigator, Element, HTMLElement, HTMLInputElement, HTMLButtonElement, HTMLOptionElement, HTMLProgressElement, HTMLSelectElement, HTMLFormElement, DOMException */
-// Strict-CSP progressive enhancement for /competitions/manage,
-// /competitions/[slug]/manage, and /admin/competitions.
-// DOM-safe external script (textContent/replaceChildren only, class and data-attribute styling only).
+/* global document, window, fetch, Element, HTMLElement, HTMLButtonElement, HTMLDialogElement, HTMLInputElement, HTMLOptionElement, HTMLProgressElement, HTMLSelectElement, HTMLFormElement, DOMException */
+// Strict-CSP progressive enhancement for /competitions/manage and /competitions/[slug]/manage.
+// Confirmations, copy feedback, and player comboboxes are handled globally by wf-confirm.js,
+// wf-copy.js, and wf-combobox.js.
 (() => {
-  // 1. Destructive confirmation guard (<form data-confirm="...">)
-  document.addEventListener("submit", (event) => {
-    const form = event.target;
-    if (!(form instanceof HTMLFormElement)) return;
-    const submitter = event.submitter instanceof HTMLElement ? event.submitter : null;
-    const message =
-      submitter?.getAttribute("data-confirm") ?? form.getAttribute("data-confirm");
-    if (message && !window.confirm(message)) {
-      event.preventDefault();
-    }
-  });
-
-  // 2. Accessible Copy Buttons (Invoker Commands + click fallback)
-  const copyTimers = new WeakMap();
-  let lastCopyAnnouncement = "";
-
-  function reportCopy(button, ok) {
-    const tip = button.nextElementSibling;
-    const prev = copyTimers.get(button);
-    if (prev) window.clearTimeout(prev);
-    button.removeAttribute("data-copied");
-    button.removeAttribute("data-failed");
-
-    let msg = ok ? "Copied" : "Copy failed";
-    if (msg === lastCopyAnnouncement) msg += "\u00A0";
-    lastCopyAnnouncement = msg;
-
-    if (tip) tip.textContent = "";
-    void button.offsetWidth;
-    button.setAttribute(ok ? "data-copied" : "data-failed", "");
-    if (tip) {
-      window.requestAnimationFrame(() => {
-        tip.textContent = msg;
+  // 1. Pre-lock bracket <dialog> fallback when Invoker Commands are unavailable
+  const prelockDialog = document.getElementById("prelock-bracket-dialog");
+  if (prelockDialog instanceof HTMLDialogElement) {
+    if (!("commandForElement" in HTMLButtonElement.prototype)) {
+      document.querySelectorAll("[data-open-prelock-dialog]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (!prelockDialog.open) prelockDialog.showModal();
+        });
       });
     }
-    copyTimers.set(
-      button,
-      window.setTimeout(() => {
-        button.removeAttribute("data-copied");
-        button.removeAttribute("data-failed");
-        if (tip) tip.textContent = "";
-      }, 1800),
-    );
-  }
-
-  async function executeCopy(button, target) {
-    if (!(button instanceof HTMLElement) || !(target instanceof HTMLElement)) return;
-    const raw =
-      target.matches("input, textarea")
-        ? target.value
-        : (target.getAttribute("data-copy-value") ?? target.textContent ?? "");
-    const text = raw.trim();
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      reportCopy(button, true);
-    } catch {
-      reportCopy(button, false);
-    }
-  }
-
-  document.addEventListener(
-    "command",
-    (event) => {
-      if (event.command === "--copy") {
-        executeCopy(event.source, event.target);
-      }
-    },
-    true,
-  );
-
-  if (!("CommandEvent" in window)) {
-    document.addEventListener("click", (event) => {
-      if (event.defaultPrevented) return;
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      const btn = target.closest('button[command="--copy"]');
-      if (!(btn instanceof HTMLElement)) return;
-      const forId = btn.getAttribute("commandfor");
-      if (!forId) return;
-      const copyTarget = document.getElementById(forId);
-      if (copyTarget instanceof HTMLElement) {
-        executeCopy(btn, copyTarget);
-      }
+    prelockDialog.addEventListener("close", () => {
+      prelockDialog.returnValue = "";
     });
   }
 
-  // 3. Create / Edit Cup form helpers: super-region filtering, format toggles, clone mappool
+  // 2. Live local-time preview beneath UTC datetime-local inputs
+  const localPreviewFormatter = (() => {
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        timeZoneName: "short",
+      });
+    } catch {
+      return null;
+    }
+  })();
+
+  function updateDatetimePreview(input) {
+    if (!(input instanceof HTMLInputElement)) return;
+    const container = input.parentElement;
+    const preview = container?.querySelector("[data-local-preview]");
+    if (!(preview instanceof HTMLElement)) return;
+    const val = input.value.trim();
+    if (!val || !localPreviewFormatter) {
+      preview.textContent = "";
+      return;
+    }
+    const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(val) ? `${val}:00Z` : `${val}Z`;
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) {
+      preview.textContent = "";
+      return;
+    }
+    try {
+      preview.textContent = `Your local time: ${localPreviewFormatter.format(dt)}`;
+    } catch {
+      preview.textContent = "";
+    }
+  }
+
+  document
+    .querySelectorAll('input[type="datetime-local"][data-utc-datetime-preview]')
+    .forEach((input) => {
+      updateDatetimePreview(input);
+      input.addEventListener("input", () => updateDatetimePreview(input));
+      input.addEventListener("change", () => updateDatetimePreview(input));
+    });
+
+  // 3. Auto-slug from title until manually edited (/competitions/manage)
+  const titleInput = document.getElementById("cup-title");
+  const slugInput = document.getElementById("cup-slug");
+  if (titleInput instanceof HTMLInputElement && slugInput instanceof HTMLInputElement) {
+    const slugifyTitle = (raw) =>
+      raw
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 48);
+
+    slugInput.addEventListener("input", () => {
+      if (slugInput.value.trim() === "") {
+        delete slugInput.dataset.manualSlug;
+      } else {
+        slugInput.dataset.manualSlug = "1";
+      }
+    });
+
+    titleInput.addEventListener("input", () => {
+      if (slugInput.dataset.manualSlug === "1") return;
+      slugInput.value = slugifyTitle(titleInput.value);
+    });
+  }
+
+  // 4. Create / Edit Cup form helpers: super-region filtering, format toggles, validation, clone mappool
   document.querySelectorAll("[data-cup-settings-form]").forEach((form) => {
+    if (!(form instanceof HTMLFormElement)) return;
+
+    const regionsErr = form.querySelector("[data-regions-error]");
+    const mapsErr = form.querySelector("[data-maps-error]");
+
+    const clearRegionError = () => {
+      if (regionsErr instanceof HTMLElement) {
+        regionsErr.textContent = "";
+        regionsErr.hidden = true;
+      }
+    };
+
+    const clearMapError = () => {
+      if (mapsErr instanceof HTMLElement) {
+        mapsErr.textContent = "";
+        mapsErr.hidden = true;
+      }
+    };
+
     const syncRegions = () => {
       const selected = form.querySelector("[data-super-region-radio]:checked");
       const activeSuper = selected instanceof HTMLInputElement ? selected.value : "eu";
@@ -105,6 +125,7 @@
           if (!isMatch) cb.checked = false;
         });
       });
+      clearRegionError();
     };
 
     const getSelectedFormat = () => {
@@ -119,7 +140,7 @@
 
     const getBestOfValue = (name, fallback) => {
       const sel = form.querySelector(`select[name="${name}"]`);
-      if (!(sel instanceof HTMLSelectElement)) return fallback;
+      if (!(sel instanceof HTMLSelectElement) || sel.disabled) return fallback;
       const v = Number.parseInt(sel.value, 10);
       return Number.isFinite(v) ? v : fallback;
     };
@@ -135,13 +156,10 @@
               "bo_quarterFinals",
               "bo_semiFinals",
               "bo_thirdPlace",
-              "bo_winnersSemiFinals",
-              "bo_winnersFinal",
               "bo_grandFinal",
             ]
           : [
               "bo_quarterFinals",
-              "bo_semiFinals",
               "bo_winnersSemiFinals",
               "bo_winnersFinal",
               "bo_losersEarly",
@@ -178,7 +196,8 @@
       if (!enabled) {
         vetoModeSel.setCustomValidity("");
         if (vetoStatus instanceof HTMLElement) {
-          vetoStatus.textContent = "Map veto disabled. Players may pick maps from the cup mappool normally.";
+          vetoStatus.textContent =
+            "Map veto disabled. Players may pick maps from the cup mappool normally.";
           vetoStatus.classList.remove("text-negative", "text-positive");
         }
         return;
@@ -229,6 +248,21 @@
       });
     };
 
+    const syncPlayerBounds = () => {
+      const minInput = form.querySelector('input[name="minPlayers"]');
+      const maxInput = form.querySelector('input[name="maxPlayers"]');
+      if (!(minInput instanceof HTMLInputElement) || !(maxInput instanceof HTMLInputElement)) {
+        return;
+      }
+      const minVal = Number.parseInt(minInput.value, 10);
+      const maxVal = Number.parseInt(maxInput.value, 10);
+      if (Number.isFinite(minVal) && Number.isFinite(maxVal) && minVal > maxVal) {
+        minInput.setCustomValidity(`Min Players (${minVal}) cannot exceed Max Players (${maxVal}).`);
+      } else {
+        minInput.setCustomValidity("");
+      }
+    };
+
     const syncCeremonialDmThresholdValidity = () => {
       const thresholdInput = form.querySelector("[data-ceremonial-dm-threshold]");
       const maxPlayersInput = form.querySelector('input[name="maxPlayers"]');
@@ -249,9 +283,7 @@
           ? Number.parseInt(maxPlayersInput.value, 10)
           : NaN;
       if (Number.isFinite(val) && Number.isFinite(maxVal) && val >= maxVal) {
-        thresholdInput.setCustomValidity(
-          `Must be less than Max Players (${maxVal}).`,
-        );
+        thresholdInput.setCustomValidity(`Must be less than Max Players (${maxVal}).`);
       } else {
         thresholdInput.setCustomValidity("");
       }
@@ -262,16 +294,29 @@
       const gfMode = getSelectedGfMode();
       const isUpperAdv = isDouble && gfMode === "upper_advantage";
 
+      // Hide and disable DE-only / SE-only Best-Of rows based on selected bracket format
+      form.querySelectorAll("[data-bo-stage]").forEach((wrap) => {
+        if (!(wrap instanceof HTMLElement)) return;
+        const scope = wrap.getAttribute("data-bo-scope");
+        const shouldHide =
+          (scope === "de" && !isDouble) || (scope === "se" && isDouble);
+        wrap.hidden = shouldHide;
+        const sel = wrap.querySelector("select");
+        if (sel instanceof HTMLSelectElement) {
+          sel.disabled = shouldHide;
+        }
+      });
+
       const gfOpt = form.querySelector("[data-option-gf-mode]");
       const thirdOpt = form.querySelector("[data-option-third-place]");
       if (gfOpt instanceof HTMLElement) {
-        gfOpt.classList.toggle("opacity-50", !isDouble);
+        gfOpt.hidden = !isDouble;
         gfOpt.querySelectorAll("input").forEach((inp) => {
           if (inp instanceof HTMLInputElement) inp.disabled = !isDouble;
         });
       }
       if (thirdOpt instanceof HTMLElement) {
-        thirdOpt.classList.toggle("opacity-50", isDouble);
+        thirdOpt.hidden = isDouble;
         const cb = thirdOpt.querySelector("input");
         if (cb instanceof HTMLInputElement) {
           cb.disabled = isDouble;
@@ -288,9 +333,10 @@
         if (bo1Opt instanceof HTMLOptionElement) {
           bo1Opt.disabled = isUpperAdv;
         }
-        const defaultBo = defaultSelect instanceof HTMLSelectElement
-          ? Number.parseInt(defaultSelect.value, 10)
-          : 3;
+        const defaultBo =
+          defaultSelect instanceof HTMLSelectElement
+            ? Number.parseInt(defaultSelect.value, 10)
+            : 3;
         if (isUpperAdv) {
           if (gfSelect.value === "1" || (gfSelect.value === "default" && defaultBo < 3)) {
             gfSelect.value = "3";
@@ -298,7 +344,8 @@
         }
       }
       if (gfResetSelect instanceof HTMLSelectElement) {
-        gfResetSelect.disabled = isUpperAdv;
+        const hideReset = !isDouble || isUpperAdv;
+        gfResetSelect.disabled = hideReset;
         gfResetSelect.classList.toggle("opacity-50", isUpperAdv);
       }
 
@@ -310,12 +357,14 @@
         syncRegions();
         const selected = form.querySelector("[data-super-region-radio]:checked");
         const activeSuper = selected instanceof HTMLInputElement ? selected.value : "eu";
-        form
-          .querySelectorAll(`[data-subregion-checkbox="${activeSuper}"]`)
-          .forEach((cb) => {
-            if (cb instanceof HTMLInputElement) cb.checked = true;
-          });
+        form.querySelectorAll(`[data-subregion-checkbox="${activeSuper}"]`).forEach((cb) => {
+          if (cb instanceof HTMLInputElement) cb.checked = true;
+        });
       });
+    });
+
+    form.querySelectorAll("[data-subregion-checkbox]").forEach((cb) => {
+      cb.addEventListener("change", clearRegionError);
     });
 
     form.querySelectorAll("[data-cup-format-radio], [data-gf-mode-radio]").forEach((radio) => {
@@ -335,16 +384,28 @@
     }
 
     const dmThresholdInput = form.querySelector("[data-ceremonial-dm-threshold]");
+    const minPlayersInput = form.querySelector('input[name="minPlayers"]');
     const maxPlayersInput = form.querySelector('input[name="maxPlayers"]');
+    if (minPlayersInput instanceof HTMLInputElement) {
+      minPlayersInput.addEventListener("input", syncPlayerBounds);
+      minPlayersInput.addEventListener("change", syncPlayerBounds);
+    }
+    if (maxPlayersInput instanceof HTMLInputElement) {
+      maxPlayersInput.addEventListener("input", () => {
+        syncPlayerBounds();
+        syncCeremonialDmThresholdValidity();
+      });
+      maxPlayersInput.addEventListener("change", () => {
+        syncPlayerBounds();
+        syncCeremonialDmThresholdValidity();
+      });
+    }
     if (dmThresholdInput instanceof HTMLInputElement) {
       dmThresholdInput.addEventListener("input", () => {
         dmThresholdInput.setCustomValidity("");
       });
       dmThresholdInput.addEventListener("blur", syncCeremonialDmThresholdValidity);
       dmThresholdInput.addEventListener("change", syncCeremonialDmThresholdValidity);
-    }
-    if (maxPlayersInput instanceof HTMLInputElement) {
-      maxPlayersInput.addEventListener("change", syncCeremonialDmThresholdValidity);
     }
 
     const vetoModeSel = form.querySelector("[data-veto-mode-select]");
@@ -353,10 +414,42 @@
     }
 
     form.querySelectorAll("[data-map-checkbox]").forEach((cb) => {
-      cb.addEventListener("change", syncVetoValidation);
+      cb.addEventListener("change", () => {
+        clearMapError();
+        syncVetoValidation();
+      });
+    });
+
+    form.addEventListener("submit", (event) => {
+      syncPlayerBounds();
+      const regionBoxes = Array.from(form.querySelectorAll("[data-subregion-checkbox]")).filter(
+        (cb) => cb instanceof HTMLInputElement && !cb.disabled,
+      );
+      if (regionBoxes.length > 0 && !regionBoxes.some((cb) => cb.checked)) {
+        event.preventDefault();
+        if (regionsErr instanceof HTMLElement) {
+          regionsErr.textContent = "Select at least one sub-region.";
+          regionsErr.hidden = false;
+        }
+        regionBoxes[0]?.focus();
+        return;
+      }
+
+      const mapBoxes = Array.from(form.querySelectorAll("[data-map-checkbox]")).filter(
+        (cb) => cb instanceof HTMLInputElement,
+      );
+      if (mapBoxes.length > 0 && !mapBoxes.some((cb) => cb.checked)) {
+        event.preventDefault();
+        if (mapsErr instanceof HTMLElement) {
+          mapsErr.textContent = "Select at least one active Duel map.";
+          mapsErr.hidden = false;
+        }
+        mapBoxes[0]?.focus();
+      }
     });
 
     syncRegions();
+    syncPlayerBounds();
     syncCeremonialDmOptions();
     syncCeremonialDmThresholdValidity();
     syncFormatOptions();
@@ -389,12 +482,13 @@
         if (poolStatus) {
           poolStatus.textContent = `Applied ${applied} map${applied === 1 ? "" : "s"}.`;
         }
+        clearMapError();
         syncVetoValidation();
       });
     }
   });
 
-  // 3b. Ceremonial DM Server Map Pickers (region-aware grouped options + quick filter)
+  // 5. Ceremonial DM Server Map Pickers (region-aware grouped options + quick filter)
   document.querySelectorAll("[data-dm-map-picker]").forEach((picker) => {
     const rawCatalog = picker.getAttribute("data-dm-map-catalog");
     const select = picker.querySelector("[data-dm-map-select]");
@@ -411,7 +505,9 @@
     if (!catalog || typeof catalog !== "object") return;
 
     const firstOpt = select.options[0];
-    const defaultOptionLabel = firstOpt ? firstOpt.textContent || "First map from cup mappool" : "First map from cup mappool";
+    const defaultOptionLabel = firstOpt
+      ? firstOpt.textContent || "First map from cup mappool"
+      : "First map from cup mappool";
     const staticRegionsRaw = picker.getAttribute("data-dm-map-static-regions");
     let staticRegions = null;
     if (staticRegionsRaw) {
@@ -430,13 +526,8 @@
     const getActiveRegions = () => {
       if (staticRegions) return staticRegions;
       if (parentForm) {
-        const checked = Array.from(
-          parentForm.querySelectorAll("[data-subregion-checkbox]"),
-        )
-          .filter(
-            (cb) =>
-              cb instanceof HTMLInputElement && cb.checked && !cb.disabled,
-          )
+        const checked = Array.from(parentForm.querySelectorAll("[data-subregion-checkbox]"))
+          .filter((cb) => cb instanceof HTMLInputElement && cb.checked && !cb.disabled)
           .map((cb) => cb.value);
         if (checked.length > 0) return checked;
       }
@@ -446,9 +537,7 @@
     const rebuildOptions = () => {
       const currentVal = select.value;
       const query =
-        filterInput instanceof HTMLInputElement
-          ? filterInput.value.trim().toLowerCase()
-          : "";
+        filterInput instanceof HTMLInputElement ? filterInput.value.trim().toLowerCase() : "";
       const regions = getActiveRegions();
       const regionMap = catalog.regions || {};
       let totalSynced = 0;
@@ -604,11 +693,14 @@
     rebuildOptions();
   });
 
-  // 4. Manual Seeding Reorder List (pointer drag + moveBefore/before fallback + keyboard)
+  // 6. Manual Seeding Reorder List (sticky save bar, beforeunload guard, edge auto-scroll, keyboard & blur/Esc fixes)
   const seedForm = document.querySelector("[data-seed-reorder-form]");
   const seedList = seedForm?.querySelector("[data-seed-list]");
   const seedInput = seedForm?.querySelector("[data-seed-order-input]");
   const seedLive = seedForm?.querySelector("[data-seed-live]");
+  const seedDirtyBadge = seedForm?.querySelector("[data-seed-dirty-badge]");
+  const seedCleanLabel = seedForm?.querySelector("[data-seed-clean-label]");
+  const seedResetBtn = seedForm?.querySelector("[data-seed-reset]");
 
   if (seedForm instanceof HTMLFormElement && seedList instanceof HTMLElement) {
     let liveTimer = 0;
@@ -622,6 +714,18 @@
     };
 
     const getItems = () => Array.from(seedList.querySelectorAll("[data-seed-item]"));
+    const initialChildren = Array.from(seedList.children);
+    let initialOrder = "";
+    let isDirty = false;
+    let isSubmitting = false;
+
+    const updateDirtyState = (currentOrder) => {
+      if (!initialOrder) return;
+      isDirty = currentOrder !== initialOrder;
+      if (seedDirtyBadge instanceof HTMLElement) seedDirtyBadge.hidden = !isDirty;
+      if (seedCleanLabel instanceof HTMLElement) seedCleanLabel.hidden = isDirty;
+      if (seedResetBtn instanceof HTMLElement) seedResetBtn.hidden = !isDirty;
+    };
 
     const syncRanksAndInput = () => {
       const items = getItems();
@@ -636,9 +740,11 @@
         if (upBtn instanceof HTMLButtonElement) upBtn.disabled = idx === 0;
         if (downBtn instanceof HTMLButtonElement) downBtn.disabled = idx === items.length - 1;
       });
+      const orderStr = ids.join(",");
       if (seedInput instanceof HTMLInputElement) {
-        seedInput.value = ids.join(",");
+        seedInput.value = orderStr;
       }
+      updateDirtyState(orderStr);
     };
 
     const moveItemBefore = (item, referenceNode) => {
@@ -658,6 +764,22 @@
     };
 
     syncRanksAndInput();
+    initialOrder = seedInput instanceof HTMLInputElement ? seedInput.value : "";
+    updateDirtyState(initialOrder);
+
+    window.addEventListener("beforeunload", (event) => {
+      if (isDirty && !isSubmitting) {
+        event.preventDefault();
+      }
+    });
+
+    if (seedResetBtn instanceof HTMLButtonElement) {
+      seedResetBtn.addEventListener("click", () => {
+        seedList.replaceChildren(...initialChildren);
+        syncRanksAndInput();
+        announce("Manual seed order reset.");
+      });
+    }
 
     // Explicit Move Up / Move Down buttons
     seedList.addEventListener("click", (event) => {
@@ -675,10 +797,7 @@
       if (dir === "up" && idx > 0) {
         moveItemBefore(item, items[idx - 1]);
         syncRanksAndInput();
-        const nextBtn =
-          idx - 1 === 0
-            ? item.querySelector('[data-seed-move="down"]')
-            : btn;
+        const nextBtn = idx - 1 === 0 ? item.querySelector('[data-seed-move="down"]') : btn;
         if (nextBtn instanceof HTMLElement) nextBtn.focus({ preventScroll: true });
         announce(`${item.getAttribute("data-player-name") ?? "Player"} moved to seed ${idx}.`);
       } else if (dir === "down" && idx < items.length - 1) {
@@ -686,21 +805,70 @@
         moveItemBefore(item, ref);
         syncRanksAndInput();
         const nextBtn =
-          idx + 1 === items.length - 1
-            ? item.querySelector('[data-seed-move="up"]')
-            : btn;
+          idx + 1 === items.length - 1 ? item.querySelector('[data-seed-move="up"]') : btn;
         if (nextBtn instanceof HTMLElement) nextBtn.focus({ preventScroll: true });
         announce(`${item.getAttribute("data-player-name") ?? "Player"} moved to seed ${idx + 2}.`);
       }
     });
 
-    // Pointer drag-and-drop on dedicated handle (strict CSP: class & data-drop-target only)
+    // Pointer drag-and-drop with requestAnimationFrame edge auto-scroll
     let activeDrag = null;
+    let dragRafId = 0;
+
+    const computeDropTarget = (clientY, draggedItem) => {
+      const items = getItems().filter((el) => el !== draggedItem);
+      for (const el of items) {
+        const rect = el.getBoundingClientRect();
+        if (clientY < rect.top + rect.height / 2) {
+          return { ref: el, markerEl: el, side: "before" };
+        }
+      }
+      const last = items[items.length - 1] ?? null;
+      return { ref: null, markerEl: last, side: "after" };
+    };
+
+    const updateDragDropMarker = () => {
+      if (!activeDrag) return;
+      const { ref, markerEl, side } = computeDropTarget(
+        activeDrag.lastClientY,
+        activeDrag.item,
+      );
+      activeDrag.dropBefore = ref;
+      clearDropMarkers();
+      if (markerEl && ref !== activeDrag.item.nextElementSibling) {
+        markerEl.setAttribute("data-drop-target", side);
+      }
+    };
+
+    const runEdgeAutoScroll = () => {
+      if (!activeDrag) {
+        dragRafId = 0;
+        return;
+      }
+      const y = activeDrag.lastClientY;
+      const threshold = 48;
+      const vh = window.innerHeight;
+      let delta = 0;
+      if (y < threshold) {
+        delta = -Math.max(2, Math.ceil((threshold - y) / 4));
+      } else if (y > vh - threshold) {
+        delta = Math.max(2, Math.ceil((y - (vh - threshold)) / 4));
+      }
+      if (delta !== 0) {
+        window.scrollBy(0, delta);
+        updateDragDropMarker();
+      }
+      dragRafId = window.requestAnimationFrame(runEdgeAutoScroll);
+    };
 
     const finishDrag = (commit) => {
       if (!activeDrag) return;
       const { item, handle, pointerId, dropBefore } = activeDrag;
       activeDrag = null;
+      if (dragRafId) {
+        window.cancelAnimationFrame(dragRafId);
+        dragRafId = 0;
+      }
       document.documentElement.classList.remove("wf-seed-dragging");
       item.classList.remove("wf-seed-item-grabbed");
       clearDropMarkers();
@@ -727,18 +895,6 @@
       }
     };
 
-    const computeDropTarget = (clientY, draggedItem) => {
-      const items = getItems().filter((el) => el !== draggedItem);
-      for (const el of items) {
-        const rect = el.getBoundingClientRect();
-        if (clientY < rect.top + rect.height / 2) {
-          return { ref: el, markerEl: el, side: "before" };
-        }
-      }
-      const last = items[items.length - 1] ?? null;
-      return { ref: null, markerEl: last, side: "after" };
-    };
-
     seedList.addEventListener("pointerdown", (event) => {
       if (event.button !== 0 || activeDrag) return;
       const target = event.target;
@@ -760,18 +916,18 @@
         item,
         handle,
         pointerId: event.pointerId,
+        lastClientY: event.clientY,
         dropBefore: item.nextElementSibling,
       };
+      if (!dragRafId) {
+        dragRafId = window.requestAnimationFrame(runEdgeAutoScroll);
+      }
     });
 
     document.addEventListener("pointermove", (event) => {
       if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
-      const { ref, markerEl, side } = computeDropTarget(event.clientY, activeDrag.item);
-      activeDrag.dropBefore = ref;
-      clearDropMarkers();
-      if (markerEl && ref !== activeDrag.item.nextElementSibling) {
-        markerEl.setAttribute("data-drop-target", side);
-      }
+      activeDrag.lastClientY = event.clientY;
+      updateDragDropMarker();
     });
 
     document.addEventListener("pointerup", (event) => {
@@ -784,8 +940,9 @@
       finishDrag(false);
     });
 
-    // Keyboard Grab-Move-Drop mode on handle (Space/Enter grab, Arrows move, Esc cancel)
+    // Keyboard Grab-Move-Drop mode on handle (Space/Enter grab, Arrows move, Esc cancel, focusout cleanup)
     let grabbed = null;
+    let isProgrammaticMove = false;
     const setHint = (item, text) => {
       const hint = item.querySelector("[data-seed-hint]");
       if (hint) hint.textContent = text;
@@ -806,11 +963,29 @@
       }
     };
 
-    seedList.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && activeDrag) {
+    seedList.addEventListener("focusout", (event) => {
+      if (isProgrammaticMove || !grabbed) return;
+      if (event.relatedTarget !== grabbed.handle) {
+        endGrab(false);
+      }
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (activeDrag) {
+        event.preventDefault();
         finishDrag(false);
         return;
       }
+      if (grabbed) {
+        event.preventDefault();
+        const handle = grabbed.handle;
+        endGrab(true);
+        handle.focus({ preventScroll: true });
+      }
+    });
+
+    seedList.addEventListener("keydown", (event) => {
       const target = event.target;
       if (!(target instanceof HTMLElement) || !target.matches("[data-seed-handle]")) {
         return;
@@ -840,38 +1015,173 @@
 
       if (!grabbed || grabbed.handle !== target) return;
 
-      if (event.key === "Escape") {
-        event.preventDefault();
-        endGrab(true);
-        target.focus({ preventScroll: true });
-        return;
-      }
-
       if (event.key === "ArrowUp" || event.key === "ArrowDown") {
         event.preventDefault();
         const items = getItems();
         const idx = items.indexOf(item);
         if (event.key === "ArrowUp" && idx > 0) {
-          moveItemBefore(item, items[idx - 1]);
-          syncRanksAndInput();
-          target.focus({ preventScroll: true });
+          try {
+            isProgrammaticMove = true;
+            moveItemBefore(item, items[idx - 1]);
+            syncRanksAndInput();
+            target.focus({ preventScroll: true });
+          } finally {
+            isProgrammaticMove = false;
+          }
           announce(`${item.getAttribute("data-player-name") ?? "Player"} moved to seed ${idx}.`);
         } else if (event.key === "ArrowDown" && idx < items.length - 1) {
-          moveItemBefore(item, items[idx + 2] ?? null);
-          syncRanksAndInput();
-          target.focus({ preventScroll: true });
+          try {
+            isProgrammaticMove = true;
+            moveItemBefore(item, items[idx + 2] ?? null);
+            syncRanksAndInput();
+            target.focus({ preventScroll: true });
+          } finally {
+            isProgrammaticMove = false;
+          }
           announce(`${item.getAttribute("data-player-name") ?? "Player"} moved to seed ${idx + 2}.`);
         }
       }
     });
 
     seedForm.addEventListener("submit", () => {
+      isSubmitting = true;
       syncRanksAndInput();
     });
   }
 
-  // 5. Live VOD progress polling on /competitions/[slug]/manage
+  // 7. Tab 3 Matches & Overrides: filter, expand/collapse all, and mappool "Other..." select
+  const matchesRoot = document.querySelector("[data-manage-matches-root]");
+  if (matchesRoot instanceof HTMLElement) {
+    const searchInput = matchesRoot.querySelector("[data-manage-match-search]");
+    const statusSelect = matchesRoot.querySelector("[data-manage-match-status]");
+    const expandAllBtn = matchesRoot.querySelector("[data-manage-expand-all]");
+    const collapseAllBtn = matchesRoot.querySelector("[data-manage-collapse-all]");
+    const countEl = matchesRoot.querySelector("[data-manage-match-count]");
+    const emptyEl = matchesRoot.querySelector("[data-manage-matches-empty]");
+    const cards = Array.from(matchesRoot.querySelectorAll("[data-manage-match-card]"));
+    const roundGroups = Array.from(matchesRoot.querySelectorAll("[data-manage-round-group]"));
+    const sectionGroups = Array.from(matchesRoot.querySelectorAll("[data-manage-section-group]"));
+
+    const applyMatchFilters = () => {
+      const q = searchInput instanceof HTMLInputElement ? searchInput.value.trim().toLowerCase() : "";
+      const st = statusSelect instanceof HTMLSelectElement ? statusSelect.value.trim().toLowerCase() : "";
+      let visible = 0;
+
+      for (const card of cards) {
+        if (!(card instanceof HTMLElement)) continue;
+        const cardStatus = (card.getAttribute("data-match-status") || "").toLowerCase();
+        const cardText = (card.getAttribute("data-match-search-text") || "").toLowerCase();
+        const matches = (q === "" || cardText.includes(q)) && (st === "" || cardStatus === st);
+        card.hidden = !matches;
+        if (matches) visible++;
+      }
+
+      for (const rg of roundGroups) {
+        if (!(rg instanceof HTMLElement)) continue;
+        const hasVisible = Array.from(rg.querySelectorAll("[data-manage-match-card]")).some(
+          (c) => c instanceof HTMLElement && !c.hidden,
+        );
+        rg.hidden = !hasVisible;
+      }
+
+      for (const sg of sectionGroups) {
+        if (!(sg instanceof HTMLElement)) continue;
+        const hasVisible = Array.from(sg.querySelectorAll("[data-manage-match-card]")).some(
+          (c) => c instanceof HTMLElement && !c.hidden,
+        );
+        sg.hidden = !hasVisible;
+      }
+
+      if (countEl instanceof HTMLElement) {
+        countEl.textContent = `${visible} match${visible === 1 ? "" : "es"}`;
+      }
+      if (emptyEl instanceof HTMLElement) {
+        emptyEl.hidden = visible !== 0;
+      }
+    };
+
+    if (searchInput instanceof HTMLInputElement) {
+      searchInput.addEventListener("input", applyMatchFilters);
+    }
+    if (statusSelect instanceof HTMLSelectElement) {
+      statusSelect.addEventListener("change", applyMatchFilters);
+    }
+    if (expandAllBtn instanceof HTMLButtonElement) {
+      expandAllBtn.addEventListener("click", () => {
+        for (const card of cards) {
+          if (card instanceof HTMLElement && !card.hidden) {
+            card.open = true;
+          }
+        }
+      });
+    }
+    if (collapseAllBtn instanceof HTMLButtonElement) {
+      collapseAllBtn.addEventListener("click", () => {
+        for (const card of cards) {
+          if (card instanceof HTMLElement) {
+            card.open = false;
+          }
+        }
+      });
+    }
+
+    matchesRoot.querySelectorAll("[data-map-select-group]").forEach((group) => {
+      if (!(group instanceof HTMLElement)) return;
+      const fieldName = group.getAttribute("data-map-field-name");
+      const sel = group.querySelector("[data-map-select]");
+      const otherInput = group.querySelector("[data-map-other-input]");
+      if (!fieldName || !(sel instanceof HTMLSelectElement) || !(otherInput instanceof HTMLInputElement)) {
+        return;
+      }
+      sel.addEventListener("change", () => {
+        if (sel.value === "__other__") {
+          sel.removeAttribute("name");
+          otherInput.name = fieldName;
+          otherInput.hidden = false;
+          otherInput.focus();
+        } else {
+          otherInput.removeAttribute("name");
+          otherInput.hidden = true;
+          sel.name = fieldName;
+        }
+      });
+    });
+  }
+
+  // 8. Tab 4 VOD Manager: dynamic #vod-pov player names + non-destructive VOD polling with 429 backoff
+  const vodMatchSelect = document.getElementById("vod-match");
+  const vodPovSelect = document.getElementById("vod-pov");
+  if (vodMatchSelect instanceof HTMLSelectElement && vodPovSelect instanceof HTMLSelectElement) {
+    const syncVodPovLabels = () => {
+      const selected = vodMatchSelect.selectedOptions[0];
+      if (!selected) return;
+      const p1Name = selected.getAttribute("data-p1-name") || "Player 1";
+      const p2Name = selected.getAttribute("data-p2-name") || "Player 2";
+      const p1Opt = vodPovSelect.querySelector('option[value="player1"]');
+      const p2Opt = vodPovSelect.querySelector('option[value="player2"]');
+      if (p1Opt instanceof HTMLOptionElement) p1Opt.textContent = `${p1Name} POV`;
+      if (p2Opt instanceof HTMLOptionElement) p2Opt.textContent = `${p2Name} POV`;
+    };
+    syncVodPovLabels();
+    vodMatchSelect.addEventListener("change", syncVodPovLabels);
+  }
+
   const manageRoot = document.querySelector("[data-comp-manage-root]");
+  const vodBanner = document.querySelector("[data-manage-vod-banner]");
+  const vodRefreshBtn = document.querySelector("[data-manage-vod-refresh]");
+  if (vodRefreshBtn instanceof HTMLButtonElement) {
+    vodRefreshBtn.addEventListener("click", () => window.location.reload());
+  }
+
+  const VOD_STATUS_LABELS = {
+    queued: "Queued",
+    rendering: "Rendering",
+    ready: "Ready",
+    failed: "Failed",
+    expired: "Expired",
+    cancelled: "Cancelled",
+  };
+
   if (
     manageRoot instanceof HTMLElement &&
     manageRoot.getAttribute("data-has-active-vod") === "true"
@@ -882,12 +1192,20 @@
       const MAX_POLL_MS = 60 * 60 * 1000;
       const poll = async () => {
         if (Date.now() - started > MAX_POLL_MS) return;
+        let delayMs = 8000;
         try {
           const resp = await fetch(`/competitions/${encodeURIComponent(slug)}/manage/vods`, {
             credentials: "same-origin",
             headers: { Accept: "application/json" },
           });
-          if (resp.ok) {
+          if (resp.status === 404) return;
+          if (resp.status === 429) {
+            const retryAfter = Number.parseInt(resp.headers.get("Retry-After") ?? "", 10);
+            delayMs =
+              Number.isFinite(retryAfter) && retryAfter > 0
+                ? Math.min(60_000, retryAfter * 1000)
+                : 20_000;
+          } else if (resp.ok) {
             const data = await resp.json();
             const vods = Array.isArray(data?.vods) ? data.vods : [];
             let finished = false;
@@ -904,7 +1222,8 @@
               }
               const statusEl = document.querySelector(`[data-manage-vod-status="${vod.id}"]`);
               if (statusEl) {
-                statusEl.textContent = String(vod.status);
+                const rawStatus = String(vod.status || "");
+                statusEl.textContent = VOD_STATUS_LABELS[rawStatus] || rawStatus;
               }
               if (
                 bar &&
@@ -914,269 +1233,18 @@
               }
             }
             if (finished) {
-              window.location.reload();
+              if (vodBanner instanceof HTMLElement) {
+                vodBanner.hidden = false;
+              }
               return;
             }
           }
         } catch {
           // Ignore transient polling failures
         }
-        window.setTimeout(poll, 8000);
+        window.setTimeout(poll, delayMs);
       };
       window.setTimeout(poll, 8000);
     }
   }
-
-  // 6. Player search autocomplete & edit prefill on /admin/competitions
-  const hostSearch = document.querySelector("[data-comp-player-search]");
-  const hostResults = document.querySelector("[data-comp-player-results]");
-  if (hostSearch instanceof HTMLInputElement && hostResults instanceof HTMLElement) {
-    let timer = 0;
-    hostSearch.addEventListener("input", () => {
-      window.clearTimeout(timer);
-      const q = hostSearch.value.trim();
-      if (q.length < 2) {
-        hostResults.replaceChildren();
-        hostResults.hidden = true;
-        return;
-      }
-      timer = window.setTimeout(async () => {
-        try {
-          const resp = await fetch(`/admin/competitions/players?q=${encodeURIComponent(q)}`, {
-            credentials: "same-origin",
-          });
-          if (!resp.ok) return;
-          const data = await resp.json();
-          const items = Array.isArray(data?.items) ? data.items : [];
-          hostResults.replaceChildren();
-          if (items.length === 0) {
-            hostResults.hidden = true;
-            return;
-          }
-          for (const item of items) {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className =
-              "hover:bg-surface flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs";
-            const left = document.createElement("span");
-            left.className = "text-ink font-medium truncate";
-            left.textContent = item.preferredNameClean || item.latestName || item.steamId;
-            const right = document.createElement("span");
-            right.className = "tabular-mono text-dim shrink-0";
-            right.textContent = item.isHost ? `${item.steamId} [HOST]` : item.steamId;
-            btn.append(left, right);
-            btn.addEventListener("click", () => {
-              const steamInput = document.getElementById("host-steam-id");
-              if (steamInput instanceof HTMLInputElement) {
-                steamInput.value = item.steamId;
-                steamInput.focus();
-              }
-              hostSearch.value = `${left.textContent} (${item.steamId})`;
-              hostResults.hidden = true;
-            });
-            hostResults.appendChild(btn);
-          }
-          hostResults.hidden = false;
-        } catch {
-          // Ignore transient fetch errors
-        }
-      }, 220);
-    });
-  }
-
-  document.addEventListener("click", (event) => {
-    const target = event.target;
-    if (!(target instanceof Element)) return;
-    const btn = target.closest("[data-prefill-host-steamid]");
-    if (!(btn instanceof HTMLElement)) return;
-    const steamId = btn.getAttribute("data-prefill-host-steamid") ?? "";
-    const maxActive = btn.getAttribute("data-prefill-host-max") ?? "3";
-    const isActive = btn.getAttribute("data-prefill-host-active") !== "false";
-    const note = btn.getAttribute("data-prefill-host-note") ?? "";
-    const steamInput = document.getElementById("host-steam-id");
-    const maxInput = document.getElementById("host-max-active");
-    const activeInput = document.getElementById("host-is-active");
-    const noteInput = document.getElementById("host-note");
-    if (steamInput instanceof HTMLInputElement) {
-      steamInput.value = steamId;
-      steamInput.focus();
-      steamInput.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-    if (maxInput instanceof HTMLInputElement) maxInput.value = maxActive;
-    if (activeInput instanceof HTMLInputElement) activeInput.checked = isActive;
-    if (noteInput instanceof HTMLInputElement) noteInput.value = note;
-  });
-
-  // 7. Reusable player-name autocomplete on /competitions/[slug]/manage (Co-Admins & Add Player)
-  document.querySelectorAll("[data-manage-player-search]").forEach((input) => {
-    if (!(input instanceof HTMLInputElement)) return;
-    const searchUrl = input.getAttribute("data-search-url");
-    const targetInputId = input.getAttribute("data-target-input");
-    const resultsId = input.getAttribute("data-results-id");
-    const statusId = input.getAttribute("data-status-id");
-    if (!searchUrl || !targetInputId || !resultsId) return;
-
-    const resultsEl = document.getElementById(resultsId);
-    const statusEl = statusId ? document.getElementById(statusId) : null;
-    if (!(resultsEl instanceof HTMLElement)) return;
-
-    let timer = 0;
-    let reqSeq = 0;
-    let activeIdx = -1;
-    let currentItems = [];
-
-    const closeResults = () => {
-      resultsEl.replaceChildren();
-      resultsEl.hidden = true;
-      input.setAttribute("aria-expanded", "false");
-      input.removeAttribute("aria-activedescendant");
-      activeIdx = -1;
-      currentItems = [];
-    };
-
-    const setActive = (nextIdx) => {
-      const options = Array.from(resultsEl.querySelectorAll('[role="option"]'));
-      if (options.length === 0) {
-        activeIdx = -1;
-        input.removeAttribute("aria-activedescendant");
-        return;
-      }
-      activeIdx = ((nextIdx % options.length) + options.length) % options.length;
-      options.forEach((opt, i) => {
-        const selected = i === activeIdx;
-        opt.setAttribute("aria-selected", String(selected));
-        opt.classList.toggle("bg-surface", selected);
-        if (selected && opt.id) {
-          input.setAttribute("aria-activedescendant", opt.id);
-        }
-      });
-    };
-
-    const chooseItem = (item) => {
-      const targetInput = document.getElementById(targetInputId);
-      if (targetInput instanceof HTMLInputElement) {
-        targetInput.value = item.steamId;
-        targetInput.focus();
-      }
-      const label = item.displayName || item.preferredNameClean || item.latestName || item.steamId;
-      input.value = `${label} (${item.steamId})`;
-      closeResults();
-      if (statusEl instanceof HTMLElement) {
-        statusEl.textContent = `Selected ${label}.`;
-      }
-    };
-
-    input.addEventListener("input", () => {
-      window.clearTimeout(timer);
-      const q = input.value.trim();
-
-      if (/^7656119\d{10}$/.test(q)) {
-        const targetInput = document.getElementById(targetInputId);
-        if (targetInput instanceof HTMLInputElement) {
-          targetInput.value = q;
-        }
-      }
-
-      if (q.length < 2) {
-        closeResults();
-        if (statusEl instanceof HTMLElement) statusEl.textContent = "";
-        return;
-      }
-
-      const seq = ++reqSeq;
-      timer = window.setTimeout(async () => {
-        try {
-          const resp = await fetch(`${searchUrl}?q=${encodeURIComponent(q)}`, {
-            credentials: "same-origin",
-            headers: { Accept: "application/json" },
-          });
-          if (seq !== reqSeq || !resp.ok) return;
-          const data = await resp.json();
-          const items = Array.isArray(data?.items) ? data.items : [];
-          if (seq !== reqSeq) return;
-
-          resultsEl.replaceChildren();
-          currentItems = items;
-          activeIdx = -1;
-
-          if (items.length === 0) {
-            resultsEl.hidden = true;
-            input.setAttribute("aria-expanded", "false");
-            input.removeAttribute("aria-activedescendant");
-            if (statusEl instanceof HTMLElement) {
-              statusEl.textContent = "No matching players found.";
-            }
-            return;
-          }
-
-          items.forEach((item, idx) => {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.id = `${resultsId}-opt-${idx}`;
-            btn.setAttribute("role", "option");
-            btn.setAttribute("aria-selected", "false");
-            btn.className =
-              "hover:bg-surface flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs";
-
-            const leftWrap = document.createElement("span");
-            leftWrap.className = "min-w-0 truncate";
-            const primary = document.createElement("span");
-            primary.className = "text-ink font-medium";
-            const displayName =
-              item.displayName || item.preferredNameClean || item.latestName || item.steamId;
-            primary.textContent = displayName;
-            leftWrap.append(primary);
-            if (item.latestName && item.latestName !== displayName) {
-              const alias = document.createElement("span");
-              alias.className = "text-dim ml-1.5";
-              alias.textContent = `(${item.latestName})`;
-              leftWrap.append(alias);
-            }
-
-            const right = document.createElement("span");
-            right.className = "tabular-mono text-dim shrink-0";
-            right.textContent = item.steamId;
-
-            btn.append(leftWrap, right);
-            btn.addEventListener("click", () => chooseItem(item));
-            resultsEl.appendChild(btn);
-          });
-
-          resultsEl.hidden = false;
-          input.setAttribute("aria-expanded", "true");
-          if (statusEl instanceof HTMLElement) {
-            statusEl.textContent = `${items.length} player${items.length === 1 ? "" : "s"} found.`;
-          }
-        } catch {
-          // Ignore transient fetch errors
-        }
-      }, 220);
-    });
-
-    input.addEventListener("keydown", (event) => {
-      if (resultsEl.hidden || currentItems.length === 0) return;
-      if (event.key === "ArrowDown") {
-        event.preventDefault();
-        setActive(activeIdx + 1);
-      } else if (event.key === "ArrowUp") {
-        event.preventDefault();
-        setActive(activeIdx <= 0 ? currentItems.length - 1 : activeIdx - 1);
-      } else if (event.key === "Enter" && !event.isComposing && activeIdx >= 0) {
-        event.preventDefault();
-        const chosen = currentItems[activeIdx];
-        if (chosen) chooseItem(chosen);
-      } else if (event.key === "Escape") {
-        event.preventDefault();
-        closeResults();
-      }
-    });
-
-    document.addEventListener("click", (event) => {
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      if (!input.contains(target) && !resultsEl.contains(target)) {
-        closeResults();
-      }
-    });
-  });
 })();

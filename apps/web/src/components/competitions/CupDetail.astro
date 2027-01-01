@@ -1,6 +1,7 @@
 ---
 import { getRegionLabel } from "@warfork-ranked/shared";
 import CountryFlag from "../CountryFlag.astro";
+import ScrollTable from "../ScrollTable.astro";
 import SteamAvatar from "../SteamAvatar.astro";
 import WarforkName from "../WarforkName.astro";
 import { formatBytes, formatUtcTimestamp } from "../../lib/format.js";
@@ -13,6 +14,7 @@ import {
   getGameSourceLabel,
   getMatchStatusLabel,
   getRegistrationStatusLabel,
+  getSafeExternalVodHref,
   getVetoModeLabel,
   getVetoRecordedVenueLabel,
   getVetoVenueLabel,
@@ -232,6 +234,77 @@ function getPlayerLink(p: PublicPlayerIdentity | null): string | null {
   return `/players/${encodeURIComponent(p.steamId)}`;
 }
 
+function tokenizeSafeLinks(
+  text: string,
+): Array<{ type: "text" | "link"; value: string }> {
+  const regex = /https:\/\/[^\s<>"')]+/gi;
+  const tokens: Array<{ type: "text" | "link"; value: string }> = [];
+  let lastIdx = 0;
+  for (const match of text.matchAll(regex)) {
+    const start = match.index ?? 0;
+    let url = match[0];
+    while (/[.,;:!?]$/.test(url)) {
+      url = url.slice(0, -1);
+    }
+    if (start > lastIdx) {
+      tokens.push({ type: "text", value: text.slice(lastIdx, start) });
+    }
+    if (url.length > "https://".length) {
+      tokens.push({ type: "link", value: url });
+    } else {
+      tokens.push({ type: "text", value: match[0] });
+    }
+    lastIdx = start + url.length;
+  }
+  if (lastIdx < text.length) {
+    tokens.push({ type: "text", value: text.slice(lastIdx) });
+  }
+  return tokens;
+}
+
+function pairRoundMatches(
+  roundMatches: readonly PublicCupMatchItem[],
+  nextRoundMatches: readonly PublicCupMatchItem[] | undefined,
+): PublicCupMatchItem[][] {
+  if (!nextRoundMatches || nextRoundMatches.length === 0) {
+    return roundMatches.map((m) => [m]);
+  }
+  const nextIds = new Set(nextRoundMatches.map((m) => m.id));
+  const groups: PublicCupMatchItem[][] = [];
+  let i = 0;
+  while (i < roundMatches.length) {
+    const current = roundMatches[i]!;
+    const next = roundMatches[i + 1];
+    if (
+      next &&
+      current.nextWinnerMatchId !== null &&
+      current.nextWinnerMatchId === next.nextWinnerMatchId &&
+      nextIds.has(current.nextWinnerMatchId)
+    ) {
+      groups.push([current, next]);
+      i += 2;
+    } else {
+      groups.push([current]);
+      i += 1;
+    }
+  }
+  return groups;
+}
+
+const myBracketMatches = playerSteamId
+  ? matches.filter(
+      (m) =>
+        m.status !== "bye" &&
+        (m.player1?.steamId === playerSteamId || m.player2?.steamId === playerSteamId),
+    )
+  : [];
+const myTargetMatch: PublicCupMatchItem | null =
+  myBracketMatches.find((m) => m.status === "in_progress") ??
+  myBracketMatches.find((m) => m.status === "ready") ??
+  myBracketMatches.find((m) => m.status === "pending") ??
+  myBracketMatches[myBracketMatches.length - 1] ??
+  null;
+
 const defaultLeaderboardRegion = comp.regions[0] ?? null;
 const defaultTab = matches.length > 0 ? "bracket" : "participants";
 
@@ -266,26 +339,28 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
   </div>
 
   {noticeMessage && (
-    <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+    <div role="status" class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
       {noticeMessage}
     </div>
   )}
   {errorMessage && (
-    <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+    <div role="alert" class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
       {errorMessage}
     </div>
   )}
 
   <div
     data-live-update-banner
+    role="status"
+    aria-live="polite"
     hidden
     class="border-fork/60 bg-fork/10 text-ink flex flex-wrap items-center justify-between gap-3 border px-4 py-2.5 text-sm"
   >
-    <span>New bracket or VOD updates are available.</span>
+    <span data-live-update-text>New bracket or VOD updates are available.</span>
     <button
       type="button"
       data-live-refresh-btn
-      class="border-fork text-fork hover:bg-fork/20 cursor-pointer border px-3 py-1 text-xs font-semibold"
+      class="border-fork text-fork hover:bg-fork/20 wf-touch-target cursor-pointer border px-3 py-1 text-xs font-semibold"
     >
       Refresh Page
     </button>
@@ -331,7 +406,20 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
         <h1 class="text-ink text-2xl font-bold tracking-tight">{comp.title}</h1>
         {comp.description && (
           <p class="text-muted max-w-3xl text-sm leading-relaxed">
-            {comp.description}
+            {tokenizeSafeLinks(comp.description).map((tok) =>
+              tok.type === "link" ? (
+                <a
+                  href={tok.value}
+                  target="_blank"
+                  rel="noopener noreferrer ugc"
+                  class="text-fork break-all underline"
+                >
+                  {tok.value}
+                </a>
+              ) : (
+                tok.value
+              ),
+            )}
           </p>
         )}
       </div>
@@ -349,6 +437,10 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
             <div class="text-ink tabular-mono mt-0.5">
               <time datetime={cup.checkInOpensAt} data-local-time>
                 {formatUtcTimestamp(cup.checkInOpensAt)}
+              </time>
+              <span class="text-dim"> &ndash; </span>
+              <time datetime={cup.checkInClosesAt} data-local-time>
+                {formatUtcTimestamp(cup.checkInClosesAt)}
               </time>
             </div>
           </div>
@@ -507,16 +599,33 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                 </span>
               </div>
               {!bracketLocked && canWithdrawStatus && playerCsrfToken && (
-                <form method="post" action={`/competitions/${comp.slug}/register`}>
+                <form
+                  method="post"
+                  action={`/competitions/${comp.slug}/register`}
+                  data-confirm={`Withdraw from "${comp.title}"?`}
+                  data-confirm-title="Withdraw from Competition"
+                  data-confirm-tone="danger"
+                  data-confirm-label="Withdraw"
+                  data-confirm-detail="You are currently checked in. Withdrawing may forfeit your spot in the main bracket."
+                >
                   <input type="hidden" name="_csrf" value={playerCsrfToken} />
                   <input type="hidden" name="action" value="withdraw" />
                   <button
                     type="submit"
-                    class="border-border text-muted hover:border-negative hover:text-negative cursor-pointer border px-3 py-1 text-xs font-medium"
+                    class="border-border text-muted hover:border-negative hover:text-negative wf-touch-target cursor-pointer border px-3 py-1 text-xs font-medium"
                   >
                     Withdraw
                   </button>
                 </form>
+              )}
+              {myTargetMatch && (
+                <button
+                  type="button"
+                  data-bracket-jump-match={myTargetMatch.matchKey}
+                  class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3 py-1 text-xs font-semibold"
+                >
+                  Jump to My Match ({myTargetMatch.matchKey})
+                </button>
               )}
             </>
           ) : myReg?.status === "registered" || myReg?.status === "waitlisted" ? (
@@ -548,7 +657,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                     <input type="hidden" name="_csrf" value={playerCsrfToken} />
                     <button
                       type="submit"
-                      class="border-war bg-war/20 text-war hover:bg-war/30 cursor-pointer border px-4 py-1.5 font-semibold"
+                      class="border-war bg-war/20 text-war hover:bg-war/30 wf-touch-target cursor-pointer border px-4 py-1.5 font-semibold"
                     >
                       {myReg.status === "waitlisted" && myReg.waitlistPosition !== null
                         ? `Check In (Waitlist #${myReg.waitlistPosition})`
@@ -557,12 +666,19 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                   </form>
                 )}
                 {!bracketLocked && canWithdrawStatus && playerCsrfToken && (
-                  <form method="post" action={`/competitions/${comp.slug}/register`}>
+                  <form
+                    method="post"
+                    action={`/competitions/${comp.slug}/register`}
+                    data-confirm={`Withdraw from "${comp.title}"?`}
+                    data-confirm-title="Withdraw from Competition"
+                    data-confirm-tone="danger"
+                    data-confirm-label="Withdraw"
+                  >
                     <input type="hidden" name="_csrf" value={playerCsrfToken} />
                     <input type="hidden" name="action" value="withdraw" />
                     <button
                       type="submit"
-                      class="border-border text-muted hover:border-negative hover:text-negative cursor-pointer border px-3 py-1 text-xs font-medium"
+                      class="border-border text-muted hover:border-negative hover:text-negative wf-touch-target cursor-pointer border px-3 py-1 text-xs font-medium"
                     >
                       Withdraw
                     </button>
@@ -602,64 +718,87 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
 
   {/* Tabs: Participants & Seeds, Bracket, Match History */}
   <div data-comp-tabs class="space-y-4">
-    <div
-      class="wf-tablist"
-      role="tablist"
-      aria-label="Competition sections"
-      {...focusgroupTablistAttrs}
-    >
+    <div class="flex items-center gap-1">
       <button
         type="button"
-        id="tab-participants"
-        class="wf-tab"
-        role="tab"
-        aria-selected={defaultTab === "participants" ? "true" : "false"}
-        tabindex={defaultTab === "participants" ? "0" : "-1"}
-        data-tab-key="participants"
-        {...(defaultTab === "participants" ? focusgroupStartAttrs : {})}
+        data-tablist-scroll="prev"
+        aria-label="Scroll tabs left"
+        class="border-border bg-surface text-muted hover:text-ink wf-touch-target shrink-0 border px-2 text-sm sm:hidden"
       >
-        Participants &amp; Seeds ({sortedRegistrations.length})
+        &lsaquo;
       </button>
-      <button
-        type="button"
-        id="tab-bracket"
-        class="wf-tab"
-        role="tab"
-        aria-selected={defaultTab === "bracket" ? "true" : "false"}
-        tabindex={defaultTab === "bracket" ? "0" : "-1"}
-        data-tab-key="bracket"
-        {...(defaultTab === "bracket" ? focusgroupStartAttrs : {})}
+      <div
+        class="wf-tablist min-w-0 flex-1"
+        role="tablist"
+        aria-label="Competition sections"
+        {...focusgroupTablistAttrs}
       >
-        Bracket
-      </button>
-      <button
-        type="button"
-        id="tab-history"
-        class="wf-tab"
-        role="tab"
-        aria-selected="false"
-        tabindex="-1"
-        data-tab-key="history"
-      >
-        Match History ({matchHistory.length})
-      </button>
-      {showCeremonialDmTab && (
         <button
           type="button"
-          id="tab-ceremonial-dm"
-          class="wf-tab"
+          id="tab-participants"
+          class="wf-tab wf-touch-target"
           role="tab"
+          aria-controls="panel-participants"
+          aria-selected={defaultTab === "participants" ? "true" : "false"}
+          tabindex={defaultTab === "participants" ? "0" : "-1"}
+          data-tab-key="participants"
+          {...(defaultTab === "participants" ? focusgroupStartAttrs : {})}
+        >
+          Participants &amp; Seeds ({sortedRegistrations.length})
+        </button>
+        <button
+          type="button"
+          id="tab-bracket"
+          class="wf-tab wf-touch-target"
+          role="tab"
+          aria-controls="panel-bracket"
+          aria-selected={defaultTab === "bracket" ? "true" : "false"}
+          tabindex={defaultTab === "bracket" ? "0" : "-1"}
+          data-tab-key="bracket"
+          {...(defaultTab === "bracket" ? focusgroupStartAttrs : {})}
+        >
+          Bracket
+        </button>
+        <button
+          type="button"
+          id="tab-history"
+          class="wf-tab wf-touch-target"
+          role="tab"
+          aria-controls="panel-history"
           aria-selected="false"
           tabindex="-1"
-          data-tab-key="ceremonial-dm"
+          data-tab-key="history"
         >
-          Ceremonial DM{ceremonialDm && ceremonialDm.results.length > 0 ? ` (${ceremonialDm.results.length})` : ""}
+          Match History ({matchHistory.length})
         </button>
-      )}
+        {showCeremonialDmTab && (
+          <button
+            type="button"
+            id="tab-ceremonial-dm"
+            class="wf-tab wf-touch-target"
+            role="tab"
+            aria-controls="panel-ceremonial-dm"
+            aria-selected="false"
+            tabindex="-1"
+            data-tab-key="ceremonial-dm"
+          >
+            Ceremonial DM{ceremonialDm && ceremonialDm.results.length > 0 ? ` (${ceremonialDm.results.length})` : ""}
+          </button>
+        )}
+      </div>
+      <button
+        type="button"
+        data-tablist-scroll="next"
+        aria-label="Scroll tabs right"
+        class="border-border bg-surface text-muted hover:text-ink wf-touch-target shrink-0 border px-2 text-sm sm:hidden"
+      >
+        &rsaquo;
+      </button>
     </div>
 
     {/* Participants & Seeds Panel */}
     <div
+      id="panel-participants"
       role="tabpanel"
       aria-labelledby="tab-participants"
       tabindex={defaultTab === "participants" ? "0" : undefined}
@@ -672,23 +811,24 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
             No players have registered yet.
           </div>
         ) : (
-          <div class="overflow-x-auto">
+          <ScrollTable label="Participants and seeds">
             <table class="wf-table">
               <thead>
                 <tr>
-                  <th class="text-right">Seed</th>
-                  <th class="text-left">Player</th>
-                  <th class="text-left">Status</th>
-                  <th class="text-right">Rating Snapshot</th>
-                  <th class="text-right">Registered</th>
-                  <th class="text-right">Checked In</th>
+                  <th scope="col" class="text-right">Seed</th>
+                  <th scope="col" class="text-left">Player</th>
+                  <th scope="col" class="text-left">Status</th>
+                  <th scope="col" class="text-right">Rating Snapshot</th>
+                  <th scope="col" class="text-right">Registered</th>
+                  <th scope="col" class="text-right">Checked In</th>
                 </tr>
               </thead>
               <tbody>
                 {sortedRegistrations.map((reg) => {
                   const playerLink = getPlayerLink(reg.player);
+                  const isMe = playerSteamId !== null && reg.player.steamId === playerSteamId;
                   return (
-                    <tr>
+                    <tr class={isMe ? "bg-fork/10" : undefined}>
                       <td class="tabular-mono text-right font-semibold">
                         {reg.seed !== null ? `#${reg.seed}` : "—"}
                       </td>
@@ -710,6 +850,11 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                           ) : (
                             <span class="font-medium">
                               <WarforkName raw={reg.player.nameRaw} />
+                            </span>
+                          )}
+                          {isMe && (
+                            <span class="border-fork/50 bg-fork/15 text-fork tabular-mono border px-1 py-0.25 text-[10px] font-semibold uppercase">
+                              You
                             </span>
                           )}
                         </div>
@@ -764,13 +909,14 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollTable>
         )}
       </div>
     </div>
 
     {/* Bracket Panel */}
     <div
+      id="panel-bracket"
       role="tabpanel"
       aria-labelledby="tab-bracket"
       tabindex={defaultTab === "bracket" ? "0" : undefined}
@@ -798,18 +944,27 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                 <button
                   type="button"
                   data-bracket-jump={sec.key}
-                  class="border-border bg-canvas text-muted hover:border-fork hover:text-ink cursor-pointer border px-2 py-1 font-medium"
+                  class="border-border bg-canvas text-muted hover:border-fork hover:text-ink wf-touch-target cursor-pointer border px-2.5 py-1 font-medium"
                 >
                   {sec.title}
                 </button>
               ))}
+              {myTargetMatch && (
+                <button
+                  type="button"
+                  data-bracket-jump-match={myTargetMatch.matchKey}
+                  class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-2.5 py-1 font-semibold"
+                >
+                  Jump to My Match ({myTargetMatch.matchKey})
+                </button>
+              )}
             </div>
             <div class="flex items-center gap-1.5">
               <button
                 type="button"
                 data-bracket-zoom-action="out"
                 aria-label="Zoom out bracket"
-                class="border-border bg-canvas text-ink hover:border-fork cursor-pointer border px-2 py-1 font-mono"
+                class="border-border bg-canvas text-ink hover:border-fork wf-touch-target cursor-pointer border px-2.5 py-1 font-mono disabled:cursor-not-allowed disabled:opacity-40"
               >
                 -
               </button>
@@ -820,160 +975,186 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                 type="button"
                 data-bracket-zoom-action="in"
                 aria-label="Zoom in bracket"
-                class="border-border bg-canvas text-ink hover:border-fork cursor-pointer border px-2 py-1 font-mono"
+                class="border-border bg-canvas text-ink hover:border-fork wf-touch-target cursor-pointer border px-2.5 py-1 font-mono disabled:cursor-not-allowed disabled:opacity-40"
               >
                 +
               </button>
               <button
                 type="button"
                 data-bracket-zoom-action="reset"
-                class="border-border bg-canvas text-muted hover:border-fork hover:text-ink cursor-pointer border px-2 py-1"
+                class="border-border bg-canvas text-muted hover:border-fork hover:text-ink wf-touch-target cursor-pointer border px-2.5 py-1"
               >
                 Reset
               </button>
             </div>
           </div>
 
-          <div class="wf-bracket-viewport" data-bracket-viewport>
+          <div
+            class="wf-bracket-viewport"
+            data-bracket-viewport
+            tabindex="0"
+            role="region"
+            aria-label="Interactive tournament bracket"
+          >
             <div class="wf-bracket-canvas" data-bracket-canvas data-zoom="100">
               {bracketSections.map((section) => (
                 <section data-bracket-section={section.key}>
                   <h2 class="wf-bracket-section-title">{section.title}</h2>
                   <div class="wf-bracket-rounds">
-                    {section.rounds.map((round, roundIdx) => (
-                      <div
-                        class:list={[
-                          "wf-bracket-round",
-                          roundIdx < section.rounds.length - 1 ? "wf-bracket-round-connectors" : "",
-                          roundIdx > 0 ? "wf-bracket-round-next" : "",
-                        ]}
-                      >
-                        <div class="wf-bracket-round-header">
-                          <span>{round.label}</span>
-                          <span class="tabular-mono text-dim">Bo{round.bestOf}</span>
-                        </div>
-                        <div class="wf-bracket-round-matches">
-                          {round.matches.map((m) => {
-                            const p1Won = m.winnerSteamId !== null && m.winnerSteamId === m.player1?.steamId;
-                            const p2Won = m.winnerSteamId !== null && m.winnerSteamId === m.player2?.steamId;
-                            const hasReadyVod = m.vods.some((v) => v.status === "ready" && v.downloadUrl);
-                            const hasActiveVod = m.vods.some((v) => v.status === "queued" || v.status === "rendering");
-                            const matchStateClass =
-                              m.status === "in_progress"
-                                ? "wf-bracket-match-live"
-                                : m.status === "ready"
-                                  ? "wf-bracket-match-ready"
-                                  : m.status === "bye"
-                                    ? "wf-bracket-match-bye"
-                                    : "";
+                    {section.rounds.map((round, roundIdx) => {
+                      const nextRound = section.rounds[roundIdx + 1];
+                      const matchGroups = pairRoundMatches(round.matches, nextRound?.matches);
+                      return (
+                        <div
+                          class:list={[
+                            "wf-bracket-round",
+                            roundIdx < section.rounds.length - 1 ? "wf-bracket-round-connectors" : "",
+                            roundIdx > 0 ? "wf-bracket-round-next" : "",
+                          ]}
+                        >
+                          <div class="wf-bracket-round-header">
+                            <span>{round.label}</span>
+                            <span class="tabular-mono text-dim">Bo{round.bestOf}</span>
+                          </div>
+                          <div class="wf-bracket-round-matches">
+                            {matchGroups.map((pair) => (
+                              <div class="wf-bracket-pair">
+                                {pair.map((m) => {
+                                  const p1Won = m.winnerSteamId !== null && m.winnerSteamId === m.player1?.steamId;
+                                  const p2Won = m.winnerSteamId !== null && m.winnerSteamId === m.player2?.steamId;
+                                  const isMyMatch =
+                                    playerSteamId !== null &&
+                                    (m.player1?.steamId === playerSteamId ||
+                                      m.player2?.steamId === playerSteamId);
+                                  const hasReadyVod = m.vods.some((v) => v.status === "ready" && v.downloadUrl);
+                                  const hasActiveVod = m.vods.some((v) => v.status === "queued" || v.status === "rendering");
+                                  const matchStateClass =
+                                    m.status === "in_progress"
+                                      ? "wf-bracket-match-live"
+                                      : m.status === "ready"
+                                        ? "wf-bracket-match-ready"
+                                        : m.status === "bye"
+                                          ? "wf-bracket-match-bye"
+                                          : "";
 
-                            return (
-                              <button
-                                type="button"
-                                class:list={["wf-bracket-match", matchStateClass]}
-                                data-match-open={m.matchKey}
-                                data-match-stage={m.stageLabel}
-                                aria-label={`Inspect ${m.stageLabel} ${m.matchKey}`}
-                              >
-                                <div class="border-border bg-surface-alt/70 flex items-center justify-between gap-2 border-b px-2 py-1 text-[10px] uppercase tracking-wider">
-                                  <span class="tabular-mono text-dim">
-                                    {m.matchKey} · Bo{m.bestOf}
-                                  </span>
-                                  <span class="flex items-center gap-1.5">
-                                    {m.player1MapAdvantage === 1 && (
-                                      <span class="text-positive font-semibold">1–0 (UB Adv)</span>
-                                    )}
-                                    {m.isWalkover && <span class="text-war font-semibold">WO</span>}
-                                    {hasActiveVod && <span class="text-fork font-semibold">VOD…</span>}
-                                    {!hasActiveVod && (hasReadyVod || m.externalVodUrl) && (
-                                      <span class="text-positive font-semibold">VOD</span>
-                                    )}
-                                    <span
+                                  return (
+                                    <button
+                                      type="button"
                                       class:list={[
-                                        "tabular-mono font-semibold",
-                                        m.status === "in_progress"
-                                          ? "text-war"
-                                          : m.status === "ready"
-                                            ? "text-fork"
-                                            : m.status === "completed"
-                                              ? "text-positive"
-                                              : "text-dim",
+                                        "wf-bracket-match",
+                                        matchStateClass,
+                                        isMyMatch ? "ring-1 ring-fork/80 bg-fork/5" : "",
                                       ]}
+                                      data-match-open={m.matchKey}
+                                      data-match-stage={m.stageLabel}
+                                      data-my-match={isMyMatch ? "true" : undefined}
                                     >
-                                      {m.matchKey === "GF-2" && m.status === "pending"
-                                        ? "If Needed"
-                                        : m.matchKey === "GF-2" && m.status === "bye"
-                                          ? "Not Needed"
-                                          : getMatchStatusLabel(m.status)}
-                                    </span>
-                                  </span>
-                                </div>
+                                      <div class="border-border bg-surface-alt/70 flex items-center justify-between gap-2 border-b px-2 py-1 text-[10px] uppercase tracking-wider">
+                                        <span class="tabular-mono text-dim">
+                                          {m.matchKey} · Bo{m.bestOf}
+                                        </span>
+                                        <span class="flex items-center gap-1.5">
+                                          {isMyMatch && (
+                                            <span class="text-fork font-semibold">You</span>
+                                          )}
+                                          {m.player1MapAdvantage === 1 && (
+                                            <span class="text-positive font-semibold">1–0 (UB Adv)</span>
+                                          )}
+                                          {m.isWalkover && <span class="text-war font-semibold">WO</span>}
+                                          {hasActiveVod && <span class="text-fork font-semibold">VOD…</span>}
+                                          {!hasActiveVod && (hasReadyVod || m.externalVodUrl) && (
+                                            <span class="text-positive font-semibold">VOD</span>
+                                          )}
+                                          <span
+                                            class:list={[
+                                              "tabular-mono font-semibold",
+                                              m.status === "in_progress"
+                                                ? "text-war"
+                                                : m.status === "ready"
+                                                  ? "text-fork"
+                                                  : m.status === "completed"
+                                                    ? "text-positive"
+                                                    : "text-dim",
+                                            ]}
+                                          >
+                                            {m.matchKey === "GF-2" && m.status === "pending"
+                                              ? "If Needed"
+                                              : m.matchKey === "GF-2" && m.status === "bye"
+                                                ? "Not Needed"
+                                                : getMatchStatusLabel(m.status)}
+                                          </span>
+                                        </span>
+                                      </div>
 
-                                <div
-                                  class:list={[
-                                    "wf-bracket-slot",
-                                    p1Won ? "wf-bracket-slot-winner" : "",
-                                  ]}
-                                >
-                                  <span class="flex min-w-0 items-center gap-1 truncate">
-                                    <span class="wf-bracket-seed">
-                                      {m.player1Seed !== null ? `#${m.player1Seed}` : "—"}
-                                    </span>
-                                    {m.player1 ? (
-                                      <span class="truncate font-medium">
-                                        <WarforkName raw={m.player1.nameRaw} />
-                                      </span>
-                                    ) : (
-                                      <span class="text-dim italic">
-                                        {m.status === "bye" ? "BYE" : "TBD"}
-                                      </span>
-                                    )}
-                                  </span>
-                                  <span
-                                    class:list={[
-                                      "wf-bracket-score",
-                                      p1Won ? "text-positive" : p2Won ? "text-muted" : "text-ink",
-                                    ]}
-                                  >
-                                    {m.player1 ? m.player1Wins : ""}
-                                  </span>
-                                </div>
+                                      <div
+                                        class:list={[
+                                          "wf-bracket-slot",
+                                          p1Won ? "wf-bracket-slot-winner" : "",
+                                        ]}
+                                      >
+                                        <span class="flex min-w-0 items-center gap-1 truncate">
+                                          <span class="wf-bracket-seed">
+                                            {m.player1Seed !== null ? `#${m.player1Seed}` : "—"}
+                                          </span>
+                                          {m.player1 ? (
+                                            <span class="truncate font-medium">
+                                              <WarforkName raw={m.player1.nameRaw} />
+                                            </span>
+                                          ) : (
+                                            <span class="text-dim italic">
+                                              {m.status === "bye" ? "BYE" : "TBD"}
+                                            </span>
+                                          )}
+                                        </span>
+                                        <span
+                                          class:list={[
+                                            "wf-bracket-score",
+                                            p1Won ? "text-positive" : p2Won ? "text-muted" : "text-ink",
+                                          ]}
+                                        >
+                                          {m.player1 ? m.player1Wins : ""}
+                                        </span>
+                                      </div>
 
-                                <div
-                                  class:list={[
-                                    "wf-bracket-slot",
-                                    p2Won ? "wf-bracket-slot-winner" : "",
-                                  ]}
-                                >
-                                  <span class="flex min-w-0 items-center gap-1 truncate">
-                                    <span class="wf-bracket-seed">
-                                      {m.player2Seed !== null ? `#${m.player2Seed}` : "—"}
-                                    </span>
-                                    {m.player2 ? (
-                                      <span class="truncate font-medium">
-                                        <WarforkName raw={m.player2.nameRaw} />
-                                      </span>
-                                    ) : (
-                                      <span class="text-dim italic">
-                                        {m.status === "bye" ? "BYE" : "TBD"}
-                                      </span>
-                                    )}
-                                  </span>
-                                  <span
-                                    class:list={[
-                                      "wf-bracket-score",
-                                      p2Won ? "text-positive" : p1Won ? "text-muted" : "text-ink",
-                                    ]}
-                                  >
-                                    {m.player2 ? m.player2Wins : ""}
-                                  </span>
-                                </div>
-                              </button>
-                            );
-                          })}
+                                      <div
+                                        class:list={[
+                                          "wf-bracket-slot",
+                                          p2Won ? "wf-bracket-slot-winner" : "",
+                                        ]}
+                                      >
+                                        <span class="flex min-w-0 items-center gap-1 truncate">
+                                          <span class="wf-bracket-seed">
+                                            {m.player2Seed !== null ? `#${m.player2Seed}` : "—"}
+                                          </span>
+                                          {m.player2 ? (
+                                            <span class="truncate font-medium">
+                                              <WarforkName raw={m.player2.nameRaw} />
+                                            </span>
+                                          ) : (
+                                            <span class="text-dim italic">
+                                              {m.status === "bye" ? "BYE" : "TBD"}
+                                            </span>
+                                          )}
+                                        </span>
+                                        <span
+                                          class:list={[
+                                            "wf-bracket-score",
+                                            p2Won ? "text-positive" : p1Won ? "text-muted" : "text-ink",
+                                          ]}
+                                        >
+                                          {m.player2 ? m.player2Wins : ""}
+                                        </span>
+                                      </div>
+                                      <span class="sr-only"> — Inspect {m.stageLabel} {m.matchKey}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </section>
               ))}
@@ -981,7 +1162,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
           </div>
 
           <p class="text-dim text-xs">
-            Drag to pan, use +/- (or Ctrl+scroll) to zoom, and click any match for map scores, demos, and VODs.
+            Drag with mouse to pan, use +/-/0 (or Ctrl+scroll) to zoom, and click any match for map scores, demos, and VODs.
           </p>
         </div>
       )}
@@ -989,6 +1170,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
 
     {/* Match History Panel */}
     <div
+      id="panel-history"
       role="tabpanel"
       aria-labelledby="tab-history"
       data-tab-panel="history"
@@ -1034,17 +1216,17 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
               No games recorded for this competition yet.
             </div>
           ) : (
-            <div class="overflow-x-auto">
+            <ScrollTable label="Match history">
               <table class="wf-table">
                 <thead>
                   <tr>
-                    <th class="text-left">Played</th>
-                    <th class="text-left">Series</th>
-                    <th class="text-left">Map</th>
-                    <th class="text-left">Matchup</th>
-                    <th class="text-center">Score</th>
-                    <th class="text-left">Source</th>
-                    <th class="text-right">Links</th>
+                    <th scope="col" class="text-left">Played</th>
+                    <th scope="col" class="text-left">Series</th>
+                    <th scope="col" class="text-left">Map</th>
+                    <th scope="col" class="text-left">Matchup</th>
+                    <th scope="col" class="text-center">Score</th>
+                    <th scope="col" class="text-left">Source</th>
+                    <th scope="col" class="text-right">Links</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1059,6 +1241,12 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                     ].join(" ");
                     const p1Won = game.winner?.steamId !== undefined && game.winner.steamId === game.player1?.steamId;
                     const p2Won = game.winner?.steamId !== undefined && game.winner.steamId === game.player2?.steamId;
+                    const p1Link = getPlayerLink(game.player1);
+                    const p2Link = getPlayerLink(game.player2);
+                    const isMyGame =
+                      playerSteamId !== null &&
+                      (game.player1?.steamId === playerSteamId ||
+                        game.player2?.steamId === playerSteamId);
 
                     return (
                       <tr
@@ -1066,6 +1254,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                         data-history-text={searchText}
                         data-history-map-val={game.mapName ?? ""}
                         data-history-source-val={game.source}
+                        class={isMyGame ? "bg-fork/10" : undefined}
                       >
                         <td class="text-muted tabular-mono text-xs whitespace-nowrap">
                           <time datetime={game.playedAt} data-local-time>
@@ -1088,11 +1277,31 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                         </td>
                         <td class="text-xs">
                           <span class:list={[p1Won ? "text-positive font-semibold" : "text-ink"]}>
-                            {game.player1 ? <WarforkName raw={game.player1.nameRaw} /> : "TBD"}
+                            {game.player1 ? (
+                              p1Link ? (
+                                <a href={p1Link} class="text-inherit hover:text-fork no-underline hover:underline">
+                                  <WarforkName raw={game.player1.nameRaw} />
+                                </a>
+                              ) : (
+                                <WarforkName raw={game.player1.nameRaw} />
+                              )
+                            ) : (
+                              "TBD"
+                            )}
                           </span>
                           <span class="text-dim mx-1.5">vs</span>
                           <span class:list={[p2Won ? "text-positive font-semibold" : "text-ink"]}>
-                            {game.player2 ? <WarforkName raw={game.player2.nameRaw} /> : "TBD"}
+                            {game.player2 ? (
+                              p2Link ? (
+                                <a href={p2Link} class="text-inherit hover:text-fork no-underline hover:underline">
+                                  <WarforkName raw={game.player2.nameRaw} />
+                                </a>
+                              ) : (
+                                <WarforkName raw={game.player2.nameRaw} />
+                              )
+                            ) : (
+                              "TBD"
+                            )}
                           </span>
                           {game.forfeit && (
                             <span class="text-war tabular-mono ml-1.5 text-[10px] font-semibold uppercase">
@@ -1128,7 +1337,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
               <div data-history-empty hidden class="text-muted px-4 py-6 text-center text-sm">
                 No games match your current filter.
               </div>
-            </div>
+            </ScrollTable>
           )}
         </div>
       </div>
@@ -1137,6 +1346,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
     {/* Ceremonial DM Panel */}
     {showCeremonialDmTab && (
       <div
+        id="panel-ceremonial-dm"
         role="tabpanel"
         aria-labelledby="tab-ceremonial-dm"
         data-tab-panel="ceremonial-dm"
@@ -1203,24 +1413,25 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                 : "Ceremonial DM results will appear here once the FFA Deathmatch completes."}
             </div>
           ) : (
-            <div class="overflow-x-auto">
+            <ScrollTable label="Ceremonial DM standings">
               <table class="wf-table">
                 <thead>
                   <tr>
-                    <th class="text-right">#</th>
-                    <th class="text-left">Player</th>
-                    <th class="text-right">Score</th>
-                    <th class="text-right">Frags</th>
-                    <th class="text-right">Deaths</th>
-                    <th class="text-right">Damage</th>
-                    <th class="text-left">Source</th>
+                    <th scope="col" class="text-right">#</th>
+                    <th scope="col" class="text-left">Player</th>
+                    <th scope="col" class="text-right">Score</th>
+                    <th scope="col" class="text-right">Frags</th>
+                    <th scope="col" class="text-right">Deaths</th>
+                    <th scope="col" class="text-right">Damage</th>
+                    <th scope="col" class="text-left">Source</th>
                   </tr>
                 </thead>
                 <tbody>
                   {ceremonialDm.results.map((row) => {
                     const pLink = getPlayerLink(row.player);
+                    const isMe = playerSteamId !== null && row.player.steamId === playerSteamId;
                     return (
-                      <tr>
+                      <tr class={isMe ? "bg-fork/10" : undefined}>
                         <td class="tabular-mono text-right font-semibold">#{row.placement}</td>
                         <td>
                           <div class="inline-flex items-center gap-2">
@@ -1254,7 +1465,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
                   })}
                 </tbody>
               </table>
-            </div>
+            </ScrollTable>
           )}
         </div>
       </div>
@@ -1375,7 +1586,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
     aria-labelledby="cup-match-dialog-title"
     {...closedByAnyAttrs}
   >
-    <div class="border-border bg-surface-alt flex items-center justify-between gap-3 border-b px-4 py-3">
+    <div class="wf-dialog-header border-border bg-surface-alt flex items-center justify-between gap-3 border-b px-4 py-3">
       <h1 id="cup-match-dialog-title" class="text-ink text-base font-semibold">
         Match Details
       </h1>
@@ -1383,7 +1594,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
         <button
           type="submit"
           aria-label="Close match details"
-          class="border-border bg-canvas text-muted hover:border-fork hover:text-ink cursor-pointer border px-2.5 py-1 text-xs font-medium"
+          class="border-border bg-canvas text-muted hover:border-fork hover:text-ink wf-touch-target cursor-pointer border px-3 py-1 text-xs font-medium"
         >
           Close
         </button>
@@ -1397,6 +1608,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
     const p1Won = m.winnerSteamId !== null && m.winnerSteamId === m.player1?.steamId;
     const p2Won = m.winnerSteamId !== null && m.winnerSteamId === m.player2?.steamId;
     const connectId = `cup-match-connect-${m.matchKey}`;
+    const safeExternalVodHref = getSafeExternalVodHref(m.externalVodUrl);
     return (
       <template id={`cup-match-tpl-${m.matchKey}`}>
         <div class="space-y-4">
@@ -1424,10 +1636,10 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
             )}
           </div>
 
-          <div class="border-border bg-canvas grid grid-cols-11 items-center gap-2 border px-4 py-4">
-            <div class="col-span-4 text-right">
+          <div class="border-border bg-canvas grid grid-cols-1 items-center gap-3 border px-4 py-4 sm:grid-cols-11 sm:gap-2">
+            <div class="text-center sm:col-span-4 sm:text-right">
               {m.player1 ? (
-                <div class="inline-flex items-center justify-end gap-1.5 font-semibold">
+                <div class="inline-flex items-center justify-center gap-1.5 font-semibold sm:justify-end">
                   {getPlayerLink(m.player1) ? (
                     <a href={getPlayerLink(m.player1)!} class="text-ink hover:text-fork no-underline hover:underline">
                       <WarforkName raw={m.player1.nameRaw} />
@@ -1450,7 +1662,7 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
               )}
             </div>
 
-            <div class="tabular-mono col-span-3 text-center text-2xl font-bold">
+            <div class="tabular-mono text-center text-2xl font-bold sm:col-span-3">
               <span class={p1Won ? "text-positive" : p2Won ? "text-negative" : "text-ink"}>
                 {m.player1 ? m.player1Wins : "—"}
               </span>
@@ -1460,9 +1672,9 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
               </span>
             </div>
 
-            <div class="col-span-4 text-left">
+            <div class="text-center sm:col-span-4 sm:text-left">
               {m.player2 ? (
-                <div class="inline-flex items-center gap-1.5 font-semibold">
+                <div class="inline-flex items-center justify-center gap-1.5 font-semibold sm:justify-start">
                   <SteamAvatar
                     hash={m.player2.steamAvatarHash}
                     name={m.player2.nameClean}
@@ -1629,20 +1841,20 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
             )}
           </div>
 
-          {(m.vods.length > 0 || m.externalVodUrl) && (
+          {(m.vods.length > 0 || safeExternalVodHref) && (
             <div class="space-y-3">
               <h2 class="text-muted text-xs font-semibold uppercase tracking-wider">
                 VODs
               </h2>
 
-              {m.externalVodUrl && (
+              {safeExternalVodHref && (
                 <div class="border-border bg-surface-alt flex items-center justify-between gap-3 border px-3 py-2 text-xs">
                   <span class="text-ink font-medium">External VOD</span>
                   <a
-                    href={m.externalVodUrl}
+                    href={safeExternalVodHref}
                     target="_blank"
-                    rel="noopener noreferrer"
-                    class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 border px-3 py-1 font-semibold no-underline"
+                    rel="noopener noreferrer ugc"
+                    class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target border px-3 py-1 font-semibold no-underline"
                   >
                     Watch External VOD &nearr;
                   </a>
