@@ -121,6 +121,10 @@ function createMockElement(opts: MockElementOptions = {}) {
     textContent: "",
     options: opts.options ?? [],
     scrollIntoView: vi.fn(),
+    focus: vi.fn(),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    replaceChildren: () => {},
     getAttribute(name: string) {
       return attrs.get(name) ?? null;
     },
@@ -166,6 +170,7 @@ function loadServerNotifyHarness(options: {
 
   class MockInputElement {}
   class MockSelectElement {}
+  class MockHtmlElement {}
 
   const panel = createMockElement({ id: "wf-notify-panel" });
   const toggleBtn = createMockElement({
@@ -209,10 +214,14 @@ function loadServerNotifyHarness(options: {
   );
   Object.setPrototypeOf(regionEu, MockInputElement.prototype);
 
-  const cardEu = createMockElement({
-    id: "server-eu-duel-1",
-    attrs: { "data-notify-server": "eu-duel-1" },
-  });
+  const cardEu = Object.assign(
+    createMockElement({
+      id: "server-eu-duel-1",
+      attrs: { "data-notify-server": "eu-duel-1" },
+    }),
+    { constructor: MockHtmlElement },
+  );
+  Object.setPrototypeOf(cardEu, MockHtmlElement.prototype);
 
   const store = new Map<string, string>(
     Object.entries(options.initialStorage ?? {}),
@@ -333,6 +342,7 @@ function loadServerNotifyHarness(options: {
     fetch: fetchMock,
     HTMLInputElement: MockInputElement,
     HTMLSelectElement: MockSelectElement,
+    HTMLElement: MockHtmlElement,
     Date,
     Math,
     Number,
@@ -476,7 +486,43 @@ describe("server-notify.js matching, cooldown, permission & click behavior", () 
     expect(uncooled.map((h) => h.server.slug)).toEqual(["eu-duel-1"]);
   });
 
-  it("requests Notification permission only on click, persists prefs, polls every 25s, and focuses/connects on click", async () => {
+  it("returns { matches: false, activePlayers: 0 } when prefs.regions is empty []", () => {
+    const { helpers } = loadServerNotifyHarness();
+    const server = {
+      slug: "eu-duel-1",
+      region: "eu-west",
+      connectAddress: "172.237.100.92:44400",
+      snapshot: {
+        isOnline: true,
+        hostnameRaw: "EU Duel 1",
+        mapName: "wfdm2",
+        playerCount: 2,
+        players: [
+          { score: 5, team: 2 },
+          { score: 3, team: 3 },
+        ],
+      },
+    };
+
+    expect(
+      helpers.doesServerMatchPreferences(server, {
+        regions: [],
+        minPlayers: 1,
+        map: "",
+      }),
+    ).toEqual({ matches: false, activePlayers: 0 });
+
+    expect(
+      helpers.findMatchingServersToNotify(
+        [server],
+        { regions: [], minPlayers: 1, map: "" },
+        {},
+        1_000_000,
+      ),
+    ).toEqual([]);
+  });
+
+  it("requests Notification permission only on click, persists prefs, polls every 25s, and focuses/highlights card without auto-launching steam://", async () => {
     const harness = loadServerNotifyHarness({
       initialPermission: "default",
       requestPermissionResult: "granted",
@@ -524,14 +570,12 @@ describe("server-notify.js matching, cooldown, permission & click behavior", () 
     expect(saved.enabled).toBe(true);
     expect(saved.minPlayers).toBe(1);
 
-    // Clicking the notification focuses, scrolls, highlights card, and triggers steam://connect
+    // Clicking the notification focuses window and highlights card without immediately launching steam://
     harness.notificationsCreated[0]!.onclick?.({ preventDefault: vi.fn() });
     expect(harness.focusMock).toHaveBeenCalledTimes(1);
     expect(harness.cardEu.scrollIntoView).toHaveBeenCalledTimes(1);
     expect(harness.cardEu.classList.contains("wf-notify-highlight")).toBe(true);
-    expect(harness.assignMock).toHaveBeenCalledWith(
-      "steam://connect/172.237.100.92:44400",
-    );
+    expect(harness.assignMock).not.toHaveBeenCalled();
 
     // Second poll immediately after must NOT re-notify (5-minute cooldown)
     harness.triggerPollTick();
@@ -540,7 +584,7 @@ describe("server-notify.js matching, cooldown, permission & click behavior", () 
     expect(harness.notificationsCreated).toHaveLength(1);
   });
 
-  it("skips polling while tab is hidden and does not request permission on page load", async () => {
+  it("continues polling while tab is hidden and does not request permission on page load", async () => {
     const harness = loadServerNotifyHarness({
       initialPermission: "granted",
       hidden: true,
@@ -571,20 +615,15 @@ describe("server-notify.js matching, cooldown, permission & click behavior", () 
       },
     });
 
-    expect(harness.requestPermissionMock).not.toHaveBeenCalled();
-    expect(harness.fetchMock).not.toHaveBeenCalled();
-
-    // Interval tick while hidden should not poll
-    harness.triggerPollTick();
-    await new Promise((r) => setTimeout(r, 10));
-    expect(harness.fetchMock).not.toHaveBeenCalled();
-
-    // Restoring visibility triggers immediate poll
-    harness.documentMock.hidden = false;
-    await harness.documentMock.dispatchVisibilityChange();
     await new Promise((r) => setTimeout(r, 15));
+    expect(harness.requestPermissionMock).not.toHaveBeenCalled();
     expect(harness.fetchMock).toHaveBeenCalledTimes(1);
     expect(harness.notificationsCreated).toHaveLength(1);
+
+    // Interval tick while hidden MUST still poll (so backgrounded tabs receive alerts)
+    harness.triggerPollTick();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(harness.fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

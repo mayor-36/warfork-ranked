@@ -105,6 +105,7 @@ vi.mock("../src/lib/playerProfileHelpers.js", () => ({
 const {
   authorizeCompetitionManage,
   authorizeHostConsole,
+  redirectManage,
   verifyManageFormCsrf,
 } = await import("../src/lib/competitions/manageAuth.js");
 
@@ -1637,5 +1638,42 @@ describe("Chunk 6: strict CSP compliance for organizer & admin templates and JS"
       expect(content, `${rel}: new Function`).not.toContain("new Function");
       expect(content, `${rel}: .style.`).not.toMatch(/\.style\./);
     }
+  });
+});
+
+describe("redirectManage detail preservation and clamp", () => {
+  it("preserves trimmed detail in Location query string and clamps to 300 chars", () => {
+    const res = redirectManage("/competitions/manage", {
+      error: "invalid_input",
+      detail: "  Slug must be lowercase alphanumeric.  ",
+    });
+    expect(res.status).toBe(303);
+    const loc = new URL(res.headers.get("Location")!, "https://warforkranked.com");
+    expect(loc.pathname).toBe("/competitions/manage");
+    expect(loc.searchParams.get("error")).toBe("invalid_input");
+    expect(loc.searchParams.get("detail")).toBe("Slug must be lowercase alphanumeric.");
+
+    const longDetail = "x".repeat(450);
+    const clampedRes = redirectManage("/competitions/winter-eu-1/manage", {
+      tab: "bracket",
+      error: "invalid_input",
+      detail: longDetail,
+    });
+    const clampedLoc = new URL(
+      clampedRes.headers.get("Location")!,
+      "https://warforkranked.com",
+    );
+    expect(clampedLoc.searchParams.get("tab")).toBe("bracket");
+    expect(clampedLoc.searchParams.get("detail")).toHaveLength(300);
+
+    const emptyDetailRes = redirectManage("/competitions/manage", {
+      notice: "settings_saved",
+      detail: "   ",
+    });
+    const emptyLoc = new URL(
+      emptyDetailRes.headers.get("Location")!,
+      "https://warforkranked.com",
+    );
+    expect(emptyLoc.searchParams.has("detail")).toBe(false);
   });
 });

@@ -387,6 +387,49 @@ describe("Achievement catalog & evaluator", () => {
     expect(pacifistIds.has("pacifist_victory")).toBe(true);
   });
 
+  it("formats negative-score achievements with colon spacing instead of double hyphens", () => {
+    const base = baseContext();
+    const negUntouchable = evaluatePlayerMatchAchievements(
+      baseContext({
+        player: { ...base.player, score: 4, deaths: 0, suicides: 0 },
+        opponent: { ...base.opponent, score: -1 },
+      }),
+    );
+    expect(
+      negUntouchable.find((c) => c.achievementId === "untouchable")?.detail,
+    ).toBe("Zero deaths in 4 : -1 win");
+
+    const negPhotoFinish = evaluatePlayerMatchAchievements(
+      baseContext({
+        player: { ...base.player, score: 0, deaths: 2, suicides: 0 },
+        opponent: { ...base.opponent, score: -1 },
+      }),
+    );
+    expect(
+      negPhotoFinish.find((c) => c.achievementId === "photo_finish")?.detail,
+    ).toBe("Won by 1 frag (0 : -1)");
+
+    const negNoMercy = evaluatePlayerMatchAchievements(
+      baseContext({
+        player: { ...base.player, score: 20, deaths: 1, suicides: 0 },
+        opponent: { ...base.opponent, score: -2 },
+      }),
+    );
+    expect(
+      negNoMercy.find((c) => c.achievementId === "no_mercy")?.detail,
+    ).toBe("Won by 22 frags (20 : -2)");
+
+    const posUntouchable = evaluatePlayerMatchAchievements(
+      baseContext({
+        player: { ...base.player, score: 12, deaths: 0, suicides: 0 },
+        opponent: { ...base.opponent, score: 3 },
+      }),
+    );
+    expect(
+      posUntouchable.find((c) => c.achievementId === "untouchable")?.detail,
+    ).toBe("Zero deaths in 12-3 win");
+  });
+
   it("selectBestAchievementTitle respects featuredAchievementId and falls back to highest tier", () => {
     expect(selectBestAchievementTitle([])).toBeNull();
     expect(
