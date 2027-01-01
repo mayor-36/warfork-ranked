@@ -15,12 +15,15 @@ import CountryFlag from "../../components/CountryFlag.astro";
 import LevelBadge from "../../components/LevelBadge.astro";
 import Pagination from "../../components/Pagination.astro";
 import RatingChart from "../../components/RatingChart.astro";
+import ScrollTable from "../../components/ScrollTable.astro";
 import SteamAvatar from "../../components/SteamAvatar.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import WeaponIcon from "../../components/WeaponIcon.astro";
 import { getDb } from "../../lib/db.js";
 import { getClipsForPlayer } from "../../lib/queries/clips.js";
 import {
+  getPlayerFrequentOpponents,
+  getPlayerHeadToHead,
   getPlayerProfile,
   resolveCanonicalSteamId,
 } from "../../lib/queries/players.js";
@@ -32,6 +35,7 @@ import {
   formatUtcDate,
   MAX_PAGE,
   parseIntParam,
+  sanitizeSearchQuery,
 } from "../../lib/format.js";
 
 const steamId = (Astro.params.steamId ?? "").trim();
@@ -40,6 +44,7 @@ const rawRegion = Astro.url.searchParams.get("region")?.trim().toLowerCase() ?? 
 const requestedRegion = isEnabledRegion(rawRegion) ? rawRegion : undefined;
 const rawMap = normalizeMapSlug(Astro.url.searchParams.get("map"));
 const requestedMap = rawMap.length > 0 ? rawMap : undefined;
+const rawVs = sanitizeSearchQuery(Astro.url.searchParams.get("vs"), 64);
 const page = parseIntParam(Astro.url.searchParams.get("page"), 1, 1, MAX_PAGE);
 const pageSize = 15;
 const offset = (page - 1) * pageSize;
@@ -53,8 +58,9 @@ if (isValidSteamId) {
   }
 }
 
+const db = getDb();
 const profile = isValidSteamId
-  ? await getPlayerProfile(getDb(), steamId, {
+  ? await getPlayerProfile(db, steamId, {
       gametype: "duel",
       region: requestedRegion,
       map: requestedMap,
@@ -63,7 +69,18 @@ const profile = isValidSteamId
     })
   : null;
 
-const playerClips = profile ? await getClipsForPlayer(getDb(), steamId, 8) : [];
+const [playerClips, frequentOpponents, h2h] = profile
+  ? await Promise.all([
+      getClipsForPlayer(db, steamId, 8),
+      getPlayerFrequentOpponents(db, steamId, 12),
+      rawVs
+        ? getPlayerHeadToHead(db, steamId, rawVs, {
+            gametype: "duel",
+            region: profile.activeRegion,
+          })
+        : Promise.resolve(null),
+    ])
+  : [[], [], null];
 
 if (!profile) {
   Astro.response.status = 404;
@@ -99,14 +116,40 @@ const pageTitle = profile ? profile.player.latestName : "Player Not Found";
 function buildProfileHref(
   targetRegion: string,
   targetMap: string = activeMap,
+  targetVs: string = rawVs,
 ): string {
   const next = new URLSearchParams();
   next.set("region", targetRegion);
   if (targetMap !== ALL_MAPS_SCOPE) {
     next.set("map", targetMap);
   }
+  if (targetVs) {
+    next.set("vs", targetVs);
+  }
   return `/players/${encodeURIComponent(steamId)}?${next.toString()}`;
 }
+
+type PlayerTabKey = "overview" | "matches" | "achievements" | "clips" | "h2h";
+const rawTab = Astro.url.searchParams.get("tab")?.trim().toLowerCase() ?? "";
+function resolveInitialTab(
+  tabParam: string,
+  vsParam: string,
+  currentPage: number,
+): PlayerTabKey {
+  if (
+    tabParam === "overview" ||
+    tabParam === "matches" ||
+    tabParam === "achievements" ||
+    tabParam === "clips" ||
+    tabParam === "h2h"
+  ) {
+    return tabParam;
+  }
+  if (vsParam) return "h2h";
+  if (currentPage > 1) return "matches";
+  return "overview";
+}
+const initialTab: PlayerTabKey = resolveInitialTab(rawTab, rawVs, page);
 
 const mapRatingBySlug = new Map(
   (profile?.mapRatings ?? []).map((mr) => [mr.mapName, mr] as const),
@@ -148,17 +191,23 @@ const tierClassMap = {
         </p>
       </section>
     ) : (
-      <div class="space-y-6">
-        <div class="text-dim tabular-mono flex items-center gap-2 text-sm">
-          <a
-            href={`/leaderboard?region=${encodeURIComponent(profile.activeRegion)}${isMapView ? `&map=${encodeURIComponent(activeMap)}` : ""}`}
-            class="text-muted hover:text-fork"
-          >
-            leaderboard
-          </a>
-          <span>/</span>
-          <span class="text-ink">{profile.player.steamId}</span>
-        </div>
+      <div class="min-w-0 space-y-6">
+        <nav aria-label="Breadcrumb" class="text-dim tabular-mono text-sm">
+          <ol class="flex flex-wrap items-center gap-2">
+            <li>
+              <a
+                href={`/leaderboard?region=${encodeURIComponent(profile.activeRegion)}${isMapView ? `&map=${encodeURIComponent(activeMap)}` : ""}`}
+                class="text-muted hover:text-fork"
+              >
+                Leaderboard
+              </a>
+            </li>
+            <li aria-hidden="true">/</li>
+            <li aria-current="page" class="text-ink font-medium">
+              <WarforkName raw={profile.player.latestNameRaw} />
+            </li>
+          </ol>
+        </nav>
 
         {/* Unified Player Header & Active Region/Map Stat Strip */}
         <section class="border-border bg-surface border">
@@ -166,7 +215,7 @@ const tierClassMap = {
           <div
             class="flex flex-col justify-between gap-4 px-5 py-4 lg:flex-row lg:items-center"
           >
-            <div class="space-y-1.5">
+            <div class="min-w-0 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2.5">
                 <SteamAvatar
                   hash={profile.player.steamAvatarHash}
@@ -206,19 +255,19 @@ const tierClassMap = {
                   </span>
                 )}
                 {activeRating?.isProvisional && (
-                  <span
-                    class="text-war tabular-mono text-sm font-medium"
-                    title={`Fewer than ${provisionalThreshold} ranked Duel matches in ${activeScopeLabel}`}
+                  <abbr
+                    class="text-war tabular-mono text-sm font-medium no-underline"
+                    title={`Provisional: fewer than ${provisionalThreshold} ranked Duel matches in ${activeScopeLabel}`}
                   >
                     [provisional]
-                  </span>
+                  </abbr>
                 )}
                 <a
                   data-own-profile-edit
                   data-profile-steam-id={profile.player.steamId}
                   hidden
                   href="/profile"
-                  class="border-fork/60 bg-canvas text-fork hover:bg-fork/10 tabular-mono border px-2 py-0.5 text-xs font-medium no-underline hover:no-underline"
+                  class="border-fork/60 bg-canvas text-fork hover:bg-fork/10 wf-touch-target tabular-mono border px-2.5 py-0.5 text-xs font-medium no-underline hover:no-underline"
                 >
                   Edit Profile
                 </a>
@@ -227,7 +276,7 @@ const tierClassMap = {
                 <span>{profile.player.steamId}</span>
                 {profile.linkedAccounts.length > 0 && (
                   <>
-                    <span>·</span>
+                    <span aria-hidden="true">·</span>
                     <a
                       href="#linked-accounts"
                       class="border-fork/50 bg-fork/10 text-fork hover:bg-fork/20 border px-1.5 py-0.5 text-xs font-medium no-underline hover:no-underline"
@@ -237,19 +286,19 @@ const tierClassMap = {
                     </a>
                   </>
                 )}
-                <span>·</span>
+                <span aria-hidden="true">·</span>
                 <span>first seen {formatUtcDate(profile.player.firstSeenAt)}</span>
-                <span>·</span>
+                <span aria-hidden="true">·</span>
                 <span>last seen {formatUtcDate(profile.player.lastSeenAt)}</span>
-                <span>·</span>
+                <span aria-hidden="true">·</span>
                 <span class="inline-flex items-center gap-2">
                   <a
                     href={`https://steamcommunity.com/profiles/${encodeURIComponent(profile.player.steamId)}`}
                     target="_blank"
                     rel="noopener noreferrer ugc nofollow"
                     title="Steam Profile"
-                    aria-label="Steam Profile"
-                    class="text-muted hover:text-ink inline-flex items-center gap-1 text-xs no-underline hover:no-underline"
+                    aria-label="Steam Profile (opens in new tab)"
+                    class="text-muted hover:text-ink wf-touch-target inline-flex items-center gap-1 text-xs no-underline hover:no-underline"
                   >
                     <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                       <path d="M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658a3.387 3.387 0 0 1 1.912-.59c.064 0 .127.003.19.008l2.861-4.142V8.91a4.528 4.528 0 0 1 4.524-4.524 4.528 4.528 0 0 1 4.524 4.524 4.528 4.528 0 0 1-4.524 4.524h-.105l-4.076 2.911c0 .052.004.105.004.159 0 1.875-1.515 3.396-3.39 3.396a3.406 3.406 0 0 1-3.362-2.898L.453 15.075A11.98 11.98 0 0 0 11.979 24c6.627 0 12-5.373 12-12s-5.373-12-12-12z" />
@@ -262,8 +311,8 @@ const tierClassMap = {
                       target="_blank"
                       rel="noopener noreferrer ugc nofollow"
                       title={`Twitch: ${profile.player.twitchHandle}`}
-                      aria-label="Twitch Channel"
-                      class="text-muted hover:text-fork inline-flex items-center gap-1 text-xs no-underline hover:no-underline"
+                      aria-label="Twitch Channel (opens in new tab)"
+                      class="text-muted hover:text-fork wf-touch-target inline-flex items-center gap-1 text-xs no-underline hover:no-underline"
                     >
                       <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                         <path d="M11.571 4.714h1.715v5.143H11.57zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714Z" />
@@ -277,8 +326,8 @@ const tierClassMap = {
                       target="_blank"
                       rel="noopener noreferrer ugc nofollow"
                       title="YouTube Channel"
-                      aria-label="YouTube Channel"
-                      class="text-muted hover:text-war inline-flex items-center gap-1 text-xs no-underline hover:no-underline"
+                      aria-label="YouTube Channel (opens in new tab)"
+                      class="text-muted hover:text-war wf-touch-target inline-flex items-center gap-1 text-xs no-underline hover:no-underline"
                     >
                       <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                         <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z" />
@@ -290,10 +339,11 @@ const tierClassMap = {
               </div>
             </div>
 
+            {/* 2x2 mobile stat grid using clean gap-px bg-border dividers */}
             <dl
-              class="border-border grid grid-cols-2 divide-y border-t pt-3 sm:grid-cols-4 sm:divide-x sm:divide-y-0 lg:border-t-0 lg:pt-0"
+              class="bg-border border-border grid shrink-0 grid-cols-2 gap-px border-t sm:grid-cols-4 sm:gap-0 sm:divide-x sm:divide-border sm:bg-transparent lg:border-t-0"
             >
-              <div class="py-1.5 pr-4 sm:py-0 sm:px-4">
+              <div class="bg-surface px-3 py-2.5 sm:px-4 sm:py-0">
                 <dt class="text-muted text-xs uppercase tracking-wider">
                   {activeScopeLabel} Rating
                 </dt>
@@ -307,27 +357,27 @@ const tierClassMap = {
                 </dd>
               </div>
 
-              <div class="py-1.5 pl-4 sm:py-0 sm:px-4">
+              <div class="bg-surface px-3 py-2.5 sm:px-4 sm:py-0">
                 <dt class="text-muted text-xs uppercase tracking-wider">
-                  OpenSkill μ ± σ
+                  OpenSkill <span class="normal-case">μ ± σ</span>
                 </dt>
-                <dd class="tabular-mono text-ink mt-0.5 text-lg font-semibold">
+                <dd class="tabular-mono text-ink mt-0.5 text-lg font-semibold whitespace-nowrap">
                   {activeRating
                     ? `${activeRating.mu.toFixed(2)} ± ${activeRating.sigma.toFixed(2)}`
                     : "—"}
                 </dd>
-                <dd class="tabular-mono text-dim text-xs">
+                <dd class="tabular-mono text-dim text-xs whitespace-nowrap">
                   {activeRating
                     ? `ord ${activeRating.ordinal.toFixed(2)}`
                     : "25.00 ± 8.33"}
                 </dd>
               </div>
 
-              <div class="py-1.5 pr-4 sm:py-0 sm:px-4">
+              <div class="bg-surface px-3 py-2.5 sm:px-4 sm:py-0">
                 <dt class="text-muted text-xs uppercase tracking-wider">
                   {activeScopeLabel} W-L-D
                 </dt>
-                <dd class="tabular-mono mt-0.5 text-lg font-semibold">
+                <dd class="tabular-mono mt-0.5 text-lg font-semibold whitespace-nowrap">
                   {activeRating ? (
                     <>
                       <span class="text-positive">{activeRating.wins}</span>
@@ -345,7 +395,7 @@ const tierClassMap = {
                 </dd>
               </div>
 
-              <div class="py-1.5 pl-4 sm:py-0 sm:pl-4">
+              <div class="bg-surface px-3 py-2.5 sm:px-4 sm:py-0">
                 <dt class="text-muted text-xs uppercase tracking-wider">
                   Win Rate
                 </dt>
@@ -366,708 +416,835 @@ const tierClassMap = {
           </div>
         </section>
 
-        {/* Regional Ratings Selector (pure SSR, strictly per-region) */}
-        <section aria-labelledby="regional-ratings-heading" class="space-y-2">
-          <div class="flex flex-wrap items-baseline justify-between gap-2">
-            <h2
-              id="regional-ratings-heading"
-              class="text-muted text-sm font-semibold tracking-wider uppercase"
+        {/* Sticky Section Tabs */}
+        <div data-player-tabs-root class="min-w-0 space-y-6">
+          <div class="bg-canvas/95 sticky top-0 z-20 -mx-1 px-1 pt-1">
+            <div
+              role="tablist"
+              aria-label="Player profile sections"
+              class="wf-tablist border-border border-b"
             >
-              Regional Ratings
-            </h2>
-            <span class="text-dim tabular-mono text-xs">
-              Separate per-region OpenSkill pools · no global rating
-            </span>
+              <button
+                type="button"
+                role="tab"
+                id="tab-overview"
+                data-player-tab="overview"
+                aria-selected={initialTab === "overview" ? "true" : "false"}
+                class="wf-tab wf-touch-target"
+              >
+                Overview &amp; Maps
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-matches"
+                data-player-tab="matches"
+                aria-selected={initialTab === "matches" ? "true" : "false"}
+                class="wf-tab wf-touch-target"
+              >
+                Matches ({profile.matches.total})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-achievements"
+                data-player-tab="achievements"
+                aria-selected={initialTab === "achievements" ? "true" : "false"}
+                class="wf-tab wf-touch-target"
+              >
+                Achievements ({profile.achievements.unlockedCount}/{profile.achievements.totalCount})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-clips"
+                data-player-tab="clips"
+                aria-selected={initialTab === "clips" ? "true" : "false"}
+                class="wf-tab wf-touch-target"
+              >
+                Clips ({playerClips.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-h2h"
+                data-player-tab="h2h"
+                aria-selected={initialTab === "h2h" ? "true" : "false"}
+                class="wf-tab wf-touch-target"
+              >
+                Head-to-Head
+              </button>
+            </div>
           </div>
 
-          {profile.regionalRatings.length === 0 ? (
-            <div class="border-border bg-surface text-muted border px-4 py-4 text-sm">
-              No regional ranked Duel ratings recorded yet.
-            </div>
-          ) : (
-            <nav
-              aria-label="Player regional ratings"
-              class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3"
-            >
-              {profile.regionalRatings.map((regional) => {
-                const isSelected = regional.region === profile.activeRegion;
-                const label = getRegionLabel(regional.region);
-                return (
+          {/* Tab Panel 1: Overview & Maps */}
+          <div
+            role="tabpanel"
+            id="overview"
+            data-player-panel="overview"
+            aria-labelledby="tab-overview"
+            tabindex={initialTab === "overview" ? "0" : undefined}
+            hidden={initialTab === "overview" ? undefined : "until-found"}
+          >
+            <div class="min-w-0 space-y-6">
+              {/* Regional Ratings Selector (pure SSR, strictly per-region) */}
+              <section aria-labelledby="regional-ratings-heading" class="space-y-2">
+                <div class="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2
+                    id="regional-ratings-heading"
+                    class="text-muted text-sm font-semibold tracking-wider uppercase"
+                  >
+                    Regional Ratings
+                  </h2>
+                  <span class="text-dim tabular-mono text-xs">
+                    Separate per-region OpenSkill pools · no global rating
+                  </span>
+                </div>
+
+                {profile.regionalRatings.length === 0 ? (
+                  <div class="border-border bg-surface text-muted border px-4 py-4 text-sm">
+                    No regional ranked Duel ratings recorded yet.
+                  </div>
+                ) : (
+                  <nav
+                    aria-label="Player regional ratings"
+                    class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3"
+                  >
+                    {profile.regionalRatings.map((regional) => {
+                      const isSelected = regional.region === profile.activeRegion;
+                      const label = getRegionLabel(regional.region);
+                      return (
+                        <a
+                          href={buildProfileHref(regional.region, activeMap)}
+                          aria-current={isSelected ? "page" : undefined}
+                          class:list={[
+                            "block border p-3.5 no-underline transition-colors hover:no-underline",
+                            isSelected
+                              ? "border-fork bg-surface-alt"
+                              : "border-border bg-surface hover:border-border-strong hover:bg-surface-hover",
+                          ]}
+                        >
+                          <div class="flex items-center justify-between gap-2">
+                            <span
+                              class:list={[
+                                "tabular-mono text-sm font-semibold",
+                                isSelected ? "text-fork" : "text-ink",
+                              ]}
+                            >
+                              {label}
+                            </span>
+                            <div class="flex items-center gap-1.5">
+                              {regional.isProvisional && (
+                                <abbr
+                                  class="text-war tabular-mono text-xs no-underline"
+                                  title={`Provisional: ${regional.matchesPlayed} of 5 ranked matches played in ${label}`}
+                                >
+                                  [prov]
+                                </abbr>
+                              )}
+                              {isSelected && (
+                                <span class="text-fork tabular-mono text-[11px] uppercase">
+                                  viewing
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div class="mt-2 flex items-baseline justify-between gap-2">
+                            <span class="tabular-mono text-ink text-2xl font-bold">
+                              {regional.displayRating}
+                            </span>
+                            <span
+                              class="tabular-mono text-muted text-xs"
+                              title={`μ = ${regional.mu.toFixed(2)}, σ = ${regional.sigma.toFixed(2)}`}
+                            >
+                              ±{regional.sigma.toFixed(2)}
+                            </span>
+                          </div>
+
+                          <div class="tabular-mono text-muted mt-1.5 flex items-center justify-between text-xs">
+                            <span>
+                              <span class="text-positive">{regional.wins}</span>-
+                              <span class="text-negative">{regional.losses}</span>-
+                              <span>{regional.draws}</span>
+                              <span class="text-dim ml-1.5">
+                                ({regional.matchesPlayed} ranked)
+                              </span>
+                            </span>
+                            <span class="text-dim">
+                              {formatUtcDate(regional.lastMatchAt)}
+                            </span>
+                          </div>
+                        </a>
+                      );
+                    })}
+                  </nav>
+                )}
+              </section>
+
+              {/* Map Scope Selector for Active Region */}
+              <section aria-labelledby="map-scope-heading" class="space-y-2">
+                <div class="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2
+                    id="map-scope-heading"
+                    class="text-muted text-sm font-semibold tracking-wider uppercase"
+                  >
+                    Map Pool · {activeRegionLabel}
+                  </h2>
                   <a
-                    href={buildProfileHref(regional.region, activeMap)}
-                    aria-current={isSelected ? "page" : undefined}
+                    href={`/leaderboard?region=${encodeURIComponent(profile.activeRegion)}${isMapView ? `&map=${encodeURIComponent(activeMap)}` : ""}`}
+                    class="text-muted hover:text-fork tabular-mono text-xs"
+                  >
+                    {activeScopeLabel} leaderboard &rarr;
+                  </a>
+                </div>
+                <nav
+                  aria-label="Player map rating scope"
+                  class="border-border bg-surface flex flex-wrap items-center gap-1.5 border p-2"
+                >
+                  <a
+                    href={buildProfileHref(profile.activeRegion, ALL_MAPS_SCOPE)}
+                    aria-current={!isMapView ? "page" : undefined}
                     class:list={[
-                      "block border p-3.5 no-underline transition-colors hover:no-underline",
-                      isSelected
-                        ? "border-fork bg-surface-alt"
-                        : "border-border bg-surface hover:border-border-strong hover:bg-surface-hover",
+                      "tabular-mono wf-touch-target border px-2.5 py-1 text-xs no-underline transition-colors hover:no-underline",
+                      !isMapView
+                        ? "border-fork bg-surface-alt text-fork font-semibold"
+                        : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
                     ]}
                   >
-                    <div class="flex items-center justify-between gap-2">
-                      <span
-                        class:list={[
-                          "tabular-mono text-sm font-semibold",
-                          isSelected ? "text-fork" : "text-ink",
-                        ]}
-                      >
-                        {label}
-                      </span>
-                      <div class="flex items-center gap-1.5">
-                        {regional.isProvisional && (
-                          <span
-                            class="text-war tabular-mono text-xs"
-                            title={`${regional.matchesPlayed} of 5 ranked matches played in ${label}`}
-                          >
-                            [prov]
-                          </span>
-                        )}
-                        {isSelected && (
-                          <span class="text-fork tabular-mono text-[11px] uppercase">
-                            viewing
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div class="mt-2 flex items-baseline justify-between gap-2">
-                      <span class="tabular-mono text-ink text-2xl font-bold">
-                        {regional.displayRating}
-                      </span>
-                      <span
-                        class="tabular-mono text-muted text-xs"
-                        title={`μ = ${regional.mu.toFixed(2)}, σ = ${regional.sigma.toFixed(2)}`}
-                      >
-                        ±{regional.sigma.toFixed(2)}
-                      </span>
-                    </div>
-
-                    <div class="tabular-mono text-muted mt-1.5 flex items-center justify-between text-xs">
-                      <span>
-                        <span class="text-positive">{regional.wins}</span>-
-                        <span class="text-negative">{regional.losses}</span>-
-                        <span>{regional.draws}</span>
-                        <span class="text-dim ml-1.5">
-                          ({regional.matchesPlayed} ranked)
-                        </span>
-                      </span>
-                      <span class="text-dim">
-                        {formatUtcDate(regional.lastMatchAt)}
-                      </span>
-                    </div>
+                    All Maps
                   </a>
-                );
-              })}
-            </nav>
-          )}
-        </section>
+                  {profile.registeredMaps.map((m) => {
+                    const isSelected = m.slug === activeMap;
+                    const mr = mapRatingBySlug.get(m.slug);
+                    return (
+                      <a
+                        href={buildProfileHref(profile.activeRegion, m.slug)}
+                        aria-current={isSelected ? "page" : undefined}
+                        class:list={[
+                          "tabular-mono wf-touch-target border px-2.5 py-1 text-xs no-underline transition-colors hover:no-underline",
+                          isSelected
+                            ? "border-fork bg-surface-alt text-fork font-semibold"
+                            : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
+                        ]}
+                        title={
+                          mr
+                            ? `${m.slug}: ${mr.displayRating} (${mr.matchesPlayed} ranked)`
+                            : `No ranked matches on ${m.slug} in ${activeRegionLabel}`
+                        }
+                      >
+                        <span>{m.slug}</span>
+                        {mr && (
+                          <span class={isSelected ? "text-fork/80 ml-1" : "text-dim ml-1"}>
+                            {mr.displayRating}
+                          </span>
+                        )}
+                      </a>
+                    );
+                  })}
+                </nav>
+              </section>
 
-        {/* Map Scope Selector for Active Region */}
-        <section aria-labelledby="map-scope-heading" class="space-y-2">
-          <div class="flex flex-wrap items-baseline justify-between gap-2">
-            <h2
-              id="map-scope-heading"
-              class="text-muted text-sm font-semibold tracking-wider uppercase"
-            >
-              Map Pool · {activeRegionLabel}
-            </h2>
-            <a
-              href={`/leaderboard?region=${encodeURIComponent(profile.activeRegion)}${isMapView ? `&map=${encodeURIComponent(activeMap)}` : ""}`}
-              class="text-muted hover:text-fork tabular-mono text-xs"
-            >
-              {activeScopeLabel} leaderboard &rarr;
-            </a>
+              {/* Rating Progression SVG */}
+              <section class="min-w-0 space-y-2">
+                <div class="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                    Rating History · {activeScopeLabel}
+                  </h2>
+                  <span class="text-dim tabular-mono text-sm">
+                    {profile.ratingHistory.length} ranked{" "}
+                    {profile.ratingHistory.length === 1 ? "match" : "matches"} in{" "}
+                    {activeScopeLabel}
+                  </span>
+                </div>
+                <div class="border-border bg-surface min-w-0 border p-3">
+                  <RatingChart
+                    points={profile.ratingHistory}
+                    uid={`${profile.player.steamId}-${profile.activeRegion}-${activeMap}`}
+                  />
+                </div>
+              </section>
+
+              {/* Per-Map Win Rate & Ratings + Known Aliases */}
+              <div class="grid gap-6 lg:grid-cols-12">
+                <section class="min-w-0 space-y-2 lg:col-span-7">
+                  <div class="flex items-baseline justify-between gap-2">
+                    <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                      Maps
+                    </h2>
+                    <span class="text-dim tabular-mono text-xs">
+                      {activeRegionLabel} ratings
+                    </span>
+                  </div>
+                  <div class="border-border bg-surface overflow-hidden border">
+                    {profile.mapStats.length === 0 ? (
+                      <div class="text-muted px-4 py-4 text-xs">
+                        No Duel maps played yet.
+                      </div>
+                    ) : (
+                      <ScrollTable label="Per-map ratings and win rates">
+                        <table class="wf-table">
+                          <thead>
+                            <tr>
+                              <th scope="col" class="text-left">Map</th>
+                              <th scope="col" class="text-right">Rating</th>
+                              <th scope="col" class="text-right">Played</th>
+                              <th scope="col" class="text-right">W-L-D</th>
+                              <th scope="col" class="text-right">Win %</th>
+                              <th scope="col" class="text-right">Ladder</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {profile.mapStats.map((m) => {
+                              const isActiveMapRow = m.mapName === activeMap;
+                              const mapHref = m.isRegistered
+                                ? buildProfileHref(profile.activeRegion, m.mapName)
+                                : `/matches?map=${encodeURIComponent(m.mapName)}&player=${encodeURIComponent(profile.player.steamId)}`;
+                              return (
+                                <tr class={isActiveMapRow ? "bg-surface-alt" : undefined}>
+                                  <td class="tabular-mono text-sm font-medium">
+                                    <a
+                                      href={mapHref}
+                                      class:list={[
+                                        "no-underline hover:underline",
+                                        isActiveMapRow
+                                          ? "text-fork font-semibold"
+                                          : "text-ink hover:text-fork",
+                                      ]}
+                                    >
+                                      {m.mapName}
+                                    </a>
+                                  </td>
+                                  <td class="tabular-mono text-right text-sm whitespace-nowrap">
+                                    {m.rating ? (
+                                      <>
+                                        <span class="text-ink font-semibold">
+                                          {m.rating.displayRating}
+                                        </span>
+                                        {m.rating.isProvisional && (
+                                          <abbr
+                                            class="text-war ml-1 text-xs no-underline"
+                                            title={`Provisional: ${m.rating.matchesPlayed} of 3 ranked matches played in ${activeRegionLabel} on ${m.mapName}`}
+                                          >
+                                            [prov]
+                                          </abbr>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <span class="text-dim">—</span>
+                                    )}
+                                  </td>
+                                  <td class="tabular-mono text-muted text-right text-sm">
+                                    {m.matchesPlayed}
+                                  </td>
+                                  <td class="tabular-mono text-muted text-right text-sm whitespace-nowrap">
+                                    <span class="text-positive">{m.wins}</span>-<span
+                                      class="text-negative"
+                                    >{m.losses}</span>-<span>{m.draws}</span>
+                                  </td>
+                                  <td class="tabular-mono text-ink text-right text-sm font-medium">
+                                    {formatPercent(m.wins, m.matchesPlayed, 1)}
+                                  </td>
+                                  <td class="tabular-mono text-right text-xs whitespace-nowrap">
+                                    {m.isRegistered ? (
+                                      <a
+                                        href={`/leaderboard?region=${encodeURIComponent(profile.activeRegion)}&map=${encodeURIComponent(m.mapName)}`}
+                                        class="text-muted hover:text-fork no-underline hover:underline"
+                                      >
+                                        rank &rarr;
+                                      </a>
+                                    ) : (
+                                      <span class="text-dim">—</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </ScrollTable>
+                    )}
+                  </div>
+                </section>
+
+                <div class="min-w-0 space-y-6 lg:col-span-5">
+                  <section class="min-w-0 space-y-2">
+                    <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                      Aliases
+                    </h2>
+                    <div class="border-border bg-surface overflow-hidden border">
+                      {profile.aliases.length === 0 ? (
+                        <div class="text-muted px-4 py-4 text-xs">
+                          No aliases recorded.
+                        </div>
+                      ) : (
+                        <ScrollTable label="Known player aliases">
+                          <table class="wf-table">
+                            <thead>
+                              <tr>
+                                <th scope="col" class="text-left">Name</th>
+                                <th scope="col" class="text-right">Last Used</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {profile.aliases.map((alias) => (
+                                <tr>
+                                  <td class="max-w-[220px] truncate font-medium">
+                                    <WarforkName raw={alias.nameRaw} />
+                                  </td>
+                                  <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
+                                    {formatUtcDate(alias.lastUsedAt)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </ScrollTable>
+                      )}
+                    </div>
+                  </section>
+
+                  {profile.linkedAccounts.length > 0 && (
+                    <section id="linked-accounts" class="min-w-0 space-y-2">
+                      <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                        Linked Steam Accounts
+                      </h2>
+                      <div class="border-border bg-surface overflow-hidden border">
+                        <ScrollTable label="Linked Steam accounts">
+                          <table class="wf-table">
+                            <thead>
+                              <tr>
+                                <th scope="col" class="text-left">Merged SteamID64</th>
+                                <th scope="col" class="text-right">Linked</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {profile.linkedAccounts.map((acc) => (
+                                <tr>
+                                  <td class="text-xs">
+                                    <a
+                                      href={`https://steamcommunity.com/profiles/${encodeURIComponent(acc.steamId)}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer ugc nofollow"
+                                      class="tabular-mono text-fork hover:underline"
+                                    >
+                                      {acc.steamId}
+                                    </a>
+                                    {acc.lastName && (
+                                      <div class="text-muted truncate text-[11px]">
+                                        {acc.lastName}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                                    {formatUtcDate(acc.linkedAt)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </ScrollTable>
+                      </div>
+                    </section>
+                  )}
+                </div>
+              </div>
+
+              {/* Lifetime Weapon Accuracy & Damage */}
+              <section class="min-w-0 space-y-2">
+                <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                  Lifetime Weapons
+                </h2>
+                <div class="border-border bg-surface overflow-hidden border">
+                  <ScrollTable label="Lifetime weapon accuracy and damage">
+                    <table class="wf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col" class="text-left">Weapon</th>
+                          <th scope="col" class="text-right">Accuracy</th>
+                          <th scope="col" class="text-right">Hits / Shots</th>
+                          <th scope="col" class="text-right">Damage</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {profile.weaponStats.map((w) => (
+                          <tr>
+                            <td class="whitespace-nowrap">
+                              <span class="inline-flex items-center gap-2.5 align-middle">
+                                <WeaponIcon weaponKey={w.key} name={w.name} />
+                                <span class="text-ink text-[0.95rem]">{w.name}</span>
+                              </span>
+                            </td>
+                            <td class="tabular-mono text-ink text-right font-medium">
+                              {w.shots > 0 ? `${(w.accuracy * 100).toFixed(0)}%` : "—"}
+                            </td>
+                            <td class="tabular-mono text-muted text-right text-sm">
+                              {w.shots > 0
+                                ? `${w.hits.toLocaleString("en-US")} / ${w.shots.toLocaleString("en-US")}`
+                                : "—"}
+                            </td>
+                            <td class="tabular-mono text-ink text-right text-sm">
+                              {w.damage > 0 ? w.damage.toLocaleString("en-US") : "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </ScrollTable>
+                </div>
+              </section>
+            </div>
           </div>
-          <nav
-            aria-label="Player map rating scope"
-            class="border-border bg-surface flex flex-wrap items-center gap-1.5 border p-2"
+
+          {/* Tab Panel 2: Match History */}
+          <div
+            role="tabpanel"
+            id="matches"
+            data-player-panel="matches"
+            aria-labelledby="tab-matches"
+            tabindex={initialTab === "matches" ? "0" : undefined}
+            hidden={initialTab === "matches" ? undefined : "until-found"}
           >
-            <a
-              href={buildProfileHref(profile.activeRegion, ALL_MAPS_SCOPE)}
-              aria-current={!isMapView ? "page" : undefined}
-              class:list={[
-                "tabular-mono border px-2.5 py-1 text-xs no-underline transition-colors hover:no-underline",
-                !isMapView
-                  ? "border-fork bg-surface-alt text-fork font-semibold"
-                  : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
-              ]}
-            >
-              All Maps
-            </a>
-            {profile.registeredMaps.map((m) => {
-              const isSelected = m.slug === activeMap;
-              const mr = mapRatingBySlug.get(m.slug);
-              return (
-                <a
-                  href={buildProfileHref(profile.activeRegion, m.slug)}
-                  aria-current={isSelected ? "page" : undefined}
-                  class:list={[
-                    "tabular-mono border px-2.5 py-1 text-xs no-underline transition-colors hover:no-underline",
-                    isSelected
-                      ? "border-fork bg-surface-alt text-fork font-semibold"
-                      : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
-                  ]}
-                  title={
-                    mr
-                      ? `${m.slug}: ${mr.displayRating} (${mr.matchesPlayed} ranked)`
-                      : `No ranked matches on ${m.slug} in ${activeRegionLabel}`
-                  }
-                >
-                  <span>{m.slug}</span>
-                  {mr && (
-                    <span class={isSelected ? "text-fork/80 ml-1" : "text-dim ml-1"}>
-                      {mr.displayRating}
+            <section class="min-w-0 space-y-2">
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <div class="flex flex-wrap items-baseline gap-2.5">
+                  <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                    Match History
+                  </h2>
+                  {isMapView && (
+                    <span class="border-border bg-surface text-fork tabular-mono border px-2 py-0.5 text-xs">
+                      {activeScopeLabel}
                     </span>
                   )}
-                </a>
-              );
-            })}
-          </nav>
-        </section>
-
-        {/* Rating Progression SVG (scoped strictly to activeRegion + activeMap) */}
-        <section class="space-y-2">
-          <div class="flex items-baseline justify-between gap-2">
-            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-              Rating History · {activeScopeLabel}
-            </h2>
-            <span class="text-dim tabular-mono text-sm">
-              {profile.ratingHistory.length} ranked{" "}
-              {profile.ratingHistory.length === 1 ? "match" : "matches"} in{" "}
-              {activeScopeLabel}
-            </span>
-          </div>
-          <div class="border-border bg-surface border p-3">
-            <RatingChart points={profile.ratingHistory} />
-          </div>
-        </section>
-
-        {/* Per-Map Win Rate & Ratings + Known Aliases */}
-        <div class="grid gap-6 lg:grid-cols-12">
-          <section class="space-y-2 lg:col-span-7">
-            <div class="flex items-baseline justify-between gap-2">
-              <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-                Maps
-              </h2>
-              <span class="text-dim tabular-mono text-xs">
-                {activeRegionLabel} ratings
-              </span>
-            </div>
-            <div class="border-border bg-surface overflow-hidden border">
-              {profile.mapStats.length === 0 ? (
-                <div class="text-muted px-4 py-4 text-xs">
-                  No Duel maps played yet.
+                  {isMapView && (
+                    <a
+                      href={buildProfileHref(profile.activeRegion, ALL_MAPS_SCOPE)}
+                      class="text-muted hover:text-fork tabular-mono text-xs"
+                    >
+                      Show all maps
+                    </a>
+                  )}
                 </div>
-              ) : (
-                <div class="overflow-x-auto">
-                  <table class="wf-table">
-                    <thead>
-                      <tr>
-                        <th class="text-left">Map</th>
-                        <th class="text-right">Rating</th>
-                        <th class="text-right">Played</th>
-                        <th class="text-right">W-L-D</th>
-                        <th class="text-right">Win %</th>
-                        <th class="text-right">Ladder</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {profile.mapStats.map((m) => {
-                        const isActiveMapRow = m.mapName === activeMap;
-                        const mapHref = m.isRegistered
-                          ? buildProfileHref(profile.activeRegion, m.mapName)
-                          : `/matches?map=${encodeURIComponent(m.mapName)}&player=${encodeURIComponent(profile.player.steamId)}`;
-                        return (
-                          <tr class={isActiveMapRow ? "bg-surface-alt" : undefined}>
-                            <td class="tabular-mono text-sm font-medium">
-                              <a
-                                href={mapHref}
+                <span class="tabular-mono text-dim text-sm">
+                  {profile.matches.total} total
+                </span>
+              </div>
+
+              <div class="border-border bg-surface overflow-hidden border">
+                {profile.matches.items.length === 0 ? (
+                  <div class="text-muted px-4 py-5 text-center text-xs">
+                    {isMapView
+                      ? `No Duel matches recorded on ${activeMap} in ${activeRegionLabel}.`
+                      : "No Duel matches recorded for this player."}
+                  </div>
+                ) : (
+                  <ScrollTable label="Player match history">
+                    <table class="wf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col" class="w-12 text-left">Res</th>
+                          <th scope="col" class="text-left">Opponent</th>
+                          <th scope="col" class="text-center">Score</th>
+                          <th scope="col" class="text-left">Region</th>
+                          <th scope="col" class="text-left">Map</th>
+                          <th scope="col" class="text-right">Rating</th>
+                          <th scope="col" class="text-right">Time</th>
+                          <th scope="col" class="text-right">Date</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {profile.matches.items.map((m) => (
+                          <tr>
+                            <td class="tabular-mono text-sm font-bold">
+                              <abbr
+                                title={
+                                  m.outcome === "win"
+                                    ? "Win"
+                                    : m.outcome === "loss"
+                                      ? "Loss"
+                                      : "Draw"
+                                }
                                 class:list={[
-                                  "no-underline hover:underline",
-                                  isActiveMapRow
-                                    ? "text-fork font-semibold"
-                                    : "text-ink hover:text-fork",
+                                  "no-underline",
+                                  m.outcome === "win"
+                                    ? "text-positive"
+                                    : m.outcome === "loss"
+                                      ? "text-negative"
+                                      : "text-muted",
                                 ]}
+                              >
+                                <span class="sr-only">
+                                  {m.outcome === "win"
+                                    ? "Win"
+                                    : m.outcome === "loss"
+                                      ? "Loss"
+                                      : "Draw"}
+                                </span>
+                                <span aria-hidden="true">
+                                  {m.outcome === "win"
+                                    ? "W"
+                                    : m.outcome === "loss"
+                                      ? "L"
+                                      : "D"}
+                                </span>
+                              </abbr>
+                            </td>
+                            <td>
+                              {m.opponent ? (
+                                m.opponent.steamId && !m.opponent.profileHidden ? (
+                                  <a
+                                    href={`/players/${m.opponent.steamId}?region=${encodeURIComponent(m.region)}`}
+                                    class="wf-name-link font-medium no-underline hover:underline"
+                                  >
+                                    <WarforkName raw={m.opponent.nameRaw} />
+                                  </a>
+                                ) : (
+                                  <span>
+                                    <WarforkName raw={m.opponent.nameRaw} />
+                                    {m.opponent.isBot && (
+                                      <span class="text-dim tabular-mono ml-1 text-xs">
+                                        [bot]
+                                      </span>
+                                    )}
+                                  </span>
+                                )
+                              ) : (
+                                <span class="text-dim">—</span>
+                              )}
+                            </td>
+                            <td class="text-center">
+                              <a
+                                href={`/matches/${m.matchId}`}
+                                class="border-border bg-canvas hover:border-fork tabular-mono inline-block border px-1.5 py-0.5 text-sm font-semibold no-underline hover:no-underline"
+                              >
+                                <span
+                                  class={
+                                    m.outcome === "win"
+                                      ? "text-positive"
+                                      : m.outcome === "loss"
+                                        ? "text-negative"
+                                        : "text-ink"
+                                  }
+                                >
+                                  {m.playerScore}
+                                </span>
+                                <span class="text-dim mx-1">:</span>
+                                <span class="text-ink">
+                                  {m.opponentScore ?? "—"}
+                                </span>
+                              </a>
+                            </td>
+                            <td class="tabular-mono text-xs whitespace-nowrap">
+                              <a
+                                href={`/players/${encodeURIComponent(profile.player.steamId)}?region=${encodeURIComponent(m.region)}`}
+                                class="border-border bg-canvas text-fork hover:border-fork inline-block border px-1.5 py-0.5 font-medium no-underline hover:no-underline"
+                              >
+                                {getRegionLabel(m.region)}
+                              </a>
+                            </td>
+                            <td class="tabular-mono text-sm">
+                              <a
+                                href={`/matches?map=${encodeURIComponent(m.mapName.toLowerCase())}`}
+                                class="text-ink hover:text-fork no-underline hover:underline"
                               >
                                 {m.mapName}
                               </a>
                             </td>
                             <td class="tabular-mono text-right text-sm whitespace-nowrap">
-                              {m.rating ? (
+                              {m.ratingDelta ? (
                                 <>
-                                  <span class="text-ink font-semibold">
-                                    {m.rating.displayRating}
+                                  <span class="text-ink">
+                                    {m.ratingDelta.displayAfter}
+                                  </span>{" "}
+                                  <span
+                                    class:list={[
+                                      "font-semibold",
+                                      m.ratingDelta.displayDelta > 0
+                                        ? "text-positive"
+                                        : m.ratingDelta.displayDelta < 0
+                                          ? "text-negative"
+                                          : "text-muted",
+                                    ]}
+                                  >
+                                    ({formatDelta(m.ratingDelta.displayDelta)})
                                   </span>
-                                  {m.rating.isProvisional && (
-                                    <span
-                                      class="text-war ml-1 text-xs"
-                                      title={`${m.rating.matchesPlayed} of 3 ranked matches played in ${activeRegionLabel} on ${m.mapName}`}
-                                    >
-                                      [prov]
-                                    </span>
-                                  )}
                                 </>
                               ) : (
-                                <span class="text-dim">—</span>
-                              )}
-                            </td>
-                            <td class="tabular-mono text-muted text-right text-sm">
-                              {m.matchesPlayed}
-                            </td>
-                            <td class="tabular-mono text-muted text-right text-sm">
-                              <span class="text-positive">{m.wins}</span>-<span
-                                class="text-negative"
-                              >{m.losses}</span>-<span>{m.draws}</span>
-                            </td>
-                            <td class="tabular-mono text-ink text-right text-sm font-medium">
-                              {formatPercent(m.wins, m.matchesPlayed, 1)}
-                            </td>
-                            <td class="tabular-mono text-right text-xs whitespace-nowrap">
-                              {m.isRegistered ? (
-                                <a
-                                  href={`/leaderboard?region=${encodeURIComponent(profile.activeRegion)}&map=${encodeURIComponent(m.mapName)}`}
-                                  class="text-muted hover:text-fork no-underline hover:underline"
+                                <span
+                                  class="text-dim"
+                                  title={formatUnrankedReason(m.unrankedReason)}
                                 >
-                                  rank &rarr;
-                                </a>
-                              ) : (
-                                <span class="text-dim">—</span>
+                                  unranked
+                                </span>
                               )}
+                            </td>
+                            <td class="tabular-mono text-muted text-right text-sm whitespace-nowrap">
+                              {formatDuration(m.durationSeconds)}
+                              {m.overtimeSeconds > 0 ? " OT" : ""}
+                              {m.forfeit ? " FF" : ""}
+                            </td>
+                            <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
+                              <a
+                                href={`/matches/${m.matchId}`}
+                                class="text-dim hover:text-fork no-underline hover:underline"
+                              >
+                                {formatUtcDate(m.endedAt)}
+                              </a>
                             </td>
                           </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </section>
-
-          <div class="space-y-6 lg:col-span-5">
-            <section class="space-y-2">
-              <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-                Aliases
-              </h2>
-              <div class="border-border bg-surface overflow-hidden border">
-                {profile.aliases.length === 0 ? (
-                  <div class="text-muted px-4 py-4 text-xs">
-                    No aliases recorded.
-                  </div>
-                ) : (
-                  <table class="wf-table">
-                    <thead>
-                      <tr>
-                        <th class="text-left">Name</th>
-                        <th class="text-right">Last Used</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {profile.aliases.map((alias) => (
-                        <tr>
-                          <td class="max-w-[220px] truncate font-medium">
-                            <WarforkName raw={alias.nameRaw} />
-                          </td>
-                          <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
-                            {formatUtcDate(alias.lastUsedAt)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                        ))}
+                      </tbody>
+                    </table>
+                  </ScrollTable>
                 )}
               </div>
+
+              <Pagination
+                basePath={`/players/${encodeURIComponent(profile.player.steamId)}`}
+                currentPage={page}
+                totalItems={profile.matches.total}
+                pageSize={pageSize}
+                unitLabel="matches"
+                queryParams={{
+                  region: requestedRegion,
+                  map: isMapView ? activeMap : undefined,
+                  vs: rawVs || undefined,
+                  tab: "matches",
+                }}
+              />
             </section>
+          </div>
 
-            {profile.linkedAccounts.length > 0 && (
-              <section id="linked-accounts" class="space-y-2">
-                <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-                  Linked Steam Accounts
-                </h2>
-                <div class="border-border bg-surface overflow-hidden border">
-                  <table class="wf-table">
-                    <thead>
-                      <tr>
-                        <th class="text-left">Merged SteamID64</th>
-                        <th class="text-right">Linked</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {profile.linkedAccounts.map((acc) => (
-                        <tr>
-                          <td class="text-xs">
-                            <a
-                              href={`https://steamcommunity.com/profiles/${encodeURIComponent(acc.steamId)}`}
-                              target="_blank"
-                              rel="noopener noreferrer ugc nofollow"
-                              class="tabular-mono text-fork hover:underline"
-                            >
-                              {acc.steamId}
-                            </a>
-                            {acc.lastName && (
-                              <div class="text-muted truncate text-[11px]">
-                                {acc.lastName}
-                              </div>
-                            )}
-                          </td>
-                          <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
-                            {formatUtcDate(acc.linkedAt)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+          {/* Tab Panel 3: Achievements & Milestones */}
+          <div
+            role="tabpanel"
+            id="achievements"
+            data-player-panel="achievements"
+            aria-labelledby="tab-achievements"
+            tabindex={initialTab === "achievements" ? "0" : undefined}
+            hidden={initialTab === "achievements" ? undefined : "until-found"}
+          >
+            <section aria-labelledby="achievements-heading" class="min-w-0 space-y-5">
+              <div class="space-y-2">
+                <div class="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2
+                    id="achievements-heading"
+                    class="text-muted text-sm font-semibold tracking-wider uppercase"
+                  >
+                    Achievements
+                  </h2>
+                  <span class="text-ink tabular-mono text-sm font-semibold">
+                    {profile.achievements.unlockedCount} / {profile.achievements.totalCount} unlocked
+                  </span>
                 </div>
-              </section>
-            )}
-          </div>
-        </div>
-
-        {/* Lifetime Weapon Accuracy & Damage */}
-        <section class="space-y-2">
-          <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-            Lifetime Weapons
-          </h2>
-          <div class="border-border bg-surface overflow-hidden border">
-            <div class="overflow-x-auto">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">Weapon</th>
-                    <th class="text-right">Accuracy</th>
-                    <th class="text-right">Hits / Shots</th>
-                    <th class="text-right">Damage</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {profile.weaponStats.map((w) => (
-                    <tr>
-                      <td class="whitespace-nowrap">
-                        <span class="inline-flex items-center gap-2.5 align-middle">
-                          <WeaponIcon weaponKey={w.key} name={w.name} />
-                          <span class="text-ink text-[0.95rem]">{w.name}</span>
-                        </span>
-                      </td>
-                      <td class="tabular-mono text-ink text-right font-medium">
-                        {w.shots > 0 ? `${(w.accuracy * 100).toFixed(0)}%` : "—"}
-                      </td>
-                      <td class="tabular-mono text-muted text-right text-sm">
-                        {w.shots > 0
-                          ? `${w.hits.toLocaleString("en-US")} / ${w.shots.toLocaleString("en-US")}`
-                          : "—"}
-                      </td>
-                      <td class="tabular-mono text-ink text-right text-sm">
-                        {w.damage > 0 ? w.damage.toLocaleString("en-US") : "—"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
-
-        {/* Match History */}
-        <section class="space-y-2">
-          <div class="flex flex-wrap items-baseline justify-between gap-2">
-            <div class="flex flex-wrap items-baseline gap-2.5">
-              <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-                Match History
-              </h2>
-              {isMapView && (
-                <span class="border-border bg-surface text-fork tabular-mono border px-2 py-0.5 text-xs">
-                  {activeScopeLabel}
-                </span>
-              )}
-              {isMapView && (
-                <a
-                  href={buildProfileHref(profile.activeRegion, ALL_MAPS_SCOPE)}
-                  class="text-muted hover:text-fork tabular-mono text-xs"
-                >
-                  Show all maps
-                </a>
-              )}
-            </div>
-            <span class="tabular-mono text-dim text-sm">
-              {profile.matches.total} total
-            </span>
-          </div>
-
-          <div class="border-border bg-surface overflow-hidden border">
-            {profile.matches.items.length === 0 ? (
-              <div class="text-muted px-4 py-5 text-center text-xs">
-                {isMapView
-                  ? `No Duel matches recorded on ${activeMap} in ${activeRegionLabel}.`
-                  : "No Duel matches recorded for this player."}
+                <progress
+                  class="wf-progress"
+                  value={profile.achievements.unlockedCount}
+                  max={profile.achievements.totalCount}
+                  aria-label={`Player achievements unlocked: ${profile.achievements.unlockedCount} of ${profile.achievements.totalCount}`}
+                />
               </div>
-            ) : (
-              <div class="overflow-x-auto">
-                <table class="wf-table">
-                  <thead>
-                    <tr>
-                      <th class="w-12 text-left">Res</th>
-                      <th class="text-left">Opponent</th>
-                      <th class="text-center">Score</th>
-                      <th class="text-left">Region</th>
-                      <th class="text-left">Map</th>
-                      <th class="text-right">Rating</th>
-                      <th class="text-right">Time</th>
-                      <th class="text-right">Date</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {profile.matches.items.map((m) => (
-                      <tr>
-                        <td class="tabular-mono text-sm font-bold">
-                          <span
-                            class={
-                              m.outcome === "win"
-                                ? "text-positive"
-                                : m.outcome === "loss"
-                                  ? "text-negative"
-                                  : "text-muted"
-                            }
-                          >
-                            {m.outcome === "win"
-                              ? "W"
-                              : m.outcome === "loss"
-                                ? "L"
-                                : "D"}
-                          </span>
-                        </td>
-                        <td>
-                          {m.opponent ? (
-                            m.opponent.steamId && !m.opponent.profileHidden ? (
-                              <a
-                                href={`/players/${m.opponent.steamId}?region=${encodeURIComponent(m.region)}`}
-                                class="font-medium no-underline hover:underline"
-                              >
-                                <WarforkName raw={m.opponent.nameRaw} />
-                              </a>
-                            ) : (
-                              <span>
-                                <WarforkName raw={m.opponent.nameRaw} />
-                                {m.opponent.isBot && (
-                                  <span class="text-dim tabular-mono ml-1 text-xs">
-                                    [bot]
-                                  </span>
-                                )}
-                              </span>
-                            )
-                          ) : (
-                            <span class="text-dim">—</span>
-                          )}
-                        </td>
-                        <td class="text-center">
-                          <a
-                            href={`/matches/${m.matchId}`}
-                            class="border-border bg-canvas hover:border-fork tabular-mono inline-block border px-1.5 py-0.5 text-sm font-semibold no-underline hover:no-underline"
-                          >
-                            <span
-                              class={
-                                m.outcome === "win"
-                                  ? "text-positive"
-                                  : m.outcome === "loss"
-                                    ? "text-negative"
-                                    : "text-ink"
-                              }
-                            >
-                              {m.playerScore}
-                            </span>
-                            <span class="text-dim mx-1">:</span>
-                            <span class="text-ink">
-                              {m.opponentScore ?? "—"}
-                            </span>
-                          </a>
-                        </td>
-                        <td class="tabular-mono text-xs whitespace-nowrap">
-                          <a
-                            href={`/players/${encodeURIComponent(profile.player.steamId)}?region=${encodeURIComponent(m.region)}`}
-                            class="border-border bg-canvas text-fork hover:border-fork inline-block border px-1.5 py-0.5 font-medium no-underline hover:no-underline"
-                          >
-                            {getRegionLabel(m.region)}
-                          </a>
-                        </td>
-                        <td class="tabular-mono text-sm">
-                          <a
-                            href={`/matches?map=${encodeURIComponent(m.mapName.toLowerCase())}`}
-                            class="text-ink hover:text-fork no-underline hover:underline"
-                          >
-                            {m.mapName}
-                          </a>
-                        </td>
-                        <td class="tabular-mono text-right text-sm whitespace-nowrap">
-                          {m.ratingDelta ? (
-                            <>
-                              <span class="text-ink">
-                                {m.ratingDelta.displayAfter}
-                              </span>{" "}
-                              <span
-                                class:list={[
-                                  "font-semibold",
-                                  m.ratingDelta.displayDelta > 0
-                                    ? "text-positive"
-                                    : m.ratingDelta.displayDelta < 0
-                                      ? "text-negative"
-                                      : "text-muted",
-                                ]}
-                              >
-                                ({formatDelta(m.ratingDelta.displayDelta)})
-                              </span>
-                            </>
-                          ) : (
-                            <span
-                              class="text-dim"
-                              title={formatUnrankedReason(m.unrankedReason)}
-                            >
-                              unranked
-                            </span>
-                          )}
-                        </td>
-                        <td class="tabular-mono text-muted text-right text-sm whitespace-nowrap">
-                          {formatDuration(m.durationSeconds)}
-                          {m.overtimeSeconds > 0 ? " OT" : ""}
-                          {m.forfeit ? " FF" : ""}
-                        </td>
-                        <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
-                          <a
-                            href={`/matches/${m.matchId}`}
-                            class="text-dim hover:text-fork no-underline hover:underline"
-                          >
-                            {formatUtcDate(m.endedAt)}
-                          </a>
-                        </td>
-                      </tr>
+
+              {profile.achievements.showcase.length > 0 && (
+                <div class="space-y-2">
+                  <h3 class="text-muted text-xs font-semibold tracking-wider uppercase">
+                    Trophy Showcase
+                  </h3>
+                  <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    {profile.achievements.showcase.map((ach) => (
+                      <AchievementBadge achievement={ach} />
                     ))}
-                  </tbody>
-                </table>
+                  </div>
+                </div>
+              )}
+
+              <div class="space-y-2">
+                <h3 class="text-muted text-xs font-semibold tracking-wider uppercase">
+                  Progressive Milestones
+                </h3>
+                <div class="grid gap-3 md:grid-cols-2">
+                  {profile.achievements.seriesProgress.map((series) => {
+                    const maxTarget =
+                      series.tiers[series.tiers.length - 1]?.target ?? 1;
+                    return (
+                      <div class="border-border bg-surface space-y-2.5 border p-4">
+                        <div class="flex items-baseline justify-between gap-2">
+                          <span class="text-ink text-sm font-semibold">
+                            {series.label}
+                          </span>
+                          <span class="tabular-mono text-fork text-xs font-semibold">
+                            {series.currentValue}
+                            {series.nextTarget !== null
+                              ? ` / ${series.nextTarget} ${series.unit}`
+                              : ` ${series.unit} (max)`}
+                          </span>
+                        </div>
+                        <progress
+                          class="wf-progress wf-progress-inset"
+                          value={Math.min(series.currentValue, maxTarget)}
+                          max={maxTarget}
+                          aria-label={`${series.label} milestone progress: ${series.currentValue} of ${maxTarget} ${series.unit}`}
+                        />
+                        <div class="flex flex-wrap gap-1.5">
+                          {series.tiers.map((tier) => (
+                            <span
+                              class:list={[
+                                "tabular-mono border px-1.5 py-0.5 text-[11px]",
+                                tier.unlocked
+                                  ? tierClassMap[tier.tier]
+                                  : "border-border bg-canvas text-dim",
+                              ]}
+                            >
+                              {tier.name} ({tier.target})
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            )}
-          </div>
 
-          <Pagination
-            basePath={`/players/${encodeURIComponent(profile.player.steamId)}`}
-            currentPage={page}
-            totalItems={profile.matches.total}
-            pageSize={pageSize}
-            queryParams={{
-              region: requestedRegion,
-              map: isMapView ? activeMap : undefined,
-            }}
-          />
-        </section>
-
-        {/* Achievements & Milestones */}
-        <section aria-labelledby="achievements-heading" class="space-y-5">
-          <div class="space-y-2">
-            <div class="flex flex-wrap items-baseline justify-between gap-2">
-              <h2
-                id="achievements-heading"
-                class="text-muted text-sm font-semibold tracking-wider uppercase"
-              >
-                Achievements
-              </h2>
-              <span class="text-ink tabular-mono text-sm font-semibold">
-                {profile.achievements.unlockedCount} / {profile.achievements.totalCount} unlocked
-              </span>
-            </div>
-            <progress
-              class="wf-progress"
-              value={profile.achievements.unlockedCount}
-              max={profile.achievements.totalCount}
-            />
-          </div>
-
-          {profile.achievements.showcase.length > 0 && (
-            <div class="space-y-2">
-              <h3 class="text-muted text-xs font-semibold tracking-wider uppercase">
-                Trophy Showcase
-              </h3>
-              <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                {profile.achievements.showcase.map((ach) => (
-                  <AchievementBadge achievement={ach} />
+              <div class="space-y-3">
+                {achievementGroups.map((group) => (
+                  <details
+                    class="border-border bg-surface border"
+                    open={group.unlockedCount > 0}
+                  >
+                    <summary class="hover:bg-surface-hover flex cursor-pointer items-center justify-between gap-2 px-4 py-2.5 text-sm select-none">
+                      <span class="text-ink font-semibold">
+                        {group.label}
+                        <span class="text-muted ml-2 text-xs font-normal">
+                          {group.description}
+                        </span>
+                      </span>
+                      <span class="tabular-mono text-fork shrink-0 text-xs font-semibold">
+                        {group.unlockedCount} / {group.items.length}
+                      </span>
+                    </summary>
+                    <div class="border-border grid gap-3 border-t p-4 sm:grid-cols-2 lg:grid-cols-3">
+                      {group.items.map((ach) => (
+                        <AchievementBadge achievement={ach} />
+                      ))}
+                    </div>
+                  </details>
                 ))}
               </div>
-            </div>
-          )}
-
-          <div class="space-y-2">
-            <h3 class="text-muted text-xs font-semibold tracking-wider uppercase">
-              Progressive Milestones
-            </h3>
-            <div class="grid gap-3 md:grid-cols-2">
-              {profile.achievements.seriesProgress.map((series) => {
-                const maxTarget =
-                  series.tiers[series.tiers.length - 1]?.target ?? 1;
-                return (
-                  <div class="border-border bg-surface space-y-2.5 border p-4">
-                    <div class="flex items-baseline justify-between gap-2">
-                      <span class="text-ink text-sm font-semibold">
-                        {series.label}
-                      </span>
-                      <span class="tabular-mono text-fork text-xs font-semibold">
-                        {series.currentValue}
-                        {series.nextTarget !== null
-                          ? ` / ${series.nextTarget} ${series.unit}`
-                          : ` ${series.unit} (max)`}
-                      </span>
-                    </div>
-                    <progress
-                      class="wf-progress wf-progress-inset"
-                      value={Math.min(series.currentValue, maxTarget)}
-                      max={maxTarget}
-                    />
-                    <div class="flex flex-wrap gap-1.5">
-                      {series.tiers.map((tier) => (
-                        <span
-                          class:list={[
-                            "tabular-mono border px-1.5 py-0.5 text-[11px]",
-                            tier.unlocked
-                              ? tierClassMap[tier.tier]
-                              : "border-border bg-canvas text-dim",
-                          ]}
-                        >
-                          {tier.name} ({tier.target})
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            </section>
           </div>
 
-          <div class="space-y-3">
-            {achievementGroups.map((group) => (
-              <details
-                class="border-border bg-surface border"
-                open={group.unlockedCount > 0}
-              >
-                <summary class="hover:bg-surface-hover flex cursor-pointer items-center justify-between gap-2 px-4 py-2.5 text-sm select-none">
-                  <span class="text-ink font-semibold">
-                    {group.label}
-                    <span class="text-muted ml-2 text-xs font-normal">
-                      {group.description}
-                    </span>
-                  </span>
-                  <span class="tabular-mono text-fork shrink-0 text-xs font-semibold">
-                    {group.unlockedCount} / {group.items.length}
-                  </span>
-                </summary>
-                <div class="border-border grid gap-3 border-t p-4 sm:grid-cols-2 lg:grid-cols-3">
-                  {group.items.map((ach) => (
-                    <AchievementBadge achievement={ach} />
-                  ))}
-                </div>
-              </details>
-            ))}
-          </div>
-        </section>
-
-        {
-          playerClips.length > 0 && (
-            <section class="space-y-3">
+          {/* Tab Panel 4: Recent Clips */}
+          <div
+            role="tabpanel"
+            id="clips"
+            data-player-panel="clips"
+            aria-labelledby="tab-clips"
+            tabindex={initialTab === "clips" ? "0" : undefined}
+            hidden={initialTab === "clips" ? undefined : "until-found"}
+          >
+            <section class="min-w-0 space-y-3">
               <div class="flex items-center justify-between gap-2">
-                <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
                   Recent Clips
                 </h2>
                 <a
@@ -1077,15 +1254,352 @@ const tierClassMap = {
                   View all &rarr;
                 </a>
               </div>
-              <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                {playerClips.map((clip) => (
-                  <ClipCard clip={clip} compact={true} />
-                ))}
-              </div>
+              {playerClips.length === 0 ? (
+                <div class="border-border bg-surface text-muted border px-4 py-6 text-center text-sm">
+                  No highlight clips recorded for this player yet.
+                </div>
+              ) : (
+                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                  {playerClips.map((clip) => (
+                    <ClipCard clip={clip} compact={true} />
+                  ))}
+                </div>
+              )}
             </section>
-          )
-        }
+          </div>
+
+          {/* Tab Panel 5: Head-to-Head (?vs=<steamId>) */}
+          <div
+            role="tabpanel"
+            id="h2h"
+            data-player-panel="h2h"
+            aria-labelledby="tab-h2h"
+            tabindex={initialTab === "h2h" ? "0" : undefined}
+            hidden={initialTab === "h2h" ? undefined : "until-found"}
+          >
+            <section class="min-w-0 space-y-4">
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                  Head-to-Head Comparison
+                </h2>
+                <span class="text-dim tabular-mono text-xs">
+                  Compare all-time duel record against another player
+                </span>
+              </div>
+
+              <form
+                method="get"
+                action={`/players/${encodeURIComponent(steamId)}#h2h`}
+                class="border-border bg-surface space-y-3 border p-4"
+              >
+                <input type="hidden" name="region" value={profile.activeRegion} />
+                {isMapView && <input type="hidden" name="map" value={activeMap} />}
+
+                <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
+                  <div class="min-w-0 flex-1">
+                    <label
+                      for="h2h-vs-input"
+                      class="text-muted block text-xs font-medium uppercase tracking-wider"
+                    >
+                      Opponent SteamID64 or Name
+                    </label>
+                    <input
+                      id="h2h-vs-input"
+                      name="vs"
+                      type="search"
+                      value={rawVs}
+                      list="h2h-opponents-list"
+                      placeholder="Enter SteamID64 or player name..."
+                      class="wf-control bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-2.5 py-2 text-sm focus:outline-none"
+                    />
+                    {frequentOpponents.length > 0 && (
+                      <datalist id="h2h-opponents-list">
+                        {frequentOpponents.map((opp) => (
+                          <option value={opp.steamId}>
+                            {opp.nameClean} ({opp.matches} duels)
+                          </option>
+                        ))}
+                      </datalist>
+                    )}
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-semibold"
+                    >
+                      Compare
+                    </button>
+                    {rawVs && (
+                      <a
+                        href={`${buildProfileHref(profile.activeRegion, activeMap, "")}#h2h`}
+                        class="text-muted hover:text-ink wf-touch-target px-2 py-1.5 text-sm no-underline hover:underline"
+                      >
+                        Clear
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                {frequentOpponents.length > 0 && (
+                  <div class="border-border/70 flex flex-wrap items-center gap-1.5 border-t pt-2.5 text-xs">
+                    <span class="text-dim mr-1">Frequent opponents:</span>
+                    {frequentOpponents.slice(0, 8).map((opp) => {
+                      const isCurrentOpp = h2h?.opponent.steamId === opp.steamId;
+                      return (
+                        <a
+                          href={`${buildProfileHref(profile.activeRegion, activeMap, opp.steamId)}#h2h`}
+                          class:list={[
+                            "wf-touch-target border px-2 py-0.5 no-underline transition-colors hover:no-underline",
+                            isCurrentOpp
+                              ? "border-fork bg-surface-alt text-fork font-semibold"
+                              : "border-border bg-canvas text-muted hover:border-fork/60 hover:text-ink",
+                          ]}
+                        >
+                          <WarforkName raw={opp.nameRaw} />
+                          <span class="text-dim tabular-mono ml-1">
+                            ({opp.matches})
+                          </span>
+                        </a>
+                      );
+                    })}
+                  </div>
+                )}
+              </form>
+
+              {rawVs && !h2h && (
+                <div class="border-border bg-surface text-muted border px-4 py-5 text-sm">
+                  No player matched{" "}
+                  <code class="tabular-mono text-fork">{rawVs}</code> (or that
+                  profile is unavailable).
+                </div>
+              )}
+
+              {h2h && (
+                <div class="space-y-4">
+                  {/* H2H Summary Card */}
+                  <div class="border-border bg-surface border p-4">
+                    <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                      <div class="flex flex-wrap items-center gap-2.5">
+                        <SteamAvatar
+                          hash={h2h.opponent.steamAvatarHash}
+                          name={h2h.opponent.nameClean}
+                          size="md"
+                        />
+                        <CountryFlag code={h2h.opponent.countryCode} />
+                        <div>
+                          <div class="text-dim text-xs uppercase tracking-wider">
+                            Opponent
+                          </div>
+                          <a
+                            href={`/players/${encodeURIComponent(h2h.opponent.steamId)}?region=${encodeURIComponent(profile.activeRegion)}`}
+                            class="wf-name-link text-lg font-semibold no-underline hover:underline"
+                          >
+                            <WarforkName raw={h2h.opponent.nameRaw} />
+                          </a>
+                        </div>
+                      </div>
+
+                      <dl class="grid grid-cols-3 gap-4 text-center sm:text-right">
+                        <div>
+                          <dt class="text-muted text-xs uppercase">W-L-D</dt>
+                          <dd class="tabular-mono mt-0.5 text-lg font-bold">
+                            <span class="text-positive">{h2h.wins}</span>-
+                            <span class="text-negative">{h2h.losses}</span>-
+                            <span class="text-ink">{h2h.draws}</span>
+                          </dd>
+                        </div>
+                        <div>
+                          <dt class="text-muted text-xs uppercase">Score Total</dt>
+                          <dd class="tabular-mono text-ink mt-0.5 text-lg font-semibold">
+                            {h2h.totalPlayerScore} : {h2h.totalOpponentScore}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt class="text-muted text-xs uppercase">
+                            {getRegionLabel(h2h.region)} Delta
+                          </dt>
+                          <dd
+                            class:list={[
+                              "tabular-mono mt-0.5 text-lg font-semibold",
+                              h2h.ratingDelta !== null && h2h.ratingDelta > 0
+                                ? "text-positive"
+                                : h2h.ratingDelta !== null && h2h.ratingDelta < 0
+                                  ? "text-negative"
+                                  : "text-muted",
+                            ]}
+                          >
+                            {h2h.ratingDelta !== null
+                              ? formatDelta(h2h.ratingDelta)
+                              : "—"}
+                          </dd>
+                          <dd class="tabular-mono text-dim text-[11px]">
+                            {h2h.playerRating ?? "—"} vs{" "}
+                            {h2h.opponentRating ?? "—"}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+                  </div>
+
+                  {h2h.totalMatches === 0 ? (
+                    <div class="border-border bg-surface text-muted border px-4 py-6 text-center text-sm">
+                      No duel matches recorded between{" "}
+                      <WarforkName raw={profile.player.latestNameRaw} /> and{" "}
+                      <WarforkName raw={h2h.opponent.nameRaw} />.
+                    </div>
+                  ) : (
+                    <>
+                      {/* Per-Map H2H Breakdown */}
+                      <div class="border-border bg-surface overflow-hidden border">
+                        <div class="bg-surface-alt border-border border-b px-3.5 py-2 text-xs font-semibold uppercase tracking-wider text-muted">
+                          Per-Map Breakdown ({h2h.totalMatches}{" "}
+                          {h2h.totalMatches === 1 ? "duel" : "duels"})
+                        </div>
+                        <ScrollTable label="Head-to-head per-map breakdown">
+                          <table class="wf-table">
+                            <thead>
+                              <tr>
+                                <th scope="col" class="text-left">Map</th>
+                                <th scope="col" class="text-right">Played</th>
+                                <th scope="col" class="text-right">W-L-D</th>
+                                <th scope="col" class="text-right">Win %</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {h2h.byMap.map((bm) => (
+                                <tr>
+                                  <td class="tabular-mono text-ink font-medium">
+                                    {bm.mapName}
+                                  </td>
+                                  <td class="tabular-mono text-muted text-right">
+                                    {bm.matches}
+                                  </td>
+                                  <td class="tabular-mono text-right whitespace-nowrap">
+                                    <span class="text-positive">{bm.wins}</span>-
+                                    <span class="text-negative">{bm.losses}</span>-
+                                    <span class="text-ink">{bm.draws}</span>
+                                  </td>
+                                  <td class="tabular-mono text-ink text-right font-medium">
+                                    {formatPercent(bm.wins, bm.matches, 1)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </ScrollTable>
+                      </div>
+
+                      {/* Shared Match History */}
+                      <div class="border-border bg-surface overflow-hidden border">
+                        <div class="bg-surface-alt border-border border-b px-3.5 py-2 text-xs font-semibold uppercase tracking-wider text-muted">
+                          Shared Match History
+                        </div>
+                        <ScrollTable label="Head-to-head shared match history">
+                          <table class="wf-table">
+                            <thead>
+                              <tr>
+                                <th scope="col" class="w-12 text-left">Res</th>
+                                <th scope="col" class="text-center">Score</th>
+                                <th scope="col" class="text-left">Region</th>
+                                <th scope="col" class="text-left">Map</th>
+                                <th scope="col" class="text-right">Delta</th>
+                                <th scope="col" class="text-right">Time</th>
+                                <th scope="col" class="text-right">Date</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {h2h.matches.map((hm) => (
+                                <tr>
+                                  <td class="tabular-mono text-sm font-bold">
+                                    <span
+                                      class={
+                                        hm.outcome === "win"
+                                          ? "text-positive"
+                                          : hm.outcome === "loss"
+                                            ? "text-negative"
+                                            : "text-muted"
+                                      }
+                                    >
+                                      {hm.outcome === "win"
+                                        ? "W"
+                                        : hm.outcome === "loss"
+                                          ? "L"
+                                          : "D"}
+                                    </span>
+                                  </td>
+                                  <td class="text-center">
+                                    <a
+                                      href={`/matches/${hm.matchId}`}
+                                      class="border-border bg-canvas hover:border-fork tabular-mono inline-block border px-1.5 py-0.5 text-sm font-semibold no-underline hover:no-underline"
+                                    >
+                                      <span
+                                        class={
+                                          hm.outcome === "win"
+                                            ? "text-positive"
+                                            : hm.outcome === "loss"
+                                              ? "text-negative"
+                                              : "text-ink"
+                                        }
+                                      >
+                                        {hm.playerScore}
+                                      </span>
+                                      <span class="text-dim mx-1">:</span>
+                                      <span class="text-ink">
+                                        {hm.opponentScore}
+                                      </span>
+                                    </a>
+                                  </td>
+                                  <td class="tabular-mono text-xs">
+                                    {getRegionLabel(hm.region)}
+                                  </td>
+                                  <td class="tabular-mono text-sm">
+                                    {hm.mapName}
+                                  </td>
+                                  <td class="tabular-mono text-right text-sm">
+                                    {hm.playerRatingDelta !== null ? (
+                                      <span
+                                        class:list={[
+                                          "font-semibold",
+                                          hm.playerRatingDelta > 0
+                                            ? "text-positive"
+                                            : hm.playerRatingDelta < 0
+                                              ? "text-negative"
+                                              : "text-muted",
+                                        ]}
+                                      >
+                                        {formatDelta(hm.playerRatingDelta)}
+                                      </span>
+                                    ) : (
+                                      <span class="text-dim">unranked</span>
+                                    )}
+                                  </td>
+                                  <td class="tabular-mono text-muted text-right text-sm whitespace-nowrap">
+                                    {formatDuration(hm.durationSeconds)}
+                                    {hm.forfeit ? " FF" : ""}
+                                  </td>
+                                  <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
+                                    <a
+                                      href={`/matches/${hm.matchId}`}
+                                      class="text-dim hover:text-fork no-underline hover:underline"
+                                    >
+                                      {formatUtcDate(hm.endedAt)}
+                                    </a>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </ScrollTable>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
       </div>
     )
   }
+  {profile && <script src="/js/players-tabs.js" defer></script>}
 </BaseLayout>

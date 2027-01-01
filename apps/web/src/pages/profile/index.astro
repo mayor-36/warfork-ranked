@@ -25,6 +25,7 @@ import {
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import CountryFlag from "../../components/CountryFlag.astro";
+import ScrollTable from "../../components/ScrollTable.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import { formString } from "../../lib/admin/pageHelpers.js";
 import { getPlayerDb, withPlayerScope } from "../../lib/db.js";
@@ -36,9 +37,12 @@ import {
   loadActiveSlurMatcher,
 } from "../../lib/playerProfileHelpers.js";
 import {
+  mapProfileErrorCodeToField,
   mapProfileValidationErrorToCode,
   resolveProfileError,
   resolveProfileNotice,
+  type ProfileErrorCode,
+  type ProfileFieldKey,
 } from "../../lib/profileMessages.js";
 import {
   appendClearPlayerCookies,
@@ -69,190 +73,206 @@ if (!session) {
   return new Response(null, { status: 302, headers });
 }
 
+interface SubmittedProfileFields {
+  preferredNameRaw: string;
+  countryCode: string;
+  defaultRegion: string;
+  twitchInput: string;
+  youtubeInput: string;
+}
+
+let requestError: {
+  status: number;
+  title: string;
+  message: string;
+} | null = null;
+let validationErrorCode: ProfileErrorCode | null = null;
+let submittedFields: SubmittedProfileFields | null = null;
+
 if (Astro.request.method === "POST") {
-  let formData: FormData;
+  let formData: FormData | null = null;
   try {
     formData = await Astro.request.formData();
   } catch {
-    return new Response("Bad Request: Expected form-encoded body.", {
+    Astro.response.status = 400;
+    requestError = {
       status: 400,
-      headers: { "Cache-Control": "no-store, private" },
-    });
+      title: "Invalid Request",
+      message: "Bad Request: Expected form-encoded body.",
+    };
   }
 
-  if (!verifyPlayerCsrfToken(session, formString(formData, "_csrf"))) {
-    return new Response("Forbidden: Invalid CSRF token.", {
+  if (formData && !verifyPlayerCsrfToken(session, formString(formData, "_csrf"))) {
+    Astro.response.status = 403;
+    requestError = {
       status: 403,
-      headers: { "Cache-Control": "no-store, private" },
-    });
+      title: "Session Expired",
+      message: "Invalid or expired CSRF token. Reload your profile and try again.",
+    };
   }
 
-  const postResult = await withPlayerScope(playerDb, session.steamId, async (tx) => {
-    const activeBan = await getActivePlayerBan(tx, session.steamId);
-    if (activeBan) {
-      return { kind: "banned" as const };
-    }
+  if (formData && !requestError) {
+    const rawSubmitted: SubmittedProfileFields = {
+      preferredNameRaw: formString(formData, "preferredNameRaw"),
+      countryCode: formString(formData, "countryCode"),
+      defaultRegion: formString(formData, "defaultRegion"),
+      twitchInput: formString(formData, "twitchInput"),
+      youtubeInput: formString(formData, "youtubeInput"),
+    };
 
-    const locks = await getPlayerModerationLocks(tx, session.steamId);
-    if (locks.lockProfile) {
-      return { kind: "error" as const, code: "profile_locked" };
-    }
-
-    const existingRows = await tx
-      .select()
-      .from(playerProfiles)
-      .where(eq(playerProfiles.steamId, session.steamId))
-      .limit(1);
-    const slurMatcher = await loadActiveSlurMatcher(tx);
-
-    const existing = existingRows[0] ?? null;
-    const submittedPreferredRaw = formData.has("preferredNameRaw")
-      ? formString(formData, "preferredNameRaw")
-      : null;
-
-    if (locks.obscureName && submittedPreferredRaw !== null) {
-      const existingRaw = existing?.preferredNameRaw ?? "";
-      if (submittedPreferredRaw !== existingRaw) {
-        return { kind: "error" as const, code: "name_locked" };
+    const postResult = await withPlayerScope(playerDb, session.steamId, async (tx) => {
+      const activeBan = await getActivePlayerBan(tx, session.steamId);
+      if (activeBan) {
+        return { kind: "banned" as const };
       }
-    }
 
-    const submittedTwitch = formData.has("twitchInput")
-      ? formString(formData, "twitchInput")
-      : null;
-    const submittedYoutube = formData.has("youtubeInput")
-      ? formString(formData, "youtubeInput")
-      : null;
-
-    if (locks.lockSocials) {
-      if (
-        (submittedTwitch !== null &&
-          submittedTwitch !== (existing?.twitchHandle ?? "")) ||
-        (submittedYoutube !== null &&
-          submittedYoutube !== (existing?.youtubeUrl ?? ""))
-      ) {
-        return { kind: "error" as const, code: "socials_locked" };
+      const locks = await getPlayerModerationLocks(tx, session.steamId);
+      if (locks.lockProfile) {
+        return { kind: "error" as const, code: "profile_locked" as const };
       }
-    }
 
-    const parsed = playerProfileUpdateSchema.safeParse({
-      countryCode: formString(formData, "countryCode") || null,
-      preferredNameRaw: locks.obscureName
-        ? null
-        : (submittedPreferredRaw ?? null),
-      twitchInput: locks.lockSocials ? null : (submittedTwitch || null),
-      youtubeInput: locks.lockSocials ? null : (submittedYoutube || null),
-      defaultRegion: formString(formData, "defaultRegion") || null,
-    });
-
-    if (!parsed.success) {
-      const code = mapProfileValidationErrorToCode(
-        parsed.error.issues[0]?.path,
-      );
-      return { kind: "error" as const, code };
-    }
-
-    const data = parsed.data;
-    const { rules, allowlist } = slurMatcher;
-
-    if (
-      !locks.obscureName &&
-      data.preferredNameRaw !== null &&
-      data.preferredNameClean !== null &&
-      (containsSlur(data.preferredNameRaw, rules, allowlist) ||
-        containsSlur(data.preferredNameClean, rules, allowlist))
-    ) {
-      return { kind: "error" as const, code: "slur_name" };
-    }
-
-    if (
-      !locks.lockSocials &&
-      data.twitchHandle !== null &&
-      containsSlur(data.twitchHandle, rules, allowlist)
-    ) {
-      return { kind: "error" as const, code: "slur_twitch" };
-    }
-
-    if (
-      !locks.lockSocials &&
-      data.youtubeUrl !== null &&
-      containsSlur(extractYoutubeSlurCheckText(data.youtubeUrl), rules, allowlist)
-    ) {
-      return { kind: "error" as const, code: "slur_youtube" };
-    }
-
-    // M1: Reject preferred names that collide (after NFKC case-folding) with another player's
-    // latest in-game name or preferred display name.
-    if (!locks.obscureName && data.preferredNameClean !== null) {
-      const normalizedTarget = normalizeNameForComparison(
-        data.preferredNameClean,
-      );
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtext(${`profile_name:${normalizedTarget}`}))`,
-      );
-      const conflictingProfile = await tx
-        .select({ steamId: playerProfiles.steamId })
+      const existingRows = await tx
+        .select()
         .from(playerProfiles)
-        .where(
-          and(
-            ne(playerProfiles.steamId, session.steamId),
-            isNotNull(playerProfiles.preferredNameClean),
-            sql`lower(regexp_replace(btrim(normalize(${playerProfiles.preferredNameClean}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
-          ),
-        )
+        .where(eq(playerProfiles.steamId, session.steamId))
         .limit(1);
+      const slurMatcher = await loadActiveSlurMatcher(tx);
 
-      if (conflictingProfile.length > 0) {
-        return { kind: "error" as const, code: "name_taken" };
+      const existing = existingRows[0] ?? null;
+      const submittedPreferredRaw = formData.has("preferredNameRaw")
+        ? rawSubmitted.preferredNameRaw
+        : null;
+
+      if (locks.obscureName && submittedPreferredRaw !== null) {
+        const existingRaw = existing?.preferredNameRaw ?? "";
+        if (submittedPreferredRaw !== existingRaw) {
+          return { kind: "error" as const, code: "name_locked" as const };
+        }
       }
 
-      const conflictingPlayer = await tx
-        .select({ steamId: players.steamId })
-        .from(players)
-        .where(
-          and(
-            ne(players.steamId, session.steamId),
-            sql`lower(regexp_replace(btrim(normalize(${players.latestName}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
-          ),
-        )
-        .limit(1);
+      const submittedTwitch = formData.has("twitchInput")
+        ? rawSubmitted.twitchInput
+        : null;
+      const submittedYoutube = formData.has("youtubeInput")
+        ? rawSubmitted.youtubeInput
+        : null;
 
-      if (conflictingPlayer.length > 0) {
-        return { kind: "error" as const, code: "name_taken" };
+      if (locks.lockSocials) {
+        if (
+          (submittedTwitch !== null &&
+            submittedTwitch !== (existing?.twitchHandle ?? "")) ||
+          (submittedYoutube !== null &&
+            submittedYoutube !== (existing?.youtubeUrl ?? ""))
+        ) {
+          return { kind: "error" as const, code: "socials_locked" as const };
+        }
       }
-    }
 
-    const now = new Date();
-    const finalPreferredRaw = locks.obscureName
-      ? (existing?.preferredNameRaw ?? null)
-      : data.preferredNameRaw;
-    const finalPreferredClean = locks.obscureName
-      ? (existing?.preferredNameClean ?? null)
-      : data.preferredNameClean;
-    const finalTwitchHandle = locks.lockSocials
-      ? (existing?.twitchHandle ?? null)
-      : data.twitchHandle;
-    const finalYoutubeUrl = locks.lockSocials
-      ? (existing?.youtubeUrl ?? null)
-      : data.youtubeUrl;
+      const parsed = playerProfileUpdateSchema.safeParse({
+        countryCode: rawSubmitted.countryCode || null,
+        preferredNameRaw: locks.obscureName
+          ? null
+          : (submittedPreferredRaw ?? null),
+        twitchInput: locks.lockSocials ? null : (submittedTwitch || null),
+        youtubeInput: locks.lockSocials ? null : (submittedYoutube || null),
+        defaultRegion: rawSubmitted.defaultRegion || null,
+      });
 
-    await tx
-      .insert(playerProfiles)
-      .values({
-        steamId: session.steamId,
-        countryCode: data.countryCode,
-        countryCodeOverridden: data.countryCodeOverridden,
-        preferredNameRaw: finalPreferredRaw,
-        preferredNameClean: finalPreferredClean,
-        twitchHandle: finalTwitchHandle,
-        youtubeUrl: finalYoutubeUrl,
-        defaultRegion: data.defaultRegion,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: playerProfiles.steamId,
-        set: {
+      if (!parsed.success) {
+        const code = mapProfileValidationErrorToCode(
+          parsed.error.issues[0]?.path,
+        );
+        return { kind: "error" as const, code };
+      }
+
+      const data = parsed.data;
+      const { rules, allowlist } = slurMatcher;
+
+      if (
+        !locks.obscureName &&
+        data.preferredNameRaw !== null &&
+        data.preferredNameClean !== null &&
+        (containsSlur(data.preferredNameRaw, rules, allowlist) ||
+          containsSlur(data.preferredNameClean, rules, allowlist))
+      ) {
+        return { kind: "error" as const, code: "slur_name" as const };
+      }
+
+      if (
+        !locks.lockSocials &&
+        data.twitchHandle !== null &&
+        containsSlur(data.twitchHandle, rules, allowlist)
+      ) {
+        return { kind: "error" as const, code: "slur_twitch" as const };
+      }
+
+      if (
+        !locks.lockSocials &&
+        data.youtubeUrl !== null &&
+        containsSlur(extractYoutubeSlurCheckText(data.youtubeUrl), rules, allowlist)
+      ) {
+        return { kind: "error" as const, code: "slur_youtube" as const };
+      }
+
+      // M1: Reject preferred names that collide (after NFKC case-folding) with another player's
+      // latest in-game name or preferred display name.
+      if (!locks.obscureName && data.preferredNameClean !== null) {
+        const normalizedTarget = normalizeNameForComparison(
+          data.preferredNameClean,
+        );
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`profile_name:${normalizedTarget}`}))`,
+        );
+        const conflictingProfile = await tx
+          .select({ steamId: playerProfiles.steamId })
+          .from(playerProfiles)
+          .where(
+            and(
+              ne(playerProfiles.steamId, session.steamId),
+              isNotNull(playerProfiles.preferredNameClean),
+              sql`lower(regexp_replace(btrim(normalize(${playerProfiles.preferredNameClean}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
+            ),
+          )
+          .limit(1);
+
+        if (conflictingProfile.length > 0) {
+          return { kind: "error" as const, code: "name_taken" as const };
+        }
+
+        const conflictingPlayer = await tx
+          .select({ steamId: players.steamId })
+          .from(players)
+          .where(
+            and(
+              ne(players.steamId, session.steamId),
+              sql`lower(regexp_replace(btrim(normalize(${players.latestName}, NFKC)), '\s+', ' ', 'g')) = ${normalizedTarget}`,
+            ),
+          )
+          .limit(1);
+
+        if (conflictingPlayer.length > 0) {
+          return { kind: "error" as const, code: "name_taken" as const };
+        }
+      }
+
+      const now = new Date();
+      const finalPreferredRaw = locks.obscureName
+        ? (existing?.preferredNameRaw ?? null)
+        : data.preferredNameRaw;
+      const finalPreferredClean = locks.obscureName
+        ? (existing?.preferredNameClean ?? null)
+        : data.preferredNameClean;
+      const finalTwitchHandle = locks.lockSocials
+        ? (existing?.twitchHandle ?? null)
+        : data.twitchHandle;
+      const finalYoutubeUrl = locks.lockSocials
+        ? (existing?.youtubeUrl ?? null)
+        : data.youtubeUrl;
+
+      await tx
+        .insert(playerProfiles)
+        .values({
+          steamId: session.steamId,
           countryCode: data.countryCode,
           countryCodeOverridden: data.countryCodeOverridden,
           preferredNameRaw: finalPreferredRaw,
@@ -260,139 +280,148 @@ if (Astro.request.method === "POST") {
           twitchHandle: finalTwitchHandle,
           youtubeUrl: finalYoutubeUrl,
           defaultRegion: data.defaultRegion,
+          createdAt: now,
           updatedAt: now,
-        },
-      });
+        })
+        .onConflictDoUpdate({
+          target: playerProfiles.steamId,
+          set: {
+            countryCode: data.countryCode,
+            countryCodeOverridden: data.countryCodeOverridden,
+            preferredNameRaw: finalPreferredRaw,
+            preferredNameClean: finalPreferredClean,
+            twitchHandle: finalTwitchHandle,
+            youtubeUrl: finalYoutubeUrl,
+            defaultRegion: data.defaultRegion,
+            updatedAt: now,
+          },
+        });
 
-    return { kind: "saved" as const, defaultRegion: data.defaultRegion };
-  });
-
-  if (postResult.kind === "banned") {
-    return new Response(
-      "Your account is currently banned from Warfork Ranked.",
-      {
-        status: 403,
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store, private",
-        },
-      },
-    );
-  }
-
-  if (postResult.kind === "error") {
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location: `/profile?error=${encodeURIComponent(postResult.code)}`,
-        "Cache-Control": "no-store, private",
-      },
+      return { kind: "saved" as const, defaultRegion: data.defaultRegion };
     });
-  }
 
-  const headers = new Headers({
-    Location: "/profile?notice=saved",
-    "Cache-Control": "no-store, private",
-  });
-  if (postResult.defaultRegion) {
-    headers.append(
-      "Set-Cookie",
-      buildPlayerRegionCookieHeader(postResult.defaultRegion, env),
-    );
-  } else {
-    headers.append("Set-Cookie", buildClearPlayerRegionCookieHeader(env));
+    if (postResult.kind === "banned") {
+      Astro.response.status = 403;
+      requestError = {
+        status: 403,
+        title: "Account Banned",
+        message: "Your account is currently banned from Warfork Ranked.",
+      };
+    } else if (postResult.kind === "error") {
+      // HTTP 422 preserving all entered field values + inline validation message
+      Astro.response.status = 422;
+      validationErrorCode = postResult.code;
+      submittedFields = rawSubmitted;
+    } else {
+      const headers = new Headers({
+        Location: "/profile?notice=saved",
+        "Cache-Control": "no-store, private",
+      });
+      if (postResult.defaultRegion) {
+        headers.append(
+          "Set-Cookie",
+          buildPlayerRegionCookieHeader(postResult.defaultRegion, env),
+        );
+      } else {
+        headers.append("Set-Cookie", buildClearPlayerRegionCookieHeader(env));
+      }
+      return new Response(null, { status: 303, headers });
+    }
   }
-  return new Response(null, { status: 303, headers });
 }
 
-const {
-  profileRows,
-  playerRows,
-  discordLinkRows,
-  pendingTokenRows,
-  submittedFlags,
-  activeBan,
-  locks,
-} = await withPlayerScope(playerDb, session.steamId, async (tx) => {
-  const profileRows = await tx
-    .select()
-    .from(playerProfiles)
-    .where(eq(playerProfiles.steamId, session.steamId))
-    .limit(1);
-  const playerRows = await tx
-    .select({
-      steamId: players.steamId,
-      latestName: players.latestName,
-      latestNameRaw: players.latestNameRaw,
-      countryCode: players.countryCode,
-    })
-    .from(players)
-    .where(eq(players.steamId, session.steamId))
-    .limit(1);
-  const discordLinkRows = await tx
-    .select({
-      steamId: discordLinks.steamId,
-      discordUserId: discordLinks.discordUserId,
-      discordUsername: discordLinks.discordUsername,
-      linkedAt: discordLinks.linkedAt,
-    })
-    .from(discordLinks)
-    .where(eq(discordLinks.steamId, session.steamId))
-    .limit(1);
-  const pendingTokenRows = await tx
-    .select({
-      expiresAt: discordLinkTokens.expiresAt,
-    })
-    .from(discordLinkTokens)
-    .where(
-      and(
-        eq(discordLinkTokens.steamId, session.steamId),
-        isNull(discordLinkTokens.consumedAt),
-        gt(discordLinkTokens.expiresAt, new Date()),
-      ),
-    )
-    .orderBy(desc(discordLinkTokens.createdAt))
-    .limit(1);
-  const submittedFlags = await tx
-    .select({
-      id: matchReviewFlags.id,
-      matchId: matchReviewFlags.matchId,
-      reason: matchReviewFlags.reason,
-      status: matchReviewFlags.status,
-      createdAt: matchReviewFlags.createdAt,
-      mapName: matches.mapName,
-      endedAt: matches.endedAt,
-    })
-    .from(matchReviewFlags)
-    .innerJoin(matches, eq(matchReviewFlags.matchId, matches.id))
-    .where(eq(matchReviewFlags.reporterSteamId, session.steamId))
-    .orderBy(desc(matchReviewFlags.createdAt))
-    .limit(25);
-  const activeBan = await getActivePlayerBan(tx, session.steamId);
-  const locks = await getPlayerModerationLocks(tx, session.steamId);
+const profileData = requestError
+  ? null
+  : await withPlayerScope(playerDb, session.steamId, async (tx) => {
+      const profileRows = await tx
+        .select()
+        .from(playerProfiles)
+        .where(eq(playerProfiles.steamId, session.steamId))
+        .limit(1);
+      const playerRows = await tx
+        .select({
+          steamId: players.steamId,
+          latestName: players.latestName,
+          latestNameRaw: players.latestNameRaw,
+          countryCode: players.countryCode,
+        })
+        .from(players)
+        .where(eq(players.steamId, session.steamId))
+        .limit(1);
+      const discordLinkRows = await tx
+        .select({
+          steamId: discordLinks.steamId,
+          discordUserId: discordLinks.discordUserId,
+          discordUsername: discordLinks.discordUsername,
+          linkedAt: discordLinks.linkedAt,
+        })
+        .from(discordLinks)
+        .where(eq(discordLinks.steamId, session.steamId))
+        .limit(1);
+      const pendingTokenRows = await tx
+        .select({
+          expiresAt: discordLinkTokens.expiresAt,
+        })
+        .from(discordLinkTokens)
+        .where(
+          and(
+            eq(discordLinkTokens.steamId, session.steamId),
+            isNull(discordLinkTokens.consumedAt),
+            gt(discordLinkTokens.expiresAt, new Date()),
+          ),
+        )
+        .orderBy(desc(discordLinkTokens.createdAt))
+        .limit(1);
+      const submittedFlags = await tx
+        .select({
+          id: matchReviewFlags.id,
+          matchId: matchReviewFlags.matchId,
+          reason: matchReviewFlags.reason,
+          status: matchReviewFlags.status,
+          createdAt: matchReviewFlags.createdAt,
+          mapName: matches.mapName,
+          endedAt: matches.endedAt,
+        })
+        .from(matchReviewFlags)
+        .innerJoin(matches, eq(matchReviewFlags.matchId, matches.id))
+        .where(eq(matchReviewFlags.reporterSteamId, session.steamId))
+        .orderBy(desc(matchReviewFlags.createdAt))
+        .limit(25);
+      const activeBan = await getActivePlayerBan(tx, session.steamId);
+      const locks = await getPlayerModerationLocks(tx, session.steamId);
 
-  return {
-    profileRows,
-    playerRows,
-    discordLinkRows,
-    pendingTokenRows,
-    submittedFlags,
-    activeBan,
-    locks,
-  };
-});
+      return {
+        profileRows,
+        playerRows,
+        discordLinkRows,
+        pendingTokenRows,
+        submittedFlags,
+        activeBan,
+        locks,
+      };
+    });
 
-const profile = profileRows[0] ?? null;
-const player = playerRows[0] ?? null;
-const discordLink = discordLinkRows[0] ?? null;
-const pendingToken = pendingTokenRows[0] ?? null;
+const profile = profileData?.profileRows[0] ?? null;
+const player = profileData?.playerRows[0] ?? null;
+const discordLink = profileData?.discordLinkRows[0] ?? null;
+const pendingToken = profileData?.pendingTokenRows[0] ?? null;
+const submittedFlags = profileData?.submittedFlags ?? [];
+const activeBan = profileData?.activeBan ?? null;
 const isBanned = activeBan !== null;
-const obscured = locks.obscureName;
-const socialsLocked = locks.lockSocials;
-const profileLocked = locks.lockProfile;
+const obscured = profileData?.locks.obscureName ?? false;
+const socialsLocked = profileData?.locks.lockSocials ?? false;
+const profileLocked = profileData?.locks.lockProfile ?? false;
 
-const notice = resolveProfileNotice(Astro.url.searchParams.get("notice"));
-const errorMsg = resolveProfileError(Astro.url.searchParams.get("error"));
+const notice = validationErrorCode
+  ? null
+  : resolveProfileNotice(Astro.url.searchParams.get("notice"));
+const rawQueryError = Astro.url.searchParams.get("error");
+const activeErrorCode: string | null = validationErrorCode ?? rawQueryError;
+const errorMsg = resolveProfileError(activeErrorCode);
+const errorField: ProfileFieldKey | null = validationErrorCode
+  ? mapProfileErrorCodeToField(validationErrorCode)
+  : null;
+
 const effectiveCountry = resolveEffectiveCountryCode(
   profile?.countryCode,
   profile?.countryCodeOverridden,
@@ -402,390 +431,498 @@ const steamDefaultCountry = normalizeCountryCode(player?.countryCode);
 const steamDefaultName = steamDefaultCountry
   ? getCountryName(steamDefaultCountry)
   : null;
-const selectedCountryOption = profile?.countryCode
-  ? profile.countryCode
-  : profile?.countryCodeOverridden
-    ? COUNTRY_HIDE_VALUE
-    : "";
+
+const formPreferredName =
+  submittedFields !== null
+    ? submittedFields.preferredNameRaw
+    : (profile?.preferredNameRaw ?? "");
+const selectedCountryOption =
+  submittedFields !== null
+    ? submittedFields.countryCode
+    : profile?.countryCode
+      ? profile.countryCode
+      : profile?.countryCodeOverridden
+        ? COUNTRY_HIDE_VALUE
+        : "";
+const selectedDefaultRegion =
+  submittedFields !== null
+    ? submittedFields.defaultRegion
+    : (profile?.defaultRegion ?? "");
+const formTwitch =
+  submittedFields !== null
+    ? submittedFields.twitchInput
+    : (profile?.twitchHandle ?? "");
+const formYoutube =
+  submittedFields !== null
+    ? submittedFields.youtubeInput
+    : (profile?.youtubeUrl ?? "");
+
+const fallbackPreviewRaw = player?.latestNameRaw ?? session.steamId;
 const previewNameRaw =
-  profile?.preferredNameRaw ?? player?.latestNameRaw ?? session.steamId;
+  formPreferredName.trim().length > 0
+    ? formPreferredName
+    : (profile?.preferredNameRaw ?? fallbackPreviewRaw);
 ---
 
 <BaseLayout title="Profile Settings" description="Manage your Warfork Ranked player profile, preferences, and Discord link.">
-  <div class="space-y-6">
-    <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
-      <div class="space-y-1">
-        <div class="flex flex-wrap items-center gap-2">
-          <CountryFlag code={effectiveCountry} size="md" />
-          <h1 class="text-ink text-xl font-semibold tracking-tight">
-            Profile Settings
-          </h1>
-          <span class="text-muted text-sm">
-            (<WarforkName raw={previewNameRaw} />)
-          </span>
-        </div>
-        <div class="text-dim tabular-mono text-xs">
-          SteamID64: {session.steamId}
-        </div>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-3 text-sm">
-        {player ? (
-          <a
-            href={`/players/${encodeURIComponent(session.steamId)}`}
-            class="border-fork/60 bg-surface text-fork hover:bg-fork/10 border px-3 py-1 text-xs font-medium no-underline hover:no-underline"
-          >
-            View Public Stats &rarr;
-          </a>
-        ) : (
-          <span class="border-border bg-surface text-muted border px-2.5 py-1 text-xs">
-            No ranked matches played yet
-          </span>
-        )}
-      </div>
-    </div>
-
-    {notice && (
-      <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
-        {notice}
-      </div>
-    )}
-
-    {errorMsg && (
-      <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
-        {errorMsg}
-      </div>
-    )}
-
-    {isBanned && (
-      <div class="border-negative/70 bg-negative/15 text-negative border px-4 py-3 text-sm">
-        <div class="font-semibold">
-          Your account is currently banned from Warfork Ranked.
-        </div>
-        <p class="mt-1 text-xs">
-          Profile editing, match review flagging, and Discord code generation are disabled while your ban is active.
-          {activeBan.expiresAt
-            ? ` Ban expires ${formatUtcTimestamp(activeBan.expiresAt)}.`
-            : ""}
-        </p>
-      </div>
-    )}
-
-    {profileLocked && !isBanned && (
-      <div class="border-war/70 bg-war/10 text-war border px-4 py-3 text-sm">
-        <div class="font-semibold">
-          Your profile settings are currently locked by staff moderation.
-        </div>
-        <p class="mt-1 text-xs">
-          Public profile editing (display name, country flag, default region, and social links) is disabled until lifted by staff.
-        </p>
-      </div>
-    )}
-
-    {!player && !isBanned && (
-      <div class="border-border bg-surface text-muted border px-4 py-3 text-sm">
-        You haven&apos;t completed a ranked Duel match yet. Any country flag, preferred display name, default region, social links, or Discord link you configure here will apply automatically as soon as your first match is recorded.
-      </div>
-    )}
-
-    <div class="grid gap-6 lg:grid-cols-12">
-      {/* Card 1: Profile Preferences */}
-      <section class="border-border bg-surface border p-5 lg:col-span-7">
-        <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
-          Public Profile &amp; Preferences
-        </h2>
-        <p class="text-dim mt-1 text-xs">
-          Your country flag, preferred display name, and social links appear on public pages. Match history and match detail scoreboards always preserve match-time in-game names.
-        </p>
-
-        <form method="post" action="/profile" class="mt-4 space-y-4">
-          <input type="hidden" name="_csrf" value={session.csrfToken} />
-
-          <div>
-            <label for="profile-preferred-name" class="text-muted block text-xs font-medium">
-              Preferred Display Name
-            </label>
-            <input
-              id="profile-preferred-name"
-              name="preferredNameRaw"
-              type="text"
-              maxlength={64}
-              value={profile?.preferredNameRaw ?? ""}
-              disabled={isBanned || profileLocked || obscured}
-              placeholder="Optional (e.g. ^1Player^7Name)"
-              class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-3 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-            />
-            {obscured || profileLocked ? (
-              <p class="text-war mt-1 text-xs">
-                Your display name is currently locked by staff moderation and cannot be edited.
-              </p>
-            ) : (
-              <p class="text-dim mt-1 text-xs">
-                Supports Warfork <code class="tabular-mono">^0</code>–<code class="tabular-mono">^9</code> color codes (1–32 visible characters). Leave blank to use your latest in-game name.
-              </p>
-            )}
+  {requestError ? (
+    <section class="border-border bg-surface mx-auto max-w-lg space-y-3 border p-6">
+      <h1 class="text-ink text-lg font-semibold">{requestError.title}</h1>
+      <p role="alert" class="text-negative text-sm">{requestError.message}</p>
+      <p class="pt-1 text-sm">
+        <a
+          href="/profile"
+          class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target inline-flex items-center border px-3.5 py-1.5 text-sm font-medium no-underline hover:no-underline"
+        >
+          &larr; Return to Profile Settings
+        </a>
+      </p>
+    </section>
+  ) : (
+    <div class="space-y-6">
+      <div class="border-border flex flex-wrap items-baseline justify-between gap-3 border-b pb-3">
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <CountryFlag code={effectiveCountry} size="md" />
+            <h1 class="text-ink text-xl font-semibold tracking-tight">
+              Profile Settings
+            </h1>
+            <span class="text-muted text-sm">
+              (<WarforkName raw={previewNameRaw} />)
+            </span>
           </div>
-
-          <div class="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label for="profile-country" class="text-muted block text-xs font-medium">
-                Country Flag
-              </label>
-              <select
-                id="profile-country"
-                name="countryCode"
-                disabled={isBanned || profileLocked}
-                class="border-border bg-canvas text-ink focus:border-fork mt-1 w-full border px-2.5 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <option value="" selected={selectedCountryOption === ""}>
-                  {steamDefaultName
-                    ? `-- Auto (Steam Default: ${steamDefaultName}) --`
-                    : "-- Auto (Steam Default) --"}
-                </option>
-                <option
-                  value={COUNTRY_HIDE_VALUE}
-                  selected={selectedCountryOption === COUNTRY_HIDE_VALUE}
-                >
-                  -- None (Hide Flag) --
-                </option>
-                {COUNTRIES_BY_NAME.map((c) => (
-                  <option
-                    value={c.code}
-                    selected={selectedCountryOption === c.code}
-                  >
-                    {c.name} ({c.code})
-                  </option>
-                ))}
-              </select>
-              <p class="text-dim mt-1 text-xs">
-                Defaults to your public Steam profile country when available. Choose a country to override, or select None to hide your flag.
-              </p>
-            </div>
-
-            <div>
-              <label for="profile-default-region" class="text-muted block text-xs font-medium">
-                Default Region
-              </label>
-              <select
-                id="profile-default-region"
-                name="defaultRegion"
-                disabled={isBanned || profileLocked}
-                class="border-border bg-canvas text-ink focus:border-fork mt-1 w-full border px-2.5 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <option value="">-- Site Default --</option>
-                {ENABLED_REGIONS.map((r) => (
-                  <option
-                    value={r}
-                    selected={(profile?.defaultRegion ?? "") === r}
-                  >
-                    {getRegionLabel(r)}
-                  </option>
-                ))}
-              </select>
-              <p class="text-dim mt-1 text-xs">
-                Sets your default leaderboard redirect, profile region tab, and Discord queue region.
-              </p>
-            </div>
+          <div class="text-dim tabular-mono text-xs">
+            SteamID64: {session.steamId}
           </div>
+        </div>
 
-          <div class="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label for="profile-twitch" class="text-muted block text-xs font-medium">
-                Twitch Channel
-              </label>
-              <input
-                id="profile-twitch"
-                name="twitchInput"
-                type="text"
-                maxlength={120}
-                value={profile?.twitchHandle ?? ""}
-                disabled={isBanned || profileLocked || socialsLocked}
-                placeholder="username or https://www.twitch.tv/username"
-                class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-3 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-              />
-            </div>
-
-            <div>
-              <label for="profile-youtube" class="text-muted block text-xs font-medium">
-                YouTube Channel
-              </label>
-              <input
-                id="profile-youtube"
-                name="youtubeInput"
-                type="text"
-                maxlength={160}
-                value={profile?.youtubeUrl ?? ""}
-                disabled={isBanned || profileLocked || socialsLocked}
-                placeholder="@handle or https://www.youtube.com/@handle"
-                class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-3 py-1.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-              />
-            </div>
-          </div>
-          {socialsLocked && !profileLocked && (
-            <p class="text-war text-xs">
-              Your social links are currently locked by staff moderation and cannot be edited.
-            </p>
-          )}
-
-          <div class="pt-1">
-            <button
-              type="submit"
-              disabled={isBanned || profileLocked}
-              class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-4 py-1.5 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+        <div class="flex flex-wrap items-center gap-3 text-sm">
+          {player ? (
+            <a
+              href={`/players/${encodeURIComponent(session.steamId)}`}
+              class="border-fork/60 bg-surface text-fork hover:bg-fork/10 wf-touch-target border px-3 py-1 text-xs font-medium no-underline hover:no-underline"
             >
-              Save Profile Settings
-            </button>
-          </div>
-        </form>
-      </section>
-
-      {/* Card 2: Discord Account Linking */}
-      <section class="border-border bg-surface flex flex-col justify-between border p-5 lg:col-span-5">
-        <div class="space-y-3">
-          <div>
-            <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
-              Discord Account Linking
-            </h2>
-            <p class="text-dim mt-1 text-xs">
-              Link your SteamID64 to the Warfork Ranked Discord bot for pickup queues and match commands. Your Discord identity is strictly private and never shown on public pages or APIs.
-            </p>
-          </div>
-
-          {discordLink ? (
-            <div class="border-positive/50 bg-positive/10 space-y-2 border p-3.5 text-sm">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-positive tabular-mono text-xs font-semibold uppercase">
-                  Discord Linked
-                </span>
-                <span class="text-dim tabular-mono text-xs">
-                  {formatUtcDate(discordLink.linkedAt)}
-                </span>
-              </div>
-              <div class="text-ink font-medium">
-                {discordLink.discordUsername || discordLink.discordUserId}
-              </div>
-              <div class="text-dim tabular-mono text-xs">
-                Discord ID: {discordLink.discordUserId}
-              </div>
-            </div>
+              View Public Stats &rarr;
+            </a>
           ) : (
-            <div class="border-border bg-canvas space-y-2 border p-3.5 text-xs">
-              <div class="text-ink font-medium">Not linked</div>
-              <p class="text-muted">
-                Generate a one-time 10-minute verification code below, then run{" "}
-                <code class="tabular-mono text-fork">/link &lt;code&gt;</code>{" "}
-                with the Warfork Ranked Discord bot.
-              </p>
-              {pendingToken && (
-                <p class="text-war tabular-mono">
-                  An active link code is pending (expires {formatUtcTimestamp(pendingToken.expiresAt)}). Generating a new code replaces it.
+            <span class="border-border bg-surface text-muted border px-2.5 py-1 text-xs">
+              No ranked matches played yet
+            </span>
+          )}
+        </div>
+      </div>
+
+      {notice && (
+        <div role="status" class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+          {notice}
+        </div>
+      )}
+
+      {errorMsg && (
+        <div role="alert" class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+          {errorMsg}
+        </div>
+      )}
+
+      {isBanned && (
+        <div class="border-negative/70 bg-negative/15 text-negative border px-4 py-3 text-sm">
+          <div class="font-semibold">
+            Your account is currently banned from Warfork Ranked.
+          </div>
+          <p class="mt-1 text-xs">
+            Profile editing, match review flagging, and Discord code generation are disabled while your ban is active.
+            {activeBan?.expiresAt
+              ? ` Ban expires ${formatUtcTimestamp(activeBan.expiresAt)}.`
+              : ""}
+          </p>
+        </div>
+      )}
+
+      {profileLocked && !isBanned && (
+        <div class="border-war/70 bg-war/10 text-war border px-4 py-3 text-sm">
+          <div class="font-semibold">
+            Your profile settings are currently locked by staff moderation.
+          </div>
+          <p class="mt-1 text-xs">
+            Public profile editing (display name, country flag, default region, and social links) is disabled until lifted by staff.
+          </p>
+        </div>
+      )}
+
+      {!player && !isBanned && (
+        <div class="border-border bg-surface text-muted border px-4 py-3 text-sm">
+          You haven&apos;t completed a ranked Duel match yet. Any country flag, preferred display name, default region, social links, or Discord link you configure here will apply automatically as soon as your first match is recorded.
+        </div>
+      )}
+
+      <div class="grid gap-6 lg:grid-cols-12">
+        {/* Card 1: Profile Preferences */}
+        <section class="border-border bg-surface border p-5 lg:col-span-7">
+          <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+            Public Profile &amp; Preferences
+          </h2>
+          <p class="text-dim mt-1 text-xs">
+            Your country flag, preferred display name, and social links appear on public pages. Match history and match detail scoreboards always preserve match-time in-game names.
+          </p>
+
+          <form method="post" action="/profile" class="mt-4 space-y-4">
+            <input type="hidden" name="_csrf" value={session.csrfToken} />
+
+            <div>
+              <label for="profile-preferred-name" class="text-muted block text-xs font-medium">
+                Preferred Display Name
+              </label>
+              <input
+                id="profile-preferred-name"
+                name="preferredNameRaw"
+                type="text"
+                maxlength={64}
+                value={formPreferredName}
+                disabled={isBanned || profileLocked || obscured}
+                aria-invalid={errorField === "preferredNameRaw" ? "true" : undefined}
+                aria-describedby={errorField === "preferredNameRaw" ? "profile-error-preferredNameRaw" : undefined}
+                placeholder="Optional (e.g. ^1Player^7Name)"
+                class:list={[
+                  "wf-control bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-3 py-2 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50",
+                  errorField === "preferredNameRaw" ? "border-negative" : "",
+                ]}
+              />
+              {errorField === "preferredNameRaw" && errorMsg && (
+                <p id="profile-error-preferredNameRaw" role="alert" class="text-negative mt-1 text-xs">
+                  {errorMsg}
+                </p>
+              )}
+              <div class="border-border bg-canvas mt-2 flex items-center gap-2 border px-3 py-1.5 text-xs">
+                <span class="text-dim uppercase tracking-wider">Preview:</span>
+                <span
+                  data-profile-name-preview
+                  data-fallback-raw={fallbackPreviewRaw}
+                  class="text-sm font-semibold"
+                >
+                  <WarforkName raw={previewNameRaw} />
+                </span>
+              </div>
+              {obscured || profileLocked ? (
+                <p class="text-war mt-1 text-xs">
+                  Your display name is currently locked by staff moderation and cannot be edited.
+                </p>
+              ) : (
+                <p class="text-dim mt-1 text-xs">
+                  Supports Warfork <code class="tabular-mono">^0</code>–<code class="tabular-mono">^9</code> color codes (1–32 visible characters). Leave blank to use your latest in-game name.
                 </p>
               )}
             </div>
-          )}
+
+            <div class="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label for="profile-country" class="text-muted block text-xs font-medium">
+                  Country Flag
+                </label>
+                <select
+                  id="profile-country"
+                  name="countryCode"
+                  disabled={isBanned || profileLocked}
+                  aria-invalid={errorField === "countryCode" ? "true" : undefined}
+                  aria-describedby={errorField === "countryCode" ? "profile-error-countryCode" : undefined}
+                  class:list={[
+                    "wf-control bg-canvas text-ink focus:border-fork mt-1 w-full border px-2.5 py-2 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50",
+                    errorField === "countryCode" ? "border-negative" : "",
+                  ]}
+                >
+                  <option value="" selected={selectedCountryOption === ""}>
+                    {steamDefaultName
+                      ? `-- Auto (Steam Default: ${steamDefaultName}) --`
+                      : "-- Auto (Steam Default) --"}
+                  </option>
+                  <option
+                    value={COUNTRY_HIDE_VALUE}
+                    selected={selectedCountryOption === COUNTRY_HIDE_VALUE}
+                  >
+                    -- None (Hide Flag) --
+                  </option>
+                  {COUNTRIES_BY_NAME.map((c) => (
+                    <option
+                      value={c.code}
+                      selected={selectedCountryOption === c.code}
+                    >
+                      {c.name} ({c.code})
+                    </option>
+                  ))}
+                </select>
+                {errorField === "countryCode" && errorMsg && (
+                  <p id="profile-error-countryCode" role="alert" class="text-negative mt-1 text-xs">
+                    {errorMsg}
+                  </p>
+                )}
+                <p class="text-dim mt-1 text-xs">
+                  Defaults to your public Steam profile country when available. Choose a country to override, or select None to hide your flag.
+                </p>
+              </div>
+
+              <div>
+                <label for="profile-default-region" class="text-muted block text-xs font-medium">
+                  Default Region
+                </label>
+                <select
+                  id="profile-default-region"
+                  name="defaultRegion"
+                  disabled={isBanned || profileLocked}
+                  aria-invalid={errorField === "defaultRegion" ? "true" : undefined}
+                  aria-describedby={errorField === "defaultRegion" ? "profile-error-defaultRegion" : undefined}
+                  class:list={[
+                    "wf-control bg-canvas text-ink focus:border-fork mt-1 w-full border px-2.5 py-2 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50",
+                    errorField === "defaultRegion" ? "border-negative" : "",
+                  ]}
+                >
+                  <option value="" selected={selectedDefaultRegion === ""}>-- Site Default --</option>
+                  {ENABLED_REGIONS.map((r) => (
+                    <option
+                      value={r}
+                      selected={selectedDefaultRegion === r}
+                    >
+                      {getRegionLabel(r)}
+                    </option>
+                  ))}
+                </select>
+                {errorField === "defaultRegion" && errorMsg && (
+                  <p id="profile-error-defaultRegion" role="alert" class="text-negative mt-1 text-xs">
+                    {errorMsg}
+                  </p>
+                )}
+                <p class="text-dim mt-1 text-xs">
+                  Sets your default leaderboard redirect, profile region tab, and Discord queue region.
+                </p>
+              </div>
+            </div>
+
+            <div class="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label for="profile-twitch" class="text-muted block text-xs font-medium">
+                  Twitch Channel
+                </label>
+                <input
+                  id="profile-twitch"
+                  name="twitchInput"
+                  type="text"
+                  maxlength={120}
+                  value={formTwitch}
+                  disabled={isBanned || profileLocked || socialsLocked}
+                  aria-invalid={errorField === "twitchInput" ? "true" : undefined}
+                  aria-describedby={errorField === "twitchInput" ? "profile-error-twitchInput" : undefined}
+                  placeholder="username or https://www.twitch.tv/username"
+                  class:list={[
+                    "wf-control bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-3 py-2 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50",
+                    errorField === "twitchInput" ? "border-negative" : "",
+                  ]}
+                />
+                {errorField === "twitchInput" && errorMsg && (
+                  <p id="profile-error-twitchInput" role="alert" class="text-negative mt-1 text-xs">
+                    {errorMsg}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label for="profile-youtube" class="text-muted block text-xs font-medium">
+                  YouTube Channel
+                </label>
+                <input
+                  id="profile-youtube"
+                  name="youtubeInput"
+                  type="text"
+                  maxlength={160}
+                  value={formYoutube}
+                  disabled={isBanned || profileLocked || socialsLocked}
+                  aria-invalid={errorField === "youtubeInput" ? "true" : undefined}
+                  aria-describedby={errorField === "youtubeInput" ? "profile-error-youtubeInput" : undefined}
+                  placeholder="@handle or https://www.youtube.com/@handle"
+                  class:list={[
+                    "wf-control bg-canvas text-ink placeholder:text-dim focus:border-fork mt-1 w-full border px-3 py-2 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50",
+                    errorField === "youtubeInput" ? "border-negative" : "",
+                  ]}
+                />
+                {errorField === "youtubeInput" && errorMsg && (
+                  <p id="profile-error-youtubeInput" role="alert" class="text-negative mt-1 text-xs">
+                    {errorMsg}
+                  </p>
+                )}
+              </div>
+            </div>
+            {socialsLocked && !profileLocked && (
+              <p class="text-war text-xs">
+                Your social links are currently locked by staff moderation and cannot be edited.
+              </p>
+            )}
+
+            <div class="pt-1">
+              <button
+                type="submit"
+                disabled={isBanned || profileLocked}
+                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-4 py-1.5 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Save Profile Settings
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* Card 2: Discord Account Linking */}
+        <section class="border-border bg-surface flex flex-col justify-between border p-5 lg:col-span-5">
+          <div class="space-y-3">
+            <div>
+              <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+                Discord Account Linking
+              </h2>
+              <p class="text-dim mt-1 text-xs">
+                Link your SteamID64 to the Warfork Ranked Discord bot for pickup queues and match commands. Your Discord identity is strictly private and never shown on public pages or APIs.
+              </p>
+            </div>
+
+            {discordLink ? (
+              <div class="border-positive/50 bg-positive/10 space-y-2 border p-3.5 text-sm">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-positive tabular-mono text-xs font-semibold uppercase">
+                    Discord Linked
+                  </span>
+                  <span class="text-dim tabular-mono text-xs">
+                    {formatUtcDate(discordLink.linkedAt)}
+                  </span>
+                </div>
+                <div class="text-ink font-medium">
+                  {discordLink.discordUsername || discordLink.discordUserId}
+                </div>
+                <div class="text-dim tabular-mono text-xs">
+                  Discord ID: {discordLink.discordUserId}
+                </div>
+              </div>
+            ) : (
+              <div class="border-border bg-canvas space-y-2 border p-3.5 text-xs">
+                <div class="text-ink font-medium">Not linked</div>
+                <p class="text-muted">
+                  Generate a one-time 10-minute verification code below, then run{" "}
+                  <code class="tabular-mono text-fork">/link &lt;code&gt;</code>{" "}
+                  with the Warfork Ranked Discord bot.
+                </p>
+                {pendingToken && (
+                  <p class="text-war tabular-mono">
+                    An active link code is pending (expires {formatUtcTimestamp(pendingToken.expiresAt)}). Generating a new code replaces it.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div class="mt-4 pt-2">
+            {discordLink ? (
+              <form
+                method="post"
+                action="/profile/discord"
+                data-confirm="Unlink your Discord account from Warfork Ranked?"
+                data-confirm-title="Unlink Discord"
+                data-confirm-detail="You will lose access to Discord pickup queue commands until you link again."
+                data-confirm-label="Unlink Discord"
+                data-confirm-tone="danger"
+              >
+                <input type="hidden" name="_csrf" value={session.csrfToken} />
+                <input type="hidden" name="action" value="unlink" />
+                <button
+                  type="submit"
+                  class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 wf-touch-target cursor-pointer border px-3.5 py-1.5 text-xs font-semibold transition-colors"
+                >
+                  Unlink Discord
+                </button>
+              </form>
+            ) : (
+              <form method="post" action="/profile/discord">
+                <input type="hidden" name="_csrf" value={session.csrfToken} />
+                <input type="hidden" name="action" value="generate" />
+                <button
+                  type="submit"
+                  disabled={isBanned}
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target cursor-pointer border px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Generate Discord Link Code
+                </button>
+              </form>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Card 3: My Submitted Match Reports */}
+      <section id="reports" class="space-y-2">
+        <div class="flex items-baseline justify-between gap-2">
+          <h2 class="text-ink text-sm font-semibold tracking-wider uppercase">
+            My Submitted Match Reports
+          </h2>
+          <span class="text-dim tabular-mono text-xs">
+            {submittedFlags.length} {submittedFlags.length === 1 ? "report" : "reports"}
+          </span>
         </div>
 
-        <div class="mt-4 pt-2">
-          {discordLink ? (
-            <form method="post" action="/profile/discord">
-              <input type="hidden" name="_csrf" value={session.csrfToken} />
-              <input type="hidden" name="action" value="unlink" />
-              <button
-                type="submit"
-                class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold transition-colors"
-              >
-                Unlink Discord
-              </button>
-            </form>
+        <div class="border-border bg-surface overflow-hidden border">
+          {submittedFlags.length === 0 ? (
+            <div class="text-muted px-4 py-6 text-center text-sm">
+              You have not submitted any match review reports.
+            </div>
           ) : (
-            <form method="post" action="/profile/discord">
-              <input type="hidden" name="_csrf" value={session.csrfToken} />
-              <input type="hidden" name="action" value="generate" />
-              <button
-                type="submit"
-                disabled={isBanned}
-                class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Generate Discord Link Code
-              </button>
-            </form>
+            <ScrollTable label="Submitted match reports">
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th scope="col" class="text-left">Match</th>
+                    <th scope="col" class="text-left">Map</th>
+                    <th scope="col" class="text-left">Reason</th>
+                    <th scope="col" class="text-right">Submitted</th>
+                    <th scope="col" class="text-right">Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {submittedFlags.map((flag) => {
+                    const reasonLabel =
+                      MATCH_REVIEW_REASON_LABELS[flag.reason as MatchReviewReason] ??
+                      flag.reason;
+                    return (
+                      <tr>
+                        <td class="tabular-mono text-sm">
+                          <a
+                            href={`/matches/${flag.matchId}`}
+                            class="text-fork hover:underline"
+                          >
+                            #{flag.matchId}
+                          </a>
+                        </td>
+                        <td class="tabular-mono text-ink text-sm">
+                          {flag.mapName.toLowerCase()}
+                        </td>
+                        <td class="text-ink text-sm">{reasonLabel}</td>
+                        <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                          {formatUtcDate(flag.createdAt)}
+                        </td>
+                        <td class="tabular-mono text-right text-xs uppercase">
+                          <span
+                            class:list={[
+                              "border px-1.5 py-0.5",
+                              flag.status === "open"
+                                ? "border-war/60 text-war"
+                                : flag.status === "resolved"
+                                  ? "border-positive/60 text-positive"
+                                  : "border-border text-muted",
+                            ]}
+                          >
+                            {flag.status}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </ScrollTable>
           )}
         </div>
       </section>
     </div>
-
-    {/* Card 3: My Submitted Match Reports */}
-    <section class="space-y-2">
-      <div class="flex items-baseline justify-between gap-2">
-        <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-          My Submitted Match Reports
-        </h2>
-        <span class="text-dim tabular-mono text-xs">
-          {submittedFlags.length} {submittedFlags.length === 1 ? "report" : "reports"}
-        </span>
-      </div>
-
-      <div class="border-border bg-surface overflow-hidden border">
-        {submittedFlags.length === 0 ? (
-          <div class="text-muted px-4 py-6 text-center text-sm">
-            You have not submitted any match review reports.
-          </div>
-        ) : (
-          <div class="overflow-x-auto">
-            <table class="wf-table">
-              <thead>
-                <tr>
-                  <th class="text-left">Match</th>
-                  <th class="text-left">Map</th>
-                  <th class="text-left">Reason</th>
-                  <th class="text-right">Submitted</th>
-                  <th class="text-right">Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {submittedFlags.map((flag) => {
-                  const reasonLabel =
-                    MATCH_REVIEW_REASON_LABELS[flag.reason as MatchReviewReason] ??
-                    flag.reason;
-                  return (
-                    <tr>
-                      <td class="tabular-mono text-sm">
-                        <a
-                          href={`/matches/${flag.matchId}`}
-                          class="text-fork hover:underline"
-                        >
-                          #{flag.matchId}
-                        </a>
-                      </td>
-                      <td class="tabular-mono text-ink text-sm">
-                        {flag.mapName.toLowerCase()}
-                      </td>
-                      <td class="text-ink text-sm">{reasonLabel}</td>
-                      <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
-                        {formatUtcDate(flag.createdAt)}
-                      </td>
-                      <td class="tabular-mono text-right text-xs uppercase">
-                        <span
-                          class:list={[
-                            "border px-1.5 py-0.5",
-                            flag.status === "open"
-                              ? "border-war/60 text-war"
-                              : flag.status === "resolved"
-                                ? "border-positive/60 text-positive"
-                                : "border-border text-muted",
-                          ]}
-                        >
-                          {flag.status}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-    </section>
-  </div>
+  )}
+  <script src="/js/profile-preview.js" defer></script>
 </BaseLayout>

@@ -1,5 +1,5 @@
 ---
-import { ACHIEVEMENT_CATEGORIES } from "@warfork-ranked/shared";
+import { ACHIEVEMENT_CATEGORIES, type AchievementTier } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import AchievementBadge from "../../components/AchievementBadge.astro";
 import { getDb } from "../../lib/db.js";
@@ -7,16 +7,35 @@ import { getGlobalAchievements } from "../../lib/queries/achievements.js";
 
 const catalog = await getGlobalAchievements(getDb());
 
+const TIER_FILTERS: ReadonlyArray<{ key: "all" | AchievementTier; label: string }> = [
+  { key: "all", label: "All Tiers" },
+  { key: "bronze", label: "Bronze" },
+  { key: "silver", label: "Silver" },
+  { key: "gold", label: "Gold" },
+  { key: "diamond", label: "Diamond" },
+  { key: "secret", label: "Secret" },
+];
+
+const rawTier = Astro.url.searchParams.get("tier")?.trim().toLowerCase() ?? "all";
+const activeTier: "all" | AchievementTier = TIER_FILTERS.some((t) => t.key === rawTier)
+  ? (rawTier as "all" | AchievementTier)
+  : "all";
+
 const achievementGroups = ACHIEVEMENT_CATEGORIES.map((cat) => {
-  const catItems = catalog.items
+  const allCatItems = catalog.items
     .filter((item) => item.category === cat.key)
     .sort((a, b) => b.unlockedByCount - a.unlockedByCount);
+  const filteredItems =
+    activeTier === "all"
+      ? allCatItems
+      : allCatItems.filter((item) => item.tier === activeTier);
   return {
     ...cat,
-    items: catItems,
-    discoveredCount: catItems.filter((item) => item.unlockedByCount > 0).length,
+    items: filteredItems,
+    totalInCategory: allCatItems.length,
+    discoveredCount: allCatItems.filter((item) => item.unlockedByCount > 0).length,
   };
-});
+}).filter((g) => activeTier === "all" || g.items.length > 0);
 
 const tierClassMap = {
   bronze: "wf-tier-bronze",
@@ -44,18 +63,27 @@ const tierClassMap = {
             {catalog.totalAchievements} achievements
           </span>
         </div>
-        <span class="text-ink tabular-mono text-sm font-semibold">
-          {catalog.discoveredCount} / {catalog.totalAchievements} unlocked globally
-          <span class="text-dim font-normal">
-            · {catalog.totalUnlocks} total unlocks
+        <div class="flex flex-wrap items-center gap-4 text-sm">
+          <span class="text-ink tabular-mono font-semibold">
+            {catalog.discoveredCount} / {catalog.totalAchievements} unlocked globally{" "}
+            <span class="text-dim font-normal">
+              &middot; {catalog.totalUnlocks} total unlocks
+            </span>
           </span>
-        </span>
+          <a href="/leaderboard/xp" class="text-fork hover:underline">
+            XP Leaderboard &rarr;
+          </a>
+          <a href="/docs/xp" class="text-muted hover:text-fork hover:underline">
+            How XP works &rarr;
+          </a>
+        </div>
       </div>
 
       <progress
         class="wf-progress"
         value={catalog.discoveredCount}
         max={catalog.totalAchievements}
+        aria-label={`Global achievement discovery progress: ${catalog.discoveredCount} of ${catalog.totalAchievements} unlocked`}
       />
     </div>
 
@@ -81,14 +109,14 @@ const tierClassMap = {
               {series.tiers.map((tier) => (
                 <span
                   class:list={[
-                    "tabular-mono border px-1.5 py-0.5 text-[11px]",
+                    "tabular-mono border px-2 py-1 text-xs",
                     tier.unlockedByCount > 0
                       ? tierClassMap[tier.tier]
                       : "border-border bg-canvas text-dim",
                   ]}
-                  title={`${tier.unlockedByCount} ${tier.unlockedByCount === 1 ? "player" : "players"} unlocked`}
                 >
-                  {tier.name} ({tier.target})
+                  {tier.name} ({tier.target}) &middot; {tier.unlockedByCount}{" "}
+                  {tier.unlockedByCount === 1 ? "player" : "players"}
                 </span>
               ))}
             </div>
@@ -97,27 +125,81 @@ const tierClassMap = {
       </div>
     </section>
 
+    {/* Tier Filter & Category Jump Navigation */}
+    <div class="border-border bg-surface flex flex-col gap-3 border p-3">
+      <nav aria-label="Filter achievements by tier" class="flex flex-wrap items-center gap-1.5">
+        <span class="text-muted mr-1 text-xs font-semibold uppercase tracking-wider">
+          Tier:
+        </span>
+        {TIER_FILTERS.map((tf) => {
+          const isActive = tf.key === activeTier;
+          const href = tf.key === "all" ? "/achievements" : `/achievements?tier=${tf.key}`;
+          return (
+            <a
+              href={href}
+              aria-current={isActive ? "page" : undefined}
+              class:list={[
+                "tabular-mono wf-touch-target border px-2.5 py-1 text-xs no-underline transition-colors hover:no-underline",
+                isActive
+                  ? "border-fork bg-surface-alt text-fork font-semibold"
+                  : "border-border text-muted hover:border-fork/60 hover:text-ink",
+              ]}
+            >
+              {tf.label}
+            </a>
+          );
+        })}
+      </nav>
+
+      {achievementGroups.length > 1 && (
+        <nav aria-label="Jump to achievement category" class="border-border/70 flex flex-wrap items-center gap-2 border-t pt-2.5 text-xs">
+          <span class="text-muted font-semibold uppercase tracking-wider">
+            Categories:
+          </span>
+          {achievementGroups.map((group) => (
+            <a
+              href={`#cat-${group.key}`}
+              class="text-fork hover:underline"
+            >
+              {group.label} ({group.items.length})
+            </a>
+          ))}
+        </nav>
+      )}
+    </div>
+
     <section aria-label="Achievement categories" class="space-y-3">
-      {achievementGroups.map((group) => (
-        <details class="border-border bg-surface border" open>
-          <summary class="hover:bg-surface-hover flex cursor-pointer items-center justify-between gap-2 px-4 py-2.5 text-sm select-none">
-            <span class="text-ink font-semibold">
-              {group.label}
-              <span class="text-muted ml-2 text-xs font-normal">
-                {group.description}
+      {achievementGroups.length === 0 ? (
+        <div class="border-border bg-surface text-muted border px-4 py-6 text-center text-sm">
+          No achievements match the selected tier.{" "}
+          <a href="/achievements" class="text-fork hover:underline">
+            Show all tiers
+          </a>
+        </div>
+      ) : (
+        achievementGroups.map((group) => (
+          <details id={`cat-${group.key}`} class="border-border bg-surface border" open>
+            <summary class="hover:bg-surface-hover flex cursor-pointer items-center justify-between gap-2 px-4 py-3 text-sm select-none">
+              <span class="flex flex-wrap items-baseline gap-2">
+                <h2 class="text-ink inline text-sm font-semibold">
+                  {group.label}
+                </h2>
+                <span class="text-muted text-xs font-normal">
+                  {group.description}
+                </span>
               </span>
-            </span>
-            <span class="tabular-mono text-fork shrink-0 text-xs font-semibold">
-              {group.discoveredCount} / {group.items.length}
-            </span>
-          </summary>
-          <div class="border-border grid gap-3 border-t p-4 sm:grid-cols-2 lg:grid-cols-3">
-            {group.items.map((ach) => (
-              <AchievementBadge achievement={ach} mode="catalog" />
-            ))}
-          </div>
-        </details>
-      ))}
+              <span class="tabular-mono text-fork shrink-0 text-xs font-semibold">
+                {group.discoveredCount} / {group.totalInCategory}
+              </span>
+            </summary>
+            <div class="border-border grid gap-3 border-t p-4 sm:grid-cols-2 lg:grid-cols-3">
+              {group.items.map((ach) => (
+                <AchievementBadge achievement={ach} mode="catalog" />
+              ))}
+            </div>
+          </details>
+        ))
+      )}
     </section>
   </div>
 </BaseLayout>

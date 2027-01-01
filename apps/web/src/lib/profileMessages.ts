@@ -70,3 +70,34 @@ export function mapProfileValidationErrorToCode(
       return "invalid_profile";
   }
 }
+
+export type ProfileFieldKey =
+  | "countryCode"
+  | "preferredNameRaw"
+  | "twitchInput"
+  | "youtubeInput"
+  | "defaultRegion";
+
+export function mapProfileErrorCodeToField(
+  code: ProfileErrorCode,
+): ProfileFieldKey | null {
+  switch (code) {
+    case "invalid_country":
+      return "countryCode";
+    case "invalid_name":
+    case "slur_name":
+    case "name_taken":
+    case "name_locked":
+      return "preferredNameRaw";
+    case "invalid_twitch":
+    case "slur_twitch":
+      return "twitchInput";
+    case "invalid_youtube":
+    case "slur_youtube":
+      return "youtubeInput";
+    case "invalid_region":
+      return "defaultRegion";
+    default:
+      return null;
+  }
+}

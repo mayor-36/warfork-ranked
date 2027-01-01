@@ -1,11 +1,13 @@
 ---
-import { DEFAULT_REGION } from "@warfork-ranked/shared";
+import { DEFAULT_REGION, getRegionLabel } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import { getDb } from "../../lib/db.js";
 import { resolveMapImageUrl } from "../../lib/mapImages.js";
+import { readPreferredRegionCookie } from "../../lib/playerSession.js";
 import { getMapsWithStats } from "../../lib/queries/maps.js";
 
 const mapsList = await getMapsWithStats(getDb());
+const preferredRegion = readPreferredRegionCookie(Astro.request);
 const COMING_SOON_MAP_SLUGS = new Set(["wfdm1", "wfdm3"]);
 const sortedMapsList = [
   ...mapsList.filter((m) => !COMING_SOON_MAP_SLUGS.has(m.slug)),
@@ -37,59 +39,141 @@ const sortedMapsList = [
       ) : (
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {sortedMapsList.map((m) => {
-            const targetRegion = m.rankedRegions[0] ?? DEFAULT_REGION;
-            const href = `/leaderboard?region=${encodeURIComponent(targetRegion)}&map=${encodeURIComponent(m.slug)}`;
+            const isComingSoon = COMING_SOON_MAP_SLUGS.has(m.slug);
+            const targetRegion =
+              preferredRegion && m.rankedRegions.includes(preferredRegion)
+                ? preferredRegion
+                : (preferredRegion ?? m.rankedRegions[0] ?? DEFAULT_REGION);
+            const leaderboardHref = `/leaderboard?region=${encodeURIComponent(targetRegion)}&map=${encodeURIComponent(m.slug)}`;
+            const matchesHref = `/matches?region=${encodeURIComponent(targetRegion)}&map=${encodeURIComponent(m.slug)}`;
+            const clipsHref = `/clips?map=${encodeURIComponent(m.slug)}`;
             const imageUrl = resolveMapImageUrl(m.slug, m.thumbnailR2Key);
             const hasDistinctName = m.displayName !== m.slug;
-            const altText = hasDistinctName
-              ? `${m.slug} — ${m.displayName}`
-              : m.slug;
-            const isComingSoon = COMING_SOON_MAP_SLUGS.has(m.slug);
 
-            return (
-              <a
-                href={href}
-                class="group border-border bg-surface hover:border-fork flex flex-col overflow-hidden border no-underline transition-colors hover:no-underline"
-              >
-                <div class="bg-canvas border-border relative aspect-video w-full overflow-hidden border-b">
-                  {imageUrl ? (
-                    <img
-                      src={imageUrl}
-                      alt={altText}
-                      loading="lazy"
-                      decoding="async"
-                      class={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]${isComingSoon ? " opacity-60" : ""}`}
-                    />
-                  ) : (
-                    <div
-                      class={`text-dim tabular-mono flex h-full w-full items-center justify-center text-sm${isComingSoon ? " opacity-60" : ""}`}
-                    >
-                      {m.slug}
-                    </div>
-                  )}
-                  {isComingSoon && (
+            if (isComingSoon) {
+              return (
+                <article
+                  aria-disabled="true"
+                  class="border-border bg-surface/75 flex flex-col overflow-hidden border opacity-90"
+                >
+                  <div class="bg-canvas border-border relative aspect-video w-full overflow-hidden border-b">
+                    {imageUrl ? (
+                      <img
+                        src={imageUrl}
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        class="h-full w-full object-cover opacity-60"
+                      />
+                    ) : (
+                      <div class="text-dim tabular-mono flex h-full w-full items-center justify-center text-sm opacity-60">
+                        {m.slug}
+                      </div>
+                    )}
                     <div
                       class="bg-canvas/35 pointer-events-none absolute inset-0 flex items-center justify-center"
-                      aria-label="Coming soon"
+                      aria-hidden="true"
                     >
                       <span class="wf-coming-soon-ribbon tabular-mono">
                         Coming Soon
                       </span>
                     </div>
-                  )}
-                </div>
+                  </div>
 
-                <div class="flex items-baseline gap-2.5 px-3.5 py-2.5">
-                  <span class="tabular-mono text-ink group-hover:text-fork shrink-0 text-sm font-semibold transition-colors">
-                    {m.slug}
-                  </span>
-                  {hasDistinctName && (
-                    <span class="text-muted truncate text-sm">
-                      {m.displayName}
-                    </span>
+                  <div class="flex flex-1 flex-col justify-between gap-2 px-3.5 py-3">
+                    <div class="flex items-baseline gap-2.5">
+                      <h2 class="tabular-mono text-muted shrink-0 text-sm font-semibold">
+                        {m.slug}
+                      </h2>
+                      {hasDistinctName && (
+                        <span class="text-dim truncate text-sm">
+                          {m.displayName}
+                        </span>
+                      )}
+                    </div>
+                    <div class="text-dim tabular-mono text-xs">
+                      Coming soon to ranked rotation
+                    </div>
+                  </div>
+                </article>
+              );
+            }
+
+            return (
+              <article class="group border-border bg-surface hover:border-fork flex flex-col overflow-hidden border transition-colors">
+                <a
+                  href={leaderboardHref}
+                  aria-label={`${m.slug}${hasDistinctName ? ` (${m.displayName})` : ""} leaderboard`}
+                  class="bg-canvas border-border relative block aspect-video w-full overflow-hidden border-b no-underline hover:no-underline"
+                >
+                  {imageUrl ? (
+                    <img
+                      src={imageUrl}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      class="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02] motion-reduce:transition-none motion-reduce:group-hover:scale-100"
+                    />
+                  ) : (
+                    <div class="text-dim tabular-mono flex h-full w-full items-center justify-center text-sm">
+                      {m.slug}
+                    </div>
                   )}
+                </a>
+
+                <div class="flex flex-1 flex-col gap-2 px-3.5 py-3">
+                  <div class="flex items-baseline justify-between gap-2">
+                    <h2 class="min-w-0 truncate text-sm font-semibold">
+                      <a
+                        href={leaderboardHref}
+                        class="text-ink group-hover:text-fork tabular-mono no-underline hover:underline"
+                      >
+                        {m.slug}
+                      </a>
+                      {hasDistinctName && (
+                        <span class="text-muted ml-2 font-normal">
+                          {m.displayName}
+                        </span>
+                      )}
+                    </h2>
+                    <span class="tabular-mono text-dim shrink-0 text-xs">
+                      {m.duelMatchCount.toLocaleString("en-US")}{" "}
+                      {m.duelMatchCount === 1 ? "match" : "matches"}
+                    </span>
+                  </div>
+
+                  {m.rankedRegions.length > 0 && (
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {m.rankedRegions.map((reg) => (
+                        <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 text-[11px]">
+                          {getRegionLabel(reg)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div class="border-border/70 mt-auto flex flex-wrap items-center gap-3 border-t pt-2 text-xs">
+                    <a
+                      href={leaderboardHref}
+                      class="text-fork wf-touch-target inline-flex items-center font-medium"
+                    >
+                      Leaderboard
+                    </a>
+                    <a
+                      href={matchesHref}
+                      class="text-muted hover:text-fork wf-touch-target inline-flex items-center"
+                    >
+                      Matches
+                    </a>
+                    <a
+                      href={clipsHref}
+                      class="text-muted hover:text-fork wf-touch-target inline-flex items-center"
+                    >
+                      Clips
+                    </a>
+                  </div>
                 </div>
-              </a>
+              </article>
             );
           })}
         </div>

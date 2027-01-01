@@ -1,4 +1,10 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
 import { and, eq, lt } from "drizzle-orm";
 import {
   isEnabledRegion,
@@ -23,6 +29,8 @@ export const PLAYER_REGION_COOKIE_NAME = "wf_region";
 export const LOGIN_NEXT_COOKIE_NAME = "wf_login_next";
 export const LOGIN_STATE_COOKIE_NAME = "wf_login_state";
 export const LOGIN_NEXT_MAX_AGE_SECONDS = 300;
+export const DISCORD_LINK_FLASH_COOKIE_NAME = "wf_discord_link_flash";
+export const DISCORD_LINK_FLASH_MAX_AGE_SECONDS = 60;
 
 export interface AuthenticatedPlayerSession {
   steamId: string;
@@ -380,4 +388,97 @@ export async function resolvePlayerSession(
     tokenHash,
     expiresAt: row.expiresAt,
   };
+}
+
+export interface DiscordLinkFlashPayload {
+  steamId: string;
+  code: string;
+  expiresAtMs: number;
+}
+
+function deriveDiscordFlashKey(csrfToken: string): Buffer {
+  return createHash("sha256").update(csrfToken, "utf8").digest();
+}
+
+export function encryptDiscordLinkFlash(
+  csrfToken: string,
+  payload: DiscordLinkFlashPayload,
+): string {
+  const key = deriveDiscordFlashKey(csrfToken);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return [
+    iv.toString("base64url"),
+    tag.toString("base64url"),
+    encrypted.toString("base64url"),
+  ].join(".");
+}
+
+export function decryptDiscordLinkFlash(
+  csrfToken: string,
+  rawCookie: string | undefined,
+): DiscordLinkFlashPayload | null {
+  if (!rawCookie || typeof rawCookie !== "string") {
+    return null;
+  }
+  const parts = rawCookie.split(".");
+  if (parts.length !== 3) {
+    return null;
+  }
+  try {
+    const iv = Buffer.from(parts[0]!, "base64url");
+    const tag = Buffer.from(parts[1]!, "base64url");
+    const ciphertext = Buffer.from(parts[2]!, "base64url");
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) {
+      return null;
+    }
+    const key = deriveDiscordFlashKey(csrfToken);
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]).toString("utf8");
+    const parsed = JSON.parse(decrypted) as Partial<DiscordLinkFlashPayload>;
+    if (
+      typeof parsed.steamId !== "string" ||
+      typeof parsed.code !== "string" ||
+      typeof parsed.expiresAtMs !== "number" ||
+      !Number.isFinite(parsed.expiresAtMs)
+    ) {
+      return null;
+    }
+    return {
+      steamId: parsed.steamId,
+      code: parsed.code,
+      expiresAtMs: parsed.expiresAtMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function buildDiscordLinkFlashCookieHeader(
+  encrypted: string,
+  env: EnvUrl,
+  maxAgeSeconds = DISCORD_LINK_FLASH_MAX_AGE_SECONDS,
+): string {
+  const parts = [
+    `${DISCORD_LINK_FLASH_COOKIE_NAME}=${encodeURIComponent(encrypted)}`,
+    "Path=/profile/discord",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (isHttps(env)) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export function buildClearDiscordLinkFlashCookieHeader(env: EnvUrl): string {
+  return buildDiscordLinkFlashCookieHeader("", env, 0);
 }

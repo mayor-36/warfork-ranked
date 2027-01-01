@@ -1,6 +1,10 @@
 ---
 import { and, desc, eq } from "drizzle-orm";
-import { WEAPONS_ORDERED } from "@warfork-ranked/shared";
+import {
+  getRegionLabel,
+  isEnabledRegion,
+  WEAPONS_ORDERED,
+} from "@warfork-ranked/shared";
 import {
   clipExports,
   clipPermissions,
@@ -187,6 +191,7 @@ const win = clip
     })
   : { viewStart: 0, viewEnd: 1 };
 const markers = clip && showEditor ? buildTimelineMarkers(clip) : [];
+const interactiveMarkers = markers.filter((m) => m.kind !== "bookmark");
 const ticks = showEditor ? buildTimeTicks(win) : [];
 const windowX = clip ? secToX(clip.startSec, win) : 0;
 const windowW = clip ? Math.max(1, secToX(clip.endSec, win) - windowX) : 0;
@@ -216,11 +221,18 @@ function expiryText(expiresAt: Date | null): string {
   return `expires in ${days}d ${hours % 24}h`;
 }
 
+const mapSlug = clip ? clip.mapName.toLowerCase() : "";
+const regionLabel = clip
+  ? isEnabledRegion(clip.region)
+    ? getRegionLabel(clip.region)
+    : clip.region.toUpperCase()
+  : "";
+
 const pageTitle = clip
-  ? `Clip: ${clip.povNameClean} on ${clip.mapName.toLowerCase()}`
+  ? `Clip: ${clip.povNameClean} on ${mapSlug}`
   : "Clip not found";
 const ogDescription = clip
-  ? `${clip.killCount}-kill highlight by ${clip.povNameClean} on ${clip.mapName.toLowerCase()} (${clip.region}).`
+  ? `${clip.killCount}-kill highlight by ${clip.povNameClean} on ${mapSlug} (${regionLabel}).`
   : "";
 ---
 
@@ -265,12 +277,12 @@ const ogDescription = clip
     ) : (
       <div class="space-y-4">
         {notice && (
-          <div class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
+          <div role="status" class="border-positive/60 bg-positive/10 text-positive border px-4 py-2.5 text-sm">
             {notice}
           </div>
         )}
         {errorMsg && (
-          <div class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
+          <div role="alert" class="border-negative/60 bg-negative/10 text-negative border px-4 py-2.5 text-sm">
             {errorMsg}
           </div>
         )}
@@ -284,10 +296,16 @@ const ogDescription = clip
           <h1 class="text-ink text-xl font-semibold">
             <WarforkName raw={clip.povNameRaw} />{" "}
             <span class="text-muted text-base font-normal">
-              on {clip.mapName.toLowerCase()}
+              on{" "}
+              <a
+                href={`/leaderboard?region=${encodeURIComponent(clip.region)}&map=${encodeURIComponent(mapSlug)}`}
+                class="text-muted hover:text-fork tabular-mono no-underline hover:underline"
+              >
+                {mapSlug}
+              </a>
             </span>
           </h1>
-          <a href="/clips" class="text-muted text-sm">
+          <a href="/clips" class="text-muted hover:text-fork wf-touch-target text-sm">
             &larr; All clips
           </a>
         </div>
@@ -332,18 +350,45 @@ const ogDescription = clip
         >
           <span>
             POV:{" "}
-            <a href={`/players/${clip.povSteamId}`}>
+            <a href={`/players/${clip.povSteamId}`} class="wf-name-link font-medium">
               <WarforkName raw={clip.povNameRaw} />
             </a>
           </span>
           {clip.opponentNameRaw && (
             <span>
-              vs <WarforkName raw={clip.opponentNameRaw} />
+              vs{" "}
+              {clip.opponentSteamId ? (
+                <a
+                  href={`/players/${clip.opponentSteamId}`}
+                  class="wf-name-link font-medium"
+                >
+                  <WarforkName raw={clip.opponentNameRaw} />
+                </a>
+              ) : (
+                <WarforkName raw={clip.opponentNameRaw} />
+              )}
             </span>
           )}
-          <span class="text-muted">{clip.region}</span>
+          <a
+            href={`/clips?region=${encodeURIComponent(clip.region)}`}
+            class="border-border bg-canvas text-fork hover:border-fork tabular-mono border px-1.5 py-0.5 text-xs no-underline hover:no-underline"
+          >
+            {regionLabel}
+          </a>
+          <a
+            href={`/clips?map=${encodeURIComponent(mapSlug)}`}
+            class="text-muted hover:text-fork tabular-mono text-xs no-underline hover:underline"
+          >
+            {mapSlug}
+          </a>
           <span class="text-muted">{clip.killCount} kill{clip.killCount === 1 ? "" : "s"}</span>
-          {weapon && <WeaponIcon weaponKey={weapon.key} name={weapon.name} />}
+          {weapon && (
+            <WeaponIcon
+              weaponKey={weapon.key}
+              name={weapon.name}
+              decorative={false}
+            />
+          )}
           <span class="text-muted tabular-mono">
             {formatClipTime(clip.durationSec)}
           </span>
@@ -351,19 +396,27 @@ const ogDescription = clip
           <span class="text-dim tabular-mono text-xs">
             {formatUtcTimestamp(clip.matchEndedAt)}
           </span>
-          <span class="ml-auto flex items-center gap-3">
+          <span class="ml-auto flex flex-wrap items-center gap-3">
             {clip.previewUrl && (
-              <a href={clip.previewUrl} download>
+              <a
+                href={clip.previewUrl}
+                download
+                class="wf-touch-target px-1"
+              >
                 Download MP4
               </a>
             )}
-            <button
-              type="button"
-              data-copy-text={`${siteUrl}/clips/${clip.id}`}
-              class="text-fork cursor-pointer"
-            >
-              Copy Link
-            </button>
+            <span class="wf-copy">
+              <button
+                type="button"
+                data-copy-text={`${siteUrl}/clips/${clip.id}`}
+                data-copy-no-label-swap
+                class="wf-copy-button text-fork wf-touch-target cursor-pointer px-1"
+              >
+                Copy Link
+              </button>
+              <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+            </span>
           </span>
         </div>
 
@@ -376,7 +429,16 @@ const ogDescription = clip
               {clip.capturedKillsJson.map((k) => (
                 <li class="flex items-center justify-between px-3 py-1.5">
                   <span>
-                    <WarforkName raw={k.victim} />
+                    {clip.opponentSteamId ? (
+                      <a
+                        href={`/players/${clip.opponentSteamId}`}
+                        class="wf-name-link no-underline hover:underline"
+                      >
+                        <WarforkName raw={k.victim} />
+                      </a>
+                    ) : (
+                      <WarforkName raw={k.victim} />
+                    )}
                   </span>
                   <span class="text-muted tabular-mono text-xs">
                     {k.weapon} · {formatClipTime(k.demoSec)}
@@ -393,27 +455,38 @@ const ogDescription = clip
           data-active={String(activeJobs.length > 0)}
           class="space-y-2"
         >
-          {activeJobs.map((job) => (
-            <div
-              data-job-id={job.id}
-              class="border-border bg-surface flex flex-wrap items-center gap-3 border px-3 py-2 text-sm"
-            >
-              <span class="text-muted">
-                {job.jobKind === "public_preview" ? "720p60 render" : `${job.tier} export`}
-              </span>
-              <progress
-                max="100"
-                value={job.progressPct}
-                class="wf-progress"
-                data-job-progress
-              ></progress>
-              <span class="text-dim tabular-mono text-xs" data-job-stage>
-                {job.status === "queued"
-                  ? `#${job.queuePosition ?? 1} in queue`
-                  : (job.stageText ?? "running")}
-              </span>
-            </div>
-          ))}
+          {activeJobs.map((job) => {
+            const jobLabel =
+              job.jobKind === "public_preview"
+                ? "720p60 render progress"
+                : `${job.tier} export progress`;
+            return (
+              <div
+                data-job-id={job.id}
+                class="border-border bg-surface flex flex-wrap items-center gap-3 border px-3 py-2 text-sm"
+              >
+                <span class="text-muted">
+                  {job.jobKind === "public_preview" ? "720p60 render" : `${job.tier} export`}
+                </span>
+                <progress
+                  max="100"
+                  value={job.progressPct}
+                  aria-label={jobLabel}
+                  class="wf-progress"
+                  data-job-progress
+                ></progress>
+                <span
+                  class="text-dim tabular-mono text-xs"
+                  aria-live="polite"
+                  data-job-stage
+                >
+                  {job.status === "queued"
+                    ? `#${job.queuePosition ?? 1} in queue`
+                    : (job.stageText ?? "running")}
+                </span>
+              </div>
+            );
+          })}
         </div>
 
         {myExports.length > 0 && (
@@ -433,7 +506,7 @@ const ogDescription = clip
                       {ex.fileSizeBytes ? ` · ${formatBytes(ex.fileSizeBytes)}` : ""}
                     </span>
                     {ex.status === "ready" && url ? (
-                      <a href={url} download>
+                      <a href={url} download class="wf-touch-target px-1">
                         Download
                       </a>
                     ) : (
@@ -475,8 +548,8 @@ const ogDescription = clip
             >
               <svg
                 viewBox={`0 0 ${TIMELINE_WIDTH} 150`}
-                role="img"
-                aria-label="Clip timeline"
+                role="group"
+                aria-label="Clip timeline events"
                 class="w-full"
               >
                 <line class="clip-tl-track" x1="0" y1="90" x2={TIMELINE_WIDTH} y2="90"></line>
@@ -559,17 +632,54 @@ const ogDescription = clip
                   );
                 })}
               </svg>
+
+              {/* Tappable mobile event pill list below SVG */}
+              {interactiveMarkers.length > 0 && (
+                <div class="space-y-1.5 sm:hidden">
+                  <div class="text-muted text-xs font-medium">
+                    Tap an event to snap start/end:
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    {interactiveMarkers.map((m) => (
+                      <button
+                        type="button"
+                        data-sec={m.sec}
+                        class:list={[
+                          "wf-touch-target tabular-mono cursor-pointer border px-2.5 py-1 text-xs",
+                          m.kind === "captured_kill"
+                            ? "border-positive/60 bg-positive/10 text-positive"
+                            : m.kind === "death" || m.kind === "suicide"
+                              ? "border-negative/60 bg-negative/10 text-negative"
+                              : m.kind === "award"
+                                ? "border-war/60 bg-war/10 text-war"
+                                : "border-fork/60 bg-fork/10 text-fork",
+                        ]}
+                      >
+                        {m.label} ({formatClipTime(m.sec)})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <p class="text-dim text-xs">
                 Green: captured kills · Teal: other kills · Red ✕: deaths ·
                 Gold: awards · Blue: bookmark. Click an earlier kill to set the
                 start, a later kill to set the end.
               </p>
 
+              <p
+                id="clip-editor-error"
+                role="alert"
+                hidden
+                class="border-negative/60 bg-negative/10 text-negative border px-3 py-1.5 text-xs"
+              ></p>
+
               {canEdit ? (
                 <form
                   method="post"
                   action={`/clips/${clip.id}/actions`}
-                  class="flex flex-wrap items-end gap-3 text-sm"
+                  class="flex flex-wrap items-end gap-2.5 text-sm"
                 >
                   <input type="hidden" name="_csrf" value={player.csrfToken} />
                   <input type="hidden" name="action" value="update_timing" />
@@ -580,7 +690,7 @@ const ogDescription = clip
                       name="startTime"
                       type="text"
                       value={formatClipTime(clip.startSec)}
-                      class="border-border bg-canvas tabular-mono w-24 border px-2 py-1"
+                      class="wf-control bg-canvas tabular-mono w-24 border px-2 py-1.5"
                     />
                   </label>
                   <label class="flex flex-col gap-1">
@@ -590,37 +700,49 @@ const ogDescription = clip
                       name="endTime"
                       type="text"
                       value={formatClipTime(clip.endSec)}
-                      class="border-border bg-canvas tabular-mono w-24 border px-2 py-1"
+                      class="wf-control bg-canvas tabular-mono w-24 border px-2 py-1.5"
                     />
                   </label>
-                  <output id="clip-duration-output" class="text-muted tabular-mono text-xs">
+                  <output id="clip-duration-output" class="text-muted tabular-mono pb-1.5 text-xs">
                     {formatClipTime(clip.endSec - clip.startSec)}
                   </output>
-                  <button type="button" data-clip-shift="earlier" class="border-border cursor-pointer border px-2 py-1">
+                  <button type="button" data-clip-shift="earlier" class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
                     -5s Earlier
                   </button>
-                  <button type="button" data-clip-shift="longer" class="border-border cursor-pointer border px-2 py-1">
+                  <button type="button" data-clip-shift="later" class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
+                    +5s Later
+                  </button>
+                  <button type="button" data-clip-shift="shorter" class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
+                    -5s Shorter
+                  </button>
+                  <button type="button" data-clip-shift="longer" class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
                     +5s Longer
                   </button>
-                  <button type="button" data-clip-reset class="border-border cursor-pointer border px-2 py-1">
+                  <button type="button" data-clip-reset class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
                     Reset to Auto
                   </button>
-                  <button type="submit" class="border-fork text-fork cursor-pointer border px-3 py-1">
+                  <button type="submit" class="border-fork text-fork hover:bg-fork/15 wf-touch-target cursor-pointer border px-3 py-1 font-medium">
                     Update Public Clip (720p60)
                   </button>
                 </form>
               ) : (
-                <div class="flex flex-wrap items-center gap-3 text-sm">
+                <div class="flex flex-wrap items-center gap-2.5 text-sm">
                   <output id="clip-duration-output" class="text-muted tabular-mono text-xs">
                     {formatClipTime(clip.endSec - clip.startSec)}
                   </output>
-                  <button type="button" data-clip-shift="earlier" class="border-border cursor-pointer border px-2 py-1">
+                  <button type="button" data-clip-shift="earlier" class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
                     -5s Earlier
                   </button>
-                  <button type="button" data-clip-shift="longer" class="border-border cursor-pointer border px-2 py-1">
+                  <button type="button" data-clip-shift="later" class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
+                    +5s Later
+                  </button>
+                  <button type="button" data-clip-shift="shorter" class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
+                    -5s Shorter
+                  </button>
+                  <button type="button" data-clip-shift="longer" class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
                     +5s Longer
                   </button>
-                  <button type="button" data-clip-reset class="border-border cursor-pointer border px-2 py-1">
+                  <button type="button" data-clip-reset class="wf-control wf-touch-target cursor-pointer border px-2.5 py-1 text-xs">
                     Reset to Auto
                   </button>
                   <span class="text-dim text-xs">
@@ -639,7 +761,7 @@ const ogDescription = clip
                 <input type="hidden" name="_csrf" value={player.csrfToken} />
                 <label class="flex flex-col gap-1">
                   <span class="text-muted text-xs uppercase">HEVC tier</span>
-                  <select name="tier" class="border-border bg-canvas border px-2 py-1">
+                  <select name="tier" class="wf-control bg-canvas border px-2.5 py-1.5">
                     {exportTiers.map((t) => (
                       <option value={t}>{t}</option>
                     ))}
@@ -647,7 +769,7 @@ const ogDescription = clip
                 </label>
                 <label class="flex flex-col gap-1">
                   <span class="text-muted text-xs uppercase">Preset</span>
-                  <select name="presetId" class="border-border bg-canvas border px-2 py-1">
+                  <select name="presetId" class="wf-control bg-canvas border px-2.5 py-1.5">
                     {presets.map((p) => (
                       <option value={p.id}>
                         {p.name}{p.isDefault ? " (default)" : ""}
@@ -656,11 +778,13 @@ const ogDescription = clip
                   </select>
                 </label>
                 <fieldset class="flex items-center gap-3">
-                  <label class="flex items-center gap-1">
-                    <input type="radio" name="timing" value="public" checked /> Public timing
+                  <label class="wf-check-target">
+                    <input type="radio" name="timing" value="public" checked />
+                    <span>Public timing</span>
                   </label>
-                  <label class="flex items-center gap-1">
-                    <input type="radio" name="timing" value="custom" /> Custom
+                  <label class="wf-check-target">
+                    <input type="radio" name="timing" value="custom" />
+                    <span>Custom</span>
                   </label>
                 </fieldset>
                 <input
@@ -669,7 +793,7 @@ const ogDescription = clip
                   type="text"
                   value={formatClipTime(clip.startSec)}
                   aria-label="Export start"
-                  class="border-border bg-canvas tabular-mono w-24 border px-2 py-1"
+                  class="wf-control bg-canvas tabular-mono w-24 border px-2 py-1.5"
                 />
                 <input
                   id="export-end-input"
@@ -677,9 +801,9 @@ const ogDescription = clip
                   type="text"
                   value={formatClipTime(clip.endSec)}
                   aria-label="Export end"
-                  class="border-border bg-canvas tabular-mono w-24 border px-2 py-1"
+                  class="wf-control bg-canvas tabular-mono w-24 border px-2 py-1.5"
                 />
-                <button type="submit" class="border-fork text-fork cursor-pointer border px-3 py-1">
+                <button type="submit" class="border-fork text-fork hover:bg-fork/15 wf-touch-target cursor-pointer border px-3 py-1 font-medium">
                   Export HEVC
                 </button>
                 <p class="text-dim w-full text-xs">
@@ -694,10 +818,13 @@ const ogDescription = clip
                 method="post"
                 action={`/clips/${clip.id}/actions`}
                 data-confirm="Hide this clip from the public gallery?"
+                data-confirm-title="Hide Clip"
+                data-confirm-label="Hide Clip"
+                data-confirm-tone="danger"
               >
                 <input type="hidden" name="_csrf" value={player.csrfToken} />
                 <input type="hidden" name="action" value="hide" />
-                <button type="submit" class="border-negative/60 text-negative cursor-pointer border px-3 py-1 text-sm">
+                <button type="submit" class="border-negative/60 text-negative hover:bg-negative/10 wf-touch-target cursor-pointer border px-3 py-1 text-sm">
                   Hide / Delete Clip
                 </button>
               </form>
@@ -707,7 +834,6 @@ const ogDescription = clip
       </div>
     )
   }
-  <script src="/js/copy-text.js" defer></script>
   {clip && visible && <script src="/js/clip-status.js" defer></script>}
   {showEditor && <script src="/js/clip-editor.js" defer></script>}
 </BaseLayout>

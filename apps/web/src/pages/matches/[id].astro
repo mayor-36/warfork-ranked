@@ -9,6 +9,7 @@ import {
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import ClipCard from "../../components/ClipCard.astro";
 import CountryFlag from "../../components/CountryFlag.astro";
+import ScrollTable from "../../components/ScrollTable.astro";
 import SteamAvatar from "../../components/SteamAvatar.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import WeaponIcon from "../../components/WeaponIcon.astro";
@@ -17,6 +18,7 @@ import { getDb } from "../../lib/db.js";
 import { getClipsForMatch } from "../../lib/queries/clips.js";
 import { getMatchDetail } from "../../lib/queries/matches.js";
 import {
+  formatAchievementDetail,
   formatBytes,
   formatDelta,
   formatDuration,
@@ -98,12 +100,29 @@ const tierClassMap = {
       </section>
     ) : (
       <div class="space-y-6">
-        <div class="text-dim tabular-mono flex items-center gap-2 text-sm">
-          <a href="/matches" class="text-muted hover:text-fork">
-            matches
-          </a>
-          <span>/</span>
-          <span class="text-ink">#{match.id}</span>
+        <div class="space-y-2">
+          <nav aria-label="Breadcrumb" class="text-dim tabular-mono text-sm">
+            <ol class="flex flex-wrap items-center gap-2">
+              <li>
+                <a href="/matches" class="text-muted hover:text-fork">
+                  Matches
+                </a>
+              </li>
+              <li aria-hidden="true">/</li>
+              <li aria-current="page" class="text-ink">
+                #{match.id}
+              </li>
+            </ol>
+          </nav>
+
+          <h1 class="text-ink text-xl font-semibold tracking-tight">
+            {p0 ? <WarforkName raw={p0.nameRaw} /> : "Player 1"}{" "}
+            <span class="text-muted font-normal">vs</span>{" "}
+            {p1 ? <WarforkName raw={p1.nameRaw} /> : "Player 2"}{" "}
+            <span class="text-muted tabular-mono text-base font-normal">
+              &middot; {matchMapSlug}
+            </span>
+          </h1>
         </div>
 
         {/* Post-match scoreboard header */}
@@ -124,8 +143,13 @@ const tierClassMap = {
                   <span class="text-muted font-normal"> · {matchMapLabel}</span>
                 )}
               </a>
-              <span class="text-dim">|</span>
-              <span class="text-muted">{match.server.name}</span>
+              <span class="text-dim" aria-hidden="true">|</span>
+              <a
+                href={`/servers#server-${encodeURIComponent(match.server.slug)}`}
+                class="text-muted hover:text-fork no-underline hover:underline"
+              >
+                {match.server.name}
+              </a>
               <a
                 href={`/matches?region=${encodeURIComponent(match.region)}`}
                 class="border-border bg-canvas text-fork hover:border-fork tabular-mono border px-1.5 py-0.5 text-xs font-semibold no-underline hover:no-underline"
@@ -463,30 +487,52 @@ const tierClassMap = {
             </div>
           </div>
 
-          {/* Private Match Review Flagging (progressive enhancement via /js/match-flag.js; CDN-safe) */}
+          {/* Private Match Review Flagging (docked inline to prevent CLS; enhanced by /js/match-flag.js) */}
           <div
             data-match-flag-root
             data-match-id={String(match.id)}
-            hidden
             class="border-border bg-canvas/40 border-t px-4 py-2.5 text-sm"
           >
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <span
-                data-match-flag-status
-                hidden
-                class="border-war/50 bg-war/10 text-war tabular-mono border px-2 py-0.5 text-xs font-medium"
-              ></span>
+            <div class="flex min-h-[2.25rem] flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span
+                  data-match-flag-status
+                  tabindex="-1"
+                  role="status"
+                  hidden
+                  class="border-war/50 bg-war/10 text-war tabular-mono border px-2 py-0.5 text-xs font-medium"
+                ></span>
+                <a
+                  data-match-flag-profile-link
+                  href="/profile#reports"
+                  hidden
+                  class="text-fork text-xs hover:underline"
+                >
+                  View your reports &rarr;
+                </a>
+                <a
+                  data-match-flag-signin
+                  href={`/auth/steam/login?next=${encodeURIComponent(`/matches/${match.id}`)}`}
+                  rel="nofollow"
+                  class="text-muted hover:text-fork text-xs"
+                >
+                  Sign in with Steam to flag this match for staff review
+                </a>
+              </div>
               <button
                 type="button"
                 data-match-flag-toggle
+                aria-expanded="false"
+                aria-controls="match-flag-form"
                 hidden
-                class="border-border bg-surface text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs font-medium transition-colors"
+                class="border-border bg-surface text-muted hover:border-war hover:text-war wf-touch-target cursor-pointer border px-2.5 py-1 text-xs font-medium transition-colors"
               >
                 Flag match for review
               </button>
             </div>
 
             <form
+              id="match-flag-form"
               data-match-flag-form
               hidden
               method="post"
@@ -503,7 +549,7 @@ const tierClassMap = {
                     id="match-flag-reason"
                     name="reason"
                     required
-                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-2 text-sm"
                   >
                     {MATCH_REVIEW_REASONS.map((r) => (
                       <option value={r}>{MATCH_REVIEW_REASON_LABELS[r]}</option>
@@ -520,12 +566,13 @@ const tierClassMap = {
                     rows={2}
                     maxlength={500}
                     placeholder="Timestamps, demo moments, or context for staff..."
-                    class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-sm"
+                    class="wf-control bg-canvas text-ink mt-1 w-full border px-2.5 py-2 text-sm"
                   ></textarea>
                 </div>
               </div>
               <div
                 data-match-flag-error
+                role="alert"
                 hidden
                 class="border-negative/60 bg-negative/10 text-negative border px-2.5 py-1.5 text-xs"
               ></div>
@@ -533,14 +580,14 @@ const tierClassMap = {
                 <button
                   type="submit"
                   data-match-flag-submit
-                  class="border-war/70 bg-war/15 text-war hover:bg-war/25 cursor-pointer border px-3 py-1 text-xs font-semibold"
+                  class="border-war/70 bg-war/15 text-war hover:bg-war/25 wf-touch-target cursor-pointer border px-3 py-1 text-xs font-semibold"
                 >
                   Submit Report
                 </button>
                 <button
                   type="button"
                   data-match-flag-cancel
-                  class="text-muted hover:text-ink cursor-pointer px-2 py-1 text-xs"
+                  class="text-muted hover:text-ink wf-touch-target cursor-pointer px-2 py-1 text-xs"
                 >
                   Cancel
                 </button>
@@ -554,41 +601,49 @@ const tierClassMap = {
                 Achievements Unlocked in this Match
               </div>
               <div class="grid gap-2 sm:grid-cols-2">
-                {match.achievementsUnlocked.map((ach) => (
-                  <div class="border-border bg-canvas flex items-start justify-between gap-3 border px-3 py-2">
-                    <div class="min-w-0 space-y-0.5">
-                      <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                        {ach.profileHidden ? (
-                          <span class="font-semibold">
-                            <WarforkName raw={ach.playerNameRaw} />
-                          </span>
-                        ) : (
+                {match.achievementsUnlocked.map((ach) => {
+                  const formattedDetail = formatAchievementDetail(ach.detail);
+                  return (
+                    <div class="border-border bg-canvas flex items-start justify-between gap-3 border px-3 py-2">
+                      <div class="min-w-0 space-y-0.5">
+                        <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                          {ach.profileHidden ? (
+                            <span class="font-semibold">
+                              <WarforkName raw={ach.playerNameRaw} />
+                            </span>
+                          ) : (
+                            <a
+                              href={`/players/${ach.steamId}?region=${encodeURIComponent(match.region)}`}
+                              class="wf-name-link font-semibold no-underline hover:underline"
+                            >
+                              <WarforkName raw={ach.playerNameRaw} />
+                            </a>
+                          )}
+                          <span class="text-dim">unlocked</span>
                           <a
-                            href={`/players/${ach.steamId}?region=${encodeURIComponent(match.region)}`}
-                            class="font-semibold no-underline hover:underline"
+                            href="/achievements"
+                            class="text-ink hover:text-fork font-semibold no-underline hover:underline"
                           >
-                            <WarforkName raw={ach.playerNameRaw} />
+                            {ach.name}
                           </a>
-                        )}
-                        <span class="text-dim">unlocked</span>
-                        <span class="text-ink font-semibold">{ach.name}</span>
-                      </div>
-                      {ach.detail && (
-                        <div class="text-fork tabular-mono text-xs">
-                          {ach.detail}
                         </div>
-                      )}
+                        {formattedDetail && (
+                          <div class="text-fork tabular-mono text-xs">
+                            {formattedDetail}
+                          </div>
+                        )}
+                      </div>
+                      <span
+                        class:list={[
+                          "tabular-mono shrink-0 border px-1.5 py-0.5 text-[10px] font-semibold uppercase",
+                          tierClassMap[ach.tier],
+                        ]}
+                      >
+                        {ach.tier}
+                      </span>
                     </div>
-                    <span
-                      class:list={[
-                        "tabular-mono shrink-0 border px-1.5 py-0.5 text-[10px] font-semibold uppercase",
-                        tierClassMap[ach.tier],
-                      ]}
-                    >
-                      {ach.tier}
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -680,17 +735,17 @@ const tierClassMap = {
             Weapon Accuracy &amp; Damage
           </h2>
           <div class="border-border bg-surface overflow-hidden border">
-            <div class="overflow-x-auto">
+            <ScrollTable label="Weapon accuracy and damage">
               <table class="wf-table">
                 <thead>
                   <tr>
-                    <th class="text-right">
+                    <th scope="col" class="text-right">
                       {p0 ? <WarforkName raw={p0.nameRaw} /> : "P1"} Acc
                     </th>
-                    <th class="text-right">Dmg</th>
-                    <th class="text-center">Weapon</th>
-                    <th class="text-left">Dmg</th>
-                    <th class="text-left">
+                    <th scope="col" class="text-right">Dmg</th>
+                    <th scope="col" class="text-center">Weapon</th>
+                    <th scope="col" class="text-left">Dmg</th>
+                    <th scope="col" class="text-left">
                       {p1 ? <WarforkName raw={p1.nameRaw} /> : "P2"} Acc
                     </th>
                   </tr>
@@ -724,9 +779,12 @@ const tierClassMap = {
                             : "—"}
                         </td>
                         <td class="text-center whitespace-nowrap">
-                          <span class="inline-flex items-center justify-center gap-2 align-middle">
+                          <span class="inline-flex items-center justify-center gap-1.5 align-middle">
                             <WeaponIcon weaponKey={w.key} name={w.name} />
-                            <span class="text-muted sr-only text-sm sm:not-sr-only">
+                            <span class="text-muted tabular-mono text-xs sm:hidden">
+                              {w.shortLabel}
+                            </span>
+                            <span class="text-muted hidden text-sm sm:inline">
                               {w.name}
                             </span>
                           </span>
@@ -755,82 +813,85 @@ const tierClassMap = {
                   })}
                 </tbody>
               </table>
-            </div>
+            </ScrollTable>
           </div>
         </section>
 
         {/* Item Control & Combat Totals */}
         <div class="grid gap-6 md:grid-cols-2">
-          <section class="space-y-2">
+          <section class="min-w-0 space-y-2">
             <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
               Item Control
             </h2>
             <div class="border-border bg-surface overflow-hidden border">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-right">
-                      {p0 ? <WarforkName raw={p0.nameRaw} /> : "P1"}
-                    </th>
-                    <th class="text-center">Item</th>
-                    <th class="text-left">
-                      {p1 ? <WarforkName raw={p1.nameRaw} /> : "P2"}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {itemRows.map((item) => {
-                    const v0 = p0?.items[item.key] ?? 0;
-                    const v1 = p1?.items[item.key] ?? 0;
-                    return (
-                      <tr>
-                        <td
-                          class:list={[
-                            "tabular-mono text-right text-sm",
-                            v0 > v1 ? "text-positive font-semibold" : "text-ink",
-                          ]}
-                        >
-                          {v0}
-                        </td>
-                        <td class="text-center whitespace-nowrap">
-                          <span class="inline-flex items-center justify-center gap-2 align-middle">
-                            <ItemIcon itemKey={item.key} name={item.label} />
-                            <span class="text-muted text-sm">{item.label}</span>
-                          </span>
-                        </td>
-                        <td
-                          class:list={[
-                            "tabular-mono text-left text-sm",
-                            v1 > v0 ? "text-positive font-semibold" : "text-ink",
-                          ]}
-                        >
-                          {v1}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <ScrollTable label="Item control">
+                <table class="wf-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="text-right">
+                        {p0 ? <WarforkName raw={p0.nameRaw} /> : "P1"}
+                      </th>
+                      <th scope="col" class="text-center">Item</th>
+                      <th scope="col" class="text-left">
+                        {p1 ? <WarforkName raw={p1.nameRaw} /> : "P2"}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {itemRows.map((item) => {
+                      const v0 = p0?.items[item.key] ?? 0;
+                      const v1 = p1?.items[item.key] ?? 0;
+                      return (
+                        <tr>
+                          <td
+                            class:list={[
+                              "tabular-mono text-right text-sm",
+                              v0 > v1 ? "text-positive font-semibold" : "text-ink",
+                            ]}
+                          >
+                            {v0}
+                          </td>
+                          <td class="text-center whitespace-nowrap">
+                            <span class="inline-flex items-center justify-center gap-2 align-middle">
+                              <ItemIcon itemKey={item.key} name={item.label} />
+                              <span class="text-muted text-sm">{item.label}</span>
+                            </span>
+                          </td>
+                          <td
+                            class:list={[
+                              "tabular-mono text-left text-sm",
+                              v1 > v0 ? "text-positive font-semibold" : "text-ink",
+                            ]}
+                          >
+                            {v1}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </ScrollTable>
             </div>
           </section>
 
-          <section class="space-y-2">
+          <section class="min-w-0 space-y-2">
             <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
               Combat Totals
             </h2>
             <div class="border-border bg-surface overflow-hidden border">
-              <table class="wf-table">
-                <thead>
-                  <tr>
-                    <th class="text-right">
-                      {p0 ? <WarforkName raw={p0.nameRaw} /> : "P1"}
-                    </th>
-                    <th class="text-center">Metric</th>
-                    <th class="text-left">
-                      {p1 ? <WarforkName raw={p1.nameRaw} /> : "P2"}
-                    </th>
-                  </tr>
-                </thead>
+              <ScrollTable label="Combat totals">
+                <table class="wf-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="text-right">
+                        {p0 ? <WarforkName raw={p0.nameRaw} /> : "P1"}
+                      </th>
+                      <th scope="col" class="text-center">Metric</th>
+                      <th scope="col" class="text-left">
+                        {p1 ? <WarforkName raw={p1.nameRaw} /> : "P2"}
+                      </th>
+                    </tr>
+                  </thead>
                 <tbody>
                   <tr>
                     <td class="tabular-mono text-ink text-right">
@@ -881,6 +942,7 @@ const tierClassMap = {
                   </tr>
                 </tbody>
               </table>
+              </ScrollTable>
             </div>
           </section>
         </div>

@@ -1,10 +1,13 @@
 ---
+import { DEFAULT_REGION } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import LevelBadge from "../../components/LevelBadge.astro";
 import Pagination from "../../components/Pagination.astro";
+import ScrollTable from "../../components/ScrollTable.astro";
 import SteamAvatar from "../../components/SteamAvatar.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import { getDb } from "../../lib/db.js";
+import { readPreferredRegionCookie } from "../../lib/playerSession.js";
 import { getXpLeaderboard } from "../../lib/queries/xp.js";
 import {
   formatLeaderboardRank,
@@ -39,6 +42,11 @@ if (leaderboard.total > 0 && page > totalPages) {
   const qs = clampedParams.toString();
   return Astro.redirect(qs ? `/leaderboard/xp?${qs}` : "/leaderboard/xp", 302);
 }
+
+const preferredRegion = readPreferredRegionCookie(Astro.request) ?? DEFAULT_REGION;
+const ratingsHref = q
+  ? `/leaderboard?region=${encodeURIComponent(preferredRegion)}&q=${encodeURIComponent(q)}`
+  : `/leaderboard?region=${encodeURIComponent(preferredRegion)}`;
 ---
 
 <BaseLayout
@@ -51,22 +59,22 @@ if (leaderboard.total > 0 && page > totalPages) {
     >
       <div class="flex flex-wrap items-center gap-3">
         <h1 class="text-ink text-xl font-semibold tracking-tight">
-          Leaderboard
+          Global XP Leaderboard
         </h1>
         <nav
           aria-label="Leaderboard mode"
           class="border-border bg-surface inline-flex items-center border p-0.5"
         >
           <a
-            href="/leaderboard"
-            class="text-muted hover:text-ink tabular-mono border border-transparent px-2.5 py-0.5 text-xs font-medium no-underline hover:no-underline"
+            href={ratingsHref}
+            class="text-muted hover:text-ink tabular-mono wf-touch-target border border-transparent px-3 py-1 text-xs font-medium no-underline hover:no-underline"
           >
             Ratings
           </a>
           <a
-            href="/leaderboard/xp"
+            href={q ? `/leaderboard/xp?q=${encodeURIComponent(q)}` : "/leaderboard/xp"}
             aria-current="page"
-            class="border-fork bg-surface-alt text-fork tabular-mono border px-2.5 py-0.5 text-xs font-semibold no-underline hover:no-underline"
+            class="border-fork bg-surface-alt text-fork tabular-mono wf-touch-target border px-3 py-1 text-xs font-semibold no-underline hover:no-underline"
           >
             XP
           </a>
@@ -88,7 +96,7 @@ if (leaderboard.total > 0 && page > totalPages) {
       action="/leaderboard/xp"
       class="border-border bg-surface flex flex-col gap-3 border p-3 sm:flex-row sm:items-center"
     >
-      <div class="flex-1">
+      <div class="min-w-0 flex-1">
         <label for="xp-leaderboard-q" class="sr-only">
           Search by player name, alias, or SteamID64
         </label>
@@ -99,25 +107,25 @@ if (leaderboard.total > 0 && page > totalPages) {
           minlength={MIN_SEARCH_QUERY_LENGTH}
           maxlength={MAX_SEARCH_QUERY_LENGTH}
           value={q}
-          placeholder="Search global XP players by name, alias, or SteamID64..."
-          class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork w-full border px-2.5 py-1.5 text-sm focus:outline-none"
+          placeholder="Search global XP (name, alias, SteamID64)..."
+          class="wf-control bg-canvas text-ink placeholder:text-dim focus:border-fork w-full border px-2.5 py-2 text-sm focus:outline-none"
         />
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button
           type="submit"
-          class="border-fork/60 bg-surface-alt text-ink hover:border-fork hover:text-fork cursor-pointer border px-3.5 py-1.5 text-sm font-medium transition-colors"
+          class="border-fork/60 bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target cursor-pointer border px-3.5 py-1.5 text-sm font-medium transition-colors"
         >
-          Apply
+          Filter
         </button>
         {
           q && (
             <a
               href="/leaderboard/xp"
-              class="text-muted hover:text-ink px-2 py-1.5 text-sm no-underline hover:underline"
+              class="text-muted hover:text-ink wf-touch-target px-2 py-1.5 text-sm no-underline hover:underline"
             >
-              Reset
+              Clear all filters
             </a>
           )
         }
@@ -127,7 +135,7 @@ if (leaderboard.total > 0 && page > totalPages) {
     <div class="border-border bg-surface overflow-hidden border">
       {
         leaderboard.items.length === 0 ? (
-          <div class="text-muted space-y-1.5 px-4 py-8 text-center text-sm">
+          <div class="text-muted space-y-2 px-4 py-8 text-center text-sm">
             {q.length > 0 && q.length < MIN_SEARCH_QUERY_LENGTH ? (
               <p>
                 Enter at least {MIN_SEARCH_QUERY_LENGTH} characters to search
@@ -141,24 +149,26 @@ if (leaderboard.total > 0 && page > totalPages) {
             ) : (
               <p>No player XP recorded yet.</p>
             )}
+            {q && (
+              <p>
+                <a href="/leaderboard/xp" class="text-fork hover:underline">
+                  Clear all filters
+                </a>
+              </p>
+            )}
           </div>
         ) : (
-          <div
-            class="overflow-x-auto"
-            tabindex="0"
-            role="region"
-            aria-label="Global XP leaderboard"
-          >
+          <ScrollTable label="Global XP leaderboard">
             <table class="wf-table">
               <thead>
                 <tr>
-                  <th class="w-14 text-left">Rank</th>
-                  <th class="text-left">Player</th>
-                  <th class="text-left">Level</th>
-                  <th class="text-right">Total XP</th>
-                  <th class="min-w-[140px] text-left">Next Level</th>
-                  <th class="text-right">Duels</th>
-                  <th class="text-right">Last XP</th>
+                  <th scope="col" class="w-14 text-left">Rank</th>
+                  <th scope="col" class="text-left">Player</th>
+                  <th scope="col" class="text-left">Level</th>
+                  <th scope="col" class="text-right">Total XP</th>
+                  <th scope="col" class="min-w-[140px] text-left">Next Level</th>
+                  <th scope="col" class="text-right">Duels</th>
+                  <th scope="col" class="text-right">Last XP</th>
                 </tr>
               </thead>
               <tbody>
@@ -172,7 +182,7 @@ if (leaderboard.total > 0 && page > totalPages) {
                       <td>
                         <a
                           href={playerHref}
-                          class="inline-flex items-center gap-2 font-medium no-underline hover:underline"
+                          class="wf-name-link inline-flex items-center gap-2 font-medium no-underline hover:underline"
                         >
                           <SteamAvatar
                             hash={entry.steamAvatarHash}
@@ -212,7 +222,7 @@ if (leaderboard.total > 0 && page > totalPages) {
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollTable>
         )
       }
     </div>
@@ -222,6 +232,7 @@ if (leaderboard.total > 0 && page > totalPages) {
       currentPage={page}
       totalItems={leaderboard.total}
       pageSize={pageSize}
+      unitLabel="players"
       queryParams={{
         q: q || undefined,
       }}

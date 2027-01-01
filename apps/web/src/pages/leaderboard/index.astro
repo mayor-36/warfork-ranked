@@ -10,6 +10,7 @@ import {
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import Pagination from "../../components/Pagination.astro";
+import ScrollTable from "../../components/ScrollTable.astro";
 import SteamAvatar from "../../components/SteamAvatar.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import { getDb } from "../../lib/db.js";
@@ -102,6 +103,9 @@ function buildLeaderboardHref(opts: {
 }
 
 const resetHref = buildLeaderboardHref({ includeSearch: false });
+const clearAllHref = `/leaderboard?region=${encodeURIComponent(region)}`;
+const xpHref = q ? `/leaderboard/xp?q=${encodeURIComponent(q)}` : "/leaderboard/xp";
+const hasAnyFilter = isMapView || Boolean(q);
 ---
 
 <BaseLayout
@@ -114,7 +118,7 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
     >
       <div class="flex flex-wrap items-center gap-3">
         <h1 class="text-ink text-xl font-semibold tracking-tight">
-          Leaderboard
+          Duel Ratings Leaderboard
         </h1>
         <nav
           aria-label="Leaderboard mode"
@@ -123,13 +127,13 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
           <a
             href={`/leaderboard?region=${encodeURIComponent(region)}`}
             aria-current="page"
-            class="border-fork bg-surface-alt text-fork tabular-mono border px-2.5 py-0.5 text-xs font-semibold no-underline hover:no-underline"
+            class="border-fork bg-surface-alt text-fork tabular-mono wf-touch-target border px-3 py-1 text-xs font-semibold no-underline hover:no-underline"
           >
             Ratings
           </a>
           <a
-            href="/leaderboard/xp"
-            class="text-muted hover:text-ink tabular-mono border border-transparent px-2.5 py-0.5 text-xs font-medium no-underline hover:no-underline"
+            href={xpHref}
+            class="text-muted hover:text-ink tabular-mono wf-touch-target border border-transparent px-3 py-1 text-xs font-medium no-underline hover:no-underline"
           >
             XP
           </a>
@@ -167,7 +171,7 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
                 href={buildLeaderboardHref({ targetRegion: slug })}
                 aria-current={isActive ? "page" : undefined}
                 class:list={[
-                  "tabular-mono border px-2.5 py-1 text-sm whitespace-nowrap no-underline transition-colors hover:no-underline",
+                  "tabular-mono wf-touch-target border px-2.5 py-1 text-sm whitespace-nowrap no-underline transition-colors hover:no-underline",
                   isActive
                     ? "border-fork bg-surface-alt text-fork font-semibold"
                     : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
@@ -180,16 +184,16 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
         }
       </nav>
 
-      {/* Map filter tabs ("All Maps" + each registered map in lowercase) */}
+      {/* Map filter tabs ("All Maps" + each registered map in lowercase; horizontal snap-scroll on < sm) */}
       <nav
         aria-label="Leaderboard map"
-        class="flex flex-1 flex-wrap items-center gap-1.5 p-2"
+        class="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto snap-x p-2 sm:flex-wrap"
       >
         <a
           href={buildLeaderboardHref({ targetMap: ALL_MAPS_SCOPE })}
           aria-current={!isMapView ? "page" : undefined}
           class:list={[
-            "tabular-mono border px-2.5 py-1 text-sm whitespace-nowrap no-underline transition-colors hover:no-underline",
+            "tabular-mono wf-touch-target shrink-0 snap-start border px-2.5 py-1 text-sm whitespace-nowrap no-underline transition-colors hover:no-underline",
             !isMapView
               ? "border-fork bg-surface-alt text-fork font-semibold"
               : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
@@ -205,7 +209,7 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
                 href={buildLeaderboardHref({ targetMap: m.slug })}
                 aria-current={isActive ? "page" : undefined}
                 class:list={[
-                  "tabular-mono border px-2.5 py-1 text-sm whitespace-nowrap no-underline transition-colors hover:no-underline",
+                  "tabular-mono wf-touch-target shrink-0 snap-start border px-2.5 py-1 text-sm whitespace-nowrap no-underline transition-colors hover:no-underline",
                   isActive
                     ? "border-fork bg-surface-alt text-fork font-semibold"
                     : "border-transparent text-muted hover:border-border hover:bg-canvas hover:text-ink",
@@ -227,7 +231,7 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
       <input type="hidden" name="region" value={region} />
       {isMapView && <input type="hidden" name="map" value={activeMap} />}
 
-      <div class="flex-1">
+      <div class="min-w-0 flex-1">
         <label for="leaderboard-q" class="sr-only">
           Search by player name, alias, or SteamID64
         </label>
@@ -238,25 +242,35 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
           minlength={MIN_SEARCH_QUERY_LENGTH}
           maxlength={MAX_SEARCH_QUERY_LENGTH}
           value={q}
-          placeholder={`Search ${scopeLabel} players by name, alias, or SteamID64...`}
-          class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork w-full border px-2.5 py-1.5 text-sm focus:outline-none"
+          placeholder={`Search ${scopeLabel} (name, alias, SteamID64)...`}
+          class="wf-control bg-canvas text-ink placeholder:text-dim focus:border-fork w-full border px-2.5 py-2 text-sm focus:outline-none"
         />
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button
           type="submit"
-          class="border-fork/60 bg-surface-alt text-ink hover:border-fork hover:text-fork cursor-pointer border px-3.5 py-1.5 text-sm font-medium transition-colors"
+          class="border-fork/60 bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target cursor-pointer border px-3.5 py-1.5 text-sm font-medium transition-colors"
         >
-          Apply
+          Filter
         </button>
         {
           q && (
             <a
               href={resetHref}
-              class="text-muted hover:text-ink px-2 py-1.5 text-sm no-underline hover:underline"
+              class="text-muted hover:text-ink wf-touch-target px-2 py-1.5 text-sm no-underline hover:underline"
             >
-              Reset
+              Reset search
+            </a>
+          )
+        }
+        {
+          hasAnyFilter && (
+            <a
+              href={clearAllHref}
+              class="text-muted hover:text-fork wf-touch-target px-2 py-1.5 text-sm no-underline hover:underline"
+            >
+              Clear all filters
             </a>
           )
         }
@@ -266,7 +280,7 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
     <div class="border-border bg-surface overflow-hidden border">
       {
         leaderboard.items.length === 0 ? (
-          <div class="text-muted space-y-1.5 px-4 py-8 text-center text-sm">
+          <div class="text-muted space-y-2 px-4 py-8 text-center text-sm">
             {q.length > 0 && q.length < MIN_SEARCH_QUERY_LENGTH ? (
               <p>
                 Enter at least {MIN_SEARCH_QUERY_LENGTH} characters to search
@@ -283,18 +297,25 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
                 <span class="text-ink font-medium">{scopeLabel}</span> yet.
               </p>
             )}
+            {hasAnyFilter && (
+              <p>
+                <a href={clearAllHref} class="text-fork hover:underline">
+                  Clear all filters
+                </a>
+              </p>
+            )}
           </div>
         ) : (
-          <div class="overflow-x-auto">
+          <ScrollTable label="Duel ratings leaderboard">
             <table class="wf-table">
               <thead>
                 <tr>
-                  <th class="w-14 text-left">Rank</th>
-                  <th class="text-left">Player</th>
-                  <th class="text-right">Rating</th>
-                  <th class="text-right">W-L-D</th>
-                  <th class="text-right">Win %</th>
-                  <th class="text-right">Last Played</th>
+                  <th scope="col" class="w-14 text-left">Rank</th>
+                  <th scope="col" class="text-left">Player</th>
+                  <th scope="col" class="text-right">Rating</th>
+                  <th scope="col" class="text-right">W-L-D</th>
+                  <th scope="col" class="text-right">Win %</th>
+                  <th scope="col" class="hidden text-right sm:table-cell">Last Played</th>
                 </tr>
               </thead>
               <tbody>
@@ -308,28 +329,33 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
                         {formatLeaderboardRank(entry.rank)}
                       </td>
                       <td>
-                        <a
-                          href={playerHref}
-                          class="inline-flex items-center gap-2 font-medium no-underline hover:underline"
-                        >
-                          <SteamAvatar
-                            hash={entry.steamAvatarHash}
-                            name={entry.latestName}
-                            size="sm"
-                          />
-                          <WarforkName raw={entry.latestNameRaw} />
-                        </a>
-                        {entry.isProvisional && (
-                          <span
-                            class="text-war tabular-mono ml-2 text-xs"
-                            title={`${entry.matchesPlayed} of ${provisionalThreshold} ranked matches played in ${regionLabel}${isMapView ? ` on ${activeMap}` : ""}`}
+                        <span class="inline-flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <a
+                            href={playerHref}
+                            class="wf-name-link inline-flex items-center gap-2 font-medium no-underline hover:underline"
                           >
-                            [prov]
-                          </span>
-                        )}
+                            <SteamAvatar
+                              hash={entry.steamAvatarHash}
+                              name={entry.latestName}
+                              size="sm"
+                            />
+                            <WarforkName raw={entry.latestNameRaw} />
+                          </a>
+                          {entry.isProvisional && (
+                            <abbr
+                              class="text-war tabular-mono text-xs no-underline"
+                              title={`Provisional: ${entry.matchesPlayed} of ${provisionalThreshold} ranked matches played in ${regionLabel}${isMapView ? ` on ${activeMap}` : ""}`}
+                            >
+                              [prov]
+                            </abbr>
+                          )}
+                        </span>
                       </td>
                       <td class="tabular-mono text-ink text-right font-semibold">
-                        {entry.displayRating}
+                        <div>{entry.displayRating}</div>
+                        <div class="text-dim mt-0.5 text-[11px] font-normal sm:hidden">
+                          {formatUtcDate(entry.lastMatchAt)}
+                        </div>
                       </td>
                       <td class="tabular-mono text-muted text-right text-sm whitespace-nowrap">
                         <span class="text-positive">{entry.wins}</span>-<span
@@ -339,7 +365,7 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
                       <td class="tabular-mono text-ink text-right text-sm">
                         {formatPercent(entry.wins, entry.matchesPlayed, 1)}
                       </td>
-                      <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
+                      <td class="tabular-mono text-dim hidden text-right text-sm whitespace-nowrap sm:table-cell">
                         {formatUtcDate(entry.lastMatchAt)}
                       </td>
                     </tr>
@@ -347,16 +373,23 @@ const resetHref = buildLeaderboardHref({ includeSearch: false });
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollTable>
         )
       }
     </div>
+
+    <p class="text-dim text-xs">
+      <abbr title="Provisional rating" class="text-war tabular-mono no-underline">[prov]</abbr>{" "}
+      Provisional players have fewer than {provisionalThreshold} ranked matches in{" "}
+      {scopeLabel} and are unranked until reaching {provisionalThreshold} matches.
+    </p>
 
     <Pagination
       basePath="/leaderboard"
       currentPage={page}
       totalItems={leaderboard.total}
       pageSize={pageSize}
+      unitLabel="players"
       queryParams={{
         region,
         map: isMapView ? activeMap : undefined,

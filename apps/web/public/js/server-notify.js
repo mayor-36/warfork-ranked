@@ -1,5 +1,5 @@
-/* global document, window, localStorage, fetch, HTMLInputElement, HTMLSelectElement */
-// Strict-CSP opt-in browser notifications for /servers (no inline scripts or styles).
+/* global document, window, localStorage, fetch, HTMLElement, HTMLInputElement, HTMLSelectElement */
+// Strict-CSP opt-in browser notifications & live DOM updates for /servers (no inline scripts or styles).
 (() => {
   const STORAGE_KEY = "wf_servers_notify_v1";
   const COOLDOWN_STORAGE_KEY = "wf_servers_notify_cooldown_v1";
@@ -11,6 +11,70 @@
 
   function stripWarforkColors(raw) {
     return String(raw || "").replace(/\^\d/g, "").trim();
+  }
+
+  function parseWarforkSegments(raw) {
+    const str = String(raw || "");
+    const segments = [];
+    let currentColor = null;
+    let buffer = "";
+    for (let i = 0; i < str.length; i += 1) {
+      if (str[i] === "^" && i + 1 < str.length) {
+        const next = str[i + 1];
+        if (next >= "0" && next <= "9") {
+          if (buffer.length > 0) {
+            segments.push({ text: buffer, colorCode: currentColor });
+            buffer = "";
+          }
+          currentColor = next;
+          i += 1;
+          continue;
+        }
+      }
+      buffer += str[i];
+    }
+    if (buffer.length > 0) {
+      segments.push({ text: buffer, colorCode: currentColor });
+    }
+    return segments;
+  }
+
+  function renderWarforkNameInto(container, raw) {
+    const segments = parseWarforkSegments(raw);
+    const clean = segments.map((s) => s.text).join("").trim();
+    if (segments.length === 0 || clean.length === 0) {
+      container.textContent = "Unnamed";
+      return;
+    }
+    if (segments.length === 1) {
+      const seg = segments[0];
+      if (seg.colorCode !== null) {
+        const span = document.createElement("span");
+        span.className = `wf-c-${seg.colorCode}`;
+        span.textContent = seg.text;
+        container.replaceChildren(span);
+      } else {
+        container.textContent = seg.text;
+      }
+      return;
+    }
+    const sr = document.createElement("span");
+    sr.className = "sr-only";
+    sr.textContent = clean;
+
+    const visual = document.createElement("span");
+    visual.setAttribute("aria-hidden", "true");
+    for (const seg of segments) {
+      if (seg.colorCode !== null) {
+        const span = document.createElement("span");
+        span.className = `wf-c-${seg.colorCode}`;
+        span.textContent = seg.text;
+        visual.appendChild(span);
+      } else {
+        visual.appendChild(document.createTextNode(seg.text));
+      }
+    }
+    container.replaceChildren(sr, visual);
   }
 
   function isSafeConnectAddress(addr) {
@@ -43,12 +107,13 @@
     if (!server || !server.snapshot || server.snapshot.isOnline !== true) {
       return { matches: false, activePlayers: 0 };
     }
-    if (
-      Array.isArray(prefs.regions) &&
-      prefs.regions.length > 0 &&
-      !prefs.regions.includes(server.region)
-    ) {
-      return { matches: false, activePlayers: 0 };
+    if (Array.isArray(prefs.regions)) {
+      if (prefs.regions.length === 0) {
+        return { matches: false, activePlayers: 0 };
+      }
+      if (!prefs.regions.includes(server.region)) {
+        return { matches: false, activePlayers: 0 };
+      }
     }
     const targetMap =
       typeof prefs.map === "string" ? prefs.map.trim().toLowerCase() : "";
@@ -203,15 +268,19 @@
   let cooldowns = loadCooldowns();
   let pollTimerId = 0;
   let isPolling = false;
-  let lastCheckedAtMs = 0;
 
-  function setStatus(message) {
+  function setStatus(message, isWarning = false) {
     statusEl.textContent = message;
+    statusEl.classList.toggle("text-war", isWarning);
+    statusEl.classList.toggle("text-muted", !isWarning);
   }
 
   function formatFilterSummary() {
+    if (prefs.regions.length === 0) {
+      return "no regions selected";
+    }
     const regionPart =
-      prefs.regions.length > 0 && prefs.regions.length < availableRegions.length
+      prefs.regions.length < availableRegions.length
         ? prefs.regions.join(", ")
         : "all enabled regions";
     const mapPart = prefs.map ? `map ${prefs.map}` : "any map";
@@ -252,11 +321,146 @@
     }
   }
 
+  function updateServerCardsDom(servers) {
+    if (!Array.isArray(servers)) return;
+    const bySlug = new Map();
+    for (const srv of servers) {
+      if (srv && typeof srv.slug === "string") {
+        bySlug.set(srv.slug, srv);
+      }
+    }
+
+    const cards = document.querySelectorAll("[data-notify-server]");
+    for (const card of cards) {
+      const slug = card.getAttribute("data-notify-server");
+      if (!slug) continue;
+      const srv = bySlug.get(slug);
+      if (!srv || !srv.snapshot) continue;
+
+      const snap = srv.snapshot;
+      const hostnameEl = card.querySelector("[data-server-hostname]");
+      if (hostnameEl) {
+        const rawHost = snap.hostnameRaw?.trim() || srv.name || slug;
+        renderWarforkNameInto(hostnameEl, rawHost);
+      }
+
+      const mapEl = card.querySelector("[data-server-map]");
+      if (mapEl) {
+        const mapSlug = snap.mapName ? String(snap.mapName).trim().toLowerCase() : "—";
+        mapEl.textContent = mapSlug;
+        const reg = mapEl.getAttribute("data-server-region");
+        if (mapEl.tagName === "A" && reg && mapSlug !== "—") {
+          mapEl.setAttribute(
+            "href",
+            `/leaderboard?region=${encodeURIComponent(reg)}&map=${encodeURIComponent(mapSlug)}`,
+          );
+        }
+      }
+
+      const rosterEl = card.querySelector("[data-server-roster]");
+      if (rosterEl) {
+        const list = Array.isArray(snap.players) ? [...snap.players] : [];
+        list.sort((a, b) => {
+          const aSpec = a.score === SPECTATOR_SCORE || a.team === 0;
+          const bSpec = b.score === SPECTATOR_SCORE || b.team === 0;
+          if (aSpec !== bSpec) return aSpec ? 1 : -1;
+          if (!aSpec && a.score !== b.score) return b.score - a.score;
+          return stripWarforkColors(a.nameRaw || a.nameClean).localeCompare(
+            stripWarforkColors(b.nameRaw || b.nameClean),
+          );
+        });
+
+        const count = Number(snap.playerCount) || 0;
+        const maxPlayers = Number(snap.maxPlayers) || 0;
+
+        if (list.length > 0) {
+          const scrollRegion = document.createElement("div");
+          scrollRegion.setAttribute("tabindex", "0");
+          scrollRegion.setAttribute("role", "region");
+          scrollRegion.setAttribute(
+            "aria-label",
+            `${stripWarforkColors(snap.hostnameRaw || srv.name)} live players`,
+          );
+          scrollRegion.className = "wf-scroll-table overflow-x-auto";
+
+          const table = document.createElement("table");
+          table.className = "wf-table wf-table-compact";
+
+          const thead = document.createElement("thead");
+          const headTr = document.createElement("tr");
+
+          const thPlayers = document.createElement("th");
+          thPlayers.scope = "col";
+          thPlayers.className = "text-left";
+          thPlayers.appendChild(document.createTextNode("Players "));
+          const countSpan = document.createElement("span");
+          countSpan.className = "tabular-mono";
+          countSpan.textContent = `(${count}/${maxPlayers})`;
+          thPlayers.appendChild(countSpan);
+
+          const thScore = document.createElement("th");
+          thScore.scope = "col";
+          thScore.className = "text-right";
+          thScore.textContent = "Score";
+
+          const thPing = document.createElement("th");
+          thPing.scope = "col";
+          thPing.className = "text-right";
+          thPing.textContent = "Ping";
+
+          headTr.append(thPlayers, thScore, thPing);
+          thead.appendChild(headTr);
+
+          const tbody = document.createElement("tbody");
+          for (const p of list) {
+            const tr = document.createElement("tr");
+            const tdName = document.createElement("td");
+            tdName.className = "font-medium";
+            const nameWrap = document.createElement("span");
+            renderWarforkNameInto(nameWrap, p.nameRaw || p.nameClean);
+            tdName.appendChild(nameWrap);
+
+            const isSpec = p.score === SPECTATOR_SCORE || p.team === 0;
+            const tdScore = document.createElement("td");
+            tdScore.className = `tabular-mono text-right ${isSpec ? "text-muted" : "text-ink"}`;
+            tdScore.textContent = isSpec ? "SPEC" : String(p.score ?? 0);
+
+            const tdPing = document.createElement("td");
+            tdPing.className = "tabular-mono text-muted text-right";
+            tdPing.textContent = `${Number(p.ping) || 0} ms`;
+
+            tr.append(tdName, tdScore, tdPing);
+            tbody.appendChild(tr);
+          }
+
+          table.append(thead, tbody);
+          scrollRegion.appendChild(table);
+          rosterEl.replaceChildren(scrollRegion);
+        } else {
+          const wrap = document.createElement("div");
+          wrap.className = "mt-auto pt-4";
+          const p = document.createElement("p");
+          p.className = "text-muted tabular-mono text-xs sm:text-sm";
+          p.textContent = `0/${maxPlayers} players`;
+          wrap.appendChild(p);
+          rosterEl.replaceChildren(wrap);
+        }
+      }
+    }
+  }
+
   function focusAndHighlightServerCard(slug) {
     const cards = document.querySelectorAll("[data-notify-server]");
     for (const card of cards) {
       if (card.getAttribute("data-notify-server") === slug) {
-        card.scrollIntoView({ behavior: "smooth", block: "center" });
+        if (typeof window.wfScrollIntoView === "function") {
+          window.wfScrollIntoView(card, { block: "center" });
+        } else {
+          card.scrollIntoView({ block: "center" });
+        }
+        if (card instanceof HTMLElement) {
+          card.focus({ preventScroll: true });
+        }
         card.classList.add("wf-notify-highlight");
         window.setTimeout(() => {
           card.classList.remove("wf-notify-highlight");
@@ -279,8 +483,8 @@
 
     const title = `${serverName} (${activePlayers} active)`;
     const body = safeAddr
-      ? `Map: ${mapLabel} · Region: ${server.region} · Click to focus & join (${safeAddr})`
-      : `Map: ${mapLabel} · Region: ${server.region} · Click to focus`;
+      ? `Map: ${mapLabel} · Region: ${server.region} · Click to inspect (${safeAddr})`
+      : `Map: ${mapLabel} · Region: ${server.region} · Click to inspect`;
 
     const notif = new window.Notification(title, {
       body,
@@ -297,9 +501,6 @@
         // ignore focus errors
       }
       focusAndHighlightServerCard(server.slug);
-      if (safeAddr) {
-        window.location.assign(`steam://connect/${safeAddr}`);
-      }
       try {
         notif.close();
       } catch {
@@ -313,9 +514,13 @@
       isPolling ||
       !prefs.enabled ||
       typeof window.Notification === "undefined" ||
-      window.Notification.permission !== "granted" ||
-      document.hidden
+      window.Notification.permission !== "granted"
     ) {
+      return;
+    }
+
+    if (prefs.regions.length === 0) {
+      setStatus("Select at least one region to monitor.", true);
       return;
     }
 
@@ -330,7 +535,8 @@
       }
       const data = await resp.json();
       const nowMs = Date.now();
-      lastCheckedAtMs = nowMs;
+
+      updateServerCardsDom(data?.servers);
 
       cooldowns = loadCooldowns();
       const hits = findMatchingServersToNotify(
@@ -440,25 +646,29 @@
     prefs.enabled = true;
     savePrefs(prefs);
     syncUi();
-    setStatus(`Alerts active (${formatFilterSummary()}). Checking servers...`);
-    startPolling();
-    if (!document.hidden) {
-      void pollServers();
+    if (prefs.regions.length === 0) {
+      setStatus("Select at least one region to monitor.", true);
+    } else {
+      setStatus(`Alerts active (${formatFilterSummary()}). Checking servers...`);
     }
+    startPolling();
+    void pollServers();
   });
 
   function onFilterChange() {
     readControlsIntoPrefs();
     syncUi();
+    if (prefs.regions.length === 0) {
+      setStatus("Select at least one region to monitor.", true);
+      return;
+    }
     if (
       prefs.enabled &&
       typeof window.Notification !== "undefined" &&
       window.Notification.permission === "granted"
     ) {
       setStatus(`Alerts active (${formatFilterSummary()}).`);
-      if (!document.hidden) {
-        void pollServers();
-      }
+      void pollServers();
     }
   }
 
@@ -472,19 +682,6 @@
     mapSelect.addEventListener("change", onFilterChange);
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (
-      !document.hidden &&
-      prefs.enabled &&
-      typeof window.Notification !== "undefined" &&
-      window.Notification.permission === "granted"
-    ) {
-      if (Date.now() - lastCheckedAtMs >= POLL_INTERVAL_MS) {
-        void pollServers();
-      }
-    }
-  });
-
   // Restore persisted state on page load without calling requestPermission().
   if (typeof window.Notification === "undefined") {
     prefs.enabled = false;
@@ -496,11 +693,13 @@
 
   if (prefs.enabled && window.Notification.permission === "granted") {
     syncUi();
-    setStatus(`Alerts active (${formatFilterSummary()}). Monitoring every 25s...`);
-    startPolling();
-    if (!document.hidden) {
-      void pollServers();
+    if (prefs.regions.length === 0) {
+      setStatus("Select at least one region to monitor.", true);
+    } else {
+      setStatus(`Alerts active (${formatFilterSummary()}). Monitoring every 25s...`);
     }
+    startPolling();
+    void pollServers();
   } else {
     if (prefs.enabled) {
       prefs.enabled = false;

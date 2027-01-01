@@ -1,4 +1,4 @@
-/* global document, window, Event, HTMLInputElement, HTMLFormElement, Element */
+/* global document, Event, HTMLInputElement, Element */
 // Strict-CSP clip timeline editor: no inline scripts/styles; SVG updated via attributes only.
 (() => {
   const root = document.getElementById("clip-editor");
@@ -22,6 +22,7 @@
   const rect = document.getElementById("clip-window-rect");
   const exportStart = document.getElementById("export-start-input");
   const exportEnd = document.getElementById("export-end-input");
+  const errorEl = document.getElementById("clip-editor-error");
 
   const round1 = (n) => Math.round(n * 10) / 10;
   const fmt = (sec) => {
@@ -42,6 +43,17 @@
   };
   const xOf = (sec) =>
     Math.min(width, Math.max(0, ((sec - viewStart) / span) * width));
+
+  const setValidationError = (msg) => {
+    if (!errorEl) return;
+    if (msg) {
+      errorEl.textContent = msg;
+      errorEl.removeAttribute("hidden");
+    } else {
+      errorEl.textContent = "";
+      errorEl.setAttribute("hidden", "");
+    }
+  };
 
   // `moved` is which edge the user changed; the opposite edge yields when bounds break.
   const clamp = (moved) => {
@@ -95,6 +107,7 @@
   const onMarker = (target) => {
     const sec = Number.parseFloat(target.getAttribute("data-sec") ?? "");
     if (!Number.isFinite(sec)) return;
+    setValidationError("");
     if (sec < (start + end) / 2) {
       start = Math.max(0, sec - 5);
       clamp("start");
@@ -103,6 +116,45 @@
       clamp("end");
     }
     render(true);
+  };
+
+  const handleTimeInput = (input, isStart, isExport = false) => {
+    const raw = input.value;
+    const v = parse(raw);
+    if (v === null) {
+      setValidationError(
+        `Invalid timestamp "${raw.trim()}". Use seconds (e.g. 42.5) or M:SS.s (e.g. 1:23.0).`,
+      );
+      render();
+      return;
+    }
+    if (v < 0 || v > duration) {
+      setValidationError(
+        `Timestamp clamped to demo bounds (0:00.0 – ${fmt(duration)}).`,
+      );
+    } else if (isStart && end - v > 60) {
+      setValidationError("Clip duration is capped at 60.0s; end adjusted.");
+    } else if (!isStart && v - start > 60) {
+      setValidationError("Clip duration is capped at 60.0s; start adjusted.");
+    } else if (isStart && end - v < 1) {
+      setValidationError("Minimum clip duration is 1.0s; end adjusted.");
+    } else if (!isStart && v - start < 1) {
+      setValidationError("Minimum clip duration is 1.0s; start adjusted.");
+    } else {
+      setValidationError("");
+    }
+
+    if (isExport) {
+      selectCustomTiming();
+    }
+    if (isStart) {
+      start = v;
+      clamp("start");
+    } else {
+      end = v;
+      clamp("end");
+    }
+    render();
   };
 
   root.addEventListener("click", (event) => {
@@ -115,9 +167,17 @@
     }
     const shift = target.closest("[data-clip-shift]");
     if (shift) {
-      if (shift.getAttribute("data-clip-shift") === "earlier") {
+      setValidationError("");
+      const dir = shift.getAttribute("data-clip-shift");
+      if (dir === "earlier") {
         start = Math.max(0, start - 5);
         clamp("start");
+      } else if (dir === "later") {
+        start = Math.min(end - 1, start + 5);
+        clamp("start");
+      } else if (dir === "shorter") {
+        end = Math.max(start + 1, end - 5);
+        clamp("end");
       } else {
         end = Math.min(duration, end + 5);
         clamp("end");
@@ -126,6 +186,7 @@
       return;
     }
     if (target.closest("[data-clip-reset]")) {
+      setValidationError("");
       start = autoStart;
       end = autoEnd;
       clamp("end");
@@ -144,50 +205,29 @@
 
   if (startInput instanceof HTMLInputElement) {
     startInput.addEventListener("change", () => {
-      const v = parse(startInput.value);
-      if (v !== null) {
-        start = v;
-        clamp("start");
-      }
-      render();
+      handleTimeInput(startInput, true, false);
     });
   }
   if (endInput instanceof HTMLInputElement) {
     endInput.addEventListener("change", () => {
-      const v = parse(endInput.value);
-      if (v !== null) {
-        end = v;
-        clamp("end");
-      }
-      render();
+      handleTimeInput(endInput, false, false);
     });
   }
 
   if (exportStart instanceof HTMLInputElement) {
     exportStart.addEventListener("change", () => {
-      const v = parse(exportStart.value);
-      if (v !== null) {
-        selectCustomTiming();
-        start = v;
-        clamp("start");
-      }
-      render();
+      handleTimeInput(exportStart, true, true);
     });
   }
   if (exportEnd instanceof HTMLInputElement) {
     exportEnd.addEventListener("change", () => {
-      const v = parse(exportEnd.value);
-      if (v !== null) {
-        selectCustomTiming();
-        end = v;
-        clamp("end");
-      }
-      render();
+      handleTimeInput(exportEnd, false, true);
     });
   }
 
   document.querySelectorAll('input[name="timing"]').forEach((el) => {
     el.addEventListener("change", () => {
+      setValidationError("");
       if (customChecked()) {
         render();
       } else {
@@ -197,15 +237,6 @@
         if (exportEnd instanceof HTMLInputElement) exportEnd.value = fmt(initialEnd);
       }
     });
-  });
-
-  document.addEventListener("submit", (event) => {
-    const form = event.target;
-    if (!(form instanceof HTMLFormElement)) return;
-    const message = form.getAttribute("data-confirm");
-    if (message && !window.confirm(message)) {
-      event.preventDefault();
-    }
   });
 
   void Event;

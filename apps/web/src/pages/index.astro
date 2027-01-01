@@ -1,20 +1,510 @@
 ---
-import { DEFAULT_REGION, isEnabledRegion } from "@warfork-ranked/shared";
+import {
+  DEFAULT_REGION,
+  ENABLED_REGIONS,
+  getRegionLabel,
+  isEnabledRegion,
+  type EnabledRegionSlug,
+} from "@warfork-ranked/shared";
+import BaseLayout from "../layouts/BaseLayout.astro";
+import ClipCard from "../components/ClipCard.astro";
+import ScrollTable from "../components/ScrollTable.astro";
+import SteamAvatar from "../components/SteamAvatar.astro";
+import WarforkName from "../components/WarforkName.astro";
+import { getDb } from "../lib/db.js";
+import {
+  formatDelta,
+  formatDuration,
+  formatPercent,
+  formatUtcDate,
+} from "../lib/format.js";
 import { readPreferredRegionCookie } from "../lib/playerSession.js";
+import { TtlCache } from "../lib/ttlCache.js";
+import {
+  getLeaderboard,
+  type LeaderboardEntry,
+} from "../lib/queries/leaderboard.js";
+import { getMatches, type MatchListItem } from "../lib/queries/matches.js";
+import { listPublicClips, type PublicClipItem } from "../lib/queries/clips.js";
+import {
+  getActiveServersWithSnapshots,
+  type LiveServerView,
+} from "../lib/queries/servers.js";
+import {
+  listPublicCompetitions,
+  type PublicCompetitionSummary,
+} from "../lib/queries/competitions.js";
 
-const params = new URLSearchParams(Astro.url.searchParams);
-const rawRegion = params.get("region")?.trim().toLowerCase() ?? "";
-if (!rawRegion || !isEnabledRegion(rawRegion)) {
-  const targetRegion = readPreferredRegionCookie(Astro.request) ?? DEFAULT_REGION;
-  params.set("region", targetRegion);
+interface HubOverviewData {
+  servers: LiveServerView[];
+  naTop: LeaderboardEntry[];
+  euTop: LeaderboardEntry[];
+  recentMatches: MatchListItem[];
+  recentClips: PublicClipItem[];
+  featuredCup: PublicCompetitionSummary | null;
 }
 
-return new Response(null, {
-  status: 302,
-  headers: {
-    Location: `/leaderboard?${params.toString()}`,
-    "Cache-Control": "private, no-store",
-    Vary: "Cookie",
-  },
-});
+const HUB_CACHE_KEY = "overview";
+const globalForHub = globalThis as typeof globalThis & {
+  __wfHubOverviewCache?: TtlCache<HubOverviewData>;
+};
+const hubCache =
+  globalForHub.__wfHubOverviewCache ??
+  (globalForHub.__wfHubOverviewCache = new TtlCache<HubOverviewData>({
+    ttlMs: 15_000,
+    maxEntries: 2,
+  }));
+
+async function loadHubOverview(): Promise<HubOverviewData> {
+  const cached = hubCache.get(HUB_CACHE_KEY);
+  if (cached) {
+    return cached;
+  }
+
+  const db = getDb();
+  const [servers, naRes, euRes, matchesRes, clipsRes, compsRes] =
+    await Promise.all([
+      getActiveServersWithSnapshots(db),
+      getLeaderboard(db, { gametype: "duel", region: "na-east", limit: 5, offset: 0 }),
+      getLeaderboard(db, { gametype: "duel", region: "eu-west", limit: 5, offset: 0 }),
+      getMatches(db, { gametype: "duel", limit: 5, offset: 0 }),
+      listPublicClips(db, { page: 1, pageSize: 3 }),
+      listPublicCompetitions(db, { limit: 4 }),
+    ]);
+
+  const activeStatuses = new Set([
+    "in_progress",
+    "ceremonial_dm",
+    "check_in",
+    "check_in_closed",
+    "registration",
+  ]);
+  const featuredCup =
+    compsRes.items.find((c) => activeStatuses.has(c.status)) ?? null;
+
+  const data: HubOverviewData = {
+    servers,
+    naTop: naRes.items,
+    euTop: euRes.items,
+    recentMatches: matchesRes.items,
+    recentClips: clipsRes.items,
+    featuredCup,
+  };
+  hubCache.set(HUB_CACHE_KEY, data);
+  return data;
+}
+
+const preferredRegion: EnabledRegionSlug =
+  readPreferredRegionCookie(Astro.request) ?? DEFAULT_REGION;
+
+const hub = await loadHubOverview();
+
+const onlineServers = hub.servers.filter((s) => s.snapshot?.isOnline);
+const totalOnlinePlayers = onlineServers.reduce(
+  (sum, s) => sum + (s.snapshot?.playerCount ?? 0),
+  0,
+);
+const activeRooms = onlineServers.filter(
+  (s) => (s.snapshot?.playerCount ?? 0) > 0,
+);
+
+const regionLadders: Array<{
+  region: EnabledRegionSlug;
+  label: string;
+  entries: LeaderboardEntry[];
+}> = (
+  [
+    {
+      region: "na-east" as const,
+      label: getRegionLabel("na-east"),
+      entries: hub.naTop,
+    },
+    {
+      region: "eu-west" as const,
+      label: getRegionLabel("eu-west"),
+      entries: hub.euTop,
+    },
+  ] satisfies Array<{
+    region: EnabledRegionSlug;
+    label: string;
+    entries: LeaderboardEntry[];
+  }>
+).filter((r) => ENABLED_REGIONS.includes(r.region));
+
+function formatCupStatusLabel(status: string): string {
+  switch (status) {
+    case "in_progress":
+      return "Live Now";
+    case "ceremonial_dm":
+      return "Ceremonial DM";
+    case "check_in":
+      return "Check-In Open";
+    case "check_in_closed":
+      return "Check-In Closed";
+    case "registration":
+      return "Registration Open";
+    default:
+      return status.replace(/_/g, " ");
+  }
+}
 ---
+
+<BaseLayout
+  title="Warfork Ranked"
+  description="Warfork 1v1 Duel ranked hub: live servers, regional OpenSkill leaderboards, matches, clips, and tournaments."
+>
+  <div class="space-y-6">
+    {/* Compact Hero & Live Server Occupancy Bar */}
+    <section
+      aria-labelledby="hub-hero-heading"
+      class="border-border bg-surface border p-4 sm:p-5"
+    >
+      <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+        <div class="min-w-0 space-y-1.5">
+          <h1
+            id="hub-hero-heading"
+            class="text-ink text-xl font-semibold tracking-tight sm:text-2xl"
+          >
+            Warfork Ranked Duel Hub
+          </h1>
+          <p class="text-muted text-sm">
+            Regional OpenSkill ladders, verified duel servers, multipov demo archive, and automated highlight clips.
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <a
+            href="/servers"
+            class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target border px-3.5 py-1.5 text-sm font-semibold no-underline hover:no-underline"
+          >
+            Servers
+          </a>
+          <a
+            href={`/leaderboard?region=${encodeURIComponent(preferredRegion)}`}
+            class="border-border-strong bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target border px-3.5 py-1.5 text-sm font-medium no-underline hover:no-underline"
+          >
+            Leaderboard
+          </a>
+          <a
+            href="/competitions"
+            class="border-border-strong bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target border px-3.5 py-1.5 text-sm font-medium no-underline hover:no-underline"
+          >
+            Competitions
+          </a>
+        </div>
+      </div>
+
+      <div class="border-border mt-4 flex flex-wrap items-center justify-between gap-3 border-t pt-3 text-sm">
+        <div class="flex flex-wrap items-center gap-3">
+          <span class="tabular-mono text-ink font-semibold">
+            Active Ranked Servers:{" "}
+            <span class="text-positive">{totalOnlinePlayers}</span>{" "}
+            {totalOnlinePlayers === 1 ? "player" : "players"} online
+          </span>
+          <span class="text-dim tabular-mono text-xs">
+            ({onlineServers.length} / {hub.servers.length} servers online)
+          </span>
+        </div>
+        {
+          activeRooms.length > 0 && (
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              {activeRooms.slice(0, 3).map((srv) => (
+                <a
+                  href={`/servers#server-${encodeURIComponent(srv.slug)}`}
+                  class="border-border bg-canvas text-ink hover:border-fork tabular-mono border px-2 py-0.5 no-underline hover:no-underline"
+                >
+                  {srv.name}: {srv.snapshot?.playerCount ?? 0}/{srv.snapshot?.maxPlayers ?? 0}
+                  {srv.snapshot?.mapName ? ` · ${srv.snapshot.mapName.toLowerCase()}` : ""}
+                </a>
+              ))}
+            </div>
+          )
+        }
+      </div>
+    </section>
+
+    {/* Active / Upcoming Competition Banner */}
+    {
+      hub.featuredCup && (
+        <section
+          aria-label="Featured competition"
+          class="border-fork/50 bg-surface flex flex-col gap-3 border p-4 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class:list={[
+                  "tabular-mono border px-2 py-0.5 text-[11px] font-semibold uppercase",
+                  `wf-comp-status-${hub.featuredCup.status}`,
+                ]}
+              >
+                {formatCupStatusLabel(hub.featuredCup.status)}
+              </span>
+              <span class="text-muted tabular-mono text-xs">
+                {hub.featuredCup.superRegionLabel}
+                {hub.featuredCup.cup
+                  ? ` · ${hub.featuredCup.cup.mainCount}/${hub.featuredCup.cup.maxPlayers} players`
+                  : ""}
+              </span>
+            </div>
+            <h2 class="text-ink text-base font-semibold">
+              <a
+                href={`/competitions/${encodeURIComponent(hub.featuredCup.slug)}`}
+                class="text-ink hover:text-fork no-underline hover:underline"
+              >
+                {hub.featuredCup.title}
+              </a>
+            </h2>
+          </div>
+          <a
+            href={`/competitions/${encodeURIComponent(hub.featuredCup.slug)}`}
+            class="border-fork text-fork hover:bg-fork/15 wf-touch-target shrink-0 border px-3.5 py-1.5 text-sm font-semibold no-underline hover:no-underline"
+          >
+            View Cup &rarr;
+          </a>
+        </section>
+      )
+    }
+
+    {/* Top-5 Regional Leaderboard Previews */}
+    <section aria-labelledby="hub-ladders-heading" class="space-y-3">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <h2
+          id="hub-ladders-heading"
+          class="text-muted text-sm font-semibold tracking-wider uppercase"
+        >
+          Top Duelists by Region
+        </h2>
+        <a href="/leaderboard/xp" class="text-muted hover:text-fork text-xs">
+          Global XP Leaderboard &rarr;
+        </a>
+      </div>
+
+      <div class="grid gap-4 lg:grid-cols-2">
+        {regionLadders.map((ladder) => (
+          <div class="border-border bg-surface min-w-0 border">
+            <div class="bg-surface-alt border-border flex items-center justify-between gap-2 border-b px-3.5 py-2.5">
+              <h3 class="text-ink text-sm font-semibold">
+                {ladder.label} Top 5
+              </h3>
+              <a
+                href={`/leaderboard?region=${encodeURIComponent(ladder.region)}`}
+                class="text-fork text-xs font-medium"
+              >
+                Full {ladder.label} Ladder &rarr;
+              </a>
+            </div>
+            {ladder.entries.length === 0 ? (
+              <p class="text-muted px-3.5 py-6 text-center text-sm">
+                No ranked players in {ladder.label} yet.
+              </p>
+            ) : (
+              <ScrollTable label={`${ladder.label} top 5 players`}>
+                <table class="wf-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="w-10 text-left">#</th>
+                      <th scope="col" class="text-left">Player</th>
+                      <th scope="col" class="text-right">Rating</th>
+                      <th scope="col" class="text-right">Win %</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ladder.entries.map((entry, idx) => (
+                      <tr>
+                        <td class="tabular-mono text-dim text-sm">
+                          {entry.rank !== null ? `#${entry.rank}` : `#${idx + 1}`}
+                        </td>
+                        <td class="min-w-0">
+                          <a
+                            href={`/players/${encodeURIComponent(entry.steamId)}?region=${encodeURIComponent(ladder.region)}`}
+                            class="wf-name-link inline-flex items-center gap-2 font-medium no-underline hover:underline"
+                          >
+                            <SteamAvatar
+                              hash={entry.steamAvatarHash}
+                              name={entry.latestName}
+                              size="xs"
+                            />
+                            <WarforkName raw={entry.latestNameRaw} />
+                          </a>
+                        </td>
+                        <td class="tabular-mono text-ink text-right font-semibold">
+                          {entry.displayRating}
+                        </td>
+                        <td class="tabular-mono text-muted text-right text-sm">
+                          {formatPercent(entry.wins, entry.matchesPlayed, 0)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </ScrollTable>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
+
+    {/* Latest Matches */}
+    <section aria-labelledby="hub-matches-heading" class="space-y-3">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <h2
+          id="hub-matches-heading"
+          class="text-muted text-sm font-semibold tracking-wider uppercase"
+        >
+          Latest Matches
+        </h2>
+        <a href="/matches" class="text-fork text-xs font-medium">
+          All Matches &rarr;
+        </a>
+      </div>
+
+      <div class="border-border bg-surface border">
+        {hub.recentMatches.length === 0 ? (
+          <p class="text-muted px-4 py-6 text-center text-sm">
+            No matches recorded yet.
+          </p>
+        ) : (
+          <ScrollTable label="Latest ranked matches">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th scope="col" class="text-left">Matchup</th>
+                  <th scope="col" class="text-left">Map</th>
+                  <th scope="col" class="text-left">Region</th>
+                  <th scope="col" class="text-right">Duration</th>
+                  <th scope="col" class="text-right">Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {hub.recentMatches.map((m) => {
+                  const p1 = m.participants[0] ?? null;
+                  const p2 = m.participants[1] ?? null;
+                  const p1Won =
+                    m.winnerTeam !== null && p1 && m.winnerTeam === p1.teamIndex;
+                  const p2Won =
+                    m.winnerTeam !== null && p2 && m.winnerTeam === p2.teamIndex;
+                  const regLabel = isEnabledRegion(m.region)
+                    ? getRegionLabel(m.region)
+                    : m.region.toUpperCase();
+                  return (
+                    <tr>
+                      <td>
+                        <div class="grid min-w-[260px] grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">
+                          <div class="min-w-0 truncate text-right">
+                            {p1?.steamId ? (
+                              <a
+                                href={`/players/${encodeURIComponent(p1.steamId)}`}
+                                class:list={[
+                                  "wf-name-link no-underline hover:underline",
+                                  p1Won ? "font-semibold" : "",
+                                ]}
+                              >
+                                <WarforkName raw={p1.nameRaw} />
+                              </a>
+                            ) : (
+                              <span>{p1 ? <WarforkName raw={p1.nameRaw} /> : "—"}</span>
+                            )}
+                            {p1?.ratingDelta && (
+                              <span
+                                class:list={[
+                                  "tabular-mono ml-1 text-[11px]",
+                                  p1.ratingDelta.displayDelta > 0
+                                    ? "text-positive"
+                                    : p1.ratingDelta.displayDelta < 0
+                                      ? "text-negative"
+                                      : "text-dim",
+                                ]}
+                              >
+                                ({formatDelta(p1.ratingDelta.displayDelta)})
+                              </span>
+                            )}
+                          </div>
+                          <a
+                            href={`/matches/${m.id}`}
+                            class="border-border bg-surface-alt text-ink hover:border-fork tabular-mono border px-2 py-0.5 text-xs font-semibold whitespace-nowrap no-underline hover:no-underline"
+                          >
+                            {p1?.score ?? 0} : {p2?.score ?? 0}
+                          </a>
+                          <div class="min-w-0 truncate text-left">
+                            {p2?.steamId ? (
+                              <a
+                                href={`/players/${encodeURIComponent(p2.steamId)}`}
+                                class:list={[
+                                  "wf-name-link no-underline hover:underline",
+                                  p2Won ? "font-semibold" : "",
+                                ]}
+                              >
+                                <WarforkName raw={p2.nameRaw} />
+                              </a>
+                            ) : (
+                              <span>{p2 ? <WarforkName raw={p2.nameRaw} /> : "—"}</span>
+                            )}
+                            {p2?.ratingDelta && (
+                              <span
+                                class:list={[
+                                  "tabular-mono ml-1 text-[11px]",
+                                  p2.ratingDelta.displayDelta > 0
+                                    ? "text-positive"
+                                    : p2.ratingDelta.displayDelta < 0
+                                      ? "text-negative"
+                                      : "text-dim",
+                                ]}
+                              >
+                                ({formatDelta(p2.ratingDelta.displayDelta)})
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td class="tabular-mono text-ink text-sm">
+                        <a
+                          href={`/matches/${m.id}`}
+                          class="text-ink hover:text-fork no-underline hover:underline"
+                        >
+                          {m.mapName.toLowerCase()}
+                        </a>
+                      </td>
+                      <td class="tabular-mono text-muted text-sm">{regLabel}</td>
+                      <td class="tabular-mono text-muted text-right text-sm whitespace-nowrap">
+                        {formatDuration(m.durationSeconds)}
+                      </td>
+                      <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
+                        {formatUtcDate(m.endedAt)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </ScrollTable>
+        )}
+      </div>
+    </section>
+
+    {/* Latest Clips */}
+    {
+      hub.recentClips.length > 0 && (
+        <section aria-labelledby="hub-clips-heading" class="space-y-3">
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <h2
+              id="hub-clips-heading"
+              class="text-muted text-sm font-semibold tracking-wider uppercase"
+            >
+              Latest Highlight Clips
+            </h2>
+            <a href="/clips" class="text-fork text-xs font-medium">
+              All Clips &rarr;
+            </a>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {hub.recentClips.map((clip) => (
+              <ClipCard clip={clip} compact />
+            ))}
+          </div>
+        </section>
+      )
+    }
+  </div>
+</BaseLayout>

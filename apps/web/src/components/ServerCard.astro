@@ -4,12 +4,14 @@ import {
   isEnabledRegion,
   isValidSteamId64,
   normalizeRegionSlug,
+  stripWarforkColors,
 } from "@warfork-ranked/shared";
 import {
   isLiveServerSpectator,
   sortLiveServerPlayers,
   type LiveServerView,
 } from "../lib/queries/servers.js";
+import ScrollTable from "./ScrollTable.astro";
 import WarforkName from "./WarforkName.astro";
 
 interface Props {
@@ -19,6 +21,7 @@ interface Props {
 const { server } = Astro.props;
 const snap = server.snapshot;
 const displayHostname = snap?.hostnameRaw?.trim() || server.name;
+const cleanHostname = stripWarforkColors(displayHostname).trim() || server.name;
 const mapSlug = snap?.mapName?.trim().toLowerCase() || null;
 const mapImageUrl = snap?.mapImageUrl ?? null;
 const players = snap ? sortLiveServerPlayers(snap.players) : [];
@@ -51,6 +54,7 @@ function buildPlayerHref(steamId: string | null): string | null {
 <article
   id={`server-${server.slug}`}
   data-notify-server={server.slug}
+  tabindex="-1"
   class="group border-border bg-canvas hover:border-fork flex flex-col border transition-colors"
 >
   <div
@@ -64,7 +68,7 @@ function buildPlayerHref(steamId: string | null): string | null {
           aria-hidden="true"
           loading="lazy"
           decoding="async"
-          class="pointer-events-none absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+          class="pointer-events-none absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03] motion-reduce:transition-none motion-reduce:group-hover:scale-100"
         />
       ) : (
         <div
@@ -82,9 +86,10 @@ function buildPlayerHref(steamId: string | null): string | null {
       aria-hidden="true"
     />
 
-    <div class="relative z-10 p-4 pb-3">
+    <div class="wf-server-card-text relative z-10 p-4 pb-3">
       <div class="flex items-start justify-between gap-3">
         <h2
+          data-server-hostname
           class="text-ink min-w-0 flex-1 text-base leading-snug font-semibold sm:text-lg"
         >
           <WarforkName raw={displayHostname} />
@@ -95,12 +100,12 @@ function buildPlayerHref(steamId: string | null): string | null {
             regionHref ? (
               <a
                 href={regionHref}
-                class="border-border bg-canvas/85 text-fork hover:border-fork hover:bg-canvas tabular-mono border px-1.5 py-0.5 text-xs font-medium no-underline transition-colors hover:no-underline"
+                class="border-border bg-canvas/85 text-fork hover:border-fork hover:bg-canvas wf-touch-target tabular-mono border px-2 py-0.5 text-xs font-medium no-underline transition-colors hover:no-underline"
               >
                 {regionLabel}
               </a>
             ) : (
-              <span class="border-border bg-canvas/85 text-fork tabular-mono border px-1.5 py-0.5 text-xs font-medium">
+              <span class="border-border bg-canvas/85 text-fork tabular-mono border px-2 py-0.5 text-xs font-medium">
                 {regionLabel}
               </span>
             )
@@ -110,12 +115,17 @@ function buildPlayerHref(steamId: string | null): string | null {
             mapHref && mapSlug ? (
               <a
                 href={mapHref}
-                class="border-border/80 bg-canvas/75 text-ink hover:border-fork hover:text-fork hover:bg-canvas tabular-mono border px-2 py-0.5 text-xs no-underline transition-colors hover:no-underline"
+                data-server-map
+                data-server-region={enabledRegion ?? ""}
+                class="border-border/80 bg-canvas/75 text-ink hover:border-fork hover:text-fork hover:bg-canvas wf-touch-target tabular-mono border px-2 py-0.5 text-xs no-underline transition-colors hover:no-underline"
               >
                 {mapSlug}
               </a>
             ) : (
-              <span class="border-border/80 bg-canvas/75 text-ink tabular-mono border px-2 py-0.5 text-xs">
+              <span
+                data-server-map
+                class="border-border/80 bg-canvas/75 text-ink tabular-mono border px-2 py-0.5 text-xs"
+              >
                 {mapSlug ?? "—"}
               </span>
             )
@@ -124,21 +134,24 @@ function buildPlayerHref(steamId: string | null): string | null {
       </div>
     </div>
 
-    <div class="relative z-10 flex flex-1 flex-col px-4 pb-4">
+    <div
+      data-server-roster
+      class="wf-server-card-text relative z-10 flex flex-1 flex-col px-4 pb-4"
+    >
       {
         players.length > 0 && snap ? (
-          <div class="overflow-x-auto">
+          <ScrollTable label={`${cleanHostname} live players`}>
             <table class="wf-table wf-table-compact">
               <thead>
                 <tr>
-                  <th class="text-left">
+                  <th scope="col" class="text-left">
                     Players{" "}
                     <span class="tabular-mono">
                       ({snap.playerCount}/{snap.maxPlayers})
                     </span>
                   </th>
-                  <th class="text-right">Score</th>
-                  <th class="text-right">Ping</th>
+                  <th scope="col" class="text-right">Score</th>
+                  <th scope="col" class="text-right">Ping</th>
                 </tr>
               </thead>
               <tbody>
@@ -150,7 +163,7 @@ function buildPlayerHref(steamId: string | null): string | null {
                         {playerHref ? (
                           <a
                             href={playerHref}
-                            class="text-ink hover:text-fork font-medium no-underline hover:underline"
+                            class="wf-name-link text-ink hover:text-fork font-medium no-underline hover:underline"
                           >
                             <WarforkName raw={p.nameRaw} />
                           </a>
@@ -174,10 +187,10 @@ function buildPlayerHref(steamId: string | null): string | null {
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollTable>
         ) : (
           <div class="mt-auto pt-4">
-            <p class="text-muted/90 tabular-mono text-xs sm:text-sm">
+            <p class="text-muted tabular-mono text-xs sm:text-sm">
               {snap ? `0/${snap.maxPlayers} players` : "No players connected"}
             </p>
           </div>
@@ -189,7 +202,7 @@ function buildPlayerHref(steamId: string | null): string | null {
   <div
     class="border-border bg-canvas relative z-10 flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2.5"
   >
-    <div class="flex min-w-0 items-center gap-2">
+    <div class="wf-copy min-w-0">
       <code class="tabular-mono text-ink/95 truncate select-all text-xs sm:text-sm">
         {server.connectAddress}
       </code>
@@ -197,10 +210,11 @@ function buildPlayerHref(steamId: string | null): string | null {
         type="button"
         data-copy-text={server.connectAddress}
         aria-label={`Copy server IP ${server.connectAddress}`}
-        class="border-border bg-surface/80 text-muted hover:border-fork/60 hover:text-ink shrink-0 cursor-pointer border px-2 py-0.5 text-xs font-medium transition-colors"
+        class="wf-copy-button border-border bg-surface/80 text-muted hover:border-fork/60 hover:text-ink wf-touch-target shrink-0 cursor-pointer border px-2.5 py-0.5 text-xs font-medium transition-colors"
       >
         Copy
       </button>
+      <span class="wf-copy-tip" role="status" aria-live="polite"></span>
     </div>
 
     {
@@ -208,7 +222,8 @@ function buildPlayerHref(steamId: string | null): string | null {
         <div class="shrink-0">
           <a
             href={steamUrl}
-            class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 hover:border-fork inline-flex items-center border px-3.5 py-1.5 text-sm font-semibold no-underline transition-colors hover:no-underline"
+            aria-label={`Join ${cleanHostname} (${server.connectAddress})`}
+            class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 hover:border-fork wf-touch-target inline-flex items-center border px-3.5 py-1.5 text-sm font-semibold no-underline transition-colors hover:no-underline"
           >
             Join
           </a>

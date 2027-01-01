@@ -1,9 +1,10 @@
-import { and, asc, count, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, ilike, inArray, ne, sql, type SQL } from "drizzle-orm";
 import {
   matches,
   matchParticipants,
   playerAccountLinks,
   playerAliases,
+  playerProfiles,
   playerRatings,
   players,
   ratingHistory,
@@ -27,10 +28,12 @@ import {
   type EnabledRegionSlug,
   type WeaponKey,
 } from "@warfork-ranked/shared";
+import { alias } from "drizzle-orm/pg-core";
 import {
   resolvePublicDemoMetadata,
   type DemoPrivacyParticipant,
 } from "../demoPrivacy.js";
+import { escapeLikePattern, sanitizeSearchQuery } from "../format.js";
 import { DEFAULT_GAMETYPE, DEFAULT_SEASON_ID } from "./leaderboard.js";
 import {
   getRegisteredMapsForGametype,
@@ -819,5 +822,498 @@ export async function getPlayerProfile(
       limit: matchLimit,
       offset: matchOffset,
     },
+  };
+}
+
+export interface PlayerFrequentOpponent {
+  steamId: string;
+  nameClean: string;
+  nameRaw: string;
+  matches: number;
+}
+
+export interface PlayerH2HMapBreakdown {
+  mapName: string;
+  matches: number;
+  wins: number;
+  losses: number;
+  draws: number;
+}
+
+export interface PlayerH2HMatchItem {
+  matchId: number;
+  region: string;
+  mapName: string;
+  endedAt: Date;
+  durationSeconds: number;
+  forfeit: boolean;
+  isRanked: boolean;
+  outcome: "win" | "loss" | "draw";
+  playerScore: number;
+  opponentScore: number;
+  demoUrl: string | null;
+  playerRatingDelta: number | null;
+}
+
+export interface PlayerHeadToHead {
+  opponent: {
+    steamId: string;
+    nameClean: string;
+    nameRaw: string;
+    countryCode: string | null;
+    steamAvatarHash: string | null;
+  };
+  region: string;
+  wins: number;
+  losses: number;
+  draws: number;
+  totalMatches: number;
+  rankedMatches: number;
+  totalPlayerScore: number;
+  totalOpponentScore: number;
+  playerRating: number | null;
+  opponentRating: number | null;
+  ratingDelta: number | null;
+  byMap: PlayerH2HMapBreakdown[];
+  matches: PlayerH2HMatchItem[];
+}
+
+export async function getPlayerFrequentOpponents(
+  db: Database,
+  steamId: string,
+  limit = 12,
+): Promise<PlayerFrequentOpponent[]> {
+  const trimmed = steamId.trim();
+  if (!isValidSteamId64(trimmed)) {
+    return [];
+  }
+
+  const mpSelf = alias(matchParticipants, "mp_self");
+  const mpOpp = alias(matchParticipants, "mp_opp");
+
+  const rows = await db
+    .select({
+      steamId: mpOpp.steamId,
+      matchesCount: count(),
+    })
+    .from(mpSelf)
+    .innerJoin(mpOpp, eq(mpSelf.matchId, mpOpp.matchId))
+    .innerJoin(matches, eq(mpSelf.matchId, matches.id))
+    .where(
+      and(
+        eq(mpSelf.steamId, trimmed),
+        sql`${mpOpp.steamId} IS NOT NULL`,
+        sql`${mpOpp.steamId} <> ${trimmed}`,
+        sql`${mpSelf.teamIndex} <> ${mpOpp.teamIndex}`,
+        eq(mpOpp.isBot, false),
+        eq(matches.gametype, DEFAULT_GAMETYPE),
+        eq(matches.isHidden, false),
+        notBotMatchCondition(),
+      ),
+    )
+    .groupBy(mpOpp.steamId)
+    .orderBy(desc(count()))
+    .limit(Math.min(30, Math.max(1, limit * 2)));
+
+  const oppIds = rows
+    .map((r) => r.steamId)
+    .filter((id): id is string => id !== null && isValidSteamId64(id));
+
+  if (oppIds.length === 0) {
+    return [];
+  }
+
+  const [playerRows, modCtx] = await Promise.all([
+    db
+      .select({
+        steamId: players.steamId,
+        latestName: players.latestName,
+        latestNameRaw: players.latestNameRaw,
+      })
+      .from(players)
+      .where(inArray(players.steamId, oppIds)),
+    loadPublicModerationContext(db, oppIds),
+  ]);
+
+  const playerMap = new Map(playerRows.map((p) => [p.steamId, p] as const));
+  const result: PlayerFrequentOpponent[] = [];
+
+  for (const row of rows) {
+    const oppId = row.steamId;
+    if (!oppId || modCtx.isProfileHidden(oppId)) {
+      continue;
+    }
+    const p = playerMap.get(oppId);
+    if (!p) {
+      continue;
+    }
+    const resolved = modCtx.resolveIdentityName(
+      oppId,
+      p.latestNameRaw,
+      p.latestName,
+    );
+    result.push({
+      steamId: oppId,
+      nameClean: resolved.nameClean,
+      nameRaw: resolved.nameRaw,
+      matches: Number(row.matchesCount),
+    });
+    if (result.length >= limit) {
+      break;
+    }
+  }
+
+  return result;
+}
+
+export async function getPlayerHeadToHead(
+  db: Database,
+  steamId: string,
+  opponentQuery: string,
+  options: { gametype?: string; seasonId?: string; region?: string } = {},
+): Promise<PlayerHeadToHead | null> {
+  const playerSteamId = steamId.trim();
+  const rawOpponent = sanitizeSearchQuery(opponentQuery, 64);
+  if (!isValidSteamId64(playerSteamId) || !rawOpponent) {
+    return null;
+  }
+
+  const gametype = options.gametype?.trim().toLowerCase() || DEFAULT_GAMETYPE;
+  const seasonId = options.seasonId?.trim() || DEFAULT_SEASON_ID;
+  const activeRegion =
+    options.region && isEnabledRegion(options.region.trim().toLowerCase())
+      ? options.region.trim().toLowerCase()
+      : DEFAULT_REGION;
+
+  let opponentSteamId: string | null = null;
+  if (isValidSteamId64(rawOpponent)) {
+    opponentSteamId =
+      (await resolveCanonicalSteamId(db, rawOpponent)) ?? rawOpponent;
+  } else if (rawOpponent.length >= 2) {
+    const searchModCtx = await loadPublicModerationContext(db, []);
+    if (!searchModCtx.isTextSlur(rawOpponent)) {
+      const pattern = `${escapeLikePattern(rawOpponent)}%`;
+      const [byProfile, byLatest] = await Promise.all([
+        db
+          .select({
+            steamId: playerProfiles.steamId,
+            preferredNameRaw: playerProfiles.preferredNameRaw,
+            preferredNameClean: playerProfiles.preferredNameClean,
+          })
+          .from(playerProfiles)
+          .where(ilike(playerProfiles.preferredNameClean, pattern))
+          .limit(10),
+        db
+          .select({
+            steamId: players.steamId,
+            latestName: players.latestName,
+            latestNameRaw: players.latestNameRaw,
+          })
+          .from(players)
+          .where(ilike(players.latestName, pattern))
+          .limit(10),
+      ]);
+
+      const exactMatches: string[] = [];
+      const lower = rawOpponent.toLowerCase();
+      for (const row of byProfile) {
+        if (
+          row.steamId !== playerSteamId &&
+          row.preferredNameClean?.toLowerCase() === lower &&
+          row.preferredNameRaw &&
+          !searchModCtx.isTextSlur(row.preferredNameRaw)
+        ) {
+          exactMatches.push(row.steamId);
+        }
+      }
+      for (const row of byLatest) {
+        if (
+          row.steamId !== playerSteamId &&
+          row.latestName.toLowerCase() === lower &&
+          !searchModCtx.isTextSlur(row.latestNameRaw)
+        ) {
+          exactMatches.push(row.steamId);
+        }
+      }
+
+      const candidates =
+        exactMatches.length > 0
+          ? exactMatches
+          : [
+              ...byProfile
+                .filter((r) => r.steamId !== playerSteamId)
+                .map((r) => r.steamId),
+              ...byLatest
+                .filter((r) => r.steamId !== playerSteamId)
+                .map((r) => r.steamId),
+            ];
+      if (candidates.length > 0) {
+        const candCtx = await loadPublicModerationContext(db, candidates);
+        const safeCand = candidates.find((id) => {
+          if (candCtx.isProfileHidden(id)) return false;
+          const resolved = candCtx.resolveIdentityName(id, "", "");
+          return !resolved.isObscured;
+        });
+        opponentSteamId = safeCand ?? null;
+      }
+    }
+  }
+
+  if (!opponentSteamId || opponentSteamId === playerSteamId) {
+    return null;
+  }
+
+  const [oppRows, modCtx, ratingRows] = await Promise.all([
+    db
+      .select({
+        steamId: players.steamId,
+        latestName: players.latestName,
+        latestNameRaw: players.latestNameRaw,
+        countryCode: players.countryCode,
+        steamAvatarHash: players.steamAvatarHash,
+      })
+      .from(players)
+      .where(eq(players.steamId, opponentSteamId))
+      .limit(1),
+    loadPublicModerationContext(db, [playerSteamId, opponentSteamId]),
+    db
+      .select({
+        steamId: playerRatings.steamId,
+        displayRating: playerRatings.displayRating,
+      })
+      .from(playerRatings)
+      .where(
+        and(
+          inArray(playerRatings.steamId, [playerSteamId, opponentSteamId]),
+          eq(playerRatings.gametype, gametype),
+          eq(playerRatings.seasonId, seasonId),
+          eq(playerRatings.region, activeRegion),
+          eq(playerRatings.mapName, ALL_MAPS_SCOPE),
+        ),
+      ),
+  ]);
+
+  const oppRow = oppRows[0];
+  if (!oppRow || modCtx.isProfileHidden(opponentSteamId)) {
+    return null;
+  }
+
+  const mp1 = alias(matchParticipants, "mp_p1");
+  const mp2 = alias(matchParticipants, "mp_p2");
+
+  const sharedRows = await db
+    .select({
+      matchId: matches.id,
+      matchUuid: matches.matchUuid,
+      region: matches.region,
+      gametype: matches.gametype,
+      mapName: matches.mapName,
+      startedAt: matches.startedAt,
+      endedAt: matches.endedAt,
+      durationSeconds: matches.durationSeconds,
+      forfeit: matches.forfeit,
+      winnerTeam: matches.winnerTeam,
+      isRanked: matches.isRanked,
+      demoFilename: matches.demoFilename,
+      demoR2Key: matches.demoR2Key,
+      p1Team: mp1.teamIndex,
+      p1Score: mp1.score,
+      p1NameRaw: mp1.nameRaw,
+      p1NameClean: mp1.nameClean,
+      p2Score: mp2.score,
+      p2NameRaw: mp2.nameRaw,
+      p2NameClean: mp2.nameClean,
+    })
+    .from(matches)
+    .innerJoin(mp1, eq(mp1.matchId, matches.id))
+    .innerJoin(mp2, eq(mp2.matchId, matches.id))
+    .where(
+      and(
+        eq(mp1.steamId, playerSteamId),
+        eq(mp2.steamId, opponentSteamId),
+        sql`${mp1.teamIndex} <> ${mp2.teamIndex}`,
+        eq(matches.gametype, gametype),
+        eq(matches.isHidden, false),
+        notBotMatchCondition(),
+      ),
+    )
+    .orderBy(desc(matches.endedAt), desc(matches.id))
+    .limit(200);
+
+  const sharedMatchIds = sharedRows.map((r) => r.matchId);
+  const deltaRows =
+    sharedMatchIds.length > 0
+      ? await db
+          .select({
+            matchId: ratingHistory.matchId,
+            displayDelta: ratingHistory.displayDelta,
+          })
+          .from(ratingHistory)
+          .where(
+            and(
+              eq(ratingHistory.steamId, playerSteamId),
+              eq(ratingHistory.gametype, gametype),
+              eq(ratingHistory.seasonId, seasonId),
+              eq(ratingHistory.mapName, ALL_MAPS_SCOPE),
+              inArray(ratingHistory.matchId, sharedMatchIds),
+            ),
+          )
+      : [];
+
+  const deltaByMatchId = new Map<number, number>();
+  for (const d of deltaRows) {
+    deltaByMatchId.set(d.matchId, d.displayDelta);
+  }
+
+  let wins = 0;
+  let losses = 0;
+  let draws = 0;
+  let rankedMatches = 0;
+  let totalPlayerScore = 0;
+  let totalOpponentScore = 0;
+  const mapMap = new Map<
+    string,
+    { matches: number; wins: number; losses: number; draws: number }
+  >();
+
+  const matchItems: PlayerH2HMatchItem[] = [];
+  for (const row of sharedRows) {
+    const outcome: "win" | "loss" | "draw" =
+      row.winnerTeam === null
+        ? "draw"
+        : row.winnerTeam === row.p1Team
+          ? "win"
+          : "loss";
+    if (outcome === "win") wins += 1;
+    else if (outcome === "loss") losses += 1;
+    else draws += 1;
+    if (row.isRanked) rankedMatches += 1;
+    totalPlayerScore += row.p1Score;
+    totalOpponentScore += row.p2Score;
+
+    const mapSlug = normalizeMapSlug(row.mapName);
+    const mapEntry = mapMap.get(mapSlug) ?? {
+      matches: 0,
+      wins: 0,
+      losses: 0,
+      draws: 0,
+    };
+    mapEntry.matches += 1;
+    if (outcome === "win") mapEntry.wins += 1;
+    else if (outcome === "loss") mapEntry.losses += 1;
+    else mapEntry.draws += 1;
+    mapMap.set(mapSlug, mapEntry);
+
+    if (matchItems.length < 30) {
+      const p1Res = modCtx.resolveName(
+        playerSteamId,
+        row.p1NameRaw,
+        row.p1NameClean,
+      );
+      const p2Res = modCtx.resolveName(
+        opponentSteamId,
+        row.p2NameRaw,
+        row.p2NameClean,
+      );
+      const demoMeta = resolvePublicDemoMetadata({
+        matchId: row.matchId,
+        matchUuid: row.matchUuid,
+        startedAt: row.startedAt,
+        gametype: row.gametype,
+        mapName: mapSlug,
+        rawDemoFilename: row.demoFilename,
+        rawDemoR2Key: row.demoR2Key,
+        participants: [
+          {
+            nameClean: p1Res.nameClean,
+            isObscured: p1Res.isObscured,
+            isSlurRedacted: p1Res.isSlurRedacted,
+            profileHidden: false,
+          },
+          {
+            nameClean: p2Res.nameClean,
+            isObscured: p2Res.isObscured,
+            isSlurRedacted: p2Res.isSlurRedacted,
+            profileHidden: false,
+          },
+        ],
+        isTextSlur: (t) => modCtx.isTextSlur(t),
+      });
+
+      matchItems.push({
+        matchId: row.matchId,
+        region: row.region,
+        mapName: mapSlug,
+        endedAt: row.endedAt,
+        durationSeconds: row.durationSeconds,
+        forfeit: row.forfeit,
+        isRanked: row.isRanked,
+        outcome,
+        playerScore: row.p1Score,
+        opponentScore: row.p2Score,
+        demoUrl: demoMeta.demoUrl,
+        playerRatingDelta: deltaByMatchId.get(row.matchId) ?? null,
+      });
+    }
+  }
+
+  const byMap: PlayerH2HMapBreakdown[] = [...mapMap.entries()]
+    .map(([mapName, m]) => ({
+      mapName,
+      matches: m.matches,
+      wins: m.wins,
+      losses: m.losses,
+      draws: m.draws,
+    }))
+    .sort(
+      (a, b) =>
+        b.matches - a.matches ||
+        a.mapName.localeCompare(b.mapName, undefined, { numeric: true }),
+    );
+
+  const oppResolved = modCtx.resolveIdentityName(
+    opponentSteamId,
+    oppRow.latestNameRaw,
+    oppRow.latestName,
+  );
+  const oppProfile = modCtx.getProfile(opponentSteamId);
+  const safeOppAvatarHash = oppResolved.isObscured
+    ? null
+    : normalizeSteamAvatarHash(oppRow.steamAvatarHash);
+
+  const playerRating =
+    ratingRows.find((r) => r.steamId === playerSteamId)?.displayRating ?? null;
+  const opponentRating =
+    ratingRows.find((r) => r.steamId === opponentSteamId)?.displayRating ??
+    null;
+
+  return {
+    opponent: {
+      steamId: opponentSteamId,
+      nameClean: oppResolved.nameClean,
+      nameRaw: oppResolved.nameRaw,
+      countryCode: resolveEffectiveCountryCode(
+        oppProfile?.countryCode,
+        oppProfile?.countryCodeOverridden,
+        oppRow.countryCode,
+      ),
+      steamAvatarHash: safeOppAvatarHash,
+    },
+    region: activeRegion,
+    wins,
+    losses,
+    draws,
+    totalMatches: sharedRows.length,
+    rankedMatches,
+    totalPlayerScore,
+    totalOpponentScore,
+    playerRating,
+    opponentRating,
+    ratingDelta:
+      playerRating !== null && opponentRating !== null
+        ? playerRating - opponentRating
+        : null,
+    byMap,
+    matches: matchItems,
   };
 }

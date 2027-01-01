@@ -4,6 +4,8 @@ description: "How in-game clip bookmarks, automatic 720p60 rendering, the timeli
 order: 4
 ---
 
+# Clips & Automated Rendering
+
 ## Overview
 
 Warfork Ranked automatically turns in-game `clip` bookmarks into Discord-ready **720p60 H.264** highlight MP4s (under 19 MB, normalized to `-16 LUFS` with full positional game audio) directly from archived server multipov `.wfdz22` demos.

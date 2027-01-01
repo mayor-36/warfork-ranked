@@ -8,7 +8,11 @@ const docs = (await getCollection("docs")).sort(
     a.data.order - b.data.order || a.data.title.localeCompare(b.data.title),
 );
 
-const entry = docs.find((doc) => doc.id === rawSlug) ?? null;
+const entryIndex = docs.findIndex((doc) => doc.id === rawSlug);
+const entry = entryIndex >= 0 ? docs[entryIndex]! : null;
+const prevDoc = entryIndex > 0 ? docs[entryIndex - 1]! : null;
+const nextDoc =
+  entryIndex >= 0 && entryIndex < docs.length - 1 ? docs[entryIndex + 1]! : null;
 
 if (!entry) {
   Astro.response.status = 404;
@@ -30,44 +34,121 @@ const Content = rendered?.Content ?? null;
           No documentation page exists for{" "}
           <code class="tabular-mono">/docs/{rawSlug}</code>.
         </p>
-        <p class="mt-4 text-xs">
+        <p class="mt-4 text-sm">
           <a href="/docs">&larr; Return to documentation</a>
         </p>
       </section>
     ) : (
-      <div class="grid gap-6 lg:grid-cols-12">
-        <aside class="lg:col-span-3">
-          <div class="border-border bg-surface border">
-            <div class="bg-surface-alt border-border text-muted border-b px-3 py-2 text-xs font-semibold uppercase tracking-wider">
-              Docs
-            </div>
-            <nav aria-label="Documentation" class="divide-border divide-y">
-              {docs.map((doc) => {
-                const isCurrent = doc.id === entry.id;
-                return (
-                  <a
-                    href={`/docs/${doc.id}`}
-                    aria-current={isCurrent ? "page" : undefined}
-                    class:list={[
-                      "block border-l-2 px-3 py-2.5 text-sm no-underline transition-colors hover:no-underline",
-                      isCurrent
-                        ? "border-war bg-surface-hover text-ink font-semibold"
-                        : "text-muted hover:bg-surface-hover hover:text-ink border-transparent",
-                    ]}
-                  >
-                    {doc.data.title}
-                  </a>
-                );
-              })}
-            </nav>
-          </div>
-        </aside>
+      <div class="space-y-4">
+        <nav aria-label="Breadcrumb" class="text-muted text-sm">
+          <ol class="flex flex-wrap items-center gap-1.5">
+            <li>
+              <a href="/docs" class="hover:text-fork">
+                Docs
+              </a>
+            </li>
+            <li aria-hidden="true">/</li>
+            <li aria-current="page" class="text-ink font-medium">
+              {entry.data.title}
+            </li>
+          </ol>
+        </nav>
 
-        <article class="border-border bg-surface border p-5 sm:p-7 lg:col-span-9">
-          <div class="wf-prose">
-            <Content />
-          </div>
-        </article>
+        {/* Collapsible mobile docs navigation */}
+        <details class="border-border bg-surface border lg:hidden">
+          <summary class="hover:bg-surface-hover flex cursor-pointer items-center justify-between gap-2 px-4 py-3 text-sm font-medium select-none">
+            <span>
+              Documentation: <span class="text-fork">{entry.data.title}</span>
+            </span>
+            <span class="text-muted text-xs">Browse topics</span>
+          </summary>
+          <nav aria-label="Documentation topics" class="border-border divide-border divide-y border-t">
+            {docs.map((doc) => {
+              const isCurrent = doc.id === entry.id;
+              return (
+                <a
+                  href={`/docs/${doc.id}`}
+                  aria-current={isCurrent ? "page" : undefined}
+                  class:list={[
+                    "wf-touch-target flex items-center border-l-2 px-3.5 py-2 text-sm no-underline transition-colors hover:no-underline",
+                    isCurrent
+                      ? "border-fork bg-surface-hover text-ink font-semibold"
+                      : "text-muted hover:bg-surface-hover hover:text-ink border-transparent",
+                  ]}
+                >
+                  {doc.data.title}
+                </a>
+              );
+            })}
+          </nav>
+        </details>
+
+        <div class="grid gap-6 lg:grid-cols-12">
+          <aside class="hidden min-w-0 lg:col-span-3 lg:block">
+            <div class="border-border bg-surface border">
+              <div class="bg-surface-alt border-border text-muted border-b px-3 py-2 text-xs font-semibold uppercase tracking-wider">
+                Docs
+              </div>
+              <nav aria-label="Documentation" class="divide-border divide-y">
+                {docs.map((doc) => {
+                  const isCurrent = doc.id === entry.id;
+                  return (
+                    <a
+                      href={`/docs/${doc.id}`}
+                      aria-current={isCurrent ? "page" : undefined}
+                      class:list={[
+                        "block border-l-2 px-3 py-2.5 text-sm no-underline transition-colors hover:no-underline",
+                        isCurrent
+                          ? "border-fork bg-surface-hover text-ink font-semibold"
+                          : "text-muted hover:bg-surface-hover hover:text-ink border-transparent",
+                      ]}
+                    >
+                      {doc.data.title}
+                    </a>
+                  );
+                })}
+              </nav>
+            </div>
+          </aside>
+
+          <article class="border-border bg-surface min-w-0 border p-5 sm:p-7 lg:col-span-9">
+            <div class="wf-prose min-w-0">
+              <Content />
+            </div>
+
+            {(prevDoc || nextDoc) && (
+              <nav
+                aria-label="Documentation pagination"
+                class="border-border mt-8 flex flex-wrap items-center justify-between gap-3 border-t pt-4 text-sm"
+              >
+                {prevDoc ? (
+                  <a
+                    href={`/docs/${prevDoc.id}`}
+                    rel="prev"
+                    class="border-border bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target border px-3 py-2 no-underline hover:no-underline"
+                  >
+                    <span aria-hidden="true">&larr;&nbsp;</span>
+                    {prevDoc.data.shortTitle ?? prevDoc.data.title}
+                  </a>
+                ) : (
+                  <span />
+                )}
+                {nextDoc ? (
+                  <a
+                    href={`/docs/${nextDoc.id}`}
+                    rel="next"
+                    class="border-border bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target ml-auto border px-3 py-2 no-underline hover:no-underline"
+                  >
+                    {nextDoc.data.shortTitle ?? nextDoc.data.title}
+                    <span aria-hidden="true">&nbsp;&rarr;</span>
+                  </a>
+                ) : (
+                  <span />
+                )}
+              </nav>
+            )}
+          </article>
+        </div>
       </div>
     )
   }

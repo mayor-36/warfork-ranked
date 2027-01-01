@@ -3,6 +3,7 @@ import { ENABLED_REGIONS, getRegionLabel } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import ServerCard from "../../components/ServerCard.astro";
 import { getDb } from "../../lib/db.js";
+import { formatUtcTimestamp } from "../../lib/format.js";
 import { getRegisteredMapsForGametype } from "../../lib/queries/maps.js";
 import { getActiveServersWithSnapshots } from "../../lib/queries/servers.js";
 
@@ -13,6 +14,9 @@ const [allServers, registeredMaps] = await Promise.all([
 ]);
 const servers = allServers.filter(
   (server) => server.snapshot?.isOnline === true,
+);
+const offlineServers = allServers.filter(
+  (server) => server.snapshot?.isOnline !== true,
 );
 ---
 
@@ -34,84 +38,89 @@ const servers = allServers.filter(
 
     <section
       id="wf-notify-panel"
-      class="border-border bg-surface border p-3.5 sm:p-4"
+      class="border-border bg-surface border p-3 sm:p-4"
     >
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div>
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0">
           <h2 class="text-ink text-sm font-semibold tracking-wide uppercase">
             Notify Me
           </h2>
           <p class="text-muted mt-0.5 text-xs">
-            Opt-in desktop alerts while this tab stays open (polls every 25s, 5-minute cooldown per server).
+            Opt-in desktop alerts while this tab stays open (polls every 25s, 5-minute cooldown).
           </p>
         </div>
         <button
           id="wf-notify-toggle"
           type="button"
           aria-pressed="false"
-          class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 hover:border-fork shrink-0 cursor-pointer border px-3 py-1.5 text-xs font-semibold transition-colors"
+          class="border-fork/70 bg-fork/15 text-fork hover:bg-fork/25 hover:border-fork wf-touch-target shrink-0 cursor-pointer border px-3 py-1.5 text-xs font-semibold transition-colors"
         >
           Enable Notifications
         </button>
       </div>
 
-      <div class="mt-3 flex flex-wrap items-end gap-4">
-        <fieldset class="flex flex-wrap items-center gap-3">
-          <legend class="text-muted mb-1 text-xs">Regions</legend>
-          {
-            ENABLED_REGIONS.map((region) => (
-              <label class="text-ink flex cursor-pointer items-center gap-1.5 text-xs">
-                <input
-                  type="checkbox"
-                  name="notify-region"
-                  value={region}
-                  checked
-                  data-notify-region={region}
-                  class="accent-fork"
-                />
-                <span>{getRegionLabel(region)}</span>
-              </label>
-            ))
-          }
-        </fieldset>
-
-        <div>
-          <label for="wf-notify-min-players" class="text-muted block text-xs">
-            Min active players
-          </label>
-          <select
-            id="wf-notify-min-players"
-            name="minPlayers"
-            class="border-border bg-canvas text-ink mt-1 border px-2.5 py-1 text-xs"
-          >
-            <option value="1" selected>1+ active</option>
-            <option value="2">2+ active</option>
-          </select>
-        </div>
-
-        <div>
-          <label for="wf-notify-map" class="text-muted block text-xs">
-            Map filter
-          </label>
-          <select
-            id="wf-notify-map"
-            name="map"
-            class="border-border bg-canvas text-ink mt-1 border px-2.5 py-1 text-xs"
-          >
-            <option value="">Any map</option>
+      <details class="border-border/70 mt-2.5 border-t pt-2">
+        <summary class="text-muted hover:text-ink wf-touch-target cursor-pointer text-xs font-medium select-none">
+          Alert filters (Regions, Min players, Map)
+        </summary>
+        <div class="mt-2.5 flex flex-wrap items-end gap-4">
+          <fieldset class="flex flex-wrap items-center gap-3">
+            <legend class="text-muted mb-1 text-xs">Regions</legend>
             {
-              registeredMaps.map((m) => (
-                <option value={m.slug}>{m.slug}</option>
+              ENABLED_REGIONS.map((region) => (
+                <label class="wf-check-target text-ink text-xs">
+                  <input
+                    type="checkbox"
+                    name="notify-region"
+                    value={region}
+                    checked
+                    data-notify-region={region}
+                  />
+                  <span>{getRegionLabel(region)}</span>
+                </label>
               ))
             }
-          </select>
+          </fieldset>
+
+          <div>
+            <label for="wf-notify-min-players" class="text-muted block text-xs">
+              Min active players
+            </label>
+            <select
+              id="wf-notify-min-players"
+              name="minPlayers"
+              class="wf-control bg-canvas text-ink mt-1 border px-2.5 py-1.5 text-xs"
+            >
+              <option value="1" selected>1+ active</option>
+              <option value="2">2+ active</option>
+            </select>
+          </div>
+
+          <div>
+            <label for="wf-notify-map" class="text-muted block text-xs">
+              Map filter
+            </label>
+            <select
+              id="wf-notify-map"
+              name="map"
+              class="wf-control bg-canvas text-ink mt-1 border px-2.5 py-1.5 text-xs"
+            >
+              <option value="">Any map</option>
+              {
+                registeredMaps.map((m) => (
+                  <option value={m.slug}>{m.slug}</option>
+                ))
+              }
+            </select>
+          </div>
         </div>
-      </div>
+      </details>
 
       <p
         id="wf-notify-status"
+        role="status"
         aria-live="polite"
-        class="text-muted mt-2.5 text-xs"
+        class="text-muted mt-2 text-xs"
       >
         Alerts off. Click "Enable Notifications" to receive browser alerts while this tab is open.
       </p>
@@ -130,7 +139,29 @@ const servers = allServers.filter(
         </div>
       )
     }
+
+    {
+      offlineServers.length > 0 && (
+        <details class="border-border bg-surface border">
+          <summary class="text-muted hover:text-ink wf-touch-target cursor-pointer px-4 py-2.5 text-xs font-medium select-none">
+            Offline / Maintenance ({offlineServers.length})
+          </summary>
+          <ul class="border-border divide-border divide-y border-t text-xs">
+            {offlineServers.map((srv) => (
+              <li class="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
+                <span class="text-ink font-medium">{srv.name}</span>
+                <span class="text-dim tabular-mono">
+                  {getRegionLabel(srv.region)}
+                  {srv.snapshot?.polledAt
+                    ? ` · last seen ${formatUtcTimestamp(srv.snapshot.polledAt)}`
+                    : " · no heartbeat"}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )
+    }
   </div>
-  <script defer src="/js/copy-text.js"></script>
   <script defer src="/js/server-notify.js"></script>
 </BaseLayout>

@@ -24,7 +24,7 @@ const docs = (await getCollection("docs")).sort(
         docs.map((doc) => (
           <a
             href={`/docs/${doc.id}`}
-            class="hover:bg-surface-hover flex flex-col justify-between gap-1 px-4 py-3.5 no-underline transition-colors hover:no-underline sm:flex-row sm:items-baseline sm:gap-6"
+            class="hover:bg-surface-hover wf-touch-target flex flex-col justify-between gap-1 px-4 py-3.5 no-underline transition-colors hover:no-underline sm:flex-row sm:items-baseline sm:gap-6"
           >
             <div class="min-w-0">
               <div class="text-fork text-base font-semibold">

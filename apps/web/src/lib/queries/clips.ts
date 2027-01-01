@@ -36,6 +36,7 @@ export interface PublicClipItem {
   povSteamId: string;
   povNameRaw: string;
   povNameClean: string;
+  opponentSteamId: string | null;
   opponentNameRaw: string | null;
   opponentNameClean: string | null;
   mapName: string;
@@ -245,6 +246,9 @@ async function mapClipRows(
     );
     const oppSteamId =
       opponentSteamIdByRowKey.get(`${row.matchId}:${row.povSteamId}`) ?? null;
+    const oppProfileHidden = oppSteamId
+      ? modCtx.isProfileHidden(oppSteamId)
+      : false;
     const opp =
       row.opponentNameRaw !== null
         ? modCtx.resolveIdentityName(
@@ -259,6 +263,7 @@ async function mapClipRows(
       povSteamId: row.povSteamId,
       povNameRaw: pov.nameRaw,
       povNameClean: pov.nameClean,
+      opponentSteamId: oppProfileHidden ? null : oppSteamId,
       opponentNameRaw: opp?.nameRaw ?? null,
       opponentNameClean: opp?.nameClean ?? null,
       mapName: row.mapName,
@@ -419,17 +424,53 @@ export async function getClipDetail(
 
   const steamByCleanName = new Map<string, string>();
   const detailSteamIds = new Set<string>([row.povSteamId]);
+  let matchOpponent: { steamId: string | null; nameClean: string } | null = null;
   for (const p of participants) {
     if (!p.isBot && p.steamId) {
       detailSteamIds.add(p.steamId);
       steamByCleanName.set(p.nameClean.toLowerCase(), p.steamId);
+      if (p.steamId !== row.povSteamId && !matchOpponent) {
+        matchOpponent = { steamId: p.steamId, nameClean: p.nameClean };
+      }
     }
   }
   const modCtx = await loadPublicModerationContext(db, [...detailSteamIds]);
+  const resolvedOpponentFallback = (() => {
+    if (
+      item.opponentNameRaw &&
+      !/^player\s*[12]$/i.test(stripWarforkColors(item.opponentNameRaw).trim())
+    ) {
+      return item.opponentNameRaw;
+    }
+    if (matchOpponent) {
+      const oppMod = modCtx.resolveIdentityName(
+        matchOpponent.steamId,
+        matchOpponent.nameClean,
+        matchOpponent.nameClean,
+      );
+      if (
+        oppMod.nameClean &&
+        !/^player\s*[12]$/i.test(oppMod.nameClean.trim())
+      ) {
+        return oppMod.nameRaw;
+      }
+    }
+    return "Opponent";
+  })();
+
   const sanitizePlayerName = (raw: string): string => {
-    const clean = stripWarforkColors(raw);
+    const clean = stripWarforkColors(raw).trim();
+    if (!clean || /^player\s*[12]$/i.test(clean) || /^unnamed$/i.test(clean)) {
+      return resolvedOpponentFallback;
+    }
     const sid = steamByCleanName.get(clean.toLowerCase()) ?? null;
-    return modCtx.resolveName(sid, raw, clean).nameClean;
+    if (sid) {
+      return modCtx.resolveName(sid, raw, clean).nameClean;
+    }
+    if (matchOpponent) {
+      return resolvedOpponentFallback;
+    }
+    return modCtx.resolveName(null, raw, clean).nameClean;
   };
 
   const sanitizedKills: ClipCapturedKill[] = (row.capturedKillsJson ?? []).map(

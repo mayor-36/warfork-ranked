@@ -6,6 +6,7 @@ import {
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import Pagination from "../../components/Pagination.astro";
+import ScrollTable from "../../components/ScrollTable.astro";
 import WarforkName from "../../components/WarforkName.astro";
 import { getDb } from "../../lib/db.js";
 import {
@@ -60,6 +61,27 @@ if (matchResult.total > 0 && page > totalPages) {
   const qs = clampedParams.toString();
   return Astro.redirect(qs ? `/matches?${qs}` : "/matches", 302);
 }
+
+function buildMatchesHref(overrides: {
+  region?: string | null;
+  map?: string | null;
+  player?: string | null;
+  rankedOnly?: boolean | null;
+}): string {
+  const next = new URLSearchParams();
+  const r = overrides.region === undefined ? regionFilter : (overrides.region ?? "");
+  const m = overrides.map === undefined ? mapFilter : (overrides.map ?? "");
+  const p = overrides.player === undefined ? playerFilter : (overrides.player ?? "");
+  const ro = overrides.rankedOnly === undefined ? rankedOnly : Boolean(overrides.rankedOnly);
+  if (r) next.set("region", r);
+  if (m) next.set("map", m);
+  if (p) next.set("player", p);
+  if (ro) next.set("rankedOnly", "1");
+  const qs = next.toString();
+  return qs ? `/matches?${qs}` : "/matches";
+}
+
+const hasActiveFilters = Boolean(regionFilter || mapFilter || playerFilter || rankedOnly);
 ---
 
 <BaseLayout
@@ -88,7 +110,7 @@ if (matchResult.total > 0 && page > totalPages) {
         <select
           id="filter-region"
           name="region"
-          class="border-border bg-canvas text-ink focus:border-fork w-full border px-2.5 py-1.5 text-sm focus:outline-none"
+          class="wf-control bg-canvas text-ink focus:border-fork w-full border px-2.5 py-2 text-sm focus:outline-none"
         >
           <option value="">All regions</option>
           {
@@ -106,7 +128,7 @@ if (matchResult.total > 0 && page > totalPages) {
         <select
           id="filter-map"
           name="map"
-          class="border-border bg-canvas text-ink focus:border-fork w-full border px-2.5 py-1.5 text-sm focus:outline-none"
+          class="wf-control bg-canvas text-ink focus:border-fork w-full border px-2.5 py-2 text-sm focus:outline-none"
         >
           <option value="">All maps</option>
           {
@@ -131,20 +153,19 @@ if (matchResult.total > 0 && page > totalPages) {
           maxlength={MAX_SEARCH_QUERY_LENGTH}
           value={playerFilter}
           placeholder="Player name or SteamID64..."
-          class="border-border bg-canvas text-ink placeholder:text-dim focus:border-fork w-full border px-2.5 py-1.5 text-sm focus:outline-none"
+          class="wf-control bg-canvas text-ink placeholder:text-dim focus:border-fork w-full border px-2.5 py-2 text-sm focus:outline-none"
         />
       </div>
 
       <div class="sm:col-span-2">
         <label
-          class="text-muted hover:text-ink flex cursor-pointer items-center gap-2 text-sm select-none"
+          class="wf-check-target text-muted hover:text-ink text-sm select-none"
         >
           <input
             type="checkbox"
             name="rankedOnly"
             value="1"
             checked={rankedOnly}
-            class="accent-fork h-4 w-4"
           />
           <span>Ranked only</span>
         </label>
@@ -153,15 +174,15 @@ if (matchResult.total > 0 && page > totalPages) {
       <div class="flex items-center justify-end gap-2 sm:col-span-2">
         <button
           type="submit"
-          class="border-fork/60 bg-surface-alt text-ink hover:border-fork hover:text-fork cursor-pointer border px-3.5 py-1.5 text-sm font-medium transition-colors"
+          class="border-fork/60 bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target cursor-pointer border px-3.5 py-1.5 text-sm font-medium transition-colors"
         >
           Filter
         </button>
         {
-          (regionFilter || mapFilter || playerFilter || rankedOnly) && (
+          hasActiveFilters && (
             <a
               href="/matches"
-              class="text-muted hover:text-ink px-2 py-1.5 text-sm no-underline hover:underline"
+              class="text-muted hover:text-ink wf-touch-target px-2 py-1.5 text-sm no-underline hover:underline"
             >
               Reset
             </a>
@@ -170,25 +191,83 @@ if (matchResult.total > 0 && page > totalPages) {
       </div>
     </form>
 
+    {hasActiveFilters && (
+      <div
+        aria-label="Active filters"
+        class="flex flex-wrap items-center gap-2 text-xs"
+      >
+        <span class="text-dim uppercase tracking-wider">Active filters:</span>
+        {regionFilter && (
+          <a
+            href={buildMatchesHref({ region: null })}
+            class="border-border bg-surface text-fork hover:border-fork wf-touch-target tabular-mono gap-1.5 border px-2.5 py-1 no-underline hover:no-underline"
+          >
+            <span>Region: {getRegionLabel(regionFilter)}</span>
+            <span aria-hidden="true" class="text-muted">&times;</span>
+            <span class="sr-only">Remove region filter</span>
+          </a>
+        )}
+        {mapFilter && (
+          <a
+            href={buildMatchesHref({ map: null })}
+            class="border-border bg-surface text-fork hover:border-fork wf-touch-target tabular-mono gap-1.5 border px-2.5 py-1 no-underline hover:no-underline"
+          >
+            <span>Map: {mapFilter}</span>
+            <span aria-hidden="true" class="text-muted">&times;</span>
+            <span class="sr-only">Remove map filter</span>
+          </a>
+        )}
+        {playerFilter && (
+          <a
+            href={buildMatchesHref({ player: null })}
+            class="border-border bg-surface text-fork hover:border-fork wf-touch-target tabular-mono gap-1.5 border px-2.5 py-1 no-underline hover:no-underline"
+          >
+            <span>Player: {playerFilter}</span>
+            <span aria-hidden="true" class="text-muted">&times;</span>
+            <span class="sr-only">Remove player filter</span>
+          </a>
+        )}
+        {rankedOnly && (
+          <a
+            href={buildMatchesHref({ rankedOnly: false })}
+            class="border-border bg-surface text-fork hover:border-fork wf-touch-target tabular-mono gap-1.5 border px-2.5 py-1 no-underline hover:no-underline"
+          >
+            <span>Ranked only</span>
+            <span aria-hidden="true" class="text-muted">&times;</span>
+            <span class="sr-only">Remove ranked-only filter</span>
+          </a>
+        )}
+      </div>
+    )}
+
     <div class="border-border bg-surface overflow-hidden border">
       {
         matchResult.items.length === 0 ? (
-          <div class="text-muted px-4 py-6 text-center text-sm">
-            {playerFilter.length > 0 && playerFilter.length < MIN_SEARCH_QUERY_LENGTH
-              ? `Enter at least ${MIN_SEARCH_QUERY_LENGTH} characters to search by player.`
-              : "No matches found for the selected filters."}
+          <div class="text-muted space-y-2 px-4 py-6 text-center text-sm">
+            <p>
+              {playerFilter.length > 0 && playerFilter.length < MIN_SEARCH_QUERY_LENGTH
+                ? `Enter at least ${MIN_SEARCH_QUERY_LENGTH} characters to search by player.`
+                : "No matches found for the selected filters."}
+            </p>
+            {hasActiveFilters && (
+              <p>
+                <a href="/matches" class="text-fork hover:underline">
+                  Clear all filters
+                </a>
+              </p>
+            )}
           </div>
         ) : (
-          <div class="overflow-x-auto">
+          <ScrollTable label="Match history">
             <table class="wf-table">
               <thead>
                 <tr>
-                  <th class="text-left">Matchup</th>
-                  <th class="text-left">Region</th>
-                  <th class="text-left">Map</th>
-                  <th class="text-left">Duration &amp; Flags</th>
-                  <th class="text-center">Demo</th>
-                  <th class="text-right">Played</th>
+                  <th scope="col" class="text-left">Matchup</th>
+                  <th scope="col" class="text-left">Region</th>
+                  <th scope="col" class="text-left">Map</th>
+                  <th scope="col" class="text-left">Duration &amp; Flags</th>
+                  <th scope="col" class="text-center">Demo</th>
+                  <th scope="col" class="text-right">Played</th>
                 </tr>
               </thead>
               <tbody>
@@ -207,33 +286,36 @@ if (matchResult.total > 0 && page > totalPages) {
                   return (
                     <tr>
                       <td>
-                        <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          {p0 ? (
-                            p0.steamId && !p0.profileHidden ? (
-                              <a
-                                href={`/players/${p0.steamId}`}
-                                class:list={[
-                                  "no-underline hover:underline",
-                                  p0Won ? "font-semibold" : "opacity-80",
-                                ]}
-                              >
-                                <WarforkName raw={p0.nameRaw} />
-                              </a>
-                            ) : (
-                              <span class:list={[p0Won ? "font-semibold" : "opacity-80"]}>
-                                <WarforkName raw={p0.nameRaw} />
-                                {p0.isBot && (
-                                  <span class="text-dim tabular-mono ml-1 text-xs">
-                                    [bot]
-                                  </span>
-                                )}
-                              </span>
-                            )
-                          ) : null}
+                        <div class="grid min-w-[260px] grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">
+                          <div class="min-w-0 truncate text-right">
+                            {p0 ? (
+                              p0.steamId && !p0.profileHidden ? (
+                                <a
+                                  href={`/players/${p0.steamId}`}
+                                  class:list={[
+                                    "wf-name-link no-underline hover:underline",
+                                    p0Won ? "font-semibold" : "text-muted",
+                                  ]}
+                                >
+                                  <WarforkName raw={p0.nameRaw} />
+                                </a>
+                              ) : (
+                                <span class:list={[p0Won ? "font-semibold" : "text-muted"]}>
+                                  <WarforkName raw={p0.nameRaw} />
+                                  {p0.isBot && (
+                                    <span class="text-dim tabular-mono ml-1 text-xs">
+                                      [bot]
+                                    </span>
+                                  )}
+                                </span>
+                              )
+                            ) : null}
+                          </div>
 
                           <a
                             href={`/matches/${match.id}`}
-                            class="border-border bg-canvas hover:border-fork tabular-mono inline-flex items-center gap-1 border px-1.5 py-0.5 text-sm font-semibold no-underline hover:no-underline"
+                            aria-label={`View match #${match.id} (${p0?.score ?? 0} to ${p1?.score ?? 0})`}
+                            class="border-border bg-canvas hover:border-fork tabular-mono inline-flex items-center gap-1 border px-2 py-0.5 text-sm font-semibold whitespace-nowrap no-underline hover:no-underline"
                           >
                             <span
                               class={
@@ -260,34 +342,36 @@ if (matchResult.total > 0 && page > totalPages) {
                             </span>
                           </a>
 
-                          {p1 ? (
-                            p1.steamId && !p1.profileHidden ? (
-                              <a
-                                href={`/players/${p1.steamId}`}
-                                class:list={[
-                                  "no-underline hover:underline",
-                                  p1Won ? "font-semibold" : "opacity-80",
-                                ]}
-                              >
-                                <WarforkName raw={p1.nameRaw} />
-                              </a>
-                            ) : (
-                              <span class:list={[p1Won ? "font-semibold" : "opacity-80"]}>
-                                <WarforkName raw={p1.nameRaw} />
-                                {p1.isBot && (
-                                  <span class="text-dim tabular-mono ml-1 text-xs">
-                                    [bot]
-                                  </span>
-                                )}
-                              </span>
-                            )
-                          ) : null}
+                          <div class="min-w-0 truncate text-left">
+                            {p1 ? (
+                              p1.steamId && !p1.profileHidden ? (
+                                <a
+                                  href={`/players/${p1.steamId}`}
+                                  class:list={[
+                                    "wf-name-link no-underline hover:underline",
+                                    p1Won ? "font-semibold" : "text-muted",
+                                  ]}
+                                >
+                                  <WarforkName raw={p1.nameRaw} />
+                                </a>
+                              ) : (
+                                <span class:list={[p1Won ? "font-semibold" : "text-muted"]}>
+                                  <WarforkName raw={p1.nameRaw} />
+                                  {p1.isBot && (
+                                    <span class="text-dim tabular-mono ml-1 text-xs">
+                                      [bot]
+                                    </span>
+                                  )}
+                                </span>
+                              )
+                            ) : null}
+                          </div>
                         </div>
                       </td>
 
                       <td class="tabular-mono text-xs whitespace-nowrap">
                         <a
-                          href={`/matches?region=${encodeURIComponent(match.region)}`}
+                          href={buildMatchesHref({ region: match.region })}
                           class="border-border bg-canvas text-fork hover:border-fork inline-block border px-1.5 py-0.5 font-medium no-underline hover:no-underline"
                         >
                           {getRegionLabel(match.region)}
@@ -296,7 +380,7 @@ if (matchResult.total > 0 && page > totalPages) {
 
                       <td class="tabular-mono text-sm">
                         <a
-                          href={`/matches?map=${encodeURIComponent(match.mapName.toLowerCase())}`}
+                          href={buildMatchesHref({ map: match.mapName.toLowerCase() })}
                           class="text-ink hover:text-fork no-underline hover:underline"
                         >
                           {match.mapName}
@@ -327,7 +411,7 @@ if (matchResult.total > 0 && page > totalPages) {
                         )}
                       </td>
 
-                      <td class="tabular-mono text-center text-sm">
+                      <td class="tabular-mono text-center text-xs whitespace-nowrap">
                         {match.demoFilename ? (
                           <a
                             href={`/matches/${match.id}`}
@@ -341,7 +425,8 @@ if (matchResult.total > 0 && page > totalPages) {
                                 : `Matched demo (awaiting R2): ${match.demoFilename}`
                             }
                           >
-                            .wfdz22
+                            {match.demoUrl ? "Download" : "Pending"}
+                            <span class="text-dim ml-1">.wfdz22</span>
                           </a>
                         ) : (
                           <span class="text-dim">—</span>
@@ -361,7 +446,7 @@ if (matchResult.total > 0 && page > totalPages) {
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollTable>
         )
       }
     </div>
@@ -371,6 +456,7 @@ if (matchResult.total > 0 && page > totalPages) {
       currentPage={page}
       totalItems={matchResult.total}
       pageSize={pageSize}
+      unitLabel="matches"
       queryParams={{
         region: regionFilter || undefined,
         map: mapFilter || undefined,

@@ -14,9 +14,45 @@
 
   const startedAt = Date.now();
   const MAX_MS = 30 * 60 * 1000;
-  let timer;
+  let timer = 0;
+  let finished = false;
+
+  function showCompletionBanner() {
+    if (finished || root.querySelector("[data-clip-complete-banner]")) return;
+    finished = true;
+
+    const banner = document.createElement("div");
+    banner.setAttribute("data-clip-complete-banner", "");
+    banner.setAttribute("role", "status");
+    banner.className =
+      "border-positive/60 bg-positive/10 text-ink flex flex-wrap items-center justify-between gap-3 border px-3 py-2 text-sm";
+
+    const msg = document.createElement("span");
+    msg.textContent = "Render complete — Reload to view updated clip";
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className =
+      "border-positive/70 bg-positive/15 text-positive hover:bg-positive/25 wf-touch-target cursor-pointer border px-3 py-1 text-xs font-semibold";
+    btn.textContent = "Reload";
+    btn.addEventListener("click", () => {
+      window.location.reload();
+    });
+
+    banner.append(msg, btn);
+    root.prepend(banner);
+  }
+
+  const scheduleNext = (delayMs) => {
+    if (finished || document.hidden) return;
+    if (timer) window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      void poll();
+    }, delayMs);
+  };
 
   const poll = async () => {
+    if (finished || document.hidden) return;
     if (Date.now() - startedAt > MAX_MS) return;
     let nextDelayMs = 5000;
     try {
@@ -40,8 +76,16 @@
           jobs.length === 0 ||
           Array.from(trackedIds).some((id) => !currentIds.has(id));
         if (anyCompleted) {
-          window.location.reload();
-          return;
+          for (const row of root.querySelectorAll("[data-job-id]")) {
+            const id = Number.parseInt(row.getAttribute("data-job-id") ?? "", 10);
+            if (!currentIds.has(id)) {
+              row.remove();
+            }
+          }
+          showCompletionBanner();
+          if (jobs.length === 0) {
+            return;
+          }
         }
         for (const job of jobs) {
           const row = root.querySelector(`[data-job-id="${job.id}"]`);
@@ -62,9 +106,19 @@
     } catch {
       // transient network error; retry on next tick
     }
-    timer = window.setTimeout(poll, nextDelayMs);
+    scheduleNext(nextDelayMs);
   };
 
-  timer = window.setTimeout(poll, 5000);
-  void timer;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (timer) {
+        window.clearTimeout(timer);
+        timer = 0;
+      }
+    } else if (!finished) {
+      scheduleNext(500);
+    }
+  });
+
+  scheduleNext(5000);
 })();

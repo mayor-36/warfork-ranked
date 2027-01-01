@@ -12,12 +12,18 @@ import {
 } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import { formString } from "../../lib/admin/pageHelpers.js";
+import { parseCookies } from "../../lib/admin/session.js";
 import { getPlayerDb, withPlayerScope } from "../../lib/db.js";
 import { getWebEnv } from "../../lib/env.js";
 import { formatUtcTimestamp } from "../../lib/format.js";
 import { getActivePlayerBan } from "../../lib/playerProfileHelpers.js";
 import {
+  DISCORD_LINK_FLASH_COOKIE_NAME,
   appendClearPlayerCookies,
+  buildClearDiscordLinkFlashCookieHeader,
+  buildDiscordLinkFlashCookieHeader,
+  decryptDiscordLinkFlash,
+  encryptDiscordLinkFlash,
   hasPlayerSessionCookie,
   resolvePlayerSession,
   verifyPlayerCsrfToken,
@@ -25,7 +31,218 @@ import {
 
 Astro.response.headers.set("Cache-Control", "no-store, private");
 
-if (Astro.request.method !== "POST") {
+const env = getWebEnv();
+const playerDb = getPlayerDb();
+const hasCookie = hasPlayerSessionCookie(Astro.request, env);
+const session = hasCookie
+  ? await resolvePlayerSession(playerDb, Astro.request, env)
+  : null;
+
+interface DiscordErrorCard {
+  status: number;
+  title: string;
+  message: string;
+  backHref: string;
+  backLabel: string;
+}
+
+let errorCard: DiscordErrorCard | null = null;
+let code = "";
+let expiresAt = new Date();
+
+if (Astro.request.method === "GET") {
+  if (!session) {
+    const headers = new Headers({
+      Location: "/profile",
+      "Cache-Control": "no-store, private",
+    });
+    if (hasCookie) {
+      appendClearPlayerCookies(headers, env);
+    }
+    return new Response(null, { status: 302, headers });
+  }
+
+  const cookies = parseCookies(Astro.request.headers.get("cookie"));
+  const rawFlash = cookies[DISCORD_LINK_FLASH_COOKIE_NAME];
+  const flash = decryptDiscordLinkFlash(session.csrfToken, rawFlash);
+
+  const clearFlashCookie = buildClearDiscordLinkFlashCookieHeader(env);
+
+  if (
+    !flash ||
+    flash.steamId !== session.steamId ||
+    flash.expiresAtMs <= Date.now()
+  ) {
+    const headers = new Headers({
+      Location: "/profile",
+      "Cache-Control": "no-store, private",
+    });
+    headers.append("Set-Cookie", clearFlashCookie);
+    return new Response(null, { status: 302, headers });
+  }
+
+  Astro.response.headers.append("Set-Cookie", clearFlashCookie);
+  code = flash.code;
+  expiresAt = new Date(flash.expiresAtMs);
+} else if (Astro.request.method === "POST") {
+  if (!session) {
+    Astro.response.status = 401;
+    if (hasCookie) {
+      appendClearPlayerCookies(Astro.response.headers, env);
+    }
+    errorCard = {
+      status: 401,
+      title: "Sign In Required",
+      message: "Sign in with Steam before generating or unlinking Discord.",
+      backHref: `/auth/steam/login?next=${encodeURIComponent("/profile")}`,
+      backLabel: "Sign in with Steam",
+    };
+  } else {
+    let formData: FormData | null = null;
+    try {
+      formData = await Astro.request.formData();
+    } catch {
+      Astro.response.status = 400;
+      errorCard = {
+        status: 400,
+        title: "Invalid Request",
+        message: "Bad Request: Expected form-encoded body.",
+        backHref: "/profile",
+        backLabel: "Return to Profile Settings",
+      };
+    }
+
+    if (formData && !verifyPlayerCsrfToken(session, formString(formData, "_csrf"))) {
+      Astro.response.status = 403;
+      errorCard = {
+        status: 403,
+        title: "Session Expired",
+        message: "Invalid or expired CSRF token. Return to your profile and try again.",
+        backHref: "/profile",
+        backLabel: "Return to Profile Settings",
+      };
+    } else if (formData) {
+      const action = formString(formData, "action");
+
+      if (action === "unlink") {
+        // Actively banned users are still permitted to unlink an existing Discord account,
+        // unless they are currently in a check_in/active pickup match.
+        const unlinkResult = await withPlayerScope(
+          playerDb,
+          session.steamId,
+          async (tx) => unlinkOwnDiscordAccount(tx),
+        );
+
+        if (unlinkResult.status === "in_active_pickup") {
+          return new Response(null, {
+            status: 303,
+            headers: {
+              Location: "/profile?error=unlink_active_pickup",
+              "Cache-Control": "no-store, private",
+            },
+          });
+        }
+
+        return new Response(null, {
+          status: 303,
+          headers: {
+            Location: "/profile?notice=discord_unlinked",
+            "Cache-Control": "no-store, private",
+          },
+        });
+      }
+
+      if (action !== "generate") {
+        Astro.response.status = 400;
+        errorCard = {
+          status: 400,
+          title: "Invalid Action",
+          message: "Unknown Discord linking action.",
+          backHref: "/profile",
+          backLabel: "Return to Profile Settings",
+        };
+      } else {
+        const generatedCode = generateDiscordLinkCode();
+        const tokenHash = hashDiscordLinkCode(generatedCode);
+        const now = new Date();
+        const nextExpiresAt = new Date(now.getTime() + DISCORD_LINK_TOKEN_TTL_MS);
+
+        const generateOutcome = await withPlayerScope(
+          playerDb,
+          session.steamId,
+          async (tx) => {
+            const activeBan = await getActivePlayerBan(tx, session.steamId);
+            if (activeBan) {
+              return "banned" as const;
+            }
+
+            const existingLinks = await tx
+              .select({ steamId: discordLinks.steamId })
+              .from(discordLinks)
+              .where(eq(discordLinks.steamId, session.steamId))
+              .limit(1);
+            if (existingLinks.length > 0) {
+              return "already_linked" as const;
+            }
+
+            await tx
+              .delete(discordLinkTokens)
+              .where(
+                and(
+                  eq(discordLinkTokens.steamId, session.steamId),
+                  isNull(discordLinkTokens.consumedAt),
+                ),
+              );
+
+            await tx.insert(discordLinkTokens).values({
+              tokenHash,
+              steamId: session.steamId,
+              expiresAt: nextExpiresAt,
+              createdAt: now,
+            });
+
+            return "generated" as const;
+          },
+        );
+
+        if (generateOutcome === "banned") {
+          Astro.response.status = 403;
+          errorCard = {
+            status: 403,
+            title: "Account Banned",
+            message: "Banned accounts cannot generate Discord verification codes.",
+            backHref: "/profile",
+            backLabel: "Return to Profile Settings",
+          };
+        } else if (generateOutcome === "already_linked") {
+          return new Response(null, {
+            status: 303,
+            headers: {
+              Location: "/profile?error=discord_already_linked",
+              "Cache-Control": "no-store, private",
+            },
+          });
+        } else {
+          // PRG: store encrypted one-time flash cookie and redirect 303 to GET /profile/discord
+          const encrypted = encryptDiscordLinkFlash(session.csrfToken, {
+            steamId: session.steamId,
+            code: generatedCode,
+            expiresAtMs: nextExpiresAt.getTime(),
+          });
+          const headers = new Headers({
+            Location: "/profile/discord",
+            "Cache-Control": "no-store, private",
+          });
+          headers.append(
+            "Set-Cookie",
+            buildDiscordLinkFlashCookieHeader(encrypted, env),
+          );
+          return new Response(null, { status: 303, headers });
+        }
+      }
+    }
+  }
+} else {
   return new Response(null, {
     status: 302,
     headers: {
@@ -35,200 +252,107 @@ if (Astro.request.method !== "POST") {
   });
 }
 
-const env = getWebEnv();
-const playerDb = getPlayerDb();
-const hasCookie = hasPlayerSessionCookie(Astro.request, env);
-const session = hasCookie
-  ? await resolvePlayerSession(playerDb, Astro.request, env)
-  : null;
-
-if (!session) {
-  const headers = new Headers({ "Cache-Control": "no-store, private" });
-  if (hasCookie) {
-    appendClearPlayerCookies(headers, env);
-  }
-  return new Response("Sign in with Steam first.", { status: 401, headers });
-}
-
-let formData: FormData;
-try {
-  formData = await Astro.request.formData();
-} catch {
-  return new Response("Bad Request: Expected form-encoded body.", {
-    status: 400,
-    headers: { "Cache-Control": "no-store, private" },
-  });
-}
-
-if (!verifyPlayerCsrfToken(session, formString(formData, "_csrf"))) {
-  return new Response("Forbidden: Invalid CSRF token.", {
-    status: 403,
-    headers: { "Cache-Control": "no-store, private" },
-  });
-}
-
-const action = formString(formData, "action");
-
-if (action === "unlink") {
-  // Actively banned users are still permitted to unlink an existing Discord account,
-  // unless they are currently in a check_in/active pickup match.
-  const unlinkResult = await withPlayerScope(
-    playerDb,
-    session.steamId,
-    async (tx) => unlinkOwnDiscordAccount(tx),
-  );
-
-  if (unlinkResult.status === "in_active_pickup") {
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location: "/profile?error=unlink_active_pickup",
-        "Cache-Control": "no-store, private",
-      },
-    });
-  }
-
-  return new Response(null, {
-    status: 303,
-    headers: {
-      Location: "/profile?notice=discord_unlinked",
-      "Cache-Control": "no-store, private",
-    },
-  });
-}
-
-if (action !== "generate") {
-  return new Response("Unknown action.", {
-    status: 400,
-    headers: { "Cache-Control": "no-store, private" },
-  });
-}
-
-const code = generateDiscordLinkCode();
-const tokenHash = hashDiscordLinkCode(code);
-const now = new Date();
-const expiresAt = new Date(now.getTime() + DISCORD_LINK_TOKEN_TTL_MS);
-
-const generateOutcome = await withPlayerScope(
-  playerDb,
-  session.steamId,
-  async (tx) => {
-    const activeBan = await getActivePlayerBan(tx, session.steamId);
-    if (activeBan) {
-      return "banned" as const;
-    }
-
-    const existingLinks = await tx
-      .select({ steamId: discordLinks.steamId })
-      .from(discordLinks)
-      .where(eq(discordLinks.steamId, session.steamId))
-      .limit(1);
-    if (existingLinks.length > 0) {
-      return "already_linked" as const;
-    }
-
-    await tx
-      .delete(discordLinkTokens)
-      .where(
-        and(
-          eq(discordLinkTokens.steamId, session.steamId),
-          isNull(discordLinkTokens.consumedAt),
-        ),
-      );
-
-    await tx.insert(discordLinkTokens).values({
-      tokenHash,
-      steamId: session.steamId,
-      expiresAt,
-      createdAt: now,
-    });
-
-    return "generated" as const;
-  },
-);
-
-if (generateOutcome === "banned") {
-  return new Response(
-    "Banned accounts cannot generate Discord verification codes.",
-    {
-      status: 403,
-      headers: {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-store, private",
-      },
-    },
-  );
-}
-
-if (generateOutcome === "already_linked") {
-  return new Response(null, {
-    status: 303,
-    headers: {
-      Location: "/profile?error=discord_already_linked",
-      "Cache-Control": "no-store, private",
-    },
-  });
-}
-
 const slashCommand = `/link ${code}`;
 ---
 
-<BaseLayout title="Discord Verification Code">
-  <div class="mx-auto max-w-xl space-y-5">
-    <div class="border-border border-b pb-3">
-      <h1 class="text-ink text-xl font-semibold tracking-tight">
-        Discord Verification Code
-      </h1>
-      <p class="text-muted mt-1 text-sm">
-        This one-time code proves ownership of SteamID64{" "}
-        <code class="tabular-mono text-ink">{session.steamId}</code>.
-      </p>
-    </div>
-
-    <section class="border-fork/50 bg-surface space-y-4 border p-5">
-      <div class="space-y-1">
-        <div class="text-muted text-xs font-semibold tracking-wider uppercase">
-          Your One-Time Code
-        </div>
-        <div class="border-border bg-canvas text-fork tabular-mono border px-4 py-3 text-center text-2xl font-bold tracking-[0.16em] select-all">
-          {code}
-        </div>
-      </div>
-
-      <div class="space-y-1.5">
-        <div class="text-muted text-xs font-semibold tracking-wider uppercase">
-          Run in Discord
-        </div>
-        <div class="border-border bg-canvas flex items-center justify-between gap-2 border px-3 py-2">
-          <code class="tabular-mono text-ink text-sm select-all">
-            {slashCommand}
-          </code>
-          <button
-            type="button"
-            data-copy-text={slashCommand}
-            class="border-fork/60 bg-surface-alt text-fork hover:bg-fork/15 shrink-0 cursor-pointer border px-2.5 py-1 text-xs font-medium"
-          >
-            Copy
-          </button>
-        </div>
-      </div>
-
-      <div class="text-dim tabular-mono space-y-1 text-xs">
-        <div>Expires in 10 minutes ({formatUtcTimestamp(expiresAt)}).</div>
-        <div>
-          Single-use only. For security, this code is shown once and will not be displayed again after leaving this page.
-        </div>
-      </div>
-
-      <div class="pt-2">
+<BaseLayout title={errorCard ? errorCard.title : "Discord Verification Code"}>
+  {errorCard ? (
+    <section class="border-border bg-surface mx-auto max-w-lg space-y-3 border p-6">
+      <h1 class="text-ink text-lg font-semibold">{errorCard.title}</h1>
+      <p role="alert" class="text-negative text-sm">{errorCard.message}</p>
+      <p class="pt-1 text-sm">
         <a
-          href="/profile"
-          class="border-border bg-surface-alt text-ink hover:border-fork hover:text-fork inline-block border px-3.5 py-1.5 text-sm font-medium no-underline hover:no-underline"
+          href={errorCard.backHref}
+          class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target inline-flex items-center border px-3.5 py-1.5 text-sm font-medium no-underline hover:no-underline"
         >
-          &larr; Back to Profile
+          {errorCard.backLabel}
         </a>
-      </div>
+      </p>
     </section>
-  </div>
-  <script src="/js/copy-text.js" defer></script>
+  ) : (
+    <div class="mx-auto max-w-xl space-y-5">
+      <div class="border-border border-b pb-3">
+        <h1 class="text-ink text-xl font-semibold tracking-tight">
+          Discord Verification Code
+        </h1>
+        <p class="text-muted mt-1 text-sm">
+          This one-time code proves ownership of SteamID64{" "}
+          <code class="tabular-mono text-ink">{session?.steamId}</code>.
+        </p>
+      </div>
+
+      <section class="border-fork/50 bg-surface space-y-4 border p-5">
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <div class="text-muted text-xs font-semibold tracking-wider uppercase">
+              Your One-Time Code
+            </div>
+            <div class="wf-copy">
+              <button
+                type="button"
+                data-copy-text={code}
+                data-copy-no-label-swap
+                aria-label="Copy verification code"
+                class="wf-copy-button border-fork/60 bg-surface-alt text-fork hover:bg-fork/15 wf-touch-target cursor-pointer border px-2.5 py-1 text-xs font-medium"
+              >
+                Copy code
+              </button>
+              <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+            </div>
+          </div>
+          <div class="border-border bg-canvas text-fork tabular-mono min-w-0 overflow-x-auto border px-4 py-3 text-center text-2xl font-bold tracking-[0.16em] select-all">
+            {code}
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="text-muted text-xs font-semibold tracking-wider uppercase">
+            Run in Discord
+          </div>
+          <div class="border-border bg-canvas flex items-center justify-between gap-2 border px-3 py-2">
+            <code class="tabular-mono text-ink min-w-0 flex-1 overflow-x-auto text-sm whitespace-nowrap select-all">
+              {slashCommand}
+            </code>
+            <div class="wf-copy shrink-0">
+              <button
+                type="button"
+                data-copy-text={slashCommand}
+                data-copy-no-label-swap
+                aria-label="Copy /link command"
+                class="wf-copy-button border-fork/60 bg-surface-alt text-fork hover:bg-fork/15 wf-touch-target cursor-pointer border px-2.5 py-1 text-xs font-medium"
+              >
+                Copy /link command
+              </button>
+              <span class="wf-copy-tip" role="status" aria-live="polite"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="text-dim tabular-mono space-y-1 text-xs">
+          <div>
+            Expires{" "}
+            <time datetime={expiresAt.toISOString()} data-local-time class="text-ink">
+              {formatUtcTimestamp(expiresAt)}
+            </time>{" "}
+            (<span data-discord-countdown data-expires-ms={String(expiresAt.getTime())}>
+              10 minutes
+            </span>).
+          </div>
+          <div>
+            Single-use only. For security, this code is shown once and will not be displayed again after leaving or reloading this page.
+          </div>
+        </div>
+
+        <div class="pt-2">
+          <a
+            href="/profile"
+            class="border-border bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target inline-flex items-center border px-3.5 py-1.5 text-sm font-medium no-underline hover:no-underline"
+          >
+            &larr; Back to Profile
+          </a>
+        </div>
+      </section>
+    </div>
+  )}
+  <script src="/js/profile-preview.js" defer></script>
 </BaseLayout>

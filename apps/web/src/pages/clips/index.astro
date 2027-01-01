@@ -1,4 +1,5 @@
 ---
+import { getRegionLabel, isEnabledRegion } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import ClipCard from "../../components/ClipCard.astro";
 import Pagination from "../../components/Pagination.astro";
@@ -54,6 +55,7 @@ if (result.total > 0 && page > totalPages) {
   return Astro.redirect(qs ? `/clips?${qs}` : "/clips", 302);
 }
 const siteUrl = new URL(env.publicSiteUrl).origin;
+const hasActiveFilters = Boolean(map || player || weapon || region);
 ---
 
 <BaseLayout
@@ -61,16 +63,21 @@ const siteUrl = new URL(env.publicSiteUrl).origin;
   description="Highlight clips from Warfork Ranked duels, rendered automatically from in-game bookmarks."
 >
   <div class="space-y-4">
-    <div>
-      <h1 class="text-ink text-xl font-semibold">Clips</h1>
-      <p class="text-muted text-sm">
-        Highlights bookmarked in-game with the <code class="tabular-mono">clip</code>
-        console command. See <a href="/docs/clips">how clips work</a>.
-      </p>
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <div>
+        <h1 class="text-ink text-xl font-semibold">Clips</h1>
+        <p class="text-muted text-sm">
+          Highlights bookmarked in-game with the <code class="tabular-mono">clip</code>
+          console command. See <a href="/docs/clips">how clips work</a>.
+        </p>
+      </div>
+      <span class="text-dim tabular-mono text-sm">
+        {result.total} {result.total === 1 ? "clip" : "clips"}
+      </span>
     </div>
 
     {notice && (
-      <div class="border-positive/60 bg-positive/10 text-ink border px-3 py-2 text-sm">
+      <div role="status" class="border-positive/60 bg-positive/10 text-ink border px-3 py-2 text-sm">
         {notice}
       </div>
     )}
@@ -84,7 +91,7 @@ const siteUrl = new URL(env.publicSiteUrl).origin;
         <span class="text-muted text-xs uppercase">Map</span>
         <select
           name="map"
-          class="border-border bg-canvas text-ink border px-2 py-1"
+          class="wf-control bg-canvas text-ink border px-2.5 py-1.5"
         >
           <option value="">All</option>
           {
@@ -100,13 +107,13 @@ const siteUrl = new URL(env.publicSiteUrl).origin;
         <span class="text-muted text-xs uppercase">Region</span>
         <select
           name="region"
-          class="border-border bg-canvas text-ink border px-2 py-1"
+          class="wf-control bg-canvas text-ink border px-2.5 py-1.5"
         >
           <option value="">All</option>
           {
             options.regions.map((r) => (
               <option value={r} selected={r === region}>
-                {r}
+                {isEnabledRegion(r) ? getRegionLabel(r) : r.toUpperCase()}
               </option>
             ))
           }
@@ -116,7 +123,7 @@ const siteUrl = new URL(env.publicSiteUrl).origin;
         <span class="text-muted text-xs uppercase">Weapon</span>
         <select
           name="weapon"
-          class="border-border bg-canvas text-ink border px-2 py-1"
+          class="wf-control bg-canvas text-ink border px-2.5 py-1.5"
         >
           <option value="">All</option>
           {
@@ -128,38 +135,56 @@ const siteUrl = new URL(env.publicSiteUrl).origin;
           }
         </select>
       </label>
-      <label class="flex flex-col gap-1">
+      <label class="flex min-w-0 flex-1 flex-col gap-1 sm:flex-initial">
         <span class="text-muted text-xs uppercase">Player</span>
         <input
-          type="text"
+          type="search"
           name="player"
           value={player}
           maxlength="64"
-          placeholder="name or SteamID64"
-          class="border-border bg-canvas text-ink border px-2 py-1"
+          placeholder="Name or SteamID64..."
+          class="wf-control bg-canvas text-ink placeholder:text-dim border px-2.5 py-1.5"
         />
       </label>
-      <button
-        type="submit"
-        class="border-border bg-surface-alt text-ink hover:border-fork cursor-pointer border px-3 py-1"
-      >
-        Filter
-      </button>
-      {
-        (map || player || weapon || region) && (
-          <a href="/clips" class="text-muted text-xs">
-            Reset
-          </a>
-        )
-      }
+      <div class="flex items-center gap-2">
+        <button
+          type="submit"
+          class="border-fork/60 bg-surface-alt text-ink hover:border-fork hover:text-fork wf-touch-target cursor-pointer border px-3.5 py-1.5 font-medium"
+        >
+          Filter
+        </button>
+        {
+          hasActiveFilters && (
+            <a
+              href="/clips"
+              class="text-muted hover:text-ink wf-touch-target px-2 text-xs no-underline hover:underline"
+            >
+              Reset
+            </a>
+          )
+        }
+      </div>
     </form>
 
     {
       result.items.length === 0 ? (
-        <div class="border-border bg-surface text-muted border p-6 text-center text-sm">
-          No clips yet. Authorized players bookmark highlights in-game with the
-          <code class="tabular-mono"> clip</code> console command; they are
-          rendered automatically after the match is archived.
+        <div class="border-border bg-surface text-muted space-y-2 border p-6 text-center text-sm">
+          {hasActiveFilters ? (
+            <>
+              <p>No clips match the selected filters.</p>
+              <p>
+                <a href="/clips" class="text-fork hover:underline">
+                  Reset all filters
+                </a>
+              </p>
+            </>
+          ) : (
+            <p>
+              No clips yet. Authorized players bookmark highlights in-game with the
+              <code class="tabular-mono"> clip</code> console command; they are
+              rendered automatically after the match is archived.
+            </p>
+          )}
         </div>
       ) : (
         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -175,6 +200,7 @@ const siteUrl = new URL(env.publicSiteUrl).origin;
       currentPage={page}
       totalItems={result.total}
       pageSize={CLIPS_PAGE_SIZE}
+      unitLabel="clips"
       queryParams={{
         map: map || undefined,
         region: region || undefined,
@@ -183,5 +209,4 @@ const siteUrl = new URL(env.publicSiteUrl).origin;
       }}
     />
   </div>
-  <script src="/js/copy-text.js" defer></script>
 </BaseLayout>
