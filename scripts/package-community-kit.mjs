@@ -168,7 +168,7 @@ Quick Install (Linux / Dedicated Warfork Server)
      set g_disable_vote_numbots "1"
      set g_disable_vote_maxteamplayers "1"
      set wf_ranked_veto_ui "1"
-     set wf_ranked_veto_postmatch_vote "0"
+     set wf_ranked_postmatch_mapvote "1"
 
 3. Install the sidecar daemon (Python 3.9+, zero pip packages required):
      sudo mkdir -p /opt/warfork-ranked-sidecar /etc/warfork-ranked

@@ -72,8 +72,8 @@ set g_inactivity_maxtime "180"
 
 // Interactive RML veto overlay (1 = enabled, 0 = !ban/!pick chat & console fallback)
 set wf_ranked_veto_ui "1"
-// Optional Bo1 post-match map vote outside cup/series (0 = off by default)
-set wf_ranked_veto_postmatch_vote "0"
+// Bo1 post-match map vote outside cup/series (1 = enabled by default, 0 = off)
+set wf_ranked_postmatch_mapvote "1"
 
 // Authoritative server-populated SteamID64 userinfo key (default: "steam_id")
 set wf_ranked_steamid_key "steam_id"

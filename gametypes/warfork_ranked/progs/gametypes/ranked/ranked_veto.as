@@ -128,7 +128,7 @@ bool[] g_wfVetoUiPushed;
 String g_wfVetoLastConfigString = "";
 int64 g_wfVetoLastCsTickMono = 0;
 
-// Optional Bo1 post-match map vote state (`wf_ranked_veto_postmatch_vote 1`)
+// Bo1 post-match map vote state (`wf_ranked_postmatch_mapvote 1`)
 bool g_wfMapVoteActive = false;
 String[] g_wfMapVoteCandidates;
 int[] g_wfMapVoteChoices;
@@ -147,7 +147,7 @@ bool WF_Veto_IsUiEnabled()
 
 bool WF_Veto_IsPostmatchVoteEnabled()
 {
-    Cvar mvCvar( "wf_ranked_veto_postmatch_vote", "0", 0 );
+    Cvar mvCvar( "wf_ranked_postmatch_mapvote", "1", 0 );
     return mvCvar.integer != 0;
 }
 

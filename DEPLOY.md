@@ -263,13 +263,13 @@ set g_disable_vote_numbots "1"
 set g_disable_vote_maxteamplayers "1"
 set g_inactivity_maxtime "180"
 set wf_ranked_veto_ui "1"
-set wf_ranked_veto_postmatch_vote "0"
+set wf_ranked_postmatch_mapvote "1"
 ```
 
 - `sv_ip6 ""`: Prevents dual-stack clients from hitting IPv6 FastDL `Pure check failed` drops caused by `SV_Web_AllowGameClientAddress`.
 - `g_disable_vote_numbots "1"` / `g_disable_vote_maxteamplayers "1"`: Blocks engine-hang callvote exploits.
 - `wf_ranked_veto_ui "1"`: Enables the clickable RML veto overlay (`wf_ranked_veto_v1.pk3`), with full fallback to `!ban`/`!pick` chat & console commands (`0` disables the RML overlay push).
-- `wf_ranked_veto_postmatch_vote "0"`: Keeps optional Bo1 post-match map vote disabled unless explicitly enabled (`1`).
+- `wf_ranked_postmatch_mapvote "1"`: Enables Bo1 post-match next-map vote outside cup/series (`0` disables it).
 
 Reload the map (`map wfdm12`), confirm `[warfork-ranked] Match logger active (serverSlug=eu-duel-1, variant=duel_ranked)`, and **complete the mandatory live SteamID64 anti-spoofing test** documented in [`gametypes/warfork_ranked/README.md`](gametypes/warfork_ranked/README.md) (`setu steam_id 76561198000000099`) before opening ranked play to the public.
 
@@ -306,13 +306,13 @@ Roll out node-by-node only when arenas are idle (zero active matches):
 - **Single-instance node (`eu-duel-1` — `warfork-server.service`):**
   1. Run `bash scripts/compile-check.sh` on the node (or CI) before copying files.
   2. Copy `progs/` and `wf_ranked_veto_v1.pk3` into `/home/warfork/.local/share/warfork-2.1/basewf/`.
-  3. Update `server.cfg` with `sv_ip6 ""`, `g_disable_vote_numbots "1"`, `g_disable_vote_maxteamplayers "1"`, `wf_ranked_veto_ui "1"`, `wf_ranked_veto_postmatch_vote "0"`.
+  3. Update `server.cfg` with `sv_ip6 ""`, `g_disable_vote_numbots "1"`, `g_disable_vote_maxteamplayers "1"`, `wf_ranked_veto_ui "1"`, `wf_ranked_postmatch_mapvote "1"`.
   4. Update `/opt/warfork-ranked-sidecar/warfork_ranked_sidecar.py` if sidecar changes were deployed, then restart `warfork-ranked-sidecar` and `warfork-server`.
   5. Verify `wfconsole.log` shows `Gametype 'Duel' initialized` and `[warfork-ranked] Match logger active`.
 - **Dual-instance nodes (`eu-lon-duel-1/2`, `na-east-duel-1/2`, `na-east-duel-3/4` — `warfork-server@duel-1` & `warfork-server@duel-2`):**
   1. Run `bash scripts/compile-check.sh` against `/home/warfork/server/wf_server.x86_64`.
   2. Stage shared `progs/` and `wf_ranked_veto_v1.pk3` into `/home/warfork/server/basewf/` (or per-instance `basewf/` as configured).
-  3. Update both `duel-1` and `duel-2` `server.cfg` files with the hardened cvars (`sv_ip6 ""`, `g_disable_vote_numbots "1"`, `g_disable_vote_maxteamplayers "1"`, `wf_ranked_veto_ui "1"`, `wf_ranked_veto_postmatch_vote "0"`).
+  3. Update both `duel-1` and `duel-2` `server.cfg` files with the hardened cvars (`sv_ip6 ""`, `g_disable_vote_numbots "1"`, `g_disable_vote_maxteamplayers "1"`, `wf_ranked_veto_ui "1"`, `wf_ranked_postmatch_mapvote "1"`).
   4. Update `/opt/warfork-ranked-sidecar/warfork_ranked_sidecar.py` if needed and restart `warfork-ranked-sidecar`, `warfork-server@duel-1`, and `warfork-server@duel-2`.
   5. Tail `wfconsole.log` on both instances and `journalctl -u warfork-ranked-sidecar -n 30` to confirm clean startup and ratings/client-settings sync.
 
