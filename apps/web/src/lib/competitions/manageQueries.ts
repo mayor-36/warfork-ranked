@@ -14,8 +14,10 @@ import {
   cupVods,
   maps,
   pickupMappools,
+  playerProfiles,
   players,
   servers,
+  steamPlayerSummaries,
 } from "@warfork-ranked/db";
 import {
   CUP_STOCK_WFDM_MAPS,
@@ -743,7 +745,7 @@ export async function loadManagedCupDetail(
       ),
     ];
 
-    const [playerRows, serverRows] = await Promise.all([
+    const [playerRows, profileRows, summaryRows, serverRows] = await Promise.all([
       steamIds.length > 0
         ? tx
             .select({
@@ -752,6 +754,24 @@ export async function loadManagedCupDetail(
             })
             .from(players)
             .where(inArray(players.steamId, steamIds))
+        : Promise.resolve([]),
+      steamIds.length > 0
+        ? tx
+            .select({
+              steamId: playerProfiles.steamId,
+              preferredNameClean: playerProfiles.preferredNameClean,
+            })
+            .from(playerProfiles)
+            .where(inArray(playerProfiles.steamId, steamIds))
+        : Promise.resolve([]),
+      steamIds.length > 0
+        ? tx
+            .select({
+              steamId: steamPlayerSummaries.steamId,
+              personaName: steamPlayerSummaries.personaName,
+            })
+            .from(steamPlayerSummaries)
+            .where(inArray(steamPlayerSummaries.steamId, steamIds))
         : Promise.resolve([]),
       serverIds.length > 0
         ? tx
@@ -764,7 +784,20 @@ export async function loadManagedCupDetail(
         : Promise.resolve([]),
     ]);
 
-    const nameBySteam = new Map(playerRows.map((p) => [p.steamId, p.latestName]));
+    const nameBySteam = new Map<string, string>();
+    for (const s of summaryRows) {
+      if (s.personaName && s.personaName.trim().length > 0) {
+        nameBySteam.set(s.steamId, s.personaName.trim());
+      }
+    }
+    for (const p of playerRows) {
+      nameBySteam.set(p.steamId, p.latestName);
+    }
+    for (const prof of profileRows) {
+      if (prof.preferredNameClean && prof.preferredNameClean.trim().length > 0) {
+        nameBySteam.set(prof.steamId, prof.preferredNameClean.trim());
+      }
+    }
     const serverNameById = new Map(serverRows.map((s) => [s.id, s.name]));
 
     const gamesByMatch = new Map<number, typeof gameRows>();

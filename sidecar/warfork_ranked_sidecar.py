@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -31,6 +32,7 @@ MAX_MATCHLOG_SCAN_FILES = 4000
 MAX_RETAINED_ABSENT_SENT_FILES = 200
 MAX_MATCHLOG_BYTES = 256 * 1024
 MAX_MOD_EVENTS_PER_BATCH = 50
+MAX_CLIENT_SETTINGS_PER_BATCH = 25
 MAX_BACKOFF_SEC = 30.0
 INITIAL_BACKOFF_SEC = 1.0
 PARTIAL_JSON_RETRY_SEC = 0.25
@@ -258,10 +260,22 @@ def _format_scope_line(steam_id: str, map_scope: str, scope_data: dict[str, Any]
     is_prov = 1 if scope_data.get("isProvisional", True) else 0
     matches_played = int(scope_data.get("matchesPlayed", 0))
     threshold = int(scope_data.get("provisionalThreshold", 5 if map_scope == "all" else 3))
-    return (
+    base = (
         f"P {sanitize_token(steam_id)} {sanitize_token(map_scope)} "
         f"{display_rating} {rank_val} {is_prov} {matches_played} {threshold}"
     )
+    mu = scope_data.get("mu")
+    sigma = scope_data.get("sigma")
+    if (
+        isinstance(mu, (int, float))
+        and not isinstance(mu, bool)
+        and isinstance(sigma, (int, float))
+        and not isinstance(sigma, bool)
+        and math.isfinite(mu)
+        and math.isfinite(sigma)
+    ):
+        return f"{base} {float(mu):.4f} {float(sigma):.4f}"
+    return base
 
 
 def format_ratings_dat(snapshot: dict[str, Any]) -> tuple[str, str]:
@@ -712,6 +726,8 @@ class InstanceRuntime:
     veto_event_retries: dict[str, RetryState] = field(default_factory=dict)
     mod_event_retry: RetryState = field(default_factory=RetryState)
     mod_event_partial: dict[str, int] = field(default_factory=dict)
+    client_settings_retry: RetryState = field(default_factory=RetryState)
+    client_settings_partial: dict[str, int] = field(default_factory=dict)
     sent_files: list[str] = field(default_factory=list)
     sent_set: set[str] = field(default_factory=set)
     retries: dict[str, RetryState] = field(default_factory=dict)
@@ -727,6 +743,10 @@ class InstanceRuntime:
     @property
     def mod_events_dir(self) -> Path:
         return self.ranked_dir / "mod_events"
+
+    @property
+    def client_settings_dir(self) -> Path:
+        return self.ranked_dir / "client_settings"
 
     @property
     def veto_events_dir(self) -> Path:
@@ -850,6 +870,7 @@ class SidecarRunner:
         for rt in self.runtimes:
             rt.ranked_dir.mkdir(parents=True, exist_ok=True)
             rt.mod_events_dir.mkdir(parents=True, exist_ok=True)
+            rt.client_settings_dir.mkdir(parents=True, exist_ok=True)
             rt.veto_events_dir.mkdir(parents=True, exist_ok=True)
             rt.load_state()
 
@@ -1515,6 +1536,160 @@ class SidecarRunner:
         )
         return 0
 
+    def flush_client_settings(
+        self,
+        rt: InstanceRuntime,
+        now_mono: float | None = None,
+    ) -> int:
+        """Flushes pending client settings snapshots from `<basewf>/ranked/client_settings/`."""
+        now_val = time.monotonic() if now_mono is None else now_mono
+        if now_val < rt.client_settings_retry.next_retry_ts:
+            return 0
+
+        if not rt.client_settings_dir.is_dir():
+            return 0
+
+        files = sorted(
+            p for p in rt.client_settings_dir.iterdir()
+            if p.is_file() and p.name.lower().endswith(".json") and not p.name.startswith(".")
+        )[:MAX_CLIENT_SETTINGS_PER_BATCH]
+
+        if not files:
+            return 0
+
+        batch_snapshots: list[dict[str, Any]] = []
+        valid_files: list[Path] = []
+        corrupt_files: list[Path] = []
+
+        for fpath in files:
+            try:
+                if fpath.stat().st_size > MAX_MATCHLOG_BYTES:
+                    rt.client_settings_partial.pop(fpath.name, None)
+                    corrupt_files.append(fpath)
+                    continue
+                with open(fpath, "rb") as fh:
+                    raw_bytes = fh.read(MAX_MATCHLOG_BYTES + 1)
+                if len(raw_bytes) > MAX_MATCHLOG_BYTES:
+                    rt.client_settings_partial.pop(fpath.name, None)
+                    corrupt_files.append(fpath)
+                    continue
+                try:
+                    decoded = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    decoded = raw_bytes.decode("utf-8", errors="replace")
+                parsed = json.loads(decoded)
+                if isinstance(parsed, dict):
+                    rt.client_settings_partial.pop(fpath.name, None)
+                    batch_snapshots.append(parsed)
+                    valid_files.append(fpath)
+                else:
+                    rt.client_settings_partial.pop(fpath.name, None)
+                    corrupt_files.append(fpath)
+            except (OSError, json.JSONDecodeError):
+                attempts = rt.client_settings_partial.get(fpath.name, 0) + 1
+                if attempts <= MAX_PARTIAL_JSON_RETRIES:
+                    rt.client_settings_partial[fpath.name] = attempts
+                else:
+                    rt.client_settings_partial.pop(fpath.name, None)
+                    corrupt_files.append(fpath)
+
+        for bad in corrupt_files:
+            self._quarantine_file(bad, rt.client_settings_dir / "rejected")
+
+        if not batch_snapshots:
+            return 0
+
+        body_bytes = json.dumps(
+            {"snapshots": batch_snapshots},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            status, resp_headers, resp_bytes = self._http_request(
+                "POST",
+                "/api/internal/client-settings",
+                rt.config.api_token,
+                body=body_bytes,
+            )
+        except Exception as exc:
+            delay = _advance_backoff(rt.client_settings_retry, now_val)
+            log.warning("[%s] Client settings flush failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
+            return 0
+
+        if status == 200:
+            for fpath in valid_files:
+                try:
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            rt.client_settings_retry = RetryState()
+            log.info("[%s] Flushed %d client settings snapshot(s)", rt.config.slug, len(valid_files))
+            return len(valid_files)
+
+        hub_err = _extract_hub_json_error(resp_headers, resp_bytes) if status in (400, 413) else None
+        if status in (400, 413) and hub_err is not None:
+            log.error(
+                "[%s] Hub rejected %d client settings snapshot(s) with HTTP %d: %s",
+                rt.config.slug,
+                len(valid_files),
+                status,
+                hub_err[:300],
+            )
+            rejected_dir = rt.client_settings_dir / "rejected"
+            if len(valid_files) == 1:
+                self._quarantine_file(valid_files[0], rejected_dir)
+                rt.client_settings_retry = RetryState()
+                return 0
+
+            flushed_individually = 0
+            for fpath, snap in zip(valid_files, batch_snapshots):
+                single_body = json.dumps(
+                    {"snapshots": [snap]},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                try:
+                    s_status, s_headers, s_bytes = self._http_request(
+                        "POST",
+                        "/api/internal/client-settings",
+                        rt.config.api_token,
+                        body=single_body,
+                    )
+                except Exception as exc:
+                    delay = _advance_backoff(rt.client_settings_retry, now_val)
+                    log.warning("[%s] Single client settings isolation failed (%s); retry in %.1fs", rt.config.slug, exc, delay)
+                    return flushed_individually
+
+                if s_status == 200:
+                    try:
+                        fpath.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    flushed_individually += 1
+                elif s_status in (400, 413) and _extract_hub_json_error(s_headers, s_bytes) is not None:
+                    self._quarantine_file(fpath, rejected_dir)
+                else:
+                    delay = _advance_backoff(rt.client_settings_retry, now_val)
+                    log.warning(
+                        "[%s] Hub returned HTTP %d during client settings isolation; retry in %.1fs",
+                        rt.config.slug,
+                        s_status,
+                        delay,
+                    )
+                    return flushed_individually
+
+            rt.client_settings_retry = RetryState()
+            return flushed_individually
+
+        delay = _advance_backoff(rt.client_settings_retry, now_val)
+        log.warning(
+            "[%s] Hub returned HTTP %d for client settings; retry in %.1fs",
+            rt.config.slug,
+            status,
+            delay,
+        )
+        return 0
+
     def _quarantine_file(self, src: Path, rejected_dir: Path) -> bool:
         try:
             rejected_dir.mkdir(parents=True, exist_ok=True)
@@ -1831,6 +2006,10 @@ class SidecarRunner:
                 self.flush_moderation_events(rt, now_mono=mono_val)
             except Exception as exc:
                 log.exception("[%s] Unexpected error flushing moderation events: %s", rt.config.slug, exc)
+            try:
+                self.flush_client_settings(rt, now_mono=mono_val)
+            except Exception as exc:
+                log.exception("[%s] Unexpected error flushing client settings: %s", rt.config.slug, exc)
             try:
                 if (mono_val - rt.last_veto_events_poll_ts) >= self.config.poll_veto_events_interval_sec:
                     self.poll_veto_events(rt, now_mono=mono_val)

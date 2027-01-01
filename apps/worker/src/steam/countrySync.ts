@@ -16,6 +16,7 @@ export const DEFAULT_STEAM_COUNTRY_SYNC_TTL_HOURS = 168;
 export const DEFAULT_STEAM_COUNTRY_SYNC_MAX_BATCHES = 5;
 export const DEFAULT_STEAM_COUNTRY_SYNC_DEBOUNCE_MS = 500;
 export const DEFAULT_STEAM_COUNTRY_SYNC_BATCH_DELAY_MS = 500;
+export const DEFAULT_STEAM_CUP_WATCH_INTERVAL_MS = 60_000;
 export const INITIAL_TRANSIENT_BACKOFF_MS = 60_000;
 export const AUTH_ERROR_BACKOFF_MS = 3_600_000;
 export const MAX_TRANSIENT_BACKOFF_MS = 1_800_000;
@@ -32,6 +33,98 @@ export interface SelectSteamCountrySyncBatchOptions {
   onlyUnsynced?: boolean;
   now?: Date;
   excludeSteamIds?: ReadonlySet<string>;
+}
+
+async function selectUnsyncedCupRegistrantCandidates(
+  db: Database,
+  limit: number,
+  excludeSet: ReadonlySet<string>,
+): Promise<SteamCountrySyncCandidate[]> {
+  if (limit <= 0 || typeof db.execute !== "function") {
+    return [];
+  }
+  const excluded = [...excludeSet];
+  const excludeSql =
+    excluded.length > 0
+      ? sql`AND cr.steam_id NOT IN (${sql.join(
+          excluded.map((id) => sql`${id}::varchar`),
+          sql`, `,
+        )})`
+      : sql``;
+  const res = await db.execute(sql`
+    SELECT cr.steam_id AS "steamId", NULL::varchar AS "countryCode"
+    FROM cup_registrations cr
+    LEFT JOIN steam_player_summaries s ON s.steam_id = cr.steam_id
+    WHERE s.steam_id IS NULL
+      ${excludeSql}
+    GROUP BY cr.steam_id
+    ORDER BY MAX(cr.registered_at) DESC, cr.steam_id ASC
+    LIMIT ${limit}
+  `);
+  const rows = Array.isArray((res as { rows?: unknown }).rows)
+    ? ((res as { rows: Array<{ steamId?: unknown; countryCode?: unknown }> }).rows)
+    : Array.isArray(res)
+      ? (res as Array<{ steamId?: unknown; countryCode?: unknown }>)
+      : [];
+  return rows
+    .filter((r): r is { steamId: string; countryCode: string | null } => typeof r.steamId === "string" && r.steamId.length > 0)
+    .map((r) => ({ steamId: r.steamId, countryCode: typeof r.countryCode === "string" ? r.countryCode : null }));
+}
+
+async function selectStaleCupRegistrantCandidates(
+  db: Database,
+  limit: number,
+  cutoff: Date,
+  excludeSet: ReadonlySet<string>,
+): Promise<SteamCountrySyncCandidate[]> {
+  if (limit <= 0 || typeof db.execute !== "function") {
+    return [];
+  }
+  const excluded = [...excludeSet];
+  const excludeSql =
+    excluded.length > 0
+      ? sql`AND s.steam_id NOT IN (${sql.join(
+          excluded.map((id) => sql`${id}::varchar`),
+          sql`, `,
+        )})`
+      : sql``;
+  const res = await db.execute(sql`
+    SELECT s.steam_id AS "steamId", s.country_code AS "countryCode"
+    FROM steam_player_summaries s
+    WHERE s.synced_at < ${cutoff}
+      AND EXISTS (SELECT 1 FROM cup_registrations cr WHERE cr.steam_id = s.steam_id)
+      AND NOT EXISTS (SELECT 1 FROM players p WHERE p.steam_id = s.steam_id)
+      ${excludeSql}
+    ORDER BY s.synced_at ASC, s.steam_id ASC
+    LIMIT ${limit}
+  `);
+  const rows = Array.isArray((res as { rows?: unknown }).rows)
+    ? ((res as { rows: Array<{ steamId?: unknown; countryCode?: unknown }> }).rows)
+    : Array.isArray(res)
+      ? (res as Array<{ steamId?: unknown; countryCode?: unknown }>)
+      : [];
+  return rows
+    .filter((r): r is { steamId: string; countryCode: string | null } => typeof r.steamId === "string" && r.steamId.length > 0)
+    .map((r) => ({ steamId: r.steamId, countryCode: typeof r.countryCode === "string" ? r.countryCode : null }));
+}
+
+export async function hasUnsyncedCupRegistrants(db: Database): Promise<boolean> {
+  if (typeof db.execute !== "function") {
+    return false;
+  }
+  const res = await db.execute(sql`
+    SELECT 1 AS found
+    FROM cup_registrations cr
+    LEFT JOIN steam_player_summaries s ON s.steam_id = cr.steam_id
+    WHERE s.steam_id IS NULL
+    LIMIT 1
+  `);
+  const rows = Array.isArray((res as { rows?: unknown }).rows)
+    ? ((res as { rows: unknown[] }).rows)
+    : Array.isArray(res)
+      ? (res as unknown[])
+      : [];
+  return rows.length > 0;
 }
 
 export async function selectSteamCountrySyncBatch(
@@ -74,7 +167,20 @@ export async function selectSteamCountrySyncBatch(
           )
           .limit(limit);
 
-    return rows;
+    if (rows.length >= limit) {
+      return rows;
+    }
+
+    const seenSet = new Set<string>([
+      ...(excluded ?? []),
+      ...rows.map((r) => r.steamId),
+    ]);
+    const extraCupRows = await selectUnsyncedCupRegistrantCandidates(
+      db,
+      limit - rows.length,
+      seenSet,
+    );
+    return [...rows, ...extraCupRows];
   }
 
   const unsyncedCond = excluded
@@ -94,11 +200,29 @@ export async function selectSteamCountrySyncBatch(
     .orderBy(desc(players.lastSeenAt), asc(players.steamId))
     .limit(limit);
 
-  if (unsyncedRows.length >= limit || options.onlyUnsynced) {
-    return unsyncedRows;
+  const picked: SteamCountrySyncCandidate[] = [...unsyncedRows];
+  const seenSet = new Set<string>([
+    ...(excluded ?? []),
+    ...picked.map((r) => r.steamId),
+  ]);
+
+  if (picked.length < limit) {
+    const unsyncedCupRows = await selectUnsyncedCupRegistrantCandidates(
+      db,
+      limit - picked.length,
+      seenSet,
+    );
+    for (const row of unsyncedCupRows) {
+      seenSet.add(row.steamId);
+      picked.push(row);
+    }
   }
 
-  const remaining = limit - unsyncedRows.length;
+  if (picked.length >= limit || options.onlyUnsynced) {
+    return picked;
+  }
+
+  const remaining = limit - picked.length;
   const cutoff = new Date(now.getTime() - options.ttlHours * 3_600_000);
   const staleCond = excluded
     ? and(
@@ -121,7 +245,27 @@ export async function selectSteamCountrySyncBatch(
     )
     .limit(remaining);
 
-  return [...unsyncedRows, ...staleRows];
+  for (const row of staleRows) {
+    if (!seenSet.has(row.steamId)) {
+      seenSet.add(row.steamId);
+      picked.push(row);
+    }
+  }
+
+  if (picked.length < limit) {
+    const staleCupRows = await selectStaleCupRegistrantCandidates(
+      db,
+      limit - picked.length,
+      cutoff,
+      seenSet,
+    );
+    for (const row of staleCupRows) {
+      seenSet.add(row.steamId);
+      picked.push(row);
+    }
+  }
+
+  return picked;
 }
 
 export async function applySteamCountryUpdates(
@@ -129,15 +273,21 @@ export async function applySteamCountryUpdates(
   countriesBySteamId: ReadonlyMap<string, CountryCode | null>,
   syncedAt: Date,
   avatarsBySteamId?: ReadonlyMap<string, string | null>,
+  personaNamesBySteamId?: ReadonlyMap<string, string | null>,
 ): Promise<void> {
   if (countriesBySteamId.size === 0) {
     return;
   }
 
-  if (avatarsBySteamId) {
+  if (avatarsBySteamId || personaNamesBySteamId) {
     const valueTuples = [...countriesBySteamId.entries()].map(
       ([steamId, countryCode]) =>
-        sql`(${steamId}::varchar, ${countryCode}::varchar, ${avatarsBySteamId.get(steamId) ?? null}::varchar)`,
+        sql`(${steamId}::varchar, ${countryCode}::varchar, ${avatarsBySteamId?.get(steamId) ?? null}::varchar)`,
+    );
+
+    const summaryTuples = [...countriesBySteamId.entries()].map(
+      ([steamId, countryCode]) =>
+        sql`(${steamId}::varchar, ${personaNamesBySteamId?.get(steamId) ?? null}::text, ${countryCode}::varchar, ${avatarsBySteamId?.get(steamId) ?? null}::varchar, ${syncedAt}, ${syncedAt})`,
     );
 
     await db.transaction(async (tx) => {
@@ -148,6 +298,16 @@ export async function applySteamCountryUpdates(
                 steam_country_synced_at = ${syncedAt}
             FROM (VALUES ${sql.join(valueTuples, sql`, `)}) AS v(steam_id, country_code, steam_avatar_hash)
             WHERE p.steam_id = v.steam_id`,
+      );
+      await tx.execute(
+        sql`INSERT INTO steam_player_summaries (steam_id, persona_name, country_code, steam_avatar_hash, synced_at, updated_at)
+            VALUES ${sql.join(summaryTuples, sql`, `)}
+            ON CONFLICT (steam_id) DO UPDATE SET
+              persona_name = COALESCE(EXCLUDED.persona_name, steam_player_summaries.persona_name),
+              country_code = EXCLUDED.country_code,
+              steam_avatar_hash = EXCLUDED.steam_avatar_hash,
+              synced_at = EXCLUDED.synced_at,
+              updated_at = EXCLUDED.updated_at`,
       );
     });
     return;
@@ -214,6 +374,7 @@ export interface SyncSteamCountriesCycleOptions {
     countriesBySteamId: ReadonlyMap<string, CountryCode | null>,
     syncedAt: Date,
     avatarsBySteamId?: ReadonlyMap<string, string | null>,
+    personaNamesBySteamId?: ReadonlyMap<string, string | null>,
   ) => Promise<void>;
   fetchCountriesFn?: (
     steamIds: readonly string[],
@@ -340,7 +501,13 @@ export async function syncSteamCountriesCycle(
     }
 
     if (!dryRun) {
-      await applyBatch(db, res.countriesBySteamId, nowFn(), res.avatarsBySteamId);
+      await applyBatch(
+        db,
+        res.countriesBySteamId,
+        nowFn(),
+        res.avatarsBySteamId,
+        res.personaNamesBySteamId,
+      );
     }
 
     batchesProcessed += 1;
@@ -383,6 +550,7 @@ export interface SteamCountrySyncControllerOptions {
   maxBatches?: number;
   debounceMs?: number;
   batchDelayMs?: number;
+  cupWatchIntervalMs?: number;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
   endpointUrl?: string;
@@ -413,6 +581,8 @@ export function createSteamCountrySyncController(
     options.debounceMs ?? DEFAULT_STEAM_COUNTRY_SYNC_DEBOUNCE_MS;
   const batchDelayMs =
     options.batchDelayMs ?? DEFAULT_STEAM_COUNTRY_SYNC_BATCH_DELAY_MS;
+  const cupWatchIntervalMs =
+    options.cupWatchIntervalMs ?? DEFAULT_STEAM_CUP_WATCH_INTERVAL_MS;
   const syncCycle = options.syncCycleFn ?? syncSteamCountriesCycle;
   const nowFn = options.now ?? (() => Date.now());
   const logger = options.logger ?? defaultLogger;
@@ -423,6 +593,7 @@ export function createSteamCountrySyncController(
   let pendingTrigger = false;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let sweepTimer: ReturnType<typeof setInterval> | null = null;
+  let cupWatchTimer: ReturnType<typeof setInterval> | null = null;
   let activeAbortController: AbortController | null = null;
   let backoffUntilMs = 0;
   let consecutiveTransientFailures = 0;
@@ -568,6 +739,26 @@ export function createSteamCountrySyncController(
       sweepTimer = setInterval(() => {
         runCycle("periodic_sweep");
       }, intervalMs);
+      if (
+        !options.syncCycleFn &&
+        cupWatchIntervalMs > 0 &&
+        typeof options.db?.execute === "function"
+      ) {
+        cupWatchTimer = setInterval(() => {
+          if (stopped || inFlight !== null || nowFn() < backoffUntilMs) {
+            return;
+          }
+          void hasUnsyncedCupRegistrants(options.db)
+            .then((hasNew) => {
+              if (hasNew && !stopped) {
+                runCycle("event_trigger");
+              }
+            })
+            .catch(() => {
+              // ignore transient watch errors; periodic sweep & next watch tick will retry
+            });
+        }, cupWatchIntervalMs);
+      }
       runCycle("startup_backfill");
     },
 
@@ -595,6 +786,10 @@ export function createSteamCountrySyncController(
       if (sweepTimer !== null) {
         clearInterval(sweepTimer);
         sweepTimer = null;
+      }
+      if (cupWatchTimer !== null) {
+        clearInterval(cupWatchTimer);
+        cupWatchTimer = null;
       }
       activeAbortController?.abort();
       if (inFlight !== null) {

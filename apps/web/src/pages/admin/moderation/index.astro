@@ -31,6 +31,7 @@ import {
   adminProfileLocksSchema,
   BAN_DURATION_PRESETS,
   containsSlur,
+  findSuspiciousFingerprintMatches,
   MODERATION_EVENT_TYPES,
   normalizeCountryCode,
   playerBanCreateSchema,
@@ -40,6 +41,7 @@ import {
   REDACTED_NAME,
   STEAM_ID_64_REGEX,
   stripWarforkColors,
+  type FingerprintCandidateSnapshot,
   type SlurMatchMode,
   type SlurRuleLike,
 } from "@warfork-ranked/shared";
@@ -765,6 +767,9 @@ const [
   inspectedDiscordRows,
   inspectedPlayerRows,
   inspectedModRows,
+  activeBanSteamRows,
+  priorityClientSettingsRes,
+  recentClientSettingsRes,
 ] = auth.ok
   ? await Promise.all([
       auth.db
@@ -907,8 +912,148 @@ const [
             .where(eq(playerModeration.steamId, inspectSteamId))
             .limit(1)
         : Promise.resolve([]),
+      auth.db
+        .selectDistinct({ steamId: playerBans.steamId })
+        .from(playerBans)
+        .where(
+          and(
+            isNull(playerBans.revokedAt),
+            or(isNull(playerBans.expiresAt), sql`${playerBans.expiresAt} > NOW()`),
+          ),
+        ),
+      auth.db.execute(sql`
+        SELECT DISTINCT ON (pcs.steam_id)
+          pcs.steam_id AS "steamId",
+          pcs.player_name_raw AS "playerNameRaw",
+          pcs.player_name_clean AS "playerNameClean",
+          pcs.discord_id_cvar AS "discordIdCvar",
+          pcs.cvars_json AS "cvarsJson",
+          pcs.collected_at AS "collectedAt"
+        FROM player_client_settings pcs
+        WHERE pcs.steam_id IN (
+          SELECT pb.steam_id
+          FROM player_bans pb
+          WHERE pb.revoked_at IS NULL
+            AND (pb.expires_at IS NULL OR pb.expires_at > NOW())
+        )
+        ${inspectSteamId ? sql`OR pcs.steam_id = ${inspectSteamId}` : sql``}
+        ORDER BY pcs.steam_id, pcs.collected_at DESC, pcs.id DESC
+      `),
+      auth.db.execute(sql`
+        SELECT * FROM (
+          SELECT DISTINCT ON (pcs.steam_id)
+            pcs.steam_id AS "steamId",
+            pcs.player_name_raw AS "playerNameRaw",
+            pcs.player_name_clean AS "playerNameClean",
+            pcs.discord_id_cvar AS "discordIdCvar",
+            pcs.cvars_json AS "cvarsJson",
+            pcs.collected_at AS "collectedAt"
+          FROM player_client_settings pcs
+          ORDER BY pcs.steam_id, pcs.collected_at DESC, pcs.id DESC
+        ) latest
+        ORDER BY latest."collectedAt" DESC
+        LIMIT 250
+      `),
     ])
-  : [[], [], [], [], [], [], [], [], [], [], [], []];
+  : [[], [], [], [], [], [], [], [], [], [], [], [], [], null, null];
+
+interface ClientSettingsQueryRow {
+  steamId: string;
+  playerNameRaw: string;
+  playerNameClean: string;
+  discordIdCvar: string | null;
+  cvarsJson: Record<string, string> | null;
+  collectedAt: Date | string;
+}
+
+function extractExecuteRows<T>(result: unknown): T[] {
+  if (!result) return [];
+  if (Array.isArray(result)) return result as T[];
+  const rows = (result as { rows?: unknown }).rows;
+  return Array.isArray(rows) ? (rows as T[]) : [];
+}
+
+const activeBannedSteamIdSet = new Set(
+  activeBanSteamRows.map((row) => row.steamId),
+);
+
+const latestClientSettingsBySteam = new Map<
+  string,
+  {
+    steamId: string;
+    playerNameRaw: string;
+    playerNameClean: string;
+    discordIdCvar: string | null;
+    cvars: Record<string, string>;
+    collectedAtMs: number;
+  }
+>();
+
+for (const row of [
+  ...extractExecuteRows<ClientSettingsQueryRow>(priorityClientSettingsRes),
+  ...extractExecuteRows<ClientSettingsQueryRow>(recentClientSettingsRes),
+]) {
+  if (!row || typeof row.steamId !== "string" || !row.steamId) {
+    continue;
+  }
+  const collectedAtMs =
+    row.collectedAt instanceof Date
+      ? row.collectedAt.getTime()
+      : Date.parse(String(row.collectedAt));
+  const safeMs = Number.isFinite(collectedAtMs) ? collectedAtMs : 0;
+  const existing = latestClientSettingsBySteam.get(row.steamId);
+  if (existing && existing.collectedAtMs > safeMs) {
+    continue;
+  }
+  const rawCvars: Record<string, string> = {};
+  if (row.cvarsJson && typeof row.cvarsJson === "object") {
+    for (const [k, v] of Object.entries(row.cvarsJson)) {
+      if (typeof v === "string") {
+        rawCvars[k] = v;
+      }
+    }
+  }
+  if (
+    typeof row.discordIdCvar === "string" &&
+    row.discordIdCvar.trim().length > 0 &&
+    !rawCvars.discord_id
+  ) {
+    rawCvars.discord_id = row.discordIdCvar.trim();
+  }
+  latestClientSettingsBySteam.set(row.steamId, {
+    steamId: row.steamId,
+    playerNameRaw: row.playerNameRaw,
+    playerNameClean: row.playerNameClean,
+    discordIdCvar: row.discordIdCvar,
+    cvars: rawCvars,
+    collectedAtMs: safeMs,
+  });
+}
+
+const candidateFingerprints: FingerprintCandidateSnapshot[] = [
+  ...latestClientSettingsBySteam.values(),
+].map((entry) => ({
+  steamId: entry.steamId,
+  playerNameRaw: entry.playerNameRaw,
+  playerNameClean: entry.playerNameClean,
+  cvars: entry.cvars,
+  collectedAt: entry.collectedAtMs,
+  isBanned: activeBannedSteamIdSet.has(entry.steamId),
+}));
+
+const fingerprintMatches = findSuspiciousFingerprintMatches(
+  candidateFingerprints,
+  {
+    bannedSteamIds: activeBannedSteamIdSet,
+    inspectSteamId: inspectSteamId || null,
+    minSimilarityPct: 75,
+    maxResults: 100,
+  },
+);
+
+const inspectedClientSettings = inspectSteamId
+  ? (latestClientSettingsBySteam.get(inspectSteamId) ?? null)
+  : null;
 
 const inspectedProfile = inspectedProfileRows[0] ?? null;
 const inspectedDiscord = inspectedDiscordRows[0] ?? null;
@@ -1888,7 +2033,210 @@ const nowMs = Date.now();
           )}
         </section>
 
-        {/* 4. Auto-Moderation Event Log */}
+        {/* 4. Smurf & Ban-Evasion Fingerprints (Client Settings cvarcheck) */}
+        <section id="fingerprint-section" class="space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                Smurf &amp; Ban-Evasion Fingerprints ({fingerprintMatches.length})
+              </h2>
+              <p class="text-dim mt-0.5 text-xs">
+                Weighted similarity across client config snapshots (mouse, FOV, renderer, HUD, audio) and exact <code class="tabular-mono">discord_id</code> cvar matches across {latestClientSettingsBySteam.size} tracked SteamIDs (including all actively banned accounts). Strictly admin-only.
+              </p>
+            </div>
+            {inspectSteamId && (
+              <div class="flex items-center gap-2 text-xs">
+                <span class="border-fork/60 bg-fork/10 text-fork tabular-mono border px-2 py-0.5">
+                  Filtered: {inspectSteamId}
+                </span>
+                <a
+                  href="/admin/moderation#fingerprint-section"
+                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork border px-2 py-0.5 no-underline hover:no-underline"
+                >
+                  Show All
+                </a>
+              </div>
+            )}
+          </div>
+
+          {inspectSteamId && inspectedClientSettings && (
+            <div class="border-border bg-surface border p-3 text-xs">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-ink font-semibold uppercase">
+                  Latest Client Snapshot: {inspectedClientSettings.playerNameClean} ({inspectedClientSettings.steamId})
+                </span>
+                <span class="tabular-mono text-dim">
+                  {formatUtcTimestamp(new Date(inspectedClientSettings.collectedAtMs))}
+                  {inspectedClientSettings.discordIdCvar
+                    ? ` · discord_id=${inspectedClientSettings.discordIdCvar}`
+                    : ""}
+                </span>
+              </div>
+              <div class="tabular-mono text-muted mt-1.5 flex flex-wrap gap-1.5">
+                {Object.entries(inspectedClientSettings.cvars)
+                  .slice(0, 14)
+                  .map(([key, val]) => (
+                    <span class="border-border bg-canvas border px-1.5 py-0.5 text-[11px]">
+                      {key}={val}
+                    </span>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          <div class="border-border bg-surface overflow-x-auto border">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">Account A (Suspect)</th>
+                  <th class="text-left">Account B (Linked)</th>
+                  <th class="text-left">Flags &amp; Match Score</th>
+                  <th class="text-left">Overlapping Non-Default Cvars</th>
+                  <th class="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fingerprintMatches.length === 0 ? (
+                  <tr>
+                    <td colspan={5} class="text-muted py-6 text-center text-sm">
+                      {inspectSteamId
+                        ? `No suspicious fingerprint matches found for ${inspectSteamId}.`
+                        : "No high-confidence alt, smurf, or ban-evasion fingerprint links detected yet."}
+                    </td>
+                  </tr>
+                ) : (
+                  fingerprintMatches.map((m) => {
+                    const snapA = latestClientSettingsBySteam.get(m.steamIdA);
+                    const snapB = latestClientSettingsBySteam.get(m.steamIdB);
+                    const topCvars = m.informativeMatchedCvars.slice(0, 5);
+                    const banTargetSteamId = !m.isBannedA
+                      ? m.steamIdA
+                      : !m.isBannedB
+                        ? m.steamIdB
+                        : null;
+                    const linkedOtherSteamId =
+                      banTargetSteamId === m.steamIdA ? m.steamIdB : m.steamIdA;
+                    const banPrefillReason = m.isBanEvasion
+                      ? `Ban evasion fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""}) linked to banned ${linkedOtherSteamId}`
+                      : `Smurf/alt fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""}) with ${linkedOtherSteamId}`;
+
+                    return (
+                      <tr>
+                        <td class="text-xs">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="text-ink font-medium">{m.playerNameCleanA}</span>
+                            {m.isBannedA && (
+                              <span class="border-negative/70 bg-negative/15 text-negative tabular-mono border px-1 py-0.25 text-[10px] font-semibold">
+                                BANNED
+                              </span>
+                            )}
+                          </div>
+                          <div class="tabular-mono text-dim">{m.steamIdA}</div>
+                          <div class="mt-1">
+                            <a
+                              href={`/admin/moderation?inspectSteamId=${encodeURIComponent(m.steamIdA)}#fingerprint-section`}
+                              class="text-fork text-[11px] hover:underline"
+                            >
+                              Inspect
+                            </a>
+                          </div>
+                        </td>
+                        <td class="text-xs">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="text-ink font-medium">{m.playerNameCleanB}</span>
+                            {m.isBannedB && (
+                              <span class="border-negative/70 bg-negative/15 text-negative tabular-mono border px-1 py-0.25 text-[10px] font-semibold">
+                                BANNED
+                              </span>
+                            )}
+                          </div>
+                          <div class="tabular-mono text-dim">{m.steamIdB}</div>
+                          <div class="mt-1">
+                            <a
+                              href={`/admin/moderation?inspectSteamId=${encodeURIComponent(m.steamIdB)}#fingerprint-section`}
+                              class="text-fork text-[11px] hover:underline"
+                            >
+                              Inspect
+                            </a>
+                          </div>
+                        </td>
+                        <td class="text-xs">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            {m.isBanEvasion && (
+                              <span class="border-negative bg-negative/15 text-negative tabular-mono border px-1.5 py-0.5 text-[11px] font-bold">
+                                BAN EVASION
+                              </span>
+                            )}
+                            {m.involvesBanned && !m.isBanEvasion && (
+                              <span class="border-war/70 bg-war/15 text-war tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                                BANNED PAIR
+                              </span>
+                            )}
+                            {m.discordMatch && (
+                              <span class="border-fork/70 bg-fork/15 text-fork tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                                DISCORD_ID MATCH
+                              </span>
+                            )}
+                          </div>
+                          <div class="tabular-mono text-ink mt-1 font-semibold">
+                            {m.similarityPct}% similarity
+                          </div>
+                          <div class="tabular-mono text-muted">
+                            {m.matchedCvars.length}/{m.totalCompared} cvars ({m.informativeMatches} non-default)
+                          </div>
+                          {m.discordMatch && m.discordIdValue && (
+                            <div class="tabular-mono text-fork mt-0.5 text-[11px]">
+                              discord_id: {m.discordIdValue}
+                            </div>
+                          )}
+                        </td>
+                        <td class="max-w-xs text-xs">
+                          {topCvars.length > 0 ? (
+                            <div class="tabular-mono flex flex-wrap gap-1">
+                              {topCvars.map((cvarName) => {
+                                const valA = snapA?.cvars[cvarName] ?? snapB?.cvars[cvarName] ?? "";
+                                return (
+                                  <span class="border-border bg-canvas text-ink border px-1.5 py-0.5 text-[11px]">
+                                    {cvarName}={valA}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <span class="text-dim">—</span>
+                          )}
+                        </td>
+                        <td class="text-right text-xs">
+                          <div class="flex flex-wrap justify-end gap-1.5">
+                            <a
+                              href={`/admin/moderation?inspectSteamId=${encodeURIComponent(banTargetSteamId ?? m.steamIdA)}#profile-discord-section`}
+                              class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork inline-block border px-2 py-1 no-underline hover:no-underline"
+                            >
+                              Inspect
+                            </a>
+                            {banTargetSteamId && (
+                              <a
+                                href={`/admin/moderation?banSteamId=${encodeURIComponent(banTargetSteamId)}#ban-player-section`}
+                                data-prefill-ban-steamid={banTargetSteamId}
+                                data-prefill-ban-obscure="false"
+                                data-prefill-ban-reason={banPrefillReason}
+                                class="border-negative/60 bg-negative/10 text-negative hover:bg-negative/20 inline-block border px-2.5 py-1 font-medium no-underline hover:no-underline"
+                              >
+                                1-Click Ban
+                              </a>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* 5. Auto-Moderation Event Log */}
         <section class="space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">

@@ -49,6 +49,8 @@ function buildPlayerHref(steamId: string | null): string | null {
 ---
 
 <article
+  id={`server-${server.slug}`}
+  data-notify-server={server.slug}
   class="group border-border bg-canvas hover:border-fork flex flex-col border transition-colors"
 >
   <div

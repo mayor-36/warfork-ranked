@@ -16,6 +16,7 @@ import {
   isTrackedDuelTimelimit,
   matchLogSchema,
   normalizeMapSlug,
+  predictDuelWinProbability,
   rateDuelMatch,
   toDisplayRating,
   type MatchLog,
@@ -486,5 +487,36 @@ describe("evaluateDuelEligibility", () => {
     expect(
       evaluateDuelEligibility(createDuelMatch({ gametypeVariant: "duel" })),
     ).toEqual({ isRanked: false, unrankedReason: "unsupported_gametype" });
+  });
+});
+
+describe("predictDuelWinProbability", () => {
+  it("returns 0.5 for equal ratings and symmetric probabilities summing to 1", () => {
+    const pEqual = predictDuelWinProbability(
+      { mu: INITIAL_MU, sigma: INITIAL_SIGMA },
+      { mu: INITIAL_MU, sigma: INITIAL_SIGMA },
+    );
+    expect(pEqual).toBeCloseTo(0.5, 6);
+
+    const a = { mu: 32.5, sigma: 2.8 };
+    const b = { mu: 25.0, sigma: 3.2 };
+    const pA = predictDuelWinProbability(a, b);
+    const pB = predictDuelWinProbability(b, a);
+    expect(pA).toBeGreaterThan(0.5);
+    expect(pA).toBeLessThan(1);
+    expect(pA + pB).toBeCloseTo(1, 6);
+  });
+
+  it("reduces confidence toward 0.5 when uncertainty sigma is higher", () => {
+    const certain = predictDuelWinProbability(
+      { mu: 30, sigma: 2.4 },
+      { mu: 25, sigma: 2.4 },
+    );
+    const uncertain = predictDuelWinProbability(
+      { mu: 30, sigma: INITIAL_SIGMA },
+      { mu: 25, sigma: INITIAL_SIGMA },
+    );
+    expect(certain).toBeGreaterThan(uncertain);
+    expect(uncertain).toBeGreaterThan(0.5);
   });
 });

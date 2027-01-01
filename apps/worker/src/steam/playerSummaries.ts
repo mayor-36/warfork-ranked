@@ -2,6 +2,7 @@ import {
   isValidSteamId64,
   normalizeCountryCode,
   normalizeSteamAvatarHash,
+  normalizeSteamPersonaName,
   steamPlayerSummariesResponseSchema,
   type CountryCode,
 } from "@warfork-ranked/shared";
@@ -21,6 +22,7 @@ export type FetchSteamCountriesResult =
       ok: true;
       countriesBySteamId: Map<string, CountryCode | null>;
       avatarsBySteamId: Map<string, string | null>;
+      personaNamesBySteamId: Map<string, string | null>;
       returnedCount: number;
     }
   | {
@@ -89,6 +91,7 @@ export async function fetchSteamPlayerCountries(
       ok: true,
       countriesBySteamId: new Map(),
       avatarsBySteamId: new Map(),
+      personaNamesBySteamId: new Map(),
       returnedCount: 0,
     };
   }
@@ -167,9 +170,11 @@ export async function fetchSteamPlayerCountries(
 
     const countriesBySteamId = new Map<string, CountryCode | null>();
     const avatarsBySteamId = new Map<string, string | null>();
+    const personaNamesBySteamId = new Map<string, string | null>();
     for (const steamId of deduped) {
       countriesBySteamId.set(steamId, null);
       avatarsBySteamId.set(steamId, null);
+      personaNamesBySteamId.set(steamId, null);
     }
 
     let returnedCount = 0;
@@ -189,12 +194,17 @@ export async function fetchSteamPlayerCountries(
           player.avatarfull ?? player.avatarmedium ?? player.avatar,
         ),
       );
+      personaNamesBySteamId.set(
+        player.steamid,
+        normalizeSteamPersonaName(player.personaname),
+      );
     }
 
     return {
       ok: true,
       countriesBySteamId,
       avatarsBySteamId,
+      personaNamesBySteamId,
       returnedCount,
     };
   } catch (err: unknown) {

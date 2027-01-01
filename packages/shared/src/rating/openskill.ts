@@ -1,4 +1,4 @@
-import { ordinal, rate, rating, type Rating } from "openskill";
+import { ordinal, predictWin, rate, rating, type Rating } from "openskill";
 import { isValidSteamId64, type MatchLog } from "../schemas/matchLog.js";
 
 export const ALL_MAPS_SCOPE = "all" as const;
@@ -306,4 +306,34 @@ export function rateDuelMatch(
     playerA: buildPlayerUpdate(playerA, updatedA, provisionalThreshold),
     playerB: buildPlayerUpdate(playerB, updatedB, provisionalThreshold),
   };
+}
+
+/**
+ * Predicts 1v1 Duel win probability for `playerA` against `playerB` using
+ * OpenSkill's Plackett-Luce `predictWin` (returns a number in `(0, 1)`).
+ */
+export function predictDuelWinProbability(
+  playerA: { mu: number; sigma: number },
+  playerB: { mu: number; sigma: number },
+): number {
+  const sigmaA =
+    Number.isFinite(playerA.sigma) && playerA.sigma > 0
+      ? playerA.sigma
+      : INITIAL_SIGMA;
+  const sigmaB =
+    Number.isFinite(playerB.sigma) && playerB.sigma > 0
+      ? playerB.sigma
+      : INITIAL_SIGMA;
+  const muA = Number.isFinite(playerA.mu) ? playerA.mu : INITIAL_MU;
+  const muB = Number.isFinite(playerB.mu) ? playerB.mu : INITIAL_MU;
+
+  const probs = predictWin([
+    [rating({ mu: muA, sigma: sigmaA })],
+    [rating({ mu: muB, sigma: sigmaB })],
+  ]);
+  const p = probs[0] ?? 0.5;
+  if (!Number.isFinite(p)) {
+    return 0.5;
+  }
+  return Math.min(1 - 1e-12, Math.max(1e-12, p));
 }

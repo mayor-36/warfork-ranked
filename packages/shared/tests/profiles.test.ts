@@ -566,7 +566,8 @@ describe("Steam GetPlayerSummaries response schemas", () => {
             steamid: "76561198000000001",
             communityvisibilitystate: 3,
             loccountrycode: "DE",
-            personaname: "IgnoredExtraField",
+            personaname: "SteamPlayerOne",
+            ignoredextrafield: "should-be-stripped",
           },
           {
             steamid: "76561198000000002",
@@ -584,6 +585,7 @@ describe("Steam GetPlayerSummaries response schemas", () => {
         steamid: "76561198000000001",
         communityvisibilitystate: 3,
         loccountrycode: "DE",
+        personaname: "SteamPlayerOne",
       },
       {
         steamid: "76561198000000002",

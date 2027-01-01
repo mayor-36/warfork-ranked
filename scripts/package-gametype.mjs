@@ -22,6 +22,8 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { buildVetoUiPak } from "./build-veto-ui-pak.mjs";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 
@@ -42,6 +44,11 @@ const BUNDLES = [
       "progs/gametypes/ranked/ranked_series.as",
       "progs/gametypes/ranked/ranked_mappools.as",
       "progs/gametypes/ranked/ranked_veto.as",
+      "progs/gametypes/ranked/ranked_vote_filter.as",
+      "progs/gametypes/ranked/ranked_handicap.as",
+      "progs/gametypes/ranked/ranked_console_say.as",
+      "progs/gametypes/ranked/ranked_tips.as",
+      "progs/gametypes/ranked/ranked_client_settings.as",
     ],
   },
   {
@@ -53,6 +60,7 @@ const BUNDLES = [
       "progs/gametypes/ranked/ranked_dm_logger.as",
       "progs/gametypes/ranked/ranked_dm_mod_bridge.as",
       "progs/gametypes/ranked/ranked_moderation.as",
+      "progs/gametypes/ranked/ranked_console_say.as",
     ],
   },
 ];
@@ -89,6 +97,18 @@ function main() {
       const destPath = path.join(bundle.bundleDir, ...entry.relPosix.split("/"));
       const size = statSync(destPath).size;
       console.log(`    - ${entry.relPosix} (${size} bytes)`);
+    }
+
+    if (bundle.name === "duel_ranked") {
+      const { vetoPakPath, levelshotsPakPath } = buildVetoUiPak({ outDir: bundle.bundleDir });
+      console.log(
+        `    - ${path.basename(vetoPakPath)} (${statSync(vetoPakPath).size} bytes)`,
+      );
+      if (levelshotsPakPath) {
+        console.log(
+          `    - ${path.basename(levelshotsPakPath)} (${statSync(levelshotsPakPath).size} bytes)`,
+        );
+      }
     }
   }
 }

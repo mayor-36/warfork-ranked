@@ -16,6 +16,11 @@ ranked/ranked_clips.as;
 ranked/ranked_series.as;
 ranked/ranked_mappools.as;
 ranked/ranked_veto.as;
+ranked/ranked_vote_filter.as;
+ranked/ranked_handicap.as;
+ranked/ranked_console_say.as;
+ranked/ranked_tips.as;
+ranked/ranked_client_settings.as;
 duel_ranked.as;
 
 legacy/quake1.as;

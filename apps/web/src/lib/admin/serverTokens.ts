@@ -50,6 +50,7 @@ export function buildSidecarConfigJson(params: {
  */
 export function buildServerCfgSnippet(slug: string): string {
   return [
+    'set sv_ip6 ""',
     'set sv_useSteamAuth "1"',
     'set g_autorecord "1"',
     'set g_autorecord_maxdemos "200"',
@@ -57,5 +58,7 @@ export function buildServerCfgSnippet(slug: string): string {
     'set wf_ranked_steamid_key "steam_id"',
     'set g_gametype "duel_ranked"',
     'set g_disable_vote_gametype "1"',
+    'set g_disable_vote_numbots "1"',
+    'set g_disable_vote_maxteamplayers "1"',
   ].join("\n");
 }

@@ -11,10 +11,12 @@ import {
   botInternalProvisionSchema,
   botInternalRerollSchema,
   getRegionLabel,
+  internalClientSettingsBatchSchema,
   internalModerationEventsBatchSchema,
   internalServerMapsSyncSchema,
   internalVetoEventSchema,
   matchLogSchema,
+  type ClientSettingsSnapshot,
   type InternalModerationEvent,
   type InternalVetoEvent,
 } from "@warfork-ranked/shared";
@@ -42,6 +44,7 @@ import {
   redactMatchIngestNames,
   type ModerationSnapshot,
 } from "../ingest/moderation.js";
+import { recordClientSettingsSnapshots } from "../ingest/clientSettings.js";
 import {
   determineWinnerTeam,
   ingestMatch,
@@ -124,6 +127,10 @@ export interface InternalApiDependencies {
   recordModerationEventsFn?: (
     serverId: number,
     events: readonly InternalModerationEvent[],
+  ) => Promise<number>;
+  recordClientSettingsFn?: (
+    serverId: number,
+    snapshots: readonly ClientSettingsSnapshot[],
   ) => Promise<number>;
   updateServerInstalledMapsFn?: (
     serverId: number,
@@ -382,6 +389,15 @@ export function createInternalApiServer(
         throw new Error("Database connection is required for moderation events.");
       }
       return recordModerationEvents(deps.db, serverId, events);
+    });
+
+  const saveClientSettings =
+    deps.recordClientSettingsFn ??
+    ((serverId: number, snapshots: readonly ClientSettingsSnapshot[]) => {
+      if (!deps.db) {
+        throw new Error("Database connection is required for client settings.");
+      }
+      return recordClientSettingsSnapshots(deps.db, serverId, snapshots);
     });
 
   const saveServerInstalledMaps =
@@ -789,6 +805,66 @@ export function createInternalApiServer(
             validation.data.events,
           );
           logger.info("internal_api_moderation_events_recorded", {
+            serverSlug: authServer.slug,
+            serverId: authServer.id,
+            count: recordedCount,
+          });
+
+          sendJson(res, 200, {
+            status: "recorded",
+            count: recordedCount,
+          });
+          return;
+        }
+
+        if (pathname === "/api/internal/client-settings") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+            return;
+          }
+
+          const authServer = await authenticateInternalRequest(
+            req,
+            res,
+            clientIp,
+          );
+          if (!authServer) {
+            return;
+          }
+
+          let rawPayload: unknown;
+          try {
+            rawPayload = await readJsonBody(req);
+          } catch (err: unknown) {
+            if (err instanceof PayloadTooLargeError) {
+              sendPayloadTooLarge(req, res, err.message);
+              return;
+            }
+            if (err instanceof InvalidJsonError) {
+              sendJson(res, 400, { error: err.message });
+              return;
+            }
+            throw err;
+          }
+
+          const validation =
+            internalClientSettingsBatchSchema.safeParse(rawPayload);
+          if (!validation.success) {
+            sendJson(res, 400, {
+              error: "Invalid client settings payload.",
+              issues: validation.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+            return;
+          }
+
+          const recordedCount = await saveClientSettings(
+            authServer.id,
+            validation.data.snapshots,
+          );
+          logger.info("internal_api_client_settings_recorded", {
             serverSlug: authServer.slug,
             serverId: authServer.id,
             count: recordedCount,

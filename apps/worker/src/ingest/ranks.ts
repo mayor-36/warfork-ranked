@@ -26,6 +26,8 @@ export interface PlayerScopeRating {
   isProvisional: boolean;
   matchesPlayed: number;
   provisionalThreshold: number;
+  mu?: number;
+  sigma?: number;
 }
 
 export interface PlayerAchievementSnapshotSummary {
@@ -96,6 +98,8 @@ export interface RankablePlayerRow {
 export interface SnapshotRatingRow extends RankablePlayerRow {
   mapName: string;
   matchesPlayed: number;
+  mu?: number;
+  sigma?: number;
 }
 
 /**
@@ -280,6 +284,15 @@ export function buildRegionRatingsSnapshot(
         isProvisional: row.isProvisional,
         matchesPlayed: row.matchesPlayed,
         provisionalThreshold,
+        ...(typeof row.mu === "number" &&
+        Number.isFinite(row.mu) &&
+        typeof row.sigma === "number" &&
+        Number.isFinite(row.sigma)
+          ? {
+              mu: Number(row.mu.toFixed(4)),
+              sigma: Number(row.sigma.toFixed(4)),
+            }
+          : {}),
       };
 
       if (scope === ALL_MAPS_SCOPE) {
@@ -358,6 +371,8 @@ export async function getRegionRatingsSnapshot(
         wins: playerRatings.wins,
         isProvisional: playerRatings.isProvisional,
         matchesPlayed: playerRatings.matchesPlayed,
+        mu: playerRatings.mu,
+        sigma: playerRatings.sigma,
       })
       .from(playerRatings)
       .where(

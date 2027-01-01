@@ -781,11 +781,12 @@ describe("waitlist ordering & public competition queries/APIs", () => {
           region: "eu-west",
         },
       ],
-      // 11. fetchPlayerNamesMap
+      // 11. fetchPlayerNamesMap (players + steamPlayerSummaries)
       [
         { steamId: p1, latestName: "Alpha", latestNameRaw: "Alpha" },
         { steamId: p2, latestName: "ObscuredDude", latestNameRaw: "ObscuredDude" },
       ],
+      [],
       // 12..16 loadPublicModerationContext: rules, allowlist, playerModeration, playerBans, playerProfiles
       [],
       [],

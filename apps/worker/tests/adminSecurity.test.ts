@@ -73,7 +73,7 @@ describe("RCON command allowlist & WireGuard transport guard", () => {
     expect(
       buildAllowlistedRconCommand({ command: "say", message: "Match starting!" })
         .wireCommand,
-    ).toBe("say Match starting!");
+    ).toBe('set wf_ranked_say "Match starting!"');
     expect(
       buildAllowlistedRconCommand({
         command: "competition_mappool",
@@ -144,6 +144,12 @@ describe("RCON command allowlist & WireGuard transport guard", () => {
     ).toThrow();
     expect(() =>
       buildAllowlistedRconCommand({ command: "say", message: 'say "evil"' }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({ command: "say", message: "hello\\" }),
+    ).toThrow();
+    expect(() =>
+      buildAllowlistedRconCommand({ command: "say", message: "hello `id`" }),
     ).toThrow();
     expect(() =>
       buildAllowlistedRconCommand({ command: "map", mapSlug: "wfdm12;quit" }),
@@ -483,6 +489,28 @@ describe("Server connection test & internal-sftp deploy", () => {
       expect(
         uploadedBuffers.has("/home/warfork/basewf/ranked/fs_restart.req"),
       ).toBe(true);
+
+      // When top-level *.pk3 files exist in duel_ranked variantDir, they are uploaded too
+      writeFileSync(
+        join(tmpRoot, "gametype", "duel_ranked", "wf_ranked_veto_v1.pk3"),
+        "PK3DATA",
+      );
+      const resWithPk3 = await deployServerAssets(
+        dummyDb,
+        { ...baseServer, sftpHostKeyFingerprint: sampleFingerprint },
+        { gametypeVariant: "duel_ranked", runFsRestart: false },
+        {
+          sftpAuth: { password: "dev", allowPasswordAuth: true },
+          r2Uploader: r2,
+          gametypeDistDir: join(tmpRoot, "gametype"),
+          serverConfigsDir: join(tmpRoot, "configs"),
+          createDeployClient: () => mockClient,
+        },
+      );
+      expect(resWithPk3.uploaded.map((u) => u.remotePath)).toEqual([
+        "/home/warfork/basewf/progs/gametypes/duel_ranked.gt",
+        "/home/warfork/basewf/wf_ranked_veto_v1.pk3",
+      ]);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

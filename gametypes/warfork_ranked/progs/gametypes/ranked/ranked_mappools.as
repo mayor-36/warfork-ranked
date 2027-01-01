@@ -42,6 +42,7 @@ int64 g_wfLastMappoolsReloadTime = 0;
 int64 g_wfLastFsRestartCheckTime = 0;
 int64 g_wfLastMappoolThinkTime = 0;
 int64 g_wfMappoolEmptySinceTime = -1;
+bool g_wfBootMapChecked = false;
 
 // ---------------------------------------------------------------------------
 // Validation & Parsing Helpers
@@ -328,6 +329,7 @@ void WF_Ranked_Mappools_OnSpawnGametype()
     g_wfLastFsRestartCheckTime = 0;
     g_wfLastMappoolThinkTime = 0;
     g_wfMappoolEmptySinceTime = -1;
+    g_wfBootMapChecked = false;
 
     WF_Ranked_ReloadMappoolsIfChanged( true );
     String savedSlug = WF_Mappools_LoadSavedSlug();
@@ -338,8 +340,126 @@ void WF_Ranked_Mappools_OnSpawnGametype()
     }
 }
 
+uint WF_Mappools_HashString( const String &in value )
+{
+    uint h = 2166136261;
+    uint len = value.len();
+    for ( uint i = 0; i < len; i++ )
+    {
+        h ^= uint( value[i] );
+        h *= 16777619;
+    }
+    return h;
+}
+
+bool WF_Mappools_MaybePickColdBootMap()
+{
+    if ( g_wfBootMapChecked )
+        return false;
+    g_wfBootMapChecked = true;
+
+    Cvar bootPickedCvar( "wf_ranked_boot_map_picked", "", 0 );
+    if ( bootPickedCvar.string.getToken( 0 ) == "1" )
+        return false;
+
+    Cvar randomStartCvar( "wf_ranked_random_startmap", "1", 0 );
+    if ( randomStartCvar.string.getToken( 0 ) == "0" )
+    {
+        bootPickedCvar.set( "1" );
+        return false;
+    }
+
+    int humanCount = 0;
+    for ( int i = 0; i < maxClients; i++ )
+    {
+        Client @c = @G_GetClient( i );
+        if ( @c != null && c.state() >= CS_CONNECTED && !c.isBot() )
+            humanCount++;
+    }
+    if ( humanCount > 0 )
+    {
+        bootPickedCvar.set( "1" );
+        return false;
+    }
+
+    String[] candidates;
+    String sourcePoolSlug = g_wfActiveMappoolSlug;
+    int poolIdx = WF_Mappools_FindIndex( g_wfActiveMappoolSlug );
+    if ( poolIdx < 0 )
+    {
+        poolIdx = WF_Mappools_FindIndex( "default" );
+        sourcePoolSlug = "default";
+    }
+
+    if ( poolIdx >= 0 )
+    {
+        WfRankedMappool @pool = @g_wfMappools[uint( poolIdx )];
+        uint mcount = pool.maps.length();
+        for ( uint i = 0; i < mcount; i++ )
+        {
+            if ( WF_Mappools_IsValidMapSlug( pool.maps[i] ) )
+            {
+                uint pos = candidates.length();
+                candidates.resize( pos + 1 );
+                candidates[pos] = pool.maps[i];
+            }
+        }
+    }
+    else
+    {
+        sourcePoolSlug = "g_maplist";
+        Cvar maplistCvar( "g_maplist", "", 0 );
+        String listStr = maplistCvar.string;
+        uint tokIdx = 0;
+        while ( tokIdx < 64 )
+        {
+            String tok = listStr.getToken( tokIdx ).tolower();
+            if ( tok.empty() )
+                break;
+            tokIdx++;
+            if ( WF_Mappools_IsValidMapSlug( tok ) )
+            {
+                uint pos = candidates.length();
+                candidates.resize( pos + 1 );
+                candidates[pos] = tok;
+            }
+        }
+    }
+
+    // Mark picked BEFORE executing `map` so a missing map can never cause a boot loop.
+    bootPickedCvar.set( "1" );
+
+    if ( candidates.length() == 0 )
+        return false;
+
+    Cvar slugCvar( "wf_ranked_server_slug", "", 0 );
+    Cvar portCvar( "net_port", "", 0 );
+    uint entropy = uint( rand() );
+    entropy ^= uint( WF_Ranked_GetMonoClockMs() & 0x7fffffff );
+    entropy ^= WF_Mappools_HashString( slugCvar.string + ":" + portCvar.string );
+
+    uint chosenIdx = entropy % candidates.length();
+    String chosen = candidates[chosenIdx];
+    String currentMap = WF_Ranked_GetMapName().tolower();
+
+    if ( chosen == currentMap )
+    {
+        G_Print( "[warfork-ranked] Cold boot random start map kept current map: " + chosen
+            + " (pool=" + sourcePoolSlug + ", candidates=" + candidates.length() + ")\n" );
+        return false;
+    }
+
+    G_Print( "[warfork-ranked] Cold boot random start map selected: " + chosen
+        + " (pool=" + sourcePoolSlug + ", candidates=" + candidates.length() + ")\n" );
+    G_CmdExecute( "map " + chosen + "\n" );
+    return true;
+}
+
 void WF_Ranked_Mappools_OnThink()
 {
+    if ( WF_Mappools_MaybePickColdBootMap() )
+        return;
+
     int64 nowMono = WF_Ranked_GetMonoClockMs();
 
     // Hot-reload ranked/mappools.dat when ranked/mappools.ver changes.

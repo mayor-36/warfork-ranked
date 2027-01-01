@@ -134,4 +134,48 @@ describe("buildRegionRatingsSnapshot", () => {
     });
     expect(changed).not.toBe(snapA.version);
   });
+
+  it("includes mu and sigma when numeric on row and omits them when absent", () => {
+    const snap = buildRegionRatingsSnapshot(
+      [
+        {
+          steamId: "76561198000000001",
+          mapName: "all",
+          displayRating: 1650,
+          wins: 8,
+          isProvisional: false,
+          matchesPlayed: 10,
+          mu: 28.751234,
+          sigma: 3.123456,
+        },
+        {
+          steamId: "76561198000000002",
+          mapName: "all",
+          displayRating: 1500,
+          wins: 0,
+          isProvisional: true,
+          matchesPlayed: 1,
+        },
+      ],
+      ["wfdm12"],
+      { region: "eu-west" },
+    );
+
+    expect(snap.players["76561198000000001"]?.overall).toEqual({
+      displayRating: 1650,
+      rank: 1,
+      isProvisional: false,
+      matchesPlayed: 10,
+      provisionalThreshold: 5,
+      mu: 28.7512,
+      sigma: 3.1235,
+    });
+    expect(snap.players["76561198000000002"]?.overall).toEqual({
+      displayRating: 1500,
+      rank: null,
+      isProvisional: true,
+      matchesPlayed: 1,
+      provisionalThreshold: 5,
+    });
+  });
 });

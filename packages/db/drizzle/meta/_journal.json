@@ -225,6 +225,20 @@
       "when": 1799434800000,
       "tag": "0031_audit_hardening_and_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1799521200000,
+      "tag": "0032_player_client_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1799607600000,
+      "tag": "0033_steam_player_summaries",
+      "breakpoints": true
     }
   ]
 }

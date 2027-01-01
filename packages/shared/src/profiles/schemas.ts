@@ -273,8 +273,27 @@ export const playerProfileUpdateSchema = z
 
 export type PlayerProfileUpdateInput = z.input<typeof playerProfileUpdateSchema>;
 
+export function normalizeSteamPersonaName(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, " ")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length === 0) {
+    return null;
+  }
+  return cleaned.length > 64 ? cleaned.slice(0, 64).trim() : cleaned;
+}
+
 export const steamPlayerSummarySchema = z.object({
   steamid: z.string(),
+  personaname: z.string().optional(),
   communityvisibilitystate: z.number().int().optional(),
   loccountrycode: z.string().optional(),
   avatarhash: z.string().optional(),

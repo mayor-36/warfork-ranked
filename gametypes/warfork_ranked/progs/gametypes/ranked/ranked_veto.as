@@ -117,11 +117,232 @@ String[] g_wfVetoPickedMaps;
 String[] g_wfVetoBannedMaps;
 WfVetoStepRecord[] g_wfVetoSteps;
 
+const String WF_RANKED_VETO_UI_RML = "ui/porkui/wf_ranked_veto_v1.rml";
+const String WF_RANKED_VETO_UI_NAME = "wf_ranked_veto_v1";
+const String WF_RANKED_LEVELSHOTS_DIR = "gfx/wf_ranked_levelshots/";
+const int64 WF_RANKED_VETO_CS_TICK_MS = 1000;
+const int WF_RANKED_MAPVOTE_MAX_MAPS = 8;
+
 int64[] g_wfVetoLastKickWarnTime;
+bool[] g_wfVetoUiPushed;
+String g_wfVetoLastConfigString = "";
+int64 g_wfVetoLastCsTickMono = 0;
+
+// Optional Bo1 post-match map vote state (`wf_ranked_veto_postmatch_vote 1`)
+bool g_wfMapVoteActive = false;
+String[] g_wfMapVoteCandidates;
+int[] g_wfMapVoteChoices;
+int64 g_wfMapVoteStartedMono = 0;
+int64 g_wfMapVoteDurationMs = 15000;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+bool WF_Veto_IsUiEnabled()
+{
+    Cvar uiCvar( "wf_ranked_veto_ui", "1", 0 );
+    return uiCvar.integer != 0;
+}
+
+bool WF_Veto_IsPostmatchVoteEnabled()
+{
+    Cvar mvCvar( "wf_ranked_veto_postmatch_vote", "0", 0 );
+    return mvCvar.integer != 0;
+}
+
+String WF_Veto_SanitizeCsField( const String &in raw )
+{
+    String outStr = "";
+    uint length = raw.len();
+    for ( uint i = 0; i < length; i++ )
+    {
+        uint8 ch = raw[i];
+        if ( ch < 32 || ch == 127 || ch == 34 || ch == 32 || ch == 9 )
+            continue;
+        outStr += raw.substr( i, 1 );
+    }
+    return outStr;
+}
+
+String WF_Veto_JoinCsv( const String[] &in items )
+{
+    if ( items.length() == 0 )
+        return "-";
+    String outStr = "";
+    for ( uint i = 0; i < items.length(); i++ )
+    {
+        String clean = WF_Veto_SanitizeCsField( items[i] );
+        if ( clean.empty() )
+            continue;
+        if ( !outStr.empty() )
+            outStr += ",";
+        outStr += clean;
+    }
+    return outStr.empty() ? "-" : outStr;
+}
+
+int WF_Veto_FindClientSlotBySteamId( const String &in steamId )
+{
+    if ( steamId.empty() )
+        return -1;
+    for ( int i = 0; i < maxClients; i++ )
+    {
+        Client @c = @G_GetClient( i );
+        if ( @c == null || c.state() < CS_CONNECTED || c.isBot() )
+            continue;
+        if ( WF_Ranked_ExtractSteamId( @c ) == steamId )
+            return i;
+    }
+    return -1;
+}
+
+void WF_Veto_SetConfigStringSafe( const String &in raw )
+{
+    String clean = "";
+    uint length = raw.len();
+    for ( uint i = 0; i < length; i++ )
+    {
+        uint8 ch = raw[i];
+        if ( ch < 32 || ch == 127 )
+            continue;
+        if ( ch == 34 ) // '"' -> '\''
+            clean += "'";
+        else
+            clean += raw.substr( i, 1 );
+    }
+    if ( clean.len() > 900 )
+        clean = clean.substr( 0, 900 );
+    if ( clean != g_wfVetoLastConfigString )
+    {
+        g_wfVetoLastConfigString = clean;
+        G_ConfigString( CS_GENERAL, clean );
+    }
+}
+
+void WF_Veto_ClearConfigString()
+{
+    if ( !g_wfVetoLastConfigString.empty() )
+    {
+        g_wfVetoLastConfigString = "";
+        G_ConfigString( CS_GENERAL, "" );
+    }
+}
+
+void WF_Veto_ResetUiPushed()
+{
+    g_wfVetoUiPushed.resize( maxClients );
+    for ( int i = 0; i < maxClients; i++ )
+        g_wfVetoUiPushed[uint( i )] = false;
+}
+
+void WF_Veto_CloseUiForAll()
+{
+    for ( int i = 0; i < maxClients; i++ )
+    {
+        if ( uint( i ) < g_wfVetoUiPushed.length() && g_wfVetoUiPushed[uint( i )] )
+        {
+            g_wfVetoUiPushed[uint( i )] = false;
+            Client @c = @G_GetClient( i );
+            if ( @c != null && c.state() >= CS_SPAWNED && !c.isBot() )
+                c.execGameCommand( "menu_close\n" );
+        }
+    }
+    WF_Veto_ClearConfigString();
+}
+
+void WF_Veto_PushUiToClient( int slot, Client @c )
+{
+    if ( !WF_Veto_IsUiEnabled() || @c == null || c.state() < CS_SPAWNED || c.isBot() )
+        return;
+    if ( slot < 0 || uint( slot ) >= g_wfVetoUiPushed.length() )
+        return;
+    if ( g_wfVetoUiPushed[uint( slot )] )
+        return;
+    g_wfVetoUiPushed[uint( slot )] = true;
+    c.execGameCommand( "menu_force " + WF_RANKED_VETO_UI_NAME + "\n" );
+}
+
+String WF_Veto_BuildLevelshotsCsv( const String[] &in maps )
+{
+    if ( !WF_Veto_IsUiEnabled() || maps.length() == 0 )
+        return "none";
+
+    String outStr = "";
+    for ( uint i = 0; i < maps.length(); i++ )
+    {
+        String cleanSlug = WF_Veto_SanitizeCsField( maps[i].tolower() );
+        if ( cleanSlug.empty() )
+            continue;
+        if ( G_FileExists( WF_RANKED_LEVELSHOTS_DIR + cleanSlug + ".jpg" ) )
+        {
+            if ( !outStr.empty() )
+                outStr += ",";
+            outStr += cleanSlug;
+        }
+    }
+    return outStr.empty() ? "none" : outStr;
+}
+
+void WF_Veto_PublishConfigString()
+{
+    if ( g_wfVetoActive )
+    {
+        int p1Slot = WF_Veto_FindClientSlotBySteamId( g_wfVetoP1SteamId );
+        int p2Slot = WF_Veto_FindClientSlotBySteamId( g_wfVetoP2SteamId );
+        int turnSlot = WF_Veto_FindClientSlotBySteamId( WF_Veto_CurrentTurnActorSteamId() );
+        int secsLeft = int( WF_RANKED_VETO_TURN_TIMEOUT_MS / 1000 );
+        if ( g_wfVetoTurnStartedAt > 0 )
+        {
+            int64 remMs = WF_RANKED_VETO_TURN_TIMEOUT_MS - ( WF_Ranked_GetMonoClockMs() - g_wfVetoTurnStartedAt );
+            secsLeft = ( remMs > 0 ) ? int( ( remMs + 999 ) / 1000 ) : 0;
+        }
+        String cs = "VETO 1 veto "
+            + WF_Veto_SanitizeCsField( g_wfVetoMode ) + " "
+            + g_wfVetoBestOf + " "
+            + WF_Veto_SanitizeCsField( WF_Veto_CurrentTurnAction() ) + " "
+            + turnSlot + " "
+            + secsLeft + " "
+            + p1Slot + " "
+            + p2Slot + " "
+            + WF_Veto_JoinCsv( g_wfVetoPoolMaps ) + " "
+            + WF_Veto_JoinCsv( g_wfVetoBannedMaps ) + " "
+            + WF_Veto_JoinCsv( g_wfVetoPickedMaps ) + " "
+            + WF_Veto_BuildLevelshotsCsv( g_wfVetoPoolMaps );
+        WF_Veto_SetConfigStringSafe( cs );
+        return;
+    }
+
+    if ( g_wfMapVoteActive )
+    {
+        int64 remMs = g_wfMapVoteDurationMs - ( WF_Ranked_GetMonoClockMs() - g_wfMapVoteStartedMono );
+        int secsLeft = ( remMs > 0 ) ? int( ( remMs + 999 ) / 1000 ) : 0;
+        String tallies = "";
+        for ( uint m = 0; m < g_wfMapVoteCandidates.length(); m++ )
+        {
+            int cnt = 0;
+            for ( int s = 0; s < maxClients; s++ )
+            {
+                if ( uint( s ) < g_wfMapVoteChoices.length() && g_wfMapVoteChoices[uint( s )] == int( m ) )
+                    cnt++;
+            }
+            if ( m > 0 )
+                tallies += ",";
+            tallies += WF_Veto_SanitizeCsField( g_wfMapVoteCandidates[m] ) + ":" + cnt;
+        }
+        if ( tallies.empty() )
+            tallies = "-";
+
+        String cs = "VETO 1 mapvote vote 1 vote -1 "
+            + secsLeft + " -1 -1 "
+            + WF_Veto_JoinCsv( g_wfMapVoteCandidates ) + " - " + tallies + " "
+            + WF_Veto_BuildLevelshotsCsv( g_wfMapVoteCandidates );
+        WF_Veto_SetConfigStringSafe( cs );
+        return;
+    }
+
+    WF_Veto_ClearConfigString();
+}
 
 void WF_Veto_ResetSession()
 {
@@ -150,6 +371,10 @@ void WF_Veto_ResetSession()
     g_wfVetoPickedMaps.resize( 0 );
     g_wfVetoBannedMaps.resize( 0 );
     g_wfVetoSteps.resize( 0 );
+    g_wfMapVoteActive = false;
+    g_wfMapVoteCandidates.resize( 0 );
+    g_wfMapVoteChoices.resize( 0 );
+    WF_Veto_CloseUiForAll();
 }
 
 void WF_Veto_ResetKickCooldowns()
@@ -544,6 +769,7 @@ void WF_Ranked_ReloadCupAssignmentIfChanged( bool force )
 void WF_Veto_CompleteSession()
 {
     g_wfVetoActive = false;
+    WF_Veto_CloseUiForAll();
 
     if ( g_wfVetoCupMatchId > 0 )
     {
@@ -646,6 +872,8 @@ bool WF_Veto_StartSession(
 
     gametype.hasChallengersQueue = false;
     g_wfVetoLastReminderTime = WF_Ranked_GetMonoClockMs();
+    g_wfVetoTurnStartedAt = g_wfVetoLastReminderTime;
+    g_wfVetoLastCsTickMono = g_wfVetoLastReminderTime;
 
     WF_Ranked_PrintChunked( null,
         "^5[VETO STARTED]^7 Bo" + g_wfVetoBestOf + " (" + g_wfVetoMode + ") — Coin toss won by ^2"
@@ -675,6 +903,14 @@ bool WF_Veto_StartSession(
         WF_Veto_CompleteSession();
         return true;
     }
+
+    WF_Veto_PublishConfigString();
+    int p1Slot = WF_Veto_FindClientSlotBySteamId( g_wfVetoP1SteamId );
+    int p2Slot = WF_Veto_FindClientSlotBySteamId( g_wfVetoP2SteamId );
+    if ( p1Slot >= 0 )
+        WF_Veto_PushUiToClient( p1Slot, @G_GetClient( p1Slot ) );
+    if ( p2Slot >= 0 )
+        WF_Veto_PushUiToClient( p2Slot, @G_GetClient( p2Slot ) );
 
     WF_Veto_AnnounceTurn( true );
     return true;
@@ -834,7 +1070,221 @@ void WF_Veto_HandleAction( Client @client, const String &in requestedAction, con
         return;
     }
 
+    WF_Veto_PublishConfigString();
     WF_Veto_AnnounceTurn( true );
+}
+
+void WF_Veto_PureRegisterUiAssets()
+{
+    if ( !WF_Veto_IsUiEnabled() )
+        return;
+
+    if ( G_FileExists( WF_RANKED_VETO_UI_RML ) )
+    {
+        G_PureFile( WF_RANKED_VETO_UI_RML );
+        G_Print( "[warfork-ranked] Registered pure UI overlay: " + WF_RANKED_VETO_UI_RML + "\n" );
+    }
+
+    String[] candidateMaps;
+    WF_Veto_CollectActivePoolMaps( candidateMaps );
+    for ( uint i = 0; i < g_wfMappools.length(); i++ )
+    {
+        for ( uint j = 0; j < g_wfMappools[i].maps.length(); j++ )
+        {
+            String m = g_wfMappools[i].maps[j].tolower();
+            bool seen = false;
+            for ( uint k = 0; k < candidateMaps.length(); k++ )
+            {
+                if ( candidateMaps[k] == m )
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            if ( !seen && WF_Mappools_IsValidMapSlug( m ) )
+            {
+                uint pos = candidateMaps.length();
+                candidateMaps.resize( pos + 1 );
+                candidateMaps[pos] = m;
+            }
+        }
+    }
+
+    for ( uint i = 0; i < candidateMaps.length(); i++ )
+    {
+        String shotPath = WF_RANKED_LEVELSHOTS_DIR + candidateMaps[i] + ".jpg";
+        if ( G_FileExists( shotPath ) )
+            G_PureFile( shotPath );
+    }
+}
+
+void WF_Veto_HandleMapVote( Client @client, const String &in rawTarget )
+{
+    if ( @client == null )
+        return;
+    Entity @ent = @client.getEnt();
+    if ( @ent == null )
+        return;
+
+    if ( !g_wfMapVoteActive )
+    {
+        G_PrintMsg( ent, "^3[MAP VOTE]^7 No post-match map vote is currently active.\n" );
+        return;
+    }
+
+    if ( client.isBot() )
+        return;
+
+    int slot = ent.playerNum;
+    if ( slot < 0 || uint( slot ) >= g_wfMapVoteChoices.length() )
+        return;
+
+    String target = rawTarget.tolower();
+    int chosenIdx = -1;
+    bool allDigits = !target.empty();
+    for ( uint i = 0; i < target.len(); i++ )
+    {
+        if ( target[i] < 48 || target[i] > 57 )
+        {
+            allDigits = false;
+            break;
+        }
+    }
+    if ( allDigits )
+    {
+        int num = target.toInt();
+        if ( num >= 1 && num <= int( g_wfMapVoteCandidates.length() ) )
+            chosenIdx = num - 1;
+    }
+    else
+    {
+        for ( uint i = 0; i < g_wfMapVoteCandidates.length(); i++ )
+        {
+            if ( g_wfMapVoteCandidates[i] == target )
+            {
+                chosenIdx = int( i );
+                break;
+            }
+        }
+    }
+
+    if ( chosenIdx < 0 )
+    {
+        G_PrintMsg( ent, "^3[MAP VOTE]^7 Invalid map '" + rawTarget + "'.\n" );
+        return;
+    }
+
+    g_wfMapVoteChoices[uint( slot )] = chosenIdx;
+    WF_Ranked_PrintChunked( null, "^5[MAP VOTE]^7 " + client.name + "^7 voted for ^3" + g_wfMapVoteCandidates[uint( chosenIdx )] + "^7\n" );
+    WF_Veto_PublishConfigString();
+}
+
+String WF_Veto_GetMapVoteWinner()
+{
+    if ( !g_wfMapVoteActive || g_wfMapVoteCandidates.length() == 0 )
+        return "";
+
+    int bestIdx = -1;
+    int bestVotes = 0;
+    for ( uint m = 0; m < g_wfMapVoteCandidates.length(); m++ )
+    {
+        int cnt = 0;
+        for ( int s = 0; s < maxClients; s++ )
+        {
+            if ( uint( s ) < g_wfMapVoteChoices.length() && g_wfMapVoteChoices[uint( s )] == int( m ) )
+                cnt++;
+        }
+        if ( cnt > bestVotes )
+        {
+            bestVotes = cnt;
+            bestIdx = int( m );
+        }
+    }
+    if ( bestIdx < 0 || bestVotes <= 0 )
+        return "";
+    return g_wfMapVoteCandidates[uint( bestIdx )];
+}
+
+void WF_Ranked_Veto_OnMatchEnd()
+{
+    if ( !WF_Veto_IsPostmatchVoteEnabled() || g_wfSeriesActive || g_wfVetoActive || g_wfVetoPendingMapLoad )
+        return;
+
+    String[] pool;
+    WF_Veto_CollectActivePoolMaps( pool );
+    String curMap = WF_Ranked_GetMapName();
+    String[] candidates;
+    for ( uint i = 0; i < pool.length(); i++ )
+    {
+        if ( pool[i] == curMap && pool.length() > 1 )
+            continue;
+        uint pos = candidates.length();
+        candidates.resize( pos + 1 );
+        candidates[pos] = pool[i];
+        if ( int( candidates.length() ) >= WF_RANKED_MAPVOTE_MAX_MAPS )
+            break;
+    }
+
+    if ( candidates.length() < 2 )
+        return;
+
+    int humanCount = 0;
+    for ( int i = 0; i < maxClients; i++ )
+    {
+        Client @c = @G_GetClient( i );
+        if ( @c != null && c.state() >= CS_SPAWNED && !c.isBot() )
+            humanCount++;
+    }
+    if ( humanCount <= 0 )
+        return;
+
+    g_wfMapVoteActive = true;
+    g_wfMapVoteCandidates = candidates;
+    g_wfMapVoteChoices.resize( maxClients );
+    for ( int i = 0; i < maxClients; i++ )
+        g_wfMapVoteChoices[uint( i )] = -1;
+    g_wfMapVoteStartedMono = WF_Ranked_GetMonoClockMs();
+    WF_Veto_ResetUiPushed();
+    WF_Veto_PublishConfigString();
+
+    String listText = "";
+    for ( uint i = 0; i < g_wfMapVoteCandidates.length(); i++ )
+    {
+        if ( i > 0 )
+            listText += "  ";
+        listText += "^3" + ( i + 1 ) + "^7:" + g_wfMapVoteCandidates[i];
+    }
+    WF_Ranked_PrintChunked( null, "^5[MAP VOTE]^7 Vote for the next map (^3!mapvote <map|#>^7): " + listText + "\n" );
+
+    if ( WF_Veto_IsUiEnabled() )
+    {
+        for ( int i = 0; i < maxClients; i++ )
+        {
+            Client @c = @G_GetClient( i );
+            if ( @c != null && c.state() >= CS_SPAWNED && !c.isBot() )
+                WF_Veto_PushUiToClient( i, @c );
+        }
+    }
+}
+
+bool WF_Ranked_Veto_OnPostmatchFinish()
+{
+    if ( !g_wfMapVoteActive )
+        return false;
+
+    String winner = WF_Veto_GetMapVoteWinner();
+    g_wfMapVoteActive = false;
+    g_wfMapVoteCandidates.resize( 0 );
+    g_wfMapVoteChoices.resize( 0 );
+    WF_Veto_CloseUiForAll();
+
+    if ( !winner.empty() && WF_Mappools_IsValidMapSlug( winner ) )
+    {
+        G_Print( "[warfork-ranked] Post-match map vote winner: " + winner + "\n" );
+        G_CmdExecute( "map " + winner + "\n" );
+        return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -848,25 +1298,51 @@ void WF_Ranked_Veto_Init()
     g_wfLastAssignReloadTime = 0;
     g_wfLastVetoThinkTime = 0;
     g_wfLastCompletedCupMatchId = 0;
+    g_wfVetoLastConfigString = "";
+    g_wfVetoLastCsTickMono = 0;
+    WF_Veto_ResetUiPushed();
     WF_Veto_ResetSession();
     WF_Veto_ResetKickCooldowns();
+    G_ConfigString( CS_GENERAL, "" );
 
     G_RegisterCallvote( "veto", "ban_first|pick_first [bo1|bo3|bo5|bo7]", "text", "Start a coin-toss map veto with the active mappool" );
     G_RegisterCommand( "ban" );
     G_RegisterCommand( "pick" );
     G_RegisterCommand( "veto" );
+    G_RegisterCommand( "mapvote" );
 
     WF_Ranked_ReloadCupAssignmentIfChanged( true );
+    WF_Veto_PureRegisterUiAssets();
 }
 
 void WF_Ranked_Veto_OnSpawnGametype()
 {
     g_wfLastAssignReloadTime = 0;
     g_wfLastVetoThinkTime = 0;
+    g_wfVetoLastConfigString = "";
+    g_wfVetoLastCsTickMono = 0;
+    WF_Veto_ResetUiPushed();
     WF_Veto_ResetSession();
     WF_Veto_ResetKickCooldowns();
+    G_ConfigString( CS_GENERAL, "" );
 
     WF_Ranked_ReloadCupAssignmentIfChanged( true );
+}
+
+void WF_Ranked_Veto_OnScoreEvent( Client @client, const String &in score_event )
+{
+    if ( score_event != "disconnect" || @client == null )
+        return;
+
+    Entity @ent = @client.getEnt();
+    if ( @ent == null )
+        return;
+
+    int slot = ent.playerNum;
+    if ( slot >= 0 && uint( slot ) < g_wfVetoUiPushed.length() )
+        g_wfVetoUiPushed[uint( slot )] = false;
+    if ( slot >= 0 && uint( slot ) < g_wfMapVoteChoices.length() )
+        g_wfMapVoteChoices[uint( slot )] = -1;
 }
 
 // Returns false when a non-participant tried to join TEAM_ALPHA / TEAM_BETA
@@ -883,7 +1359,12 @@ bool WF_Ranked_Veto_CheckTeamJoin( Entity @ent, int old_team, int new_team )
     {
         String steamId = WF_Ranked_ExtractSteamId( @ent.client );
         if ( WF_Veto_IsParticipantSteamId( steamId ) )
+        {
+            int pSlot = ent.playerNum;
+            if ( pSlot >= 0 && uint( pSlot ) < g_wfVetoUiPushed.length() )
+                g_wfVetoUiPushed[uint( pSlot )] = false;
             return true;
+        }
     }
 
     int slot = ent.playerNum;
@@ -1041,10 +1522,26 @@ void WF_Ranked_Veto_OnThink()
             return;
         }
 
-        // S9-02: Abort veto if either participant disconnects for >60s or turn times out (180s),
-        // restoring challengers queue so the server arena cannot stay permanently locked.
+        // Clear UI push flags for disconnected/unspawned slots and re-push to
+        // reconnecting veto participants if they rejoined mid-veto.
+        for ( int i = 0; i < maxClients; i++ )
+        {
+            Client @c = @G_GetClient( i );
+            if ( @c == null || c.state() < CS_SPAWNED || c.isBot() )
+            {
+                if ( uint( i ) < g_wfVetoUiPushed.length() )
+                    g_wfVetoUiPushed[uint( i )] = false;
+            }
+        }
         Client @v1 = @WF_Veto_FindArenaClientBySteamId( g_wfVetoP1SteamId );
         Client @v2 = @WF_Veto_FindArenaClientBySteamId( g_wfVetoP2SteamId );
+        if ( @v1 != null && @v1.getEnt() != null )
+            WF_Veto_PushUiToClient( v1.getEnt().playerNum, @v1 );
+        if ( @v2 != null && @v2.getEnt() != null )
+            WF_Veto_PushUiToClient( v2.getEnt().playerNum, @v2 );
+
+        // S9-02: Abort veto if either participant disconnects for >60s or turn times out (180s),
+        // restoring challengers queue so the server arena cannot stay permanently locked.
         if ( @v1 == null || @v2 == null )
         {
             if ( g_wfVetoMissingSinceTime < 0 )
@@ -1076,10 +1573,31 @@ void WF_Ranked_Veto_OnThink()
             return;
         }
 
+        if ( nowMono - g_wfVetoLastCsTickMono >= WF_RANKED_VETO_CS_TICK_MS )
+        {
+            g_wfVetoLastCsTickMono = nowMono;
+            WF_Veto_PublishConfigString();
+        }
+
         if ( nowMono - g_wfVetoLastReminderTime >= WF_RANKED_VETO_REMINDER_MS )
         {
             g_wfVetoLastReminderTime = nowMono;
             WF_Veto_AnnounceTurn( true );
+        }
+        return;
+    }
+
+    if ( g_wfMapVoteActive )
+    {
+        if ( match.getState() < MATCH_STATE_POSTMATCH )
+        {
+            g_wfMapVoteActive = false;
+            WF_Veto_CloseUiForAll();
+        }
+        else if ( nowMono - g_wfVetoLastCsTickMono >= WF_RANKED_VETO_CS_TICK_MS )
+        {
+            g_wfVetoLastCsTickMono = nowMono;
+            WF_Veto_PublishConfigString();
         }
         return;
     }
@@ -1105,6 +1623,12 @@ void WF_Ranked_Veto_OnCommand( Client @client, const String &in cmdString, const
     if ( cmdString == "ban" || cmdString == "pick" )
     {
         WF_Veto_HandleAction( @client, cmdString, argsString.getToken( 0 ) );
+        return;
+    }
+
+    if ( cmdString == "mapvote" )
+    {
+        WF_Veto_HandleMapVote( @client, argsString.getToken( 0 ) );
         return;
     }
 
@@ -1187,6 +1711,11 @@ bool WF_Ranked_Veto_OnChatCommand( Client @client, const String &in cmdString, c
     if ( firstTok == "!veto" )
     {
         WF_Ranked_Veto_OnCommand( @client, "veto", "" );
+        return true;
+    }
+    if ( firstTok == "!mapvote" )
+    {
+        WF_Veto_HandleMapVote( @client, text.getToken( 1 ) );
         return true;
     }
 

@@ -82,9 +82,17 @@ export function buildAllowlistedRconCommand(
     case "kick":
       wireCommand = `kick ${parsed.clientId}`;
       break;
-    case "say":
-      wireCommand = `say ${parsed.message}`;
+    case "say": {
+      if (
+        hasControlOrInjectionChars(parsed.message) ||
+        parsed.message.includes("\\") ||
+        parsed.message.includes("`")
+      ) {
+        throw new Error("RCON say message rejected by injection guard.");
+      }
+      wireCommand = `set wf_ranked_say "${parsed.message}"`;
       break;
+    }
     case "competition_mappool": {
       if (!COMPETITION_POOL_SLUG_REGEX.test(parsed.poolSlug)) {
         throw new Error(`Invalid competition pool slug "${parsed.poolSlug}".`);
@@ -137,7 +145,7 @@ export function buildAllowlistedRconCommand(
       break;
   }
 
-  if (hasControlOrInjectionChars(wireCommand)) {
+  if (parsed.command !== "say" && hasControlOrInjectionChars(wireCommand)) {
     throw new Error("RCON command rejected by injection guard.");
   }
 

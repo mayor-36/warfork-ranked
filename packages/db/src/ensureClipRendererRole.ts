@@ -154,9 +154,23 @@ export async function ensureClipRendererRole(
           );
         END IF;
 
+        IF to_regclass('public.steam_player_summaries') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT (steam_id, persona_name) ON TABLE public.steam_player_summaries TO %I',
+            v_user
+          );
+        END IF;
+
         IF to_regclass('public.player_moderation') IS NOT NULL THEN
           EXECUTE format(
             'GRANT SELECT (steam_id, obscure_name, display_name_override) ON TABLE public.player_moderation TO %I',
+            v_user
+          );
+        END IF;
+
+        IF to_regclass('public.player_client_settings') IS NOT NULL THEN
+          EXECUTE format(
+            'REVOKE ALL ON TABLE public.player_client_settings FROM %I',
             v_user
           );
         END IF;

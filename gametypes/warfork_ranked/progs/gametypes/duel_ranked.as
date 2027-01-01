@@ -135,6 +135,9 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
     }
     else if ( cmdString == "cvarinfo" )
     {
+        // --- WARFORK RANKED HOOK START ---
+        WF_Ranked_ClientSettings_OnCvarInfo( @client, argsString );
+        // --- WARFORK RANKED HOOK END ---
         GENERIC_CheatVarResponse( client, cmdString, argsString, argc );
         return true;
     }
@@ -195,7 +198,7 @@ bool GT_Command( Client @client, const String &cmdString, const String &argsStri
         WF_Ranked_Mappools_OnCommand( @client );
         return true;
     }
-    else if ( cmdString == "ban" || cmdString == "pick" || cmdString == "veto" )
+    else if ( cmdString == "ban" || cmdString == "pick" || cmdString == "veto" || cmdString == "mapvote" )
     {
         WF_Ranked_Veto_OnCommand( @client, cmdString, argsString );
         return true;
@@ -311,6 +314,11 @@ void GT_ScoreEvent( Client @client, const String &score_event, const String &arg
     }
 
     // --- WARFORK RANKED HOOK START ---
+    WF_Ranked_VoteFilter_OnScoreEvent( @client, score_event );
+    WF_Ranked_Handicap_OnScoreEvent( @client, score_event, args );
+    WF_Ranked_Tips_OnScoreEvent( @client, score_event );
+    WF_Ranked_ClientSettings_OnScoreEvent( @client, score_event );
+    WF_Ranked_Veto_OnScoreEvent( @client, score_event );
     WF_Ranked_OnScoreEvent( @client, score_event, args );
     // --- WARFORK RANKED HOOK END ---
 }
@@ -324,6 +332,9 @@ void GT_PlayerRespawn( Entity @ent, int old_team, int new_team )
         return;
     if ( !WF_Ranked_Veto_CheckTeamJoin( @ent, old_team, new_team ) )
         return;
+    if ( !WF_Ranked_Handicap_CheckTeamJoin( @ent, old_team, new_team ) )
+        return;
+    WF_Ranked_VoteFilter_OnPlayerRespawn( @ent, old_team, new_team );
     // --- WARFORK RANKED HOOK END ---
 
     // rename the team to the player name
@@ -408,6 +419,11 @@ void GT_ThinkRules()
 
     // --- WARFORK RANKED HOOK START ---
     WF_Ranked_CheckTimelimit();
+    WF_Ranked_ConsoleSay_OnThink();
+    WF_Ranked_Handicap_OnThink();
+    WF_Ranked_VoteFilter_OnThink();
+    WF_Ranked_Tips_OnThink();
+    WF_Ranked_ClientSettings_OnThink();
     WF_Ranked_Moderation_OnThink();
     WF_Ranked_Ratings_OnThink();
     WF_Ranked_Clips_OnThink();
@@ -468,7 +484,12 @@ bool GT_MatchStateFinished( int incomingMatchState )
         match.startAutorecord();
 
     if ( match.getState() == MATCH_STATE_POSTMATCH )
+    {
         match.stopAutorecord();
+        // --- WARFORK RANKED HOOK START ---
+        WF_Ranked_Veto_OnPostmatchFinish();
+        // --- WARFORK RANKED HOOK END ---
+    }
 
     // check maxHealth rule
     for ( int i = 0; i < maxClients; i++ )
@@ -503,6 +524,7 @@ void GT_MatchStateStarted()
 		SpawnIndicators::Create( "info_player_start", TEAM_BETA ); // Some maps use this
         // --- WARFORK RANKED HOOK START ---
         WF_Ranked_OnWarmup();
+        WF_Ranked_Tips_OnWarmup();
         // --- WARFORK RANKED HOOK END ---
         break;
 
@@ -533,6 +555,7 @@ void GT_MatchStateStarted()
         // --- WARFORK RANKED HOOK START ---
         WF_Ranked_OnMatchEnd();
         WF_Ranked_Series_OnMatchEnd();
+        WF_Ranked_Veto_OnMatchEnd();
         // --- WARFORK RANKED HOOK END ---
         break;
 
@@ -558,6 +581,11 @@ void GT_SpawnGametype()
     WF_Ranked_Mappools_OnSpawnGametype();
     WF_Ranked_Series_OnSpawnGametype();
     WF_Ranked_Veto_OnSpawnGametype();
+    WF_Ranked_VoteFilter_OnSpawnGametype();
+    WF_Ranked_Handicap_OnSpawnGametype();
+    WF_Ranked_ConsoleSay_OnSpawnGametype();
+    WF_Ranked_Tips_OnSpawnGametype();
+    WF_Ranked_ClientSettings_OnSpawnGametype();
     // --- WARFORK RANKED HOOK END ---
 }
 
@@ -665,5 +693,10 @@ void GT_InitGametype()
     WF_Ranked_Series_Init();
     WF_Ranked_Mappools_Init();
     WF_Ranked_Veto_Init();
+    WF_Ranked_VoteFilter_Init();
+    WF_Ranked_Handicap_Init();
+    WF_Ranked_ConsoleSay_Init();
+    WF_Ranked_Tips_Init();
+    WF_Ranked_ClientSettings_Init();
     // --- WARFORK RANKED HOOK END ---
 }

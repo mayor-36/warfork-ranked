@@ -116,7 +116,8 @@ export async function ensureBotRole(
           'cup_settings',
           'cup_match_games',
           'cup_vods',
-          'cup_ceremonial_dm_results'
+          'cup_ceremonial_dm_results',
+          'steam_player_summaries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
@@ -229,7 +230,8 @@ export async function ensureBotRole(
           'clip_exports',
           'clip_render_jobs',
           'match_review_flags',
-          'admin_jobs'
+          'admin_jobs',
+          'player_client_settings'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);

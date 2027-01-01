@@ -1016,3 +1016,104 @@ describe("Event-driven ingest triggers for unsynced Steam countries", () => {
     expect(onUnsyncedSteamPlayers).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("Steam persona name fallback for unplayed cup registrants", () => {
+  it("extracts and sanitizes personaname from GetPlayerSummaries responses", async () => {
+    const id1 = makeSteamId(101);
+    const id2 = makeSteamId(102);
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({
+          response: {
+            players: [
+              {
+                steamid: id1,
+                personaname: "  Quake\u0007  Pro\nName  ",
+                loccountrycode: "se",
+                avatarhash: "a".repeat(40),
+              },
+              {
+                steamid: id2,
+                personaname: "   ",
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const result = await fetchSteamPlayerCountries([id1, id2], TEST_API_KEY, {
+      fetchFn: fetchMock,
+    });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.personaNamesBySteamId.get(id1)).toBe("Quake Pro Name");
+      expect(result.personaNamesBySteamId.get(id2)).toBeNull();
+      expect(result.countriesBySteamId.get(id1)).toBe("SE");
+      expect(result.avatarsBySteamId.get(id1)).toBe("a".repeat(40));
+    }
+  });
+
+  it("includes unsynced cup_registrations SteamIDs when players table has remaining batch capacity", async () => {
+    const playerId = makeSteamId(201);
+    const cupOnlyId = makeSteamId(202);
+    const executeCalls: unknown[] = [];
+
+    const mockDb = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            orderBy: () => ({
+              limit: async () => [{ steamId: playerId, countryCode: null }],
+            }),
+          }),
+        }),
+      }),
+      execute: async (q: unknown) => {
+        executeCalls.push(q);
+        return { rows: [{ steamId: cupOnlyId, countryCode: null }] };
+      },
+    } as unknown as Database;
+
+    const batch = await selectSteamCountrySyncBatch(mockDb, {
+      limit: 5,
+      ttlHours: 168,
+      onlyUnsynced: true,
+    });
+
+    expect(executeCalls).toHaveLength(1);
+    expect(batch).toEqual([
+      { steamId: playerId, countryCode: null },
+      { steamId: cupOnlyId, countryCode: null },
+    ]);
+  });
+
+  it("upserts steam_player_summaries alongside updating players when avatars/persona names are provided", async () => {
+    const executedQueries: unknown[] = [];
+    const mockDb = {
+      transaction: async (
+        fn: (tx: { execute: (q: unknown) => Promise<unknown> }) => Promise<void>,
+      ) => {
+        await fn({
+          execute: async (q: unknown) => {
+            executedQueries.push(q);
+            return {};
+          },
+        });
+      },
+    } as unknown as Database;
+
+    const id1 = makeSteamId(301);
+    await applySteamCountryUpdates(
+      mockDb,
+      new Map([[id1, "GB"]]),
+      new Date("2026-09-01T12:00:00Z"),
+      new Map([[id1, "b".repeat(40)]]),
+      new Map([[id1, "CupNewcomer"]]),
+    );
+
+    expect(executedQueries).toHaveLength(2);
+  });
+});

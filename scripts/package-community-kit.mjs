@@ -3,7 +3,8 @@
  * Builds `dist/community-kit/warfork-ranked-community-kit.tar.gz` using pure
  * Node.js (zero external dependencies) so community server hosts can download
  * a single self-contained archive containing:
- *   - `progs/gametypes/...` (`duel_ranked` AngelScript gametype)
+ *   - `progs/gametypes/...` (`duel_ranked` & `dm_ranked` AngelScript gametypes)
+ *   - `wf_ranked_veto_v1.pk3` (clickable RML veto overlay)
  *   - `sidecar/warfork_ranked_sidecar.py`
  *   - `sidecar/warfork-ranked-sidecar.service`
  *   - `README.txt`
@@ -16,6 +17,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
+import { buildVetoUiPak } from "./build-veto-ui-pak.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -72,6 +74,31 @@ const KIT_FILES = [
     mode: 0o644,
   },
   {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_vote_filter.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_vote_filter.as",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_handicap.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_handicap.as",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_console_say.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_console_say.as",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_tips.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_tips.as",
+    mode: 0o644,
+  },
+  {
+    src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "ranked", "ranked_client_settings.as"),
+    dest: "warfork-ranked-community-kit/progs/gametypes/ranked/ranked_client_settings.as",
+    mode: 0o644,
+  },
+  {
     src: path.join(repoRoot, "gametypes", "warfork_ranked", "progs", "gametypes", "dm_ranked.gt"),
     dest: "warfork-ranked-community-kit/progs/gametypes/dm_ranked.gt",
     mode: 0o644,
@@ -97,6 +124,11 @@ const KIT_FILES = [
     mode: 0o644,
   },
   {
+    src: path.join(repoRoot, "dist", "gametype", "duel_ranked", "wf_ranked_veto_v1.pk3"),
+    dest: "warfork-ranked-community-kit/wf_ranked_veto_v1.pk3",
+    mode: 0o644,
+  },
+  {
     src: path.join(repoRoot, "sidecar", "warfork_ranked_sidecar.py"),
     dest: "warfork-ranked-community-kit/sidecar/warfork_ranked_sidecar.py",
     mode: 0o755,
@@ -112,17 +144,20 @@ const README_TXT = `Warfork Ranked — Community Server Setup Kit
 ===========================================
 
 Contents:
-  - progs/gametypes/...              Server-side duel_ranked gametype
+  - progs/gametypes/...              Server-side duel_ranked & dm_ranked gametypes
+  - wf_ranked_veto_v1.pk3            Pure-safe clickable RML veto overlay pak (FastDL)
   - sidecar/warfork_ranked_sidecar.py Python 3 (stdlib-only) match/ratings sync daemon
   - sidecar/warfork-ranked-sidecar.service Systemd unit file
 
 Quick Install (Linux / Dedicated Warfork Server)
 ------------------------------------------------
-1. Copy the gametype files into your Warfork server's basewf/ folder:
+1. Copy the gametype files and veto UI pak into your Warfork server's basewf/ folder:
      cp -r progs /home/warfork/.local/share/warfork-2.1/basewf/
+     cp wf_ranked_veto_v1.pk3 /home/warfork/.local/share/warfork-2.1/basewf/
 
 2. Add the ranked settings to your server.cfg / dedicated_autoexec.cfg
    (using the exact server slug provided by the Warfork Ranked admin):
+     set sv_ip6 ""
      set sv_useSteamAuth "1"
      set g_autorecord "1"
      set g_autorecord_maxdemos "200"
@@ -130,6 +165,10 @@ Quick Install (Linux / Dedicated Warfork Server)
      set wf_ranked_steamid_key "steam_id"
      set g_gametype "duel_ranked"
      set g_disable_vote_gametype "1"
+     set g_disable_vote_numbots "1"
+     set g_disable_vote_maxteamplayers "1"
+     set wf_ranked_veto_ui "1"
+     set wf_ranked_veto_postmatch_vote "0"
 
 3. Install the sidecar daemon (Python 3.9+, zero pip packages required):
      sudo mkdir -p /opt/warfork-ranked-sidecar /etc/warfork-ranked
@@ -226,17 +265,38 @@ function assertGtReferencesPackaged() {
 
 function main() {
   assertGtReferencesPackaged();
+
+  const duelStageDir = path.join(repoRoot, "dist", "gametype", "duel_ranked");
+  const { vetoPakPath, levelshotsPakPath } = buildVetoUiPak({
+    outDir: duelStageDir,
+  });
+
   const entries = [];
   for (const item of KIT_FILES) {
-    if (!existsSync(item.src)) {
-      console.error(`Missing community kit source file: ${item.src}`);
+    const srcPath =
+      item.dest === "warfork-ranked-community-kit/wf_ranked_veto_v1.pk3" &&
+      vetoPakPath
+        ? vetoPakPath
+        : item.src;
+    if (!existsSync(srcPath)) {
+      console.error(`Missing community kit source file: ${srcPath}`);
       process.exit(1);
     }
     entries.push({
       name: item.dest,
-      data: readFileSync(item.src),
+      data: readFileSync(srcPath),
       mode: item.mode,
     });
+  }
+  if (levelshotsPakPath && existsSync(levelshotsPakPath)) {
+    const levelshotsDest = `warfork-ranked-community-kit/${path.basename(levelshotsPakPath)}`;
+    if (!entries.some((e) => e.name === levelshotsDest)) {
+      entries.push({
+        name: levelshotsDest,
+        data: readFileSync(levelshotsPakPath),
+        mode: 0o644,
+      });
+    }
   }
   entries.push({
     name: "warfork-ranked-community-kit/README.txt",

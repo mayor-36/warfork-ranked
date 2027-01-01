@@ -127,7 +127,8 @@ export async function ensureReadOnlyWebRole(
           'cup_ceremonial_dm_results',
           'cup_match_vetoes',
           'player_xp',
-          'xp_events'
+          'xp_events',
+          'steam_player_summaries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
@@ -139,7 +140,8 @@ export async function ensureReadOnlyWebRole(
           'competition_host_permissions',
           'competition_discord_channels',
           'competition_event_deliveries',
-          'pickup_community_servers'
+          'pickup_community_servers',
+          'player_client_settings'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', tbl, v_user);

@@ -430,6 +430,53 @@ class SidecarFormattingTests(unittest.TestCase):
         self.assertEqual(lines[3], 'POOL classic "Classic"')
         self.assertEqual(len(lines), 4)
 
+    def test_format_ratings_dat_openskill_mu_sigma_tokens(self) -> None:
+        snapshot = {
+            "version": "osver1",
+            "regionLabel": "EU",
+            "players": {
+                "76561198000000001": {
+                    "overall": {
+                        "displayRating": 1642,
+                        "rank": 4,
+                        "isProvisional": False,
+                        "matchesPlayed": 12,
+                        "provisionalThreshold": 5,
+                        "mu": 28.55,
+                        "sigma": 2.91234,
+                    },
+                    "maps": {
+                        "wfdm12": {
+                            "displayRating": 1710,
+                            "rank": 2,
+                            "isProvisional": False,
+                            "matchesPlayed": 7,
+                            "provisionalThreshold": 3,
+                            "mu": 30.25,
+                            "sigma": 3.1,
+                        }
+                    },
+                },
+                "76561198000000002": {
+                    "overall": {
+                        "displayRating": 1500,
+                        "rank": None,
+                        "isProvisional": True,
+                        "matchesPlayed": 1,
+                        "provisionalThreshold": 5,
+                    },
+                    "maps": {},
+                },
+            },
+        }
+        ver, text = format_ratings_dat(snapshot)
+        self.assertEqual(ver, "osver1")
+        lines = text.strip().splitlines()
+        self.assertEqual(lines[0], "VERSION osver1 EU")
+        self.assertEqual(lines[1], "P 76561198000000001 all 1642 4 0 12 5 28.5500 2.9123")
+        self.assertEqual(lines[2], "P 76561198000000001 wfdm12 1710 2 0 7 3 30.2500 3.1000")
+        self.assertEqual(lines[3], "P 76561198000000002 all 1500 0 1 1 5")
+
     def test_format_cup_assignment_dat_active_and_none(self) -> None:
         ver, text = format_cup_assignment_dat({"version": "assign_none_1", "assignment": None})
         self.assertEqual(ver, "assign_none_1")
@@ -1701,6 +1748,148 @@ class SidecarServerMapsTests(unittest.TestCase):
                 self.assertEqual(len(received), 3)
                 self.assertEqual(received[2], {"maps": ["wfca1", "wfdm17"]})
                 self.assertEqual(rt.server_maps_sync_retry.attempts, 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class SidecarClientSettingsTests(unittest.TestCase):
+    def test_flush_client_settings_batch_partial_retry_isolation_and_backoff(self) -> None:
+        received_batches: list[dict[str, object]] = []
+        next_status = [200]
+        reject_invalid = [False]
+
+        class ClientSettingsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                if self.path == "/api/internal/client-settings":
+                    payload = json.loads(raw.decode("utf-8"))
+                    received_batches.append(payload)
+                    snaps = payload.get("snapshots", [])
+                    if reject_invalid[0] and any(s.get("steamId") == "bad" for s in snaps):
+                        body = json.dumps({"error": "Invalid SteamID64"}).encode("utf-8")
+                        self.send_response(400)
+                    else:
+                        code = next_status[0]
+                        if code == 200:
+                            body = json.dumps({"status": "recorded", "count": len(snaps)}).encode("utf-8")
+                        else:
+                            body = json.dumps({"error": "server error"}).encode("utf-8")
+                        self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ClientSettingsHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                basewf = Path(tmp) / "basewf"
+                (basewf / "matchlogs").mkdir(parents=True)
+
+                cfg = SidecarConfig(
+                    hub_url=f"http://127.0.0.1:{port}",
+                    poll_match_interval_ms=100,
+                    sync_ratings_interval_sec=30.0,
+                    request_timeout_sec=5.0,
+                    instances=[
+                        InstanceConfig(
+                            slug="eu-duel-1",
+                            basewf_path=basewf,
+                            api_token="tok_cs",
+                        )
+                    ],
+                )
+                runner = SidecarRunner(cfg)
+                rt = runner.runtimes[0]
+                self.assertTrue(rt.client_settings_dir.is_dir())
+
+                # 1. Batch limit (25 per flush) and 500 backoff
+                for i in range(27):
+                    fpath = rt.client_settings_dir / f"17988300{i:02d}_0_aa{i:04x}.json"
+                    atomic_write_text(
+                        fpath,
+                        json.dumps({
+                            "steamId": f"765611980000000{i:02d}",
+                            "playerNameRaw": f"Player{i}",
+                            "playerNameClean": f"Player{i}",
+                            "cvars": {"sensitivity": "2.4"},
+                            "collectedAt": "2027-01-01T19:50:00Z",
+                        }),
+                    )
+
+                next_status[0] = 500
+                self.assertEqual(runner.flush_client_settings(rt, now_mono=10.0), 0)
+                self.assertEqual(len(received_batches[-1]["snapshots"]), 25)
+                self.assertEqual(rt.client_settings_retry.attempts, 1)
+                # Still in backoff at 10.5s
+                self.assertEqual(runner.flush_client_settings(rt, now_mono=10.5), 0)
+                self.assertEqual(len(received_batches), 1)
+
+                # Retry at 11.5s flushes 25, then remaining 2
+                next_status[0] = 200
+                self.assertEqual(runner.flush_client_settings(rt, now_mono=11.5), 25)
+                self.assertEqual(runner.flush_client_settings(rt, now_mono=12.0), 2)
+                self.assertEqual(list(rt.client_settings_dir.glob("*.json")), [])
+
+                # 2. Partial-write retry tolerance before quarantining corrupt JSON
+                partial_file = rt.client_settings_dir / "1798830100_0_partial.json"
+                partial_file.write_text('{"steamId": "76561198', encoding="utf-8")
+                for step in range(4):
+                    self.assertEqual(runner.flush_client_settings(rt, now_mono=20.0 + step), 0)
+                    self.assertTrue(partial_file.exists())
+                # 5th attempt quarantines permanently invalid JSON
+                self.assertEqual(runner.flush_client_settings(rt, now_mono=25.0), 0)
+                self.assertFalse(partial_file.exists())
+                self.assertTrue((rt.client_settings_dir / "rejected" / partial_file.name).exists())
+
+                # 3. Mixed batch HTTP 400 isolates bad item to rejected/ and keeps valid sibling
+                good_file = rt.client_settings_dir / "1798830200_0_good.json"
+                bad_file = rt.client_settings_dir / "1798830201_1_bad.json"
+                atomic_write_text(
+                    good_file,
+                    json.dumps({
+                        "steamId": "76561198000000001",
+                        "playerNameRaw": "Good",
+                        "playerNameClean": "Good",
+                        "cvars": {"fov": "110"},
+                        "collectedAt": "2027-01-01T19:51:00Z",
+                    }),
+                )
+                atomic_write_text(
+                    bad_file,
+                    json.dumps({
+                        "steamId": "bad",
+                        "playerNameRaw": "Bad",
+                        "playerNameClean": "Bad",
+                        "cvars": {},
+                        "collectedAt": "2027-01-01T19:51:00Z",
+                    }),
+                )
+                reject_invalid[0] = True
+                # Suppress periodic GET syncs during tick() test
+                rt.last_sync_ts = 30.0
+                rt.last_mod_sync_ts = 30.0
+                rt.last_clip_perms_sync_ts = 30.0
+                rt.last_mappools_sync_ts = 30.0
+                rt.last_cup_assignment_sync_ts = 30.0
+                rt.last_server_maps_sync_ts = 30.0
+                runner.tick(now_mono=30.0, now_unix=3000)
+
+                self.assertFalse(good_file.exists())
+                self.assertFalse(bad_file.exists())
+                self.assertTrue((rt.client_settings_dir / "rejected" / bad_file.name).exists())
         finally:
             server.shutdown()
             server.server_close()

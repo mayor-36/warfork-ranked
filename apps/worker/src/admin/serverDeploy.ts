@@ -396,6 +396,27 @@ export async function deployServerAssets(
         buffer,
       });
     }
+
+    if (variant === "duel_ranked") {
+      const topEntries = await readdir(variantDir, { withFileTypes: true });
+      const pk3Files = topEntries
+        .filter(
+          (entry) =>
+            entry.isFile() &&
+            /^[A-Za-z0-9._-]+\.pk3$/i.test(entry.name) &&
+            !entry.name.includes(".."),
+        )
+        .map((entry) => entry.name)
+        .sort((a, b) => a.localeCompare(b));
+      for (const pk3Name of pk3Files) {
+        const buffer = await readFile(join(variantDir, pk3Name));
+        payloads.push({
+          category: "gametype",
+          remotePath: posix.join(basePath, pk3Name),
+          buffer,
+        });
+      }
+    }
   }
 
   // 2. Server config files

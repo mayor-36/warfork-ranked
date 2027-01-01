@@ -833,11 +833,20 @@ dialog.wf-dialog::backdrop {
   color: var(--color-dim);
 }
 
+/* /servers Notify Me server card highlight (strict CSP, zero inline styles) */
+.wf-notify-highlight {
+  border-color: var(--color-fork);
+  box-shadow: 0 0 0 2px rgba(155, 192, 238, 0.35), 0 0 24px rgba(155, 192, 238, 0.18);
+  scroll-margin-top: 2rem;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wf-copy-tip,
   .wf-tab,
   .wf-bracket-match,
-  .wf-seed-item {
+  .wf-seed-item,
+  .wf-notify-highlight {
     transition: none;
   }
 }

@@ -1,0 +1,433 @@
+<rml>
+<head>
+    <title>Warfork Ranked Veto</title>
+    <style>
+        body {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            padding: 0;
+            font-family: "Droid Sans", sans-serif;
+            font-size: 14dp;
+            color: #e2e8f0;
+            background-color: rgba(8, 12, 18, 140);
+        }
+
+        #veto-shell {
+            width: 760dp;
+            margin: 64dp auto 0 auto;
+            padding: 20dp;
+            background-color: rgba(15, 23, 34, 240);
+            border-width: 2dp;
+            border-color: #334155;
+        }
+
+        #veto-header {
+            width: 100%;
+            margin-bottom: 12dp;
+            padding-bottom: 10dp;
+            border-bottom-width: 1dp;
+            border-bottom-color: #334155;
+        }
+
+        #veto-title {
+            font-size: 20dp;
+            font-weight: bold;
+            color: #f8fafc;
+        }
+
+        #veto-subtitle {
+            margin-top: 4dp;
+            font-size: 13dp;
+            color: #94a3b8;
+        }
+
+        #veto-turn-banner {
+            width: 100%;
+            margin-bottom: 14dp;
+            padding: 10dp 12dp;
+            background-color: #1e293b;
+            border-width: 1dp;
+            border-color: #475569;
+            font-size: 15dp;
+            font-weight: bold;
+            color: #facc15;
+        }
+
+        #veto-turn-banner.your-turn {
+            background-color: rgba(20, 83, 45, 210);
+            border-color: #22c55e;
+            color: #bbf7d0;
+        }
+
+        #veto-maps {
+            width: 100%;
+            margin-bottom: 12dp;
+        }
+
+        .map-card {
+            display: inline-block;
+            width: 170dp;
+            min-height: 74dp;
+            margin: 0 10dp 10dp 0;
+            padding: 10dp;
+            background-color: #1e293b;
+            border-width: 2dp;
+            border-color: #475569;
+            vertical-align: top;
+        }
+
+        .map-shot {
+            display: block;
+            width: 100%;
+            height: 68dp;
+            margin-bottom: 6dp;
+            border-width: 1dp;
+            border-color: #334155;
+        }
+
+        .map-card.available:hover {
+            background-color: #273549;
+            border-color: #f59e0b;
+        }
+
+        .map-card.banned {
+            background-color: rgba(69, 10, 10, 180);
+            border-color: #991b1b;
+            color: #fca5a5;
+        }
+
+        .map-card.picked {
+            background-color: rgba(20, 83, 45, 200);
+            border-color: #22c55e;
+            color: #bbf7d0;
+        }
+
+        .map-index {
+            font-size: 11dp;
+            color: #94a3b8;
+        }
+
+        .map-slug {
+            margin-top: 4dp;
+            font-size: 16dp;
+            font-weight: bold;
+            color: #f8fafc;
+        }
+
+        .map-badge {
+            margin-top: 6dp;
+            font-size: 11dp;
+            font-weight: bold;
+            color: #cbd5e1;
+        }
+
+        #veto-summary {
+            margin-bottom: 12dp;
+            padding: 8dp 10dp;
+            background-color: #0f172a;
+            border-width: 1dp;
+            border-color: #1e293b;
+            font-size: 12dp;
+            color: #cbd5e1;
+        }
+
+        #veto-footer {
+            width: 100%;
+            padding-top: 8dp;
+            border-top-width: 1dp;
+            border-top-color: #334155;
+        }
+
+        #veto-hint {
+            display: inline-block;
+            width: 580dp;
+            font-size: 12dp;
+            color: #94a3b8;
+        }
+
+        #veto-close-btn {
+            display: inline-block;
+            width: 130dp;
+            padding: 6dp 10dp;
+            text-align: center;
+            background-color: #334155;
+            border-width: 1dp;
+            border-color: #64748b;
+            color: #f8fafc;
+            font-size: 12dp;
+            font-weight: bold;
+        }
+
+        #veto-close-btn:hover {
+            background-color: #475569;
+            border-color: #94a3b8;
+        }
+    </style>
+    <script>
+        bool g_wfVetoTimerStarted = false;
+        String g_wfVetoLastRawCs = "";
+        String g_wfVetoUiPhase = "idle";
+        String g_wfVetoUiAction = "ban";
+        bool g_wfVetoUiCanClick = false;
+
+        String[] wfSplitCsv( const String &in csv )
+        {
+            String[] outList;
+            if ( csv.empty() || csv == "-" )
+                return outList;
+
+            uint start = 0;
+            uint length = csv.len();
+            for ( uint i = 0; i <= length; i++ )
+            {
+                if ( i == length || csv[i] == 44 ) // ','
+                {
+                    if ( i > start )
+                    {
+                        uint pos = outList.length();
+                        outList.resize( pos + 1 );
+                        outList[pos] = csv.substr( start, i - start );
+                    }
+                    start = i + 1;
+                }
+            }
+            return outList;
+        }
+
+        bool wfArrayContains( const String[] &in arr, const String &in needle )
+        {
+            for ( uint i = 0; i < arr.length(); i++ )
+            {
+                if ( arr[i] == needle )
+                    return true;
+            }
+            return false;
+        }
+
+        String wfLookupVoteCount( const String[] &in tallies, const String &in mapSlug )
+        {
+            String prefix = mapSlug + ":";
+            for ( uint i = 0; i < tallies.length(); i++ )
+            {
+                if ( tallies[i].len() > prefix.len() && tallies[i].substr( 0, prefix.len() ) == prefix )
+                    return tallies[i].substr( prefix.len(), tallies[i].len() - prefix.len() );
+            }
+            return "0";
+        }
+
+        void wfRenderVetoState( Element @body )
+        {
+            if ( @body == null )
+                return;
+
+            String cs = game.configString( CS_GENERAL );
+            if ( cs == g_wfVetoLastRawCs && !cs.empty() )
+                return;
+            g_wfVetoLastRawCs = cs;
+
+            Element @titleEl = @body.getElementById( "veto-title" );
+            Element @subEl = @body.getElementById( "veto-subtitle" );
+            Element @turnEl = @body.getElementById( "veto-turn-banner" );
+            Element @mapsEl = @body.getElementById( "veto-maps" );
+            Element @sumEl = @body.getElementById( "veto-summary" );
+
+            if ( cs.empty() || cs.getToken( 0 ) != "VETO" || cs.getToken( 1 ) != "1" )
+            {
+                g_wfVetoUiPhase = "idle";
+                g_wfVetoUiCanClick = false;
+                if ( @titleEl != null ) titleEl.setInnerRML( "WARFORK RANKED VETO" );
+                if ( @subEl != null ) subEl.setInnerRML( "No active map veto or map vote." );
+                if ( @turnEl != null )
+                {
+                    turnEl.setClass( "your-turn", false );
+                    turnEl.setInnerRML( "Waiting for veto session..." );
+                }
+                if ( @mapsEl != null ) mapsEl.setInnerRML( "" );
+                if ( @sumEl != null ) sumEl.setInnerRML( "" );
+                return;
+            }
+
+            String phase = cs.getToken( 2 );
+            String mode = cs.getToken( 3 );
+            int bestOf = cs.getToken( 4 ).toInt();
+            String turnAction = cs.getToken( 5 );
+            int turnSlot = cs.getToken( 6 ).toInt();
+            int secsLeft = cs.getToken( 7 ).toInt();
+            String poolCsv = cs.getToken( 10 );
+            String bannedCsv = cs.getToken( 11 );
+            String pickedCsv = cs.getToken( 12 );
+            String levelshotsCsv = cs.getToken( 13 );
+
+            g_wfVetoUiPhase = phase;
+            g_wfVetoUiAction = turnAction;
+
+            int mySlot = game.clientNum;
+            bool isMapVote = ( phase == "mapvote" );
+            bool isMyTurn = isMapVote || ( turnSlot >= 0 && mySlot == turnSlot );
+            g_wfVetoUiCanClick = isMyTurn;
+
+            String[] poolMaps = wfSplitCsv( poolCsv );
+            String[] bannedMaps = wfSplitCsv( bannedCsv );
+            String[] pickedOrVotes = wfSplitCsv( pickedCsv );
+            String[] levelshotMaps;
+            if ( !levelshotsCsv.empty() && levelshotsCsv != "none" )
+                levelshotMaps = wfSplitCsv( levelshotsCsv );
+
+            if ( @titleEl != null )
+            {
+                if ( isMapVote )
+                    titleEl.setInnerRML( "POST-MATCH NEXT MAP VOTE" );
+                else
+                    titleEl.setInnerRML( "RANKED MAP VETO - BO" + bestOf + " (" + mode + ")" );
+            }
+
+            if ( @subEl != null )
+            {
+                if ( isMapVote )
+                    subEl.setInnerRML( "Click a map below or type !mapvote &lt;map&gt; in chat" );
+                else
+                    subEl.setInnerRML( "Click an available map to " + turnAction.toupper() + ", or use !ban / !pick in chat" );
+            }
+
+            if ( @turnEl != null )
+            {
+                turnEl.setClass( "your-turn", isMyTurn );
+                if ( isMapVote )
+                    turnEl.setInnerRML( "VOTE FOR NEXT MAP (" + secsLeft + "s remaining)" );
+                else if ( isMyTurn )
+                    turnEl.setInnerRML( "YOUR TURN TO " + turnAction.toupper() + " (" + secsLeft + "s)" );
+                else
+                    turnEl.setInnerRML( "WAITING FOR OPPONENT TO " + turnAction.toupper() + " (" + secsLeft + "s)" );
+            }
+
+            if ( @mapsEl != null )
+            {
+                String cardsRml = "";
+                for ( uint i = 0; i < poolMaps.length(); i++ )
+                {
+                    String slug = poolMaps[i];
+                    bool isBanned = !isMapVote && wfArrayContains( bannedMaps, slug );
+                    bool isPicked = !isMapVote && wfArrayContains( pickedOrVotes, slug );
+                    String stateClass = isBanned ? "banned" : ( isPicked ? "picked" : "available" );
+                    String badge = "CLICK TO " + turnAction.toupper();
+                    if ( isMapVote )
+                        badge = "VOTES: " + wfLookupVoteCount( pickedOrVotes, slug );
+                    else if ( isBanned )
+                        badge = "BANNED";
+                    else if ( isPicked )
+                        badge = "PICKED";
+                    else if ( !isMyTurn )
+                        badge = "AVAILABLE";
+
+                    cardsRml += "<div class=\"map-card " + stateClass + "\" data-map=\"" + slug + "\" onclick=\"wfSelectMap(self)\">";
+                    if ( wfArrayContains( levelshotMaps, slug ) )
+                        cardsRml += "<img class=\"map-shot\" src=\"/gfx/wf_ranked_levelshots/" + slug + ".jpg\" />";
+                    cardsRml += "<div class=\"map-index\">#" + ( i + 1 ) + "</div>";
+                    cardsRml += "<div class=\"map-slug\">" + slug + "</div>";
+                    cardsRml += "<div class=\"map-badge\">" + badge + "</div>";
+                    cardsRml += "</div>";
+                }
+                mapsEl.setInnerRML( cardsRml );
+            }
+
+            if ( @sumEl != null )
+            {
+                if ( isMapVote )
+                    sumEl.setInnerRML( "Highest voted map loads automatically after intermission." );
+                else
+                    sumEl.setInnerRML( "Banned: " + ( bannedCsv == "-" ? "none" : bannedCsv ) + " | Picked: " + ( pickedCsv == "-" ? "none" : pickedCsv ) );
+            }
+        }
+
+        bool wfPollTimer()
+        {
+            if ( @document != null && @document.body != null )
+                wfRenderVetoState( @document.body );
+            return true;
+        }
+
+        void onVetoLoad( Element @body, Event @evt )
+        {
+            g_wfVetoLastRawCs = "";
+            wfRenderVetoState( @body );
+            if ( !g_wfVetoTimerStarted )
+            {
+                g_wfVetoTimerStarted = true;
+                window.setInterval( wfPollTimer, 250 );
+            }
+        }
+
+        void onVetoShow( Element @body, Event @evt )
+        {
+            g_wfVetoLastRawCs = "";
+            wfRenderVetoState( @body );
+        }
+
+        void wfSelectMap( Element @card )
+        {
+            if ( @card == null || !g_wfVetoUiCanClick )
+                return;
+
+            if ( card.hasClass( "banned" ) || card.hasClass( "picked" ) )
+                return;
+
+            String mapSlug = card.getAttr( "data-map", "" );
+            if ( mapSlug.empty() )
+                return;
+
+            if ( g_wfVetoUiPhase == "mapvote" )
+                game.execAppend( "cmd mapvote " + mapSlug + "\n" );
+            else if ( g_wfVetoUiAction == "ban" || g_wfVetoUiAction == "pick" )
+                game.execAppend( "cmd " + g_wfVetoUiAction + " " + mapSlug + "\n" );
+        }
+
+        void wfHideOverlay( Element @btn )
+        {
+            window.close();
+        }
+
+        void onVetoKeyDown( Element @body, Event @evt )
+        {
+            if ( @evt == null )
+                return;
+
+            Cvar msgModeCvar( "con_messageMode", "0", 0 );
+            if ( msgModeCvar.integer != 0 )
+                return;
+
+            int key = evt.getParameter( "key_identifier", 0 );
+            if ( key == Input::KI_RETURN || key == Input::KI_NUMPADENTER || key == Input::KI_T )
+            {
+                evt.stopPropagation();
+                game.execAppend( "messagemode\n" );
+            }
+            else if ( key == Input::KI_Y )
+            {
+                evt.stopPropagation();
+                game.execAppend( "messagemode2\n" );
+            }
+            else if ( key == Input::KI_ESCAPE )
+            {
+                evt.stopPropagation();
+                window.close();
+            }
+        }
+    </script>
+</head>
+<body onload="onVetoLoad(self, event)" onshow="onVetoShow(self, event)" onkeydown="onVetoKeyDown(self, event)">
+    <div id="veto-shell">
+        <div id="veto-header">
+            <div id="veto-title">RANKED MAP VETO</div>
+            <div id="veto-subtitle">Loading veto state...</div>
+        </div>
+        <div id="veto-turn-banner">Waiting for veto state...</div>
+        <div id="veto-maps"></div>
+        <div id="veto-summary"></div>
+        <div id="veto-footer">
+            <div id="veto-hint">Press T / Enter to chat, Esc or Hide to minimize (fallback: !ban / !pick / !veto)</div>
+            <div id="veto-close-btn" onclick="wfHideOverlay(self)">HIDE OVERLAY</div>
+        </div>
+    </div>
+</body>
+</rml>

@@ -396,7 +396,10 @@ describe("Audit sanitization, upload validation & map image R2 preference", () =
     expect(sidecarJson.instances[0].apiToken).toBe(token);
 
     const cfg = buildServerCfgSnippet("eu-de-1");
+    expect(cfg).toContain('set sv_ip6 ""');
     expect(cfg).toContain('set wf_ranked_server_slug "eu-de-1"');
     expect(cfg).toContain('set sv_useSteamAuth "1"');
+    expect(cfg).toContain('set g_disable_vote_numbots "1"');
+    expect(cfg).toContain('set g_disable_vote_maxteamplayers "1"');
   });
 });

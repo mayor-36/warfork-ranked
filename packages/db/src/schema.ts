@@ -2170,16 +2170,97 @@ export const xpEvents = pgTable(
   ],
 );
 
+// 56. player_client_settings (cvarcheck snapshots for smurf & ban-evasion fingerprinting)
+export const playerClientSettings = pgTable(
+  "player_client_settings",
+  {
+    id: serial("id").primaryKey(),
+    serverId: integer("server_id")
+      .notNull()
+      .references(() => servers.id, { onDelete: "cascade" }),
+    steamId: varchar("steam_id", { length: 20 }).notNull(),
+    playerNameRaw: text("player_name_raw").notNull(),
+    playerNameClean: text("player_name_clean").notNull(),
+    discordIdCvar: text("discord_id_cvar"),
+    cvarsJson: jsonb("cvars_json")
+      .$type<Record<string, string>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    fingerprintHash: varchar("fingerprint_hash", { length: 64 }).notNull(),
+    collectedAt: timestamp("collected_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("player_client_settings_steam_collected_idx").on(
+      table.steamId,
+      table.collectedAt.desc(),
+    ),
+    index("player_client_settings_discord_id_cvar_idx").on(table.discordIdCvar),
+    index("player_client_settings_fingerprint_hash_idx").on(
+      table.fingerprintHash,
+    ),
+    index("player_client_settings_collected_at_idx").on(
+      table.collectedAt.desc(),
+    ),
+  ],
+);
+
+// 57. steam_player_summaries (Steam Web API persona/avatar/country cache, including unplayed cup registrants)
+export const steamPlayerSummaries = pgTable(
+  "steam_player_summaries",
+  {
+    steamId: varchar("steam_id", { length: 20 }).primaryKey(),
+    personaName: text("persona_name"),
+    countryCode: varchar("country_code", { length: 2 }),
+    steamAvatarHash: varchar("steam_avatar_hash", { length: 40 }),
+    syncedAt: timestamp("synced_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      "steam_player_summaries_steam_id_chk",
+      sql`${table.steamId} ~ '^[0-9]{17}$' AND (${table.steamId})::bigint >= 76561197960265729 AND (${table.steamId})::bigint <= 76561202255233023`,
+    ),
+    check(
+      "steam_player_summaries_country_code_chk",
+      sql`${table.countryCode} IS NULL OR ${table.countryCode} ~ '^[A-Z]{2}$'`,
+    ),
+    check(
+      "steam_player_summaries_avatar_hash_chk",
+      sql`${table.steamAvatarHash} IS NULL OR ${table.steamAvatarHash} ~ '^[0-9a-f]{40}$'`,
+    ),
+    index("steam_player_summaries_synced_at_idx").on(table.syncedAt),
+  ],
+);
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
   adminJobs: many(adminJobs),
   moderationEvents: many(moderationEvents),
+  clientSettings: many(playerClientSettings),
   liveSnapshot: one(liveServerSnapshots, {
     fields: [servers.id],
     references: [liveServerSnapshots.serverId],
   }),
 }));
+
+export const playerClientSettingsRelations = relations(
+  playerClientSettings,
+  ({ one }) => ({
+    server: one(servers, {
+      fields: [playerClientSettings.serverId],
+      references: [servers.id],
+    }),
+  }),
+);
 
 export const moderationEventsRelations = relations(
   moderationEvents,
@@ -2734,3 +2815,9 @@ export type NewPlayerXp = typeof playerXp.$inferInsert;
 
 export type XpEvent = typeof xpEvents.$inferSelect;
 export type NewXpEvent = typeof xpEvents.$inferInsert;
+
+export type PlayerClientSettings = typeof playerClientSettings.$inferSelect;
+export type NewPlayerClientSettings = typeof playerClientSettings.$inferInsert;
+
+export type SteamPlayerSummaryRow = typeof steamPlayerSummaries.$inferSelect;
+export type NewSteamPlayerSummaryRow = typeof steamPlayerSummaries.$inferInsert;

@@ -112,17 +112,24 @@ export async function ensurePlayerWebRole(
           'slur_allowlist',
           'clip_render_presets',
           'clip_hud_assets',
-          'pickup_mappools'
+          'pickup_mappools',
+          'steam_player_summaries'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', tbl, v_user);
           END IF;
         END LOOP;
 
-        -- Explicit defense-in-depth revocation of community server passwords
+        -- Explicit defense-in-depth revocation of community server passwords and staff-only telemetry
         IF to_regclass('public.pickup_community_servers') IS NOT NULL THEN
           EXECUTE format(
             'REVOKE ALL ON TABLE public.pickup_community_servers FROM %I',
+            v_user
+          );
+        END IF;
+        IF to_regclass('public.player_client_settings') IS NOT NULL THEN
+          EXECUTE format(
+            'REVOKE ALL ON TABLE public.player_client_settings FROM %I',
             v_user
           );
         END IF;

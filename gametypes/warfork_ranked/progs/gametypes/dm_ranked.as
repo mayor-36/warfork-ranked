@@ -233,6 +233,7 @@ void GT_ThinkRules()
     // --- WARFORK RANKED HOOK START ---
     WF_DM_OnThink();
     WF_Ranked_Moderation_OnThink();
+    WF_Ranked_ConsoleSay_OnThink();
     // --- WARFORK RANKED HOOK END ---
 
     if ( match.getState() >= MATCH_STATE_POSTMATCH )
@@ -320,6 +321,7 @@ void GT_SpawnGametype()
 {
     // --- WARFORK RANKED HOOK START ---
     WF_DM_OnSpawnGametype();
+    WF_Ranked_ConsoleSay_OnSpawnGametype();
     // --- WARFORK RANKED HOOK END ---
 }
 
@@ -400,5 +402,6 @@ void GT_InitGametype()
     // --- WARFORK RANKED HOOK START ---
     WF_DM_Init();
     WF_Ranked_Moderation_Init();
+    WF_Ranked_ConsoleSay_Init();
     // --- WARFORK RANKED HOOK END ---
 }

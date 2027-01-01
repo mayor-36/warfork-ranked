@@ -11,6 +11,7 @@ import {
   players,
   slurAllowlist,
   slurRules,
+  steamPlayerSummaries,
   type Database,
   type GameMap,
 } from "@warfork-ranked/db";
@@ -203,15 +204,21 @@ export function resolveBotPlayerNames(params: {
     obscureName: boolean;
     displayNameOverride: string | null;
   } | null;
+  steamPersonaName?: string | null;
   discordUsername?: string | null;
   slurRules: readonly SlurRuleLike[];
   slurAllowlist: readonly string[];
 }): { displayName: string; escapedDisplayName: string; rconName: string } {
   const fallbackRaw =
     params.player?.latestNameRaw ??
-    (params.discordUsername?.trim() || "Player");
+    (params.steamPersonaName?.trim() ||
+      params.discordUsername?.trim() ||
+      "Player");
   const fallbackClean =
-    params.player?.latestName ?? (params.discordUsername?.trim() || "Player");
+    params.player?.latestName ??
+    (params.steamPersonaName?.trim() ||
+      params.discordUsername?.trim() ||
+      "Player");
 
   const resolved = resolvePublicPlayerName({
     rawName: fallbackRaw,
@@ -299,7 +306,7 @@ export async function resolvePlayerContexts(
 
   const mapFilterValues = options.mapSlug ? ["all", options.mapSlug] : ["all"];
 
-  const [slurCtx, playerRows, profileRows, modRows, ratingRows] =
+  const [slurCtx, playerRows, summaryRows, profileRows, modRows, ratingRows] =
     await Promise.all([
       loadSlurContext(db),
       db
@@ -310,6 +317,13 @@ export async function resolvePlayerContexts(
         })
         .from(players)
         .where(inArray(players.steamId, uniqueIds)),
+      db
+        .select({
+          steamId: steamPlayerSummaries.steamId,
+          personaName: steamPlayerSummaries.personaName,
+        })
+        .from(steamPlayerSummaries)
+        .where(inArray(steamPlayerSummaries.steamId, uniqueIds)),
       db
         .select({
           steamId: playerProfiles.steamId,
@@ -349,6 +363,7 @@ export async function resolvePlayerContexts(
     ]);
 
   const playerMap = new Map(playerRows.map((row) => [row.steamId, row]));
+  const summaryMap = new Map(summaryRows.map((row) => [row.steamId, row]));
   const profileMap = new Map(profileRows.map((row) => [row.steamId, row]));
   const modMap = new Map(modRows.map((row) => [row.steamId, row]));
 
@@ -377,6 +392,7 @@ export async function resolvePlayerContexts(
 
   for (const steamId of uniqueIds) {
     const pRow = playerMap.get(steamId) ?? null;
+    const sumRow = summaryMap.get(steamId) ?? null;
     const profRow = profileMap.get(steamId) ?? null;
     const mRow = modMap.get(steamId) ?? null;
 
@@ -384,6 +400,7 @@ export async function resolvePlayerContexts(
       player: pRow,
       profile: profRow,
       moderation: mRow,
+      steamPersonaName: sumRow?.personaName ?? null,
       discordUsername: options.discordUsernames?.get(steamId) ?? null,
       slurRules: slurCtx.rules,
       slurAllowlist: slurCtx.allowlist,

@@ -32,6 +32,9 @@ class WfRankedRatingEntry
     bool isProvisional;
     int matchesPlayed;
     int provisionalThreshold;
+    float mu;
+    float sigma;
+    bool hasOpenSkill;
 }
 
 class WfRankedAchievementSummary
@@ -166,6 +169,22 @@ void WF_Ranked_ReloadRatingsIfChanged( bool force )
             entry.isProvisional = ( tokProv.toInt() != 0 );
             entry.matchesPlayed = tokPlayed.toInt();
             entry.provisionalThreshold = tokThresh.toInt();
+
+            String tokMu = line.getToken( 8 );
+            String tokSigma = line.getToken( 9 );
+            if ( !tokMu.empty() && !tokSigma.empty() && tokSigma.toFloat() > 0.0f )
+            {
+                entry.mu = tokMu.toFloat();
+                entry.sigma = tokSigma.toFloat();
+                entry.hasOpenSkill = true;
+            }
+            else
+            {
+                entry.mu = 25.0f;
+                entry.sigma = 25.0f / 3.0f;
+                entry.hasOpenSkill = false;
+            }
+
             uint epos = nextEntries.length();
             nextEntries.resize( epos + 1 );
             nextEntries[epos] = entry;
@@ -555,6 +574,65 @@ void WF_Ranked_CheckClientAnnouncements()
     }
 }
 
+float WF_Ratings_Sqrt( float x )
+{
+    if ( x <= 0.0f )
+        return 0.0f;
+    float y = ( x > 1.0f ) ? x : 1.0f;
+    for ( int i = 0; i < 14; i++ )
+        y = 0.5f * ( y + x / y );
+    return y;
+}
+
+// Evaluates exp(-y) for y >= 0 using Taylor series at u = y/64 squared 6 times.
+float WF_Ratings_ExpNeg( float y )
+{
+    if ( y <= 0.0f )
+        return 1.0f;
+    if ( y >= 40.0f )
+        return 0.0f;
+    float u = y / 64.0f;
+    float u2 = u * u;
+    float u3 = u2 * u;
+    float u4 = u3 * u;
+    float u5 = u4 * u;
+    float term = 1.0f - u + ( u2 * 0.5f ) - ( u3 / 6.0f ) + ( u4 / 24.0f ) - ( u5 / 120.0f );
+    if ( term < 0.0f )
+        return 0.0f;
+    for ( int k = 0; k < 6; k++ )
+        term = term * term;
+    return term;
+}
+
+float WF_Ratings_NormalCdf( float z )
+{
+    float absZ = ( z < 0.0f ) ? -z : z;
+    float x = absZ / 1.41421356f;
+    float t = 1.0f / ( 1.0f + 0.3275911f * x );
+    float poly = t * ( 0.254829592f + t * ( -0.284496736f + t * ( 1.421413741f + t * ( -1.453152027f + t * 1.061405429f ) ) ) );
+    float erfVal = 1.0f - poly * WF_Ratings_ExpNeg( x * x );
+    float cdf = 0.5f * ( 1.0f + ( ( z >= 0.0f ) ? erfVal : -erfVal ) );
+    if ( cdf < 0.0f )
+        return 0.0f;
+    if ( cdf > 1.0f )
+        return 1.0f;
+    return cdf;
+}
+
+// Mirrors OpenSkill Plackett-Luce `predictWin([[a], [b]])` with BETA = 25/6.
+int WF_Ratings_PredictWinPct( float muA, float sigmaA, float muB, float sigmaB )
+{
+    float beta = 25.0f / 6.0f;
+    float denom = WF_Ratings_Sqrt( 2.0f * beta * beta + sigmaA * sigmaA + sigmaB * sigmaB );
+    float pA = ( denom > 0.0f ) ? WF_Ratings_NormalCdf( ( muA - muB ) / denom ) : 0.5f;
+    int pctA = int( pA * 100.0f + 0.5f );
+    if ( pctA < 1 )
+        pctA = 1;
+    if ( pctA > 99 )
+        pctA = 99;
+    return pctA;
+}
+
 void WF_Ranked_AnnounceMatchStart()
 {
     WF_Ranked_ReloadRatingsIfChanged( false );
@@ -568,7 +646,26 @@ void WF_Ranked_AnnounceMatchStart()
     if ( @entA == null || @entA.client == null || @entB == null || @entB.client == null )
         return;
 
-    String msg = "^5[Warfork Ranked]^7 Duel Matchup (^3" + g_wfRegionLabel + "^7 - ^3" + mapName + "^7)\n";
+    String oddsSuffix = "";
+    if ( !entA.client.isBot() && !entB.client.isBot() )
+    {
+        String sidA = WF_Ranked_ExtractSteamId( @entA.client );
+        String sidB = WF_Ranked_ExtractSteamId( @entB.client );
+        if ( !sidA.empty() && !sidB.empty() )
+        {
+            WfRankedRatingEntry @regA = @WF_Ranked_LookupRating( sidA, "all" );
+            WfRankedRatingEntry @regB = @WF_Ranked_LookupRating( sidB, "all" );
+            float muA = ( @regA != null ) ? regA.mu : 25.0f;
+            float sigmaA = ( @regA != null ) ? regA.sigma : ( 25.0f / 3.0f );
+            float muB = ( @regB != null ) ? regB.mu : 25.0f;
+            float sigmaB = ( @regB != null ) ? regB.sigma : ( 25.0f / 3.0f );
+            int pctA = WF_Ratings_PredictWinPct( muA, sigmaA, muB, sigmaB );
+            int pctB = 100 - pctA;
+            oddsSuffix = " | Win Odds: " + entA.client.name + "^7 ^2" + pctA + "%^7 vs " + entB.client.name + "^7 ^3" + pctB + "%^7";
+        }
+    }
+
+    String msg = "^5[Warfork Ranked]^7 Duel Matchup (^3" + g_wfRegionLabel + "^7 - ^3" + mapName + "^7)" + oddsSuffix + "\n";
     msg += "  " + WF_Ranked_FormatClientLine( @entA.client, mapName ) + "\n";
     msg += "  " + WF_Ranked_FormatClientLine( @entB.client, mapName ) + "\n";
     WF_Ranked_PrintChunked( null, msg );

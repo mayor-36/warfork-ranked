@@ -47,6 +47,7 @@ import {
   matchParticipants,
   players,
   servers,
+  steamPlayerSummaries,
   type Database,
 } from "@warfork-ranked/db";
 import {
@@ -482,23 +483,48 @@ async function fetchPlayerNamesMap(
   >();
   if (unique.length === 0) return map;
 
-  const rows = await db
-    .select({
-      steamId: players.steamId,
-      latestName: players.latestName,
-      latestNameRaw: players.latestNameRaw,
-      countryCode: players.countryCode,
-      steamAvatarHash: players.steamAvatarHash,
-    })
-    .from(players)
-    .where(inArray(players.steamId, unique));
+  const [rows, summaryRows] = await Promise.all([
+    db
+      .select({
+        steamId: players.steamId,
+        latestName: players.latestName,
+        latestNameRaw: players.latestNameRaw,
+        countryCode: players.countryCode,
+        steamAvatarHash: players.steamAvatarHash,
+      })
+      .from(players)
+      .where(inArray(players.steamId, unique)),
+    db
+      .select({
+        steamId: steamPlayerSummaries.steamId,
+        personaName: steamPlayerSummaries.personaName,
+        countryCode: steamPlayerSummaries.countryCode,
+        steamAvatarHash: steamPlayerSummaries.steamAvatarHash,
+      })
+      .from(steamPlayerSummaries)
+      .where(inArray(steamPlayerSummaries.steamId, unique)),
+  ]);
+
+  const summaryBySteam = new Map(summaryRows.map((s) => [s.steamId, s]));
 
   for (const row of rows) {
+    const summary = summaryBySteam.get(row.steamId);
     map.set(row.steamId, {
       latestName: row.latestName,
       latestNameRaw: row.latestNameRaw,
-      countryCode: row.countryCode,
-      steamAvatarHash: row.steamAvatarHash,
+      countryCode: row.countryCode ?? summary?.countryCode ?? null,
+      steamAvatarHash: row.steamAvatarHash ?? summary?.steamAvatarHash ?? null,
+    });
+  }
+
+  for (const summary of summaryRows) {
+    if (map.has(summary.steamId)) continue;
+    const fallbackName = summary.personaName?.trim() || summary.steamId;
+    map.set(summary.steamId, {
+      latestName: fallbackName,
+      latestNameRaw: fallbackName,
+      countryCode: summary.countryCode,
+      steamAvatarHash: summary.steamAvatarHash,
     });
   }
   return map;

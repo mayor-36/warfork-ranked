@@ -220,23 +220,38 @@ Keep game servers dedicated strictly to Warfork (never co-locate the hub web/DB 
 
 ---
 
-## 5. Install `duel_ranked` & Verify SteamID64 Anti-Spoofing
+## 5. Install `duel_ranked`, Compile-Check & Verify SteamID64 Anti-Spoofing
 
-Stage the server-side `duel_ranked` gametype files on a build host:
+Stage the server-side `duel_ranked` / `dm_ranked` gametype files and `wf_ranked_veto_v1.pk3` on a build host:
 
 ```bash
 pnpm gametype:package
 ```
 
-Upload the staged `progs` directory to each game node's non-root `basewf/` directory:
+### Automated AngelScript Compile Check (Game Node or Linux CI)
+
+Before rolling out gametype edits to live servers (and on Linux CI whenever `gametypes/` changes), run the isolated compile check against `wf_server.x86_64`:
 
 ```bash
-scp -r dist/gametype/duel_ranked/progs warfork@your.gameserver.ip:/home/warfork/.local/share/warfork-2.1/basewf/
+# On a game node (or Linux CI with WF_SERVER_BIN pointing to wf_server.x86_64):
+WF_SERVER_BIN=/home/warfork/server/wf_server.x86_64 bash scripts/compile-check.sh
 ```
 
-Configure `server.cfg`:
+`scripts/compile-check.sh` stages `duel_ranked` and `dm_ranked` into a temporary `HOME` (`mktemp -d`), boots throwaway server checks on spare port `${WF_CHECK_PORT:-44490}` with `sv_public 0`, `sv_http 0`, `sv_useSteamAuth 0`, and `sv_ip6 ""` (<=20s total), and fails non-zero if any AngelScript compile error/warning or missing initialization banner occurs.
+
+### Stage Files & Harden `server.cfg`
+
+Upload the staged `progs` directory and `wf_ranked_veto_v1.pk3` to each game node's non-root `basewf/` directory (or shared `/home/warfork/server/basewf/` on dual-instance nodes):
+
+```bash
+scp -r dist/gametype/duel_ranked/progs dist/gametype/duel_ranked/wf_ranked_veto_v1.pk3 warfork@your.gameserver.ip:/home/warfork/.local/share/warfork-2.1/basewf/
+```
+
+Configure `server.cfg` (see [`configs/server/ranked_duel_server.cfg`](configs/server/ranked_duel_server.cfg) for the canonical reference template):
 
 ```cfg
+set sv_ip6 ""
+set sv_pure "1"
 set sv_useSteamAuth "1"
 set g_autorecord "1"
 set g_autorecord_maxdemos "200"
@@ -244,9 +259,62 @@ set wf_ranked_server_slug "eu-duel-1"
 set wf_ranked_steamid_key "steam_id"
 set g_gametype "duel_ranked"
 set g_disable_vote_gametype "1"
+set g_disable_vote_numbots "1"
+set g_disable_vote_maxteamplayers "1"
+set g_inactivity_maxtime "180"
+set wf_ranked_veto_ui "1"
+set wf_ranked_veto_postmatch_vote "0"
 ```
 
+- `sv_ip6 ""`: Prevents dual-stack clients from hitting IPv6 FastDL `Pure check failed` drops caused by `SV_Web_AllowGameClientAddress`.
+- `g_disable_vote_numbots "1"` / `g_disable_vote_maxteamplayers "1"`: Blocks engine-hang callvote exploits.
+- `wf_ranked_veto_ui "1"`: Enables the clickable RML veto overlay (`wf_ranked_veto_v1.pk3`), with full fallback to `!ban`/`!pick` chat & console commands (`0` disables the RML overlay push).
+- `wf_ranked_veto_postmatch_vote "0"`: Keeps optional Bo1 post-match map vote disabled unless explicitly enabled (`1`).
+
 Reload the map (`map wfdm12`), confirm `[warfork-ranked] Match logger active (serverSlug=eu-duel-1, variant=duel_ranked)`, and **complete the mandatory live SteamID64 anti-spoofing test** documented in [`gametypes/warfork_ranked/README.md`](gametypes/warfork_ranked/README.md) (`setu steam_id 76561198000000099`) before opening ranked play to the public.
+
+### FastDL `.pk3` Client Verification (Throwaway Port)
+
+Before pushing `wf_ranked_veto_v1.pk3` to live players, verify FastDL download and `sv_pure "1"` compliance on a throwaway server instance (`sv_public 0`) on a spare port (for example `44490/udp` + FastDL `44494/tcp`):
+
+```bash
+# Temporarily allow 44490/udp and 44494/tcp from your test IP if firewalled, then start a throwaway server:
+HOME=/tmp/wf-fastdl-test /home/warfork/server/wf_server.x86_64 \
+  +set fs_basepath /home/warfork/server \
+  +set fs_usehomedir 1 \
+  +set net_port 44490 \
+  +set sv_http 1 \
+  +set sv_http_port 44494 \
+  +set sv_public 0 \
+  +set sv_pure 1 \
+  +set sv_ip6 "" \
+  +set sv_useSteamAuth 1 \
+  +set g_gametype duel_ranked \
+  +set wf_ranked_veto_ui 1 \
+  +map wfdm12
+```
+
+1. On a Warfork client without `wf_ranked_veto_v1.pk3` in its local `basewf/`, connect via `/connect <node_ip>:44490`.
+2. Confirm the client downloads `wf_ranked_veto_v1.pk3` cleanly over IPv4 FastDL without `Pure check failed` or missing-file disconnects.
+3. Trigger a veto (`callvote veto ban_first bo3`), verify the RML overlay opens, test clicking bans/picks and pressing `Enter`/`T`/`Y` to chat, and confirm `!ban` / `!pick` fallback still works if the overlay is closed.
+4. Tear down the throwaway process, remove `/tmp/wf-fastdl-test`, and close the temporary firewall rule.
+
+### Manual Live-Server Rollout Checklist (EU & NA Nodes)
+
+Roll out node-by-node only when arenas are idle (zero active matches):
+
+- **Single-instance node (`eu-duel-1` — `warfork-server.service`):**
+  1. Run `bash scripts/compile-check.sh` on the node (or CI) before copying files.
+  2. Copy `progs/` and `wf_ranked_veto_v1.pk3` into `/home/warfork/.local/share/warfork-2.1/basewf/`.
+  3. Update `server.cfg` with `sv_ip6 ""`, `g_disable_vote_numbots "1"`, `g_disable_vote_maxteamplayers "1"`, `wf_ranked_veto_ui "1"`, `wf_ranked_veto_postmatch_vote "0"`.
+  4. Update `/opt/warfork-ranked-sidecar/warfork_ranked_sidecar.py` if sidecar changes were deployed, then restart `warfork-ranked-sidecar` and `warfork-server`.
+  5. Verify `wfconsole.log` shows `Gametype 'Duel' initialized` and `[warfork-ranked] Match logger active`.
+- **Dual-instance nodes (`eu-lon-duel-1/2`, `na-east-duel-1/2`, `na-east-duel-3/4` — `warfork-server@duel-1` & `warfork-server@duel-2`):**
+  1. Run `bash scripts/compile-check.sh` against `/home/warfork/server/wf_server.x86_64`.
+  2. Stage shared `progs/` and `wf_ranked_veto_v1.pk3` into `/home/warfork/server/basewf/` (or per-instance `basewf/` as configured).
+  3. Update both `duel-1` and `duel-2` `server.cfg` files with the hardened cvars (`sv_ip6 ""`, `g_disable_vote_numbots "1"`, `g_disable_vote_maxteamplayers "1"`, `wf_ranked_veto_ui "1"`, `wf_ranked_veto_postmatch_vote "0"`).
+  4. Update `/opt/warfork-ranked-sidecar/warfork_ranked_sidecar.py` if needed and restart `warfork-ranked-sidecar`, `warfork-server@duel-1`, and `warfork-server@duel-2`.
+  5. Tail `wfconsole.log` on both instances and `journalctl -u warfork-ranked-sidecar -n 30` to confirm clean startup and ratings/client-settings sync.
 
 ---
 

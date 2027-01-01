@@ -146,6 +146,22 @@ export async function ensureAdminWebRole(
           );
         END IF;
 
+        -- Staff moderation telemetry (read-only SELECT for /admin/moderation)
+        IF to_regclass('public.player_client_settings') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT ON TABLE public.player_client_settings TO %I',
+            v_user
+          );
+        END IF;
+
+        -- Public Steam summary cache (read-only SELECT for cup management / moderation)
+        IF to_regclass('public.steam_player_summaries') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT ON TABLE public.steam_player_summaries TO %I',
+            v_user
+          );
+        END IF;
+
         FOREACH seq IN ARRAY ARRAY[
           'matches_id_seq',
           'servers_id_seq',
