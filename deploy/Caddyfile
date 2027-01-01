@@ -30,6 +30,9 @@ https://{$PUBLIC_SITE_DOMAIN} {
 		-X-Powered-By
 	}
 
+	@public_js path /js/*
+	header @public_js Cache-Control "public, max-age=0, must-revalidate"
+
 	handle /api/bot-internal* {
 		respond 404
 	}

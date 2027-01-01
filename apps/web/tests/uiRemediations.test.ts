@@ -837,3 +837,213 @@ describe("Gate 2 regressions: classic JS parsing, /admin/users combobox, /admin/
     expect(p1.handle.getAttribute("aria-pressed")).toBe("false");
   });
 });
+
+describe("scrollbar stability, layered touch targets, and overflow-aware cup tab scroll controls", () => {
+  it("reserves scrollbar-gutter on html and layers .wf-touch-target and .wf-menu-button inside @layer components", () => {
+    const css = readFileSync(resolve(WEB_ROOT, "src/styles/global.css"), "utf8");
+    const htmlBlock = css.match(/html\s*\{[^}]*\}/s);
+    expect(htmlBlock).not.toBeNull();
+    expect(htmlBlock![0]).toContain("scrollbar-gutter: stable;");
+
+    const wave1Idx = css.indexOf(
+      "/* Wave 1 Shared Foundation: touch targets, scroll tables, controls, subtabs, responsive nav & admin shell */",
+    );
+    expect(wave1Idx).toBeGreaterThan(-1);
+    const wave1Section = css.slice(wave1Idx);
+    expect(wave1Section).toMatch(/@layer components\s*\{[\s\S]*\.wf-touch-target\s*\{/);
+    expect(wave1Section).toMatch(/@layer components\s*\{[\s\S]*\.wf-menu-button\s*\{/);
+  });
+
+  it("hides cup tab scroll buttons by default in SSR markup, cache-busts competition-detail.js, and revalidates /js/* in Caddyfile", () => {
+    const cupDetail = readFileSync(
+      resolve(WEB_ROOT, "src/components/competitions/CupDetail.astro"),
+      "utf8",
+    );
+    const prevMatch = cupDetail.match(/<button\b[^>]*data-tablist-scroll="prev"[^>]*>/s);
+    const nextMatch = cupDetail.match(/<button\b[^>]*data-tablist-scroll="next"[^>]*>/s);
+    expect(prevMatch).not.toBeNull();
+    expect(nextMatch).not.toBeNull();
+    expect(prevMatch![0]).toMatch(/\bhidden\b/);
+    expect(nextMatch![0]).toMatch(/\bhidden\b/);
+    expect(prevMatch![0]).not.toContain("sm:hidden");
+    expect(nextMatch![0]).not.toContain("sm:hidden");
+
+    const slugPage = readFileSync(
+      resolve(WEB_ROOT, "src/pages/competitions/[slug].astro"),
+      "utf8",
+    );
+    expect(slugPage).toContain('src="/js/competition-detail.js?v=2"');
+
+    const caddyfile = readFileSync(resolve(WEB_ROOT, "../../deploy/Caddyfile"), "utf8");
+    expect(caddyfile).toContain("@public_js path /js/*");
+    expect(caddyfile).toContain(
+      'header @public_js Cache-Control "public, max-age=0, must-revalidate"',
+    );
+  });
+
+  it("hides scroll buttons when tabs fit and scrolls/updates disabled state when tabs overflow", () => {
+    const source = readFileSync(
+      resolve(WEB_ROOT, "public/js/competition-detail.js"),
+      "utf8",
+    );
+
+    class MockElement {
+      attrs = new Map<string, string>();
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      parentElement: MockElement | null = null;
+      hidden = false;
+      disabled = false;
+      clientWidth = 0;
+      scrollWidth = 0;
+      scrollLeft = 0;
+
+      getAttribute(k: string) {
+        return this.attrs.get(k) ?? null;
+      }
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, String(v));
+      }
+      removeAttribute(k: string) {
+        this.attrs.delete(k);
+      }
+      toggleAttribute(k: string, force?: boolean) {
+        if (force) this.attrs.set(k, "");
+        else this.attrs.delete(k);
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const arr = this.listeners.get(type) ?? [];
+        arr.push(fn);
+        this.listeners.set(type, arr);
+      }
+      dispatch(type: string, ev: unknown = {}) {
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+      scrollTo(opts: { left?: number }) {
+        if (typeof opts?.left === "number") {
+          this.scrollLeft = opts.left;
+        }
+      }
+      querySelector(_sel: string): MockElement | null {
+        return null;
+      }
+      querySelectorAll(_sel: string): MockElement[] {
+        return [];
+      }
+    }
+    class MockHtmlElement extends MockElement {}
+    class MockButton extends MockHtmlElement {}
+    class MockDialog extends MockHtmlElement {}
+    class MockInput extends MockHtmlElement {}
+    class MockProgress extends MockHtmlElement {}
+    class MockSelect extends MockHtmlElement {}
+    class MockTemplate extends MockHtmlElement {}
+
+    const resizeCallbacks: Array<() => void> = [];
+    class MockResizeObserver {
+      cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+        resizeCallbacks.push(cb);
+      }
+      observe() {}
+    }
+
+    const row = new MockHtmlElement();
+    row.clientWidth = 1088;
+
+    const tablist = new MockHtmlElement();
+    tablist.parentElement = row;
+    tablist.clientWidth = 1088;
+    tablist.scrollWidth = 581;
+
+    const prevBtn = new MockButton();
+    prevBtn.setAttribute("data-tablist-scroll", "prev");
+    prevBtn.hidden = true;
+
+    const nextBtn = new MockButton();
+    nextBtn.setAttribute("data-tablist-scroll", "next");
+    nextBtn.hidden = true;
+
+    const tabContainer = new MockHtmlElement();
+    tabContainer.querySelector = (sel: string) => {
+      if (sel === '[data-tablist-scroll="prev"]') return prevBtn;
+      if (sel === '[data-tablist-scroll="next"]') return nextBtn;
+      if (sel.includes("tablist")) return tablist;
+      return null;
+    };
+    tabContainer.querySelectorAll = (sel: string) => {
+      if (sel === "[data-tablist-scroll]") return [prevBtn, nextBtn];
+      return [];
+    };
+
+    const root = new MockHtmlElement();
+    root.querySelector = (sel: string) => (sel === "[data-comp-tabs]" ? tabContainer : null);
+    root.querySelectorAll = () => [];
+
+    const docMock = {
+      querySelector: (sel: string) => (sel === "[data-competition-detail-root]" ? root : null),
+      querySelectorAll: () => [],
+      getElementById: () => null,
+      fonts: undefined,
+    };
+
+    vm.runInNewContext(source, {
+      window: {
+        location: { hash: "" },
+        history: { replaceState: vi.fn() },
+        addEventListener: vi.fn(),
+        setTimeout: vi.fn(),
+        requestAnimationFrame: (fn: () => void) => fn(),
+        wfReducedMotion: () => true,
+      },
+      document: docMock,
+      fetch: vi.fn(),
+      CustomEvent: class {},
+      Element: MockElement,
+      HTMLElement: MockHtmlElement,
+      HTMLButtonElement: MockButton,
+      HTMLDialogElement: MockDialog,
+      HTMLInputElement: MockInput,
+      HTMLProgressElement: MockProgress,
+      HTMLSelectElement: MockSelect,
+      HTMLTemplateElement: MockTemplate,
+      ResizeObserver: MockResizeObserver,
+      Math,
+      Number,
+      String,
+      Array,
+      Date,
+    });
+
+    // Desktop (1088px >= 581px): buttons remain hidden
+    expect(prevBtn.hidden).toBe(true);
+    expect(nextBtn.hidden).toBe(true);
+
+    // Narrow mobile (343px row, 241px tablist vs 581px tabs): buttons appear
+    row.clientWidth = 343;
+    tablist.clientWidth = 241;
+    expect(resizeCallbacks.length).toBeGreaterThan(0);
+    for (const cb of resizeCallbacks) cb();
+    expect(prevBtn.hidden).toBe(false);
+    expect(nextBtn.hidden).toBe(false);
+    expect(prevBtn.disabled).toBe(true);
+    expect(nextBtn.disabled).toBe(false);
+
+    // Click next -> scrolls right and enables prev
+    nextBtn.dispatch("click");
+    expect(tablist.scrollLeft).toBeGreaterThan(0);
+    expect(prevBtn.disabled).toBe(false);
+
+    // Click next again -> reaches maxScroll (340) and disables next
+    nextBtn.dispatch("click");
+    expect(tablist.scrollLeft).toBe(340);
+    expect(nextBtn.disabled).toBe(true);
+
+    // Click prev twice -> returns to 0 and disables prev
+    prevBtn.dispatch("click");
+    prevBtn.dispatch("click");
+    expect(tablist.scrollLeft).toBe(0);
+    expect(prevBtn.disabled).toBe(true);
+    expect(nextBtn.disabled).toBe(false);
+  });
+});

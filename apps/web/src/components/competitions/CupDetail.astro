@@ -723,7 +723,8 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
         type="button"
         data-tablist-scroll="prev"
         aria-label="Scroll tabs left"
-        class="border-border bg-surface text-muted hover:text-ink wf-touch-target shrink-0 border px-2 text-sm sm:hidden"
+        hidden
+        class="border-border bg-surface text-muted hover:text-ink wf-touch-target shrink-0 cursor-pointer border px-2 text-sm disabled:cursor-default disabled:opacity-35"
       >
         &lsaquo;
       </button>
@@ -790,7 +791,8 @@ const closedByAnyAttrs = { closedby: "any" } as Record<string, string>;
         type="button"
         data-tablist-scroll="next"
         aria-label="Scroll tabs right"
-        class="border-border bg-surface text-muted hover:text-ink wf-touch-target shrink-0 border px-2 text-sm sm:hidden"
+        hidden
+        class="border-border bg-surface text-muted hover:text-ink wf-touch-target shrink-0 cursor-pointer border px-2 text-sm disabled:cursor-default disabled:opacity-35"
       >
         &rsaquo;
       </button>

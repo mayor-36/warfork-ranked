@@ -1,4 +1,4 @@
-/* global document, window, fetch, CustomEvent, Element, HTMLElement, HTMLButtonElement, HTMLDialogElement, HTMLInputElement, HTMLProgressElement, HTMLSelectElement, HTMLTemplateElement */
+/* global document, window, fetch, CustomEvent, Element, HTMLElement, HTMLButtonElement, HTMLDialogElement, HTMLInputElement, HTMLProgressElement, HTMLSelectElement, HTMLTemplateElement, ResizeObserver */
 // Strict-CSP progressive enhancement for /competitions/[slug] (tabs, bracket pan/zoom,
 // native <dialog> match details, history filtering, and non-destructive live polling).
 (() => {
@@ -12,6 +12,7 @@
     const tablist = tabContainer.querySelector('[role="tablist"], [focusgroup*="tablist"]');
     const tabs = Array.from(tabContainer.querySelectorAll("[data-tab-key]"));
     const panels = Array.from(tabContainer.querySelectorAll("[data-tab-panel]"));
+    let updateTabScrollControls = () => {};
 
     const selectTab = (key, options = {}) => {
       let selectedTab = null;
@@ -40,6 +41,11 @@
           window.wfScrollIntoView(selectedTab, { block: "nearest", inline: "nearest" });
         } else if (typeof selectedTab.scrollIntoView === "function") {
           selectedTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+        if (typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(updateTabScrollControls);
+        } else {
+          updateTabScrollControls();
         }
       }
       if (options.updateHash && window.history && window.history.replaceState) {
@@ -84,7 +90,40 @@
       tablist.setAttribute("role", "tablist");
       tabs.forEach((t) => t.setAttribute("role", "tab"));
 
-      const scrollStep = () => Math.max(120, Math.round(tablist.clientWidth * 0.65));
+      const prevBtn = tabContainer.querySelector('[data-tablist-scroll="prev"]');
+      const nextBtn = tabContainer.querySelector('[data-tablist-scroll="next"]');
+
+      updateTabScrollControls = () => {
+        const parentEl = tablist.parentElement;
+        const availableWidth =
+          parentEl instanceof HTMLElement && parentEl.clientWidth > 0
+            ? parentEl.clientWidth
+            : tablist.clientWidth;
+        const overflows = tablist.scrollWidth > availableWidth + 1;
+
+        if (prevBtn instanceof HTMLButtonElement) {
+          prevBtn.hidden = !overflows;
+        }
+        if (nextBtn instanceof HTMLButtonElement) {
+          nextBtn.hidden = !overflows;
+        }
+
+        if (!overflows) {
+          if (prevBtn instanceof HTMLButtonElement) prevBtn.disabled = true;
+          if (nextBtn instanceof HTMLButtonElement) nextBtn.disabled = true;
+          return;
+        }
+
+        const maxScroll = Math.max(0, tablist.scrollWidth - tablist.clientWidth);
+        if (prevBtn instanceof HTMLButtonElement) {
+          prevBtn.disabled = tablist.scrollLeft <= 1;
+        }
+        if (nextBtn instanceof HTMLButtonElement) {
+          nextBtn.disabled = tablist.scrollLeft >= maxScroll - 1;
+        }
+      };
+
+      const scrollStep = () => Math.max(160, Math.round(tablist.clientWidth * 0.75));
       tabContainer.querySelectorAll("[data-tablist-scroll]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const dir = btn.getAttribute("data-tablist-scroll") === "prev" ? -1 : 1;
@@ -92,9 +131,33 @@
             typeof window.wfReducedMotion === "function" && window.wfReducedMotion()
               ? "auto"
               : "smooth";
-          tablist.scrollBy({ left: dir * scrollStep(), behavior });
+          const maxScroll = Math.max(0, tablist.scrollWidth - tablist.clientWidth);
+          const targetLeft = Math.max(
+            0,
+            Math.min(maxScroll, Math.round(tablist.scrollLeft + dir * scrollStep())),
+          );
+          if (typeof tablist.scrollTo === "function") {
+            tablist.scrollTo({ left: targetLeft, behavior });
+          } else {
+            tablist.scrollLeft = targetLeft;
+          }
+          updateTabScrollControls();
         });
       });
+
+      tablist.addEventListener("scroll", updateTabScrollControls, { passive: true });
+      const observeTarget =
+        tablist.parentElement instanceof HTMLElement ? tablist.parentElement : tablist;
+      if (typeof ResizeObserver === "function") {
+        const ro = new ResizeObserver(updateTabScrollControls);
+        ro.observe(observeTarget);
+      } else {
+        window.addEventListener("resize", updateTabScrollControls);
+      }
+      if (document.fonts && typeof document.fonts.ready?.then === "function") {
+        document.fonts.ready.then(updateTabScrollControls).catch(() => {});
+      }
+      updateTabScrollControls();
     }
 
     const hashKey = window.location.hash.replace(/^#/, "").trim();
