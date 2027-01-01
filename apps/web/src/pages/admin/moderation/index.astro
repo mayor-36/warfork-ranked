@@ -14,13 +14,20 @@ import {
   sql,
 } from "drizzle-orm";
 import {
+  adminJobs,
   adminUnlinkDiscordAccount,
+  competitionAdmins,
+  cupMatches,
   discordLinks,
+  matches,
+  matchParticipants,
   moderationEvents,
+  playerAccountLinks,
   playerBans,
   playerModeration,
   playerProfiles,
   players,
+  playerSessions,
   servers,
   slurAllowlist,
   slurRules,
@@ -34,6 +41,8 @@ import {
   findSuspiciousFingerprintMatches,
   MODERATION_EVENT_TYPES,
   normalizeCountryCode,
+  playerAccountMergeSchema,
+  playerAccountUnlinkSchema,
   playerBanCreateSchema,
   playerBanRevokeSchema,
   playerBanUpdateSchema,
@@ -679,6 +688,343 @@ if (Astro.request.method === "POST") {
       );
     }
 
+    if (action === "merge_accounts") {
+      const parsed = playerAccountMergeSchema.parse({
+        primarySteamId: formString(formData, "primarySteamId"),
+        altSteamId: formString(formData, "altSteamId"),
+        reason: formString(formData, "reason") || null,
+        banAlt: formBoolean(formData, "banAlt"),
+      });
+
+      const { primarySteamId, altSteamId, reason, banAlt } = parsed;
+
+      // Pre-flight validation (before any admin-side mutations)
+      const [
+        existingLinks,
+        activeMergeJobs,
+        conflictingMatches,
+        conflictingCupMatches,
+        discordRows,
+      ] = await Promise.all([
+        auth.db
+          .select({
+            altSteamId: playerAccountLinks.altSteamId,
+            primarySteamId: playerAccountLinks.primarySteamId,
+          })
+          .from(playerAccountLinks)
+          .where(
+            inArray(playerAccountLinks.altSteamId, [primarySteamId, altSteamId]),
+          ),
+        auth.db
+          .select({
+            id: adminJobs.id,
+            paramsJson: adminJobs.paramsJson,
+          })
+          .from(adminJobs)
+          .where(
+            and(
+              eq(adminJobs.type, "player.merge"),
+              inArray(adminJobs.status, ["pending", "running"]),
+            ),
+          ),
+        auth.db
+          .select({ matchId: matchParticipants.matchId })
+          .from(matchParticipants)
+          .innerJoin(matches, eq(matchParticipants.matchId, matches.id))
+          .where(
+            and(
+              eq(matches.isHidden, false),
+              inArray(matchParticipants.steamId, [primarySteamId, altSteamId]),
+            ),
+          )
+          .groupBy(matchParticipants.matchId)
+          .having(sql`count(DISTINCT ${matchParticipants.steamId}) > 1`),
+        auth.db
+          .select({
+            id: cupMatches.id,
+            matchKey: cupMatches.matchKey,
+          })
+          .from(cupMatches)
+          .where(
+            or(
+              and(
+                eq(cupMatches.player1SteamId, primarySteamId),
+                eq(cupMatches.player2SteamId, altSteamId),
+              ),
+              and(
+                eq(cupMatches.player1SteamId, altSteamId),
+                eq(cupMatches.player2SteamId, primarySteamId),
+              ),
+            ),
+          ),
+        auth.db
+          .select({
+            steamId: discordLinks.steamId,
+            discordUserId: discordLinks.discordUserId,
+            discordUsername: discordLinks.discordUsername,
+          })
+          .from(discordLinks)
+          .where(inArray(discordLinks.steamId, [primarySteamId, altSteamId])),
+      ]);
+
+      for (const link of existingLinks) {
+        if (link.altSteamId === primarySteamId) {
+          throw new Error(
+            `Primary SteamID ${primarySteamId} is already merged into ${link.primarySteamId}. Merge into ${link.primarySteamId} instead.`,
+          );
+        }
+        if (
+          link.altSteamId === altSteamId &&
+          link.primarySteamId !== primarySteamId
+        ) {
+          throw new Error(
+            `Alt SteamID ${altSteamId} is already merged into ${link.primarySteamId}. Unlink it first to re-target.`,
+          );
+        }
+      }
+
+      for (const activeJob of activeMergeJobs) {
+        const jobParams = (activeJob.paramsJson ?? {}) as Record<string, unknown>;
+        const involved = new Set([
+          typeof jobParams.primarySteamId === "string" ? jobParams.primarySteamId : "",
+          typeof jobParams.altSteamId === "string" ? jobParams.altSteamId : "",
+        ]);
+        if (involved.has(primarySteamId) || involved.has(altSteamId)) {
+          throw new Error(
+            `Account merge job #${activeJob.id} is already in progress for one of these SteamIDs. Wait for it to finish.`,
+          );
+        }
+      }
+
+      if (conflictingMatches.length > 0) {
+        const ids = conflictingMatches
+          .slice(0, 10)
+          .map((r) => `#${r.matchId}`)
+          .join(", ");
+        throw new Error(
+          `Cannot merge: both accounts participated in non-hidden match(es) ${ids}. Hide or void conflicting match(es) first.`,
+        );
+      }
+
+      if (conflictingCupMatches.length > 0) {
+        const keys = conflictingCupMatches
+          .slice(0, 10)
+          .map((r) => `${r.matchKey} (#${r.id})`)
+          .join(", ");
+        throw new Error(
+          `Cannot merge: both accounts are direct opponents in cup match(es) ${keys}. Resolve the bracket conflict first.`,
+        );
+      }
+
+      const primaryDiscord =
+        discordRows.find((d) => d.steamId === primarySteamId) ?? null;
+      const altDiscord =
+        discordRows.find((d) => d.steamId === altSteamId) ?? null;
+
+      if (
+        primaryDiscord &&
+        altDiscord &&
+        primaryDiscord.discordUserId !== altDiscord.discordUserId
+      ) {
+        throw new Error(
+          `Both accounts have different Discord accounts linked (${primaryDiscord.discordUsername || primaryDiscord.discordUserId} vs ${altDiscord.discordUsername || altDiscord.discordUserId}). Force-unlink one Discord account first.`,
+        );
+      }
+
+      const now = new Date();
+      let discordTransferred = false;
+      let altBannedNow = false;
+
+      const queuedJob = await auth.db.transaction(async (tx) => {
+        // 1. Transfer Discord link if only alt has one
+        if (!primaryDiscord && altDiscord) {
+          await tx
+            .update(discordLinks)
+            .set({ steamId: primarySteamId, updatedAt: now })
+            .where(eq(discordLinks.steamId, altSteamId));
+          discordTransferred = true;
+        }
+
+        // 2. Transfer player profile if primary has none, else drop orphaned alt profile
+        const profileRows = await tx
+          .select({ steamId: playerProfiles.steamId })
+          .from(playerProfiles)
+          .where(inArray(playerProfiles.steamId, [primarySteamId, altSteamId]));
+        const hasPrimaryProfile = profileRows.some(
+          (p) => p.steamId === primarySteamId,
+        );
+        const hasAltProfile = profileRows.some((p) => p.steamId === altSteamId);
+        if (hasAltProfile && !hasPrimaryProfile) {
+          await tx
+            .update(playerProfiles)
+            .set({ steamId: primarySteamId, updatedAt: now })
+            .where(eq(playerProfiles.steamId, altSteamId));
+        } else if (hasAltProfile && hasPrimaryProfile) {
+          await tx
+            .delete(playerProfiles)
+            .where(eq(playerProfiles.steamId, altSteamId));
+        }
+
+        // 3. Transfer competition co-admin rows
+        const altCompAdminRows = await tx
+          .select({
+            competitionId: competitionAdmins.competitionId,
+            addedBySteamId: competitionAdmins.addedBySteamId,
+            createdAt: competitionAdmins.createdAt,
+          })
+          .from(competitionAdmins)
+          .where(eq(competitionAdmins.steamId, altSteamId));
+
+        for (const row of altCompAdminRows) {
+          await tx
+            .insert(competitionAdmins)
+            .values({
+              competitionId: row.competitionId,
+              steamId: primarySteamId,
+              addedBySteamId: row.addedBySteamId,
+              createdAt: row.createdAt,
+            })
+            .onConflictDoNothing();
+        }
+        if (altCompAdminRows.length > 0) {
+          await tx
+            .delete(competitionAdmins)
+            .where(eq(competitionAdmins.steamId, altSteamId));
+        }
+
+        // 4. Revoke active player web sessions for the alt SteamID
+        await tx
+          .delete(playerSessions)
+          .where(eq(playerSessions.steamId, altSteamId));
+
+        // 5. Optionally ban the alt SteamID (default: unchecked)
+        if (banAlt) {
+          const existingActiveAltBan = await tx
+            .select({ id: playerBans.id })
+            .from(playerBans)
+            .where(
+              and(
+                eq(playerBans.steamId, altSteamId),
+                isNull(playerBans.revokedAt),
+                or(
+                  isNull(playerBans.expiresAt),
+                  sql`${playerBans.expiresAt} > NOW()`,
+                ),
+              ),
+            )
+            .limit(1);
+
+          if (existingActiveAltBan.length === 0) {
+            await tx
+              .update(playerBans)
+              .set({
+                revokedAt: now,
+                revokedBySteamId: auth.session.steamId,
+                revokeReason: sql`COALESCE(${playerBans.revokeReason}, 'superseded_by_account_merge')`,
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(playerBans.steamId, altSteamId),
+                  isNull(playerBans.revokedAt),
+                ),
+              );
+
+            await tx.insert(playerBans).values({
+              steamId: altSteamId,
+              hideProfile: false,
+              reason: `Smurf/alt account merged into ${primarySteamId}${reason ? ` — ${reason}` : ""}`,
+              adminNote: `Auto-banned during account merge into ${primarySteamId}`,
+              createdBySteamId: auth.session.steamId,
+              expiresAt: null,
+              createdAt: now,
+              updatedAt: now,
+            });
+            altBannedNow = true;
+          }
+        }
+
+        // 6. Enqueue atomic worker merge + full rating/achievement/XP recalculation job
+        const [jobRow] = await tx
+          .insert(adminJobs)
+          .values({
+            type: "player.merge",
+            status: "pending",
+            requestedBySteamId: auth.session.steamId,
+            paramsJson: {
+              primarySteamId,
+              altSteamId,
+              reason,
+              banAlt,
+            },
+          })
+          .returning({ id: adminJobs.id });
+
+        // 7. Audit log
+        await writeAuditLog(tx, {
+          actorSteamId: auth.session.steamId,
+          actorRole: auth.session.role,
+          action: "player.merge_queued",
+          targetType: "player",
+          targetId: primarySteamId,
+          payload: {
+            altSteamId,
+            reason,
+            banAlt,
+            altBannedNow,
+            discordTransferred,
+            jobId: jobRow?.id ?? null,
+          },
+          ipAddress: ip,
+        });
+
+        return jobRow;
+      });
+
+      const extras: string[] = [];
+      if (discordTransferred) extras.push("Discord link transferred");
+      if (altBannedNow) extras.push("alt SteamID banned");
+      const extraNote = extras.length > 0 ? ` (${extras.join(", ")}).` : ".";
+
+      return redirectWithStatus("/admin/moderation#merge-accounts-section", {
+        notice: `Queued account merge job #${queuedJob?.id ?? "?"}: ${altSteamId} -> ${primarySteamId}${extraNote} Matches, cup entries, ratings, achievements, and XP are being recalculated.`,
+      });
+    }
+
+    if (action === "unlink_account") {
+      const parsed = playerAccountUnlinkSchema.parse({
+        altSteamId: formString(formData, "altSteamId"),
+      });
+
+      const deleted = await auth.db
+        .delete(playerAccountLinks)
+        .where(eq(playerAccountLinks.altSteamId, parsed.altSteamId))
+        .returning({ primarySteamId: playerAccountLinks.primarySteamId });
+
+      const prevPrimary = deleted[0]?.primarySteamId ?? null;
+      if (!prevPrimary) {
+        throw new Error(
+          `No active account link found for alt SteamID ${parsed.altSteamId}.`,
+        );
+      }
+
+      await writeAuditLog(auth.db, {
+        actorSteamId: auth.session.steamId,
+        actorRole: auth.session.role,
+        action: "player.unlink",
+        targetType: "player",
+        targetId: parsed.altSteamId,
+        payload: {
+          primarySteamId: prevPrimary,
+        },
+        ipAddress: ip,
+      });
+
+      return redirectWithStatus("/admin/moderation#merge-accounts-section", {
+        notice: `Unlinked ${parsed.altSteamId} from ${prevPrimary}. Future matches and /players/${parsed.altSteamId} will no longer redirect (already-merged historical matches remain on ${prevPrimary}).`,
+      });
+    }
+
     throw new Error(`Unknown action "${action}".`);
   } catch (err: unknown) {
     return redirectWithStatus("/admin/moderation", {
@@ -770,6 +1116,8 @@ const [
   activeBanSteamRows,
   priorityClientSettingsRes,
   recentClientSettingsRes,
+  accountLinkRows,
+  recentMergeJobs,
 ] = auth.ok
   ? await Promise.all([
       auth.db
@@ -954,8 +1302,37 @@ const [
         ORDER BY latest."collectedAt" DESC
         LIMIT 250
       `),
+      auth.db
+        .select({
+          altSteamId: playerAccountLinks.altSteamId,
+          primarySteamId: playerAccountLinks.primarySteamId,
+          altLastName: playerAccountLinks.altLastName,
+          reason: playerAccountLinks.reason,
+          linkedBySteamId: playerAccountLinks.linkedBySteamId,
+          linkedAt: playerAccountLinks.linkedAt,
+          primaryLatestName: players.latestName,
+        })
+        .from(playerAccountLinks)
+        .leftJoin(players, eq(playerAccountLinks.primarySteamId, players.steamId))
+        .orderBy(desc(playerAccountLinks.linkedAt))
+        .limit(100),
+      auth.db
+        .select({
+          id: adminJobs.id,
+          status: adminJobs.status,
+          requestedBySteamId: adminJobs.requestedBySteamId,
+          paramsJson: adminJobs.paramsJson,
+          resultJson: adminJobs.resultJson,
+          errorText: adminJobs.errorText,
+          createdAt: adminJobs.createdAt,
+          finishedAt: adminJobs.finishedAt,
+        })
+        .from(adminJobs)
+        .where(eq(adminJobs.type, "player.merge"))
+        .orderBy(desc(adminJobs.createdAt))
+        .limit(15),
     ])
-  : [[], [], [], [], [], [], [], [], [], [], [], [], [], null, null];
+  : [[], [], [], [], [], [], [], [], [], [], [], [], [], null, null, [], []];
 
 interface ClientSettingsQueryRow {
   steamId: string;
@@ -975,6 +1352,10 @@ function extractExecuteRows<T>(result: unknown): T[] {
 
 const activeBannedSteamIdSet = new Set(
   activeBanSteamRows.map((row) => row.steamId),
+);
+
+const linkedAltToPrimaryMap = new Map(
+  accountLinkRows.map((row) => [row.altSteamId, row.primarySteamId] as const),
 );
 
 const latestClientSettingsBySteam = new Map<
@@ -2119,6 +2500,14 @@ const nowMs = Date.now();
                     const banPrefillReason = m.isBanEvasion
                       ? `Ban evasion fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""}) linked to banned ${linkedOtherSteamId}`
                       : `Smurf/alt fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""}) with ${linkedOtherSteamId}`;
+                    const mergedTogether =
+                      linkedAltToPrimaryMap.get(m.steamIdA) === m.steamIdB ||
+                      linkedAltToPrimaryMap.get(m.steamIdB) === m.steamIdA;
+                    const eitherLinkedElsewhere =
+                      !mergedTogether &&
+                      (linkedAltToPrimaryMap.has(m.steamIdA) ||
+                        linkedAltToPrimaryMap.has(m.steamIdB));
+                    const mergePrefillReason = `Smurf/alt fingerprint match (${m.similarityPct}%${m.discordMatch ? ", discord_id" : ""})`;
 
                     return (
                       <tr>
@@ -2177,6 +2566,16 @@ const nowMs = Date.now();
                                 DISCORD_ID MATCH
                               </span>
                             )}
+                            {mergedTogether && (
+                              <span class="border-positive/70 bg-positive/15 text-positive tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                                MERGED
+                              </span>
+                            )}
+                            {eitherLinkedElsewhere && (
+                              <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 text-[11px] font-semibold">
+                                LINKED ALT
+                              </span>
+                            )}
                           </div>
                           <div class="tabular-mono text-ink mt-1 font-semibold">
                             {m.similarityPct}% similarity
@@ -2214,6 +2613,17 @@ const nowMs = Date.now();
                             >
                               Inspect
                             </a>
+                            {!mergedTogether && (
+                              <a
+                                href="#merge-accounts-section"
+                                data-prefill-merge-primary={m.steamIdA}
+                                data-prefill-merge-alt={m.steamIdB}
+                                data-prefill-merge-reason={mergePrefillReason}
+                                class="border-fork/60 bg-fork/10 text-fork hover:bg-fork/20 inline-block border px-2.5 py-1 font-medium no-underline hover:no-underline"
+                              >
+                                1-Click Merge
+                              </a>
+                            )}
                             {banTargetSteamId && (
                               <a
                                 href={`/admin/moderation?banSteamId=${encodeURIComponent(banTargetSteamId)}#ban-player-section`}
@@ -2230,6 +2640,247 @@ const nowMs = Date.now();
                       </tr>
                     );
                   })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* 4b. Account Merge & Linked Alts */}
+        <section id="merge-accounts-section" class="space-y-4">
+          <div>
+            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+              Account Merge &amp; Linked Alts ({accountLinkRows.length})
+            </h2>
+            <p class="text-dim mt-0.5 text-xs">
+              Combine a smurf/alt SteamID64 into a primary account. All matches, aliases, clips, and cup registrations/matches move to the primary SteamID, ratings/achievements/XP recalculate deterministically, <code class="tabular-mono">/players/&lt;alt&gt;</code> redirects to the primary, linked SteamIDs appear publicly on the primary profile, and future matches played on the alt auto-route to the primary.
+            </p>
+          </div>
+
+          <form
+            method="post"
+            action="/admin/moderation"
+            class="border-border bg-surface space-y-3 border p-4"
+            data-confirm-message="Merge this alt SteamID into the primary account? This moves all matches, aliases, clips, and cup entries to the primary account and triggers a full rating, achievement, and XP recalculation."
+          >
+            <input type="hidden" name="csrfToken" value={auth.session.csrfToken} />
+            <input type="hidden" name="action" value="merge_accounts" />
+
+            <div class="grid gap-3 md:grid-cols-[1fr_auto_1fr]">
+              <div>
+                <label for="merge-primary-steam-id" class="text-muted block text-xs font-medium">
+                  Primary SteamID64 (Keep)
+                </label>
+                <input
+                  id="merge-primary-steam-id"
+                  name="primarySteamId"
+                  type="text"
+                  required
+                  pattern="[0-9]{17}"
+                  placeholder="7656119..."
+                  class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
+                />
+              </div>
+
+              <div class="flex items-end">
+                <button
+                  type="button"
+                  data-swap-merge-steamids
+                  title="Swap Primary and Alt SteamIDs"
+                  class="border-border bg-surface-alt text-muted hover:border-fork hover:text-fork cursor-pointer border px-2.5 py-1.5 text-xs font-medium"
+                >
+                  &harr; Swap
+                </button>
+              </div>
+
+              <div>
+                <label for="merge-alt-steam-id" class="text-muted block text-xs font-medium">
+                  Alt / Smurf SteamID64 (Merge into Primary)
+                </label>
+                <input
+                  id="merge-alt-steam-id"
+                  name="altSteamId"
+                  type="text"
+                  required
+                  pattern="[0-9]{17}"
+                  placeholder="7656119..."
+                  class="border-border bg-canvas text-ink tabular-mono mt-1 w-full border px-2.5 py-1.5 text-xs"
+                />
+              </div>
+            </div>
+
+            <div class="grid gap-3 md:grid-cols-2">
+              <div>
+                <label for="merge-reason" class="text-muted block text-xs font-medium">
+                  Reason / Staff Note (optional, admin-only)
+                </label>
+                <input
+                  id="merge-reason"
+                  name="reason"
+                  type="text"
+                  maxlength={500}
+                  placeholder="Confirmed smurf / alt account"
+                  class="border-border bg-canvas text-ink mt-1 w-full border px-2.5 py-1.5 text-xs"
+                />
+              </div>
+
+              <div class="flex items-end justify-between gap-3">
+                <label class="text-ink flex cursor-pointer items-center gap-2 text-xs">
+                  <input
+                    id="merge-ban-alt"
+                    name="banAlt"
+                    type="checkbox"
+                    value="true"
+                    class="accent-fork"
+                  />
+                  <span>Also ban alt SteamID (optional)</span>
+                </label>
+
+                <button
+                  type="submit"
+                  class="border-fork bg-fork/15 text-fork hover:bg-fork/25 cursor-pointer border px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  Merge Alt into Primary
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {recentMergeJobs.length > 0 && (
+            <div class="border-border bg-surface overflow-x-auto border">
+              <div class="border-border text-muted border-b px-3 py-2 text-xs font-semibold uppercase tracking-wider">
+                Recent Account Merge Jobs
+              </div>
+              <table class="wf-table">
+                <thead>
+                  <tr>
+                    <th class="text-left">Job / Time</th>
+                    <th class="text-left">Status</th>
+                    <th class="text-left">Alt &rarr; Primary</th>
+                    <th class="text-left">Summary / Error</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recentMergeJobs.map((job) => {
+                    const p = (job.paramsJson ?? {}) as Record<string, unknown>;
+                    const r = (job.resultJson ?? {}) as Record<string, unknown>;
+                    const altId = typeof p.altSteamId === "string" ? p.altSteamId : "—";
+                    const primaryId =
+                      typeof p.primarySteamId === "string" ? p.primarySteamId : "—";
+                    return (
+                      <tr>
+                        <td class="tabular-mono text-xs whitespace-nowrap">
+                          <span class="text-ink font-semibold">#{job.id}</span>
+                          <div class="text-dim">{formatUtcTimestamp(job.createdAt)}</div>
+                        </td>
+                        <td class="tabular-mono text-xs">
+                          <span
+                            class:list={[
+                              "border px-1.5 py-0.5 text-[11px] font-semibold uppercase",
+                              job.status === "succeeded"
+                                ? "border-positive/60 bg-positive/10 text-positive"
+                                : job.status === "failed"
+                                  ? "border-negative/60 bg-negative/10 text-negative"
+                                  : "border-war/60 bg-war/10 text-war",
+                            ]}
+                          >
+                            {job.status}
+                          </span>
+                        </td>
+                        <td class="tabular-mono text-xs">
+                          <span class="text-muted">{altId}</span>
+                          <span class="text-dim mx-1">&rarr;</span>
+                          <a
+                            href={`/players/${encodeURIComponent(primaryId)}`}
+                            class="text-fork hover:underline"
+                          >
+                            {primaryId}
+                          </a>
+                        </td>
+                        <td class="text-xs">
+                          {job.status === "failed" ? (
+                            <span class="text-negative break-words">{job.errorText ?? "Failed"}</span>
+                          ) : job.status === "succeeded" ? (
+                            <span class="tabular-mono text-muted">
+                              {Number(r.matchesMoved ?? 0)} matches moved ·{" "}
+                              {Number(r.cupRegistrationsMoved ?? 0)} cup regs moved ·{" "}
+                              {Number(r.matchesReplayed ?? 0)} matches replayed
+                            </span>
+                          ) : (
+                            <span class="text-dim">Processing in worker&hellip;</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div class="border-border bg-surface overflow-x-auto border">
+            <table class="wf-table">
+              <thead>
+                <tr>
+                  <th class="text-left">Alt SteamID64</th>
+                  <th class="text-left">Primary Account</th>
+                  <th class="text-left">Reason (Staff-only)</th>
+                  <th class="text-left">Linked By / At</th>
+                  <th class="text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {accountLinkRows.length === 0 ? (
+                  <tr>
+                    <td colspan={5} class="text-muted py-6 text-center text-sm">
+                      No linked/merged alt accounts yet.
+                    </td>
+                  </tr>
+                ) : (
+                  accountLinkRows.map((link) => (
+                    <tr>
+                      <td class="text-xs">
+                        <div class="tabular-mono text-ink font-medium">{link.altSteamId}</div>
+                        {link.altLastName && (
+                          <div class="text-dim text-[11px]">{link.altLastName}</div>
+                        )}
+                      </td>
+                      <td class="text-xs">
+                        <a
+                          href={`/players/${encodeURIComponent(link.primarySteamId)}`}
+                          class="text-fork font-medium hover:underline"
+                        >
+                          {link.primaryLatestName ?? link.primarySteamId}
+                        </a>
+                        <div class="tabular-mono text-dim">{link.primarySteamId}</div>
+                      </td>
+                      <td class="text-muted max-w-xs text-xs break-words">
+                        {link.reason ?? "—"}
+                      </td>
+                      <td class="tabular-mono text-dim text-xs whitespace-nowrap">
+                        <div>{link.linkedBySteamId}</div>
+                        <div>{formatUtcTimestamp(link.linkedAt)}</div>
+                      </td>
+                      <td class="text-right text-xs">
+                        <form
+                          method="post"
+                          action="/admin/moderation"
+                          class="inline"
+                          data-confirm-message="Unlink this alt SteamID? Future matches and /players/<alt> will no longer redirect to the primary account. Already-merged historical matches stay on the primary account."
+                        >
+                          <input type="hidden" name="csrfToken" value={auth.session.csrfToken} />
+                          <input type="hidden" name="action" value="unlink_account" />
+                          <input type="hidden" name="altSteamId" value={link.altSteamId} />
+                          <button
+                            type="submit"
+                            class="border-border bg-surface-alt text-muted hover:border-negative hover:text-negative cursor-pointer border px-2 py-1 text-xs"
+                          >
+                            Unlink
+                          </button>
+                        </form>
+                      </td>
+                    </tr>
+                  ))
                 )}
               </tbody>
             </table>

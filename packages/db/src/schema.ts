@@ -2240,6 +2240,34 @@ export const steamPlayerSummaries = pgTable(
   ],
 );
 
+// 58. player_account_links (merged alt/smurf SteamID64 -> canonical primary SteamID64)
+export const playerAccountLinks = pgTable(
+  "player_account_links",
+  {
+    altSteamId: varchar("alt_steam_id", { length: 20 }).primaryKey(),
+    primarySteamId: varchar("primary_steam_id", { length: 20 })
+      .notNull()
+      .references(() => players.steamId),
+    altLastName: text("alt_last_name"),
+    reason: text("reason"),
+    linkedBySteamId: varchar("linked_by_steam_id", { length: 20 }).notNull(),
+    linkedAt: timestamp("linked_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("player_account_links_primary_steam_id_idx").on(table.primarySteamId),
+    check(
+      "player_account_links_alt_steam_id_chk",
+      sql`${table.altSteamId} ~ '^[0-9]{17}$' AND (${table.altSteamId})::bigint >= 76561197960265729 AND (${table.altSteamId})::bigint <= 76561202255233023`,
+    ),
+    check(
+      "player_account_links_not_self_chk",
+      sql`${table.altSteamId} <> ${table.primarySteamId}`,
+    ),
+  ],
+);
+
 // Drizzle Relations
 export const serversRelations = relations(servers, ({ many, one }) => ({
   matches: many(matches),
@@ -2289,12 +2317,23 @@ export const playersRelations = relations(players, ({ one, many }) => ({
   ratings: many(playerRatings),
   ratingHistory: many(ratingHistory),
   achievements: many(playerAchievements),
+  linkedAccounts: many(playerAccountLinks),
   xp: one(playerXp, {
     fields: [players.steamId],
     references: [playerXp.steamId],
   }),
   xpEvents: many(xpEvents),
 }));
+
+export const playerAccountLinksRelations = relations(
+  playerAccountLinks,
+  ({ one }) => ({
+    primaryPlayer: one(players, {
+      fields: [playerAccountLinks.primarySteamId],
+      references: [players.steamId],
+    }),
+  }),
+);
 
 export const playerAliasesRelations = relations(playerAliases, ({ one }) => ({
   player: one(players, {
@@ -2821,3 +2860,6 @@ export type NewPlayerClientSettings = typeof playerClientSettings.$inferInsert;
 
 export type SteamPlayerSummaryRow = typeof steamPlayerSummaries.$inferSelect;
 export type NewSteamPlayerSummaryRow = typeof steamPlayerSummaries.$inferInsert;
+
+export type PlayerAccountLink = typeof playerAccountLinks.$inferSelect;
+export type NewPlayerAccountLink = typeof playerAccountLinks.$inferInsert;

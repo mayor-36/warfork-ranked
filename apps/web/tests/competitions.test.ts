@@ -993,11 +993,36 @@ describe("player cup registration, waitlist, withdraw & check-in POST handlers",
     expect(checkinMock.updated).toHaveLength(0);
   });
 
+  it("blocks merged alt accounts from registering for a cup", async () => {
+    const mergedMock = createMutatingMockDb([
+      [{ id: 7, type: "cup", status: "registration" }],
+      [{ maxPlayers: 16, bracketGeneratedAt: null }],
+      [], // no existing registration
+      [{ primarySteamId: "76561198346678233" }], // alt is linked to primary
+    ]);
+    mockPlayerState.txDb = mergedMock.db;
+
+    const regRes = await postCompetitionRegister({
+      params: { slug: "winter-eu-1" },
+      request: makeFormRequest("/competitions/winter-eu-1/register", {
+        _csrf: "good-csrf",
+        action: "register",
+      }),
+    } as never);
+    expect(regRes.status).toBe(403);
+    expect(await regRes.json()).toMatchObject({
+      ok: false,
+      code: "account_merged",
+    });
+    expect(mergedMock.inserted).toHaveLength(0);
+  });
+
   it("places players on waitlist when main roster is full and allows waitlisted check-in preserving wasWaitlisted", async () => {
     const fullMock = createMutatingMockDb([
       [{ id: 7, type: "cup", status: "registration" }],
       [{ maxPlayers: 16, bracketGeneratedAt: null }],
       [], // no existing registration
+      [], // not a merged alt account
       [{ total: 16 }], // main roster full
     ]);
     mockPlayerState.txDb = fullMock.db;

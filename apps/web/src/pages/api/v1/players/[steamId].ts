@@ -11,7 +11,10 @@ import { getWebEnv } from "../../../../lib/env.js";
 import { MAX_API_OFFSET, parseIntParam } from "../../../../lib/format.js";
 import { errorResponse, jsonResponse } from "../../../../lib/http.js";
 import { getRegisteredMapsForGametype } from "../../../../lib/queries/maps.js";
-import { getPlayerProfile } from "../../../../lib/queries/players.js";
+import {
+  getPlayerProfile,
+  resolveCanonicalSteamId,
+} from "../../../../lib/queries/players.js";
 
 export const GET: APIRoute = async ({ params, url }) => {
   const steamId = params.steamId?.trim() ?? "";
@@ -55,7 +58,10 @@ export const GET: APIRoute = async ({ params, url }) => {
       MAX_API_OFFSET,
     );
 
-    const profile = await getPlayerProfile(db, steamId, {
+    const canonicalSteamId =
+      (await resolveCanonicalSteamId(db, steamId)) ?? steamId;
+
+    const profile = await getPlayerProfile(db, canonicalSteamId, {
       gametype: "duel",
       region: rawRegion || undefined,
       map: rawMap || undefined,

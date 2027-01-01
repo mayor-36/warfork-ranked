@@ -22,6 +22,7 @@ import {
   type Database,
 } from "@warfork-ranked/db";
 import { defaultLogger, serializeError, type Logger } from "../logger.js";
+import { resolveCanonicalSteamIds } from "../admin/mergePlayerAccounts.js";
 import type { R2FullUploader } from "../storage/r2.js";
 
 export interface MatchClipIngestRecord {
@@ -283,9 +284,17 @@ export async function ingestClipsForMatch(
       continue;
     }
 
-    const creatorSteamId = isValidSteamId64(bookmark.steamId)
+    const rawCreatorSteamId = isValidSteamId64(bookmark.steamId)
       ? bookmark.steamId
       : povSteamId;
+
+    const canonicalClipIds = await resolveCanonicalSteamIds(db, [
+      povSteamId,
+      rawCreatorSteamId,
+    ]);
+    const resolvedPovSteamId = canonicalClipIds.get(povSteamId) ?? povSteamId;
+    const creatorSteamId =
+      canonicalClipIds.get(rawCreatorSteamId) ?? rawCreatorSteamId;
 
     const markerSec = resolveBookmarkDemoSec(
       bookmark.timestampSeconds,
@@ -296,7 +305,7 @@ export async function ingestClipsForMatch(
     const framed = frameClipBookmark({
       matchId: match.id,
       creatorSteamId,
-      povSteamId,
+      povSteamId: resolvedPovSteamId,
       povClientNum: bookmark.targetClientNum ?? bookmark.clientNum,
       markerSec,
       timestampSeconds: bookmark.timestampSeconds,

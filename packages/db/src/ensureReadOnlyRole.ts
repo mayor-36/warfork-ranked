@@ -273,6 +273,22 @@ export async function ensureReadOnlyWebRole(
             EXECUTE format('GRANT SELECT (%s) ON TABLE public.matches TO %I', col_list, v_user);
           END IF;
         END IF;
+
+        IF to_regclass('public.player_account_links') IS NOT NULL THEN
+          EXECUTE format('REVOKE SELECT ON TABLE public.player_account_links FROM %I', v_user);
+          SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position)
+          INTO col_list
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'player_account_links'
+            AND NOT (column_name = ANY(ARRAY[
+              'reason',
+              'linked_by_steam_id'
+            ]));
+          IF col_list IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE public.player_account_links TO %I', col_list, v_user);
+          END IF;
+        END IF;
       END
       $$;
     `);

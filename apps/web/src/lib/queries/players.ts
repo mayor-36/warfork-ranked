@@ -2,6 +2,7 @@ import { and, asc, count, desc, eq, inArray, ne, sql, type SQL } from "drizzle-o
 import {
   matches,
   matchParticipants,
+  playerAccountLinks,
   playerAliases,
   playerRatings,
   players,
@@ -165,6 +166,11 @@ export interface PlayerProfile {
     firstUsedAt: Date;
     lastUsedAt: Date;
   }[];
+  linkedAccounts: {
+    steamId: string;
+    lastName: string | null;
+    linkedAt: Date;
+  }[];
   matches: {
     items: PlayerMatchHistoryItem[];
     total: number;
@@ -180,6 +186,28 @@ export interface PlayerProfileOptions {
   map?: string;
   matchLimit?: number;
   matchOffset?: number;
+}
+
+/**
+ * Resolves a merged alt/smurf SteamID64 to its canonical primary SteamID64.
+ * Returns `null` if the SteamID is not linked as an alt.
+ */
+export async function resolveCanonicalSteamId(
+  db: Database,
+  steamId: string,
+): Promise<string | null> {
+  const trimmed = steamId.trim();
+  if (!isValidSteamId64(trimmed)) {
+    return null;
+  }
+
+  const rows = await db
+    .select({ primarySteamId: playerAccountLinks.primarySteamId })
+    .from(playerAccountLinks)
+    .where(eq(playerAccountLinks.altSteamId, trimmed))
+    .limit(1);
+
+  return rows[0]?.primarySteamId ?? null;
 }
 
 export async function getPlayerProfile(
@@ -226,7 +254,7 @@ export async function getPlayerProfile(
     weaponSelect[`${k}_damage`] = sql<number>`coalesce(sum(case when (${matchParticipants.weaponsJson}->${k}->>'damage') ~ '^[0-9]+$' then (${matchParticipants.weaponsJson}->${k}->>'damage')::bigint else 0 end), 0)::double precision`;
   }
 
-  const [ratingRows, registeredMaps, aliasRows, weaponAggRows] =
+  const [ratingRows, registeredMaps, aliasRows, linkedAccountRows, weaponAggRows] =
     await Promise.all([
       db
         .select()
@@ -255,6 +283,16 @@ export async function getPlayerProfile(
         .from(playerAliases)
         .where(eq(playerAliases.steamId, trimmedSteamId))
         .orderBy(desc(playerAliases.lastUsedAt))
+        .limit(50),
+      db
+        .select({
+          altSteamId: playerAccountLinks.altSteamId,
+          altLastName: playerAccountLinks.altLastName,
+          linkedAt: playerAccountLinks.linkedAt,
+        })
+        .from(playerAccountLinks)
+        .where(eq(playerAccountLinks.primarySteamId, trimmedSteamId))
+        .orderBy(desc(playerAccountLinks.linkedAt))
         .limit(50),
       db
         .select(weaponSelect)
@@ -720,6 +758,19 @@ export async function getPlayerProfile(
         };
       });
 
+  const sanitizedLinkedAccounts = linkedAccountRows.map((link) => {
+    const rawName = link.altLastName?.trim() || null;
+    const safeName =
+      resolvedSelf.isObscured || !rawName
+        ? null
+        : selfModCtx.resolveName(null, rawName, rawName).nameClean;
+    return {
+      steamId: link.altSteamId,
+      lastName: safeName,
+      linkedAt: link.linkedAt,
+    };
+  });
+
   const safeSelfAvatarHash = resolvedSelf.isObscured
     ? null
     : normalizeSteamAvatarHash(playerRow.steamAvatarHash);
@@ -761,6 +812,7 @@ export async function getPlayerProfile(
     achievements,
     xp,
     aliases: sanitizedAliases,
+    linkedAccounts: sanitizedLinkedAccounts,
     matches: {
       items: matchItems,
       total: totalMatches,

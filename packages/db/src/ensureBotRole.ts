@@ -132,6 +132,14 @@ export async function ensureBotRole(
           );
         END IF;
 
+        -- Column-level SELECT on player_account_links (exclude staff reason & actor)
+        IF to_regclass('public.player_account_links') IS NOT NULL THEN
+          EXECUTE format(
+            'GRANT SELECT (alt_steam_id, primary_steam_id, alt_last_name, linked_at) ON TABLE public.player_account_links TO %I',
+            v_user
+          );
+        END IF;
+
         -- Bot-owned & Discord link tables (full CRUD)
         FOREACH tbl IN ARRAY ARRAY[
           'discord_links',

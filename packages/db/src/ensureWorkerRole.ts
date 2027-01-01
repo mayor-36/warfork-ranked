@@ -126,7 +126,8 @@ export async function ensureWorkerRole(
           'player_xp',
           'xp_events',
           'player_client_settings',
-          'steam_player_summaries'
+          'steam_player_summaries',
+          'player_account_links'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(

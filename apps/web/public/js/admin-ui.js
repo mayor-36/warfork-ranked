@@ -133,6 +133,57 @@
     }
   });
 
+  // 5b. 1-Click Merge prefill & Primary/Alt swap on /admin/moderation
+  document.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+
+    const swapBtn = target.closest("[data-swap-merge-steamids]");
+    if (swapBtn instanceof HTMLElement) {
+      const primaryInput = document.getElementById("merge-primary-steam-id");
+      const altInput = document.getElementById("merge-alt-steam-id");
+      if (
+        primaryInput instanceof HTMLInputElement &&
+        altInput instanceof HTMLInputElement
+      ) {
+        const tmp = primaryInput.value;
+        primaryInput.value = altInput.value;
+        altInput.value = tmp;
+        primaryInput.focus();
+      }
+      return;
+    }
+
+    const mergeBtn = target.closest("[data-prefill-merge-primary]");
+    if (!(mergeBtn instanceof HTMLElement)) return;
+
+    const primaryId = mergeBtn.getAttribute("data-prefill-merge-primary") ?? "";
+    const altId = mergeBtn.getAttribute("data-prefill-merge-alt") ?? "";
+    const reason = mergeBtn.getAttribute("data-prefill-merge-reason") ?? "";
+
+    const primaryInput = document.getElementById("merge-primary-steam-id");
+    const altInput = document.getElementById("merge-alt-steam-id");
+    if (
+      primaryInput instanceof HTMLInputElement &&
+      altInput instanceof HTMLInputElement &&
+      primaryId &&
+      altId
+    ) {
+      event.preventDefault();
+      primaryInput.value = primaryId;
+      altInput.value = altId;
+      const reasonInput = document.getElementById("merge-reason");
+      if (reasonInput instanceof HTMLInputElement && reason) {
+        reasonInput.value = reason;
+      }
+      const mergeSection = document.getElementById("merge-accounts-section");
+      if (mergeSection) {
+        mergeSection.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      primaryInput.focus();
+    }
+  });
+
   // 6. Player search autocomplete on /admin/moderation
   const searchInput = document.querySelector("[data-player-search-input]");
   const resultsBox = document.querySelector("[data-player-search-results]");

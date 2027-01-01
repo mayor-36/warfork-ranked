@@ -30,6 +30,7 @@ import {
   DEFAULT_SEASON_ID,
   RATING_REPLAY_ADVISORY_LOCK_KEY,
   resolveDuelOutcome,
+  type DbTransaction,
 } from "../ingest/applyDuelRating.js";
 import { recalculateAchievementsTx } from "../ingest/achievements.js";
 import { recalculateXpTx } from "../ingest/xp.js";
@@ -117,12 +118,11 @@ export function parseRecalculateArgs(argv: readonly string[]): {
 }
 
 /**
- * Rebuilds `player_ratings` and `rating_history` for a `(gametype, seasonId)`
- * from scratch inside a single PostgreSQL transaction by replaying all ranked
- * matches strictly ordered by `ended_at ASC, id ASC`, isolated per `match.region`.
+ * Rebuilds `player_ratings`, `rating_history`, `player_achievements`, `player_xp`,
+ * and `xp_events` for a `(gametype, seasonId)` inside an existing transaction.
  */
-export async function recalculateRatings(
-  db: Database,
+export async function recalculateRatingsTx(
+  tx: DbTransaction,
   options: RecalculateOptions = {},
 ): Promise<RecalculateResult> {
   const gametype = options.gametype ?? "duel";
@@ -134,12 +134,10 @@ export async function recalculateRatings(
     );
   }
 
-  const result = await db.transaction(async (tx) => {
-    await tx.execute(sql`SET LOCAL statement_timeout = '120000'`);
-    // Prevent concurrent deterministic rating replays and live ingestions from racing
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,
-    );
+  // Prevent concurrent deterministic rating replays and live ingestions from racing
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(${RATING_REPLAY_ADVISORY_LOCK_KEY})`,
+  );
 
     // 1. Clear existing ratings & history for (gametype, seasonId) across all regions
     await tx
@@ -566,6 +564,29 @@ export async function recalculateRatings(
       regions,
       topRatings: sortedOverallTop,
     };
+}
+
+/**
+ * Rebuilds `player_ratings` and `rating_history` for a `(gametype, seasonId)`
+ * from scratch inside a single PostgreSQL transaction by replaying all ranked
+ * matches strictly ordered by `ended_at ASC, id ASC`, isolated per `match.region`.
+ */
+export async function recalculateRatings(
+  db: Database,
+  options: RecalculateOptions = {},
+): Promise<RecalculateResult> {
+  const gametype = options.gametype ?? "duel";
+  const seasonId = options.seasonId ?? DEFAULT_SEASON_ID;
+
+  if (gametype !== "duel") {
+    throw new Error(
+      `Unsupported gametype "${gametype}". Phase 1 replay currently supports "duel" only.`,
+    );
+  }
+
+  const result = await db.transaction(async (tx) => {
+    await tx.execute(sql`SET LOCAL statement_timeout = '120000'`);
+    return recalculateRatingsTx(tx, { gametype, seasonId });
   });
 
   invalidateRatingsSnapshotCache();

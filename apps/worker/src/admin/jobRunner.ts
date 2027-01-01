@@ -7,6 +7,7 @@ import {
   isSafeHudAssetFilename,
   matchLogSchema,
   normalizeMapSlug,
+  playerAccountMergeSchema,
   resolveEffectiveRole,
   hasPermission,
   type AdminRole,
@@ -47,6 +48,7 @@ import {
   type TestServerConnectionOptions,
 } from "./serverDeploy.js";
 import { syncMapsWithR2 } from "./syncMapsR2.js";
+import { mergePlayerAccounts } from "./mergePlayerAccounts.js";
 
 const SAFE_STAGED_FILENAME_REGEX = /^[A-Za-z0-9._-]+$/;
 
@@ -303,6 +305,7 @@ export interface ProcessAdminJobDeps {
   logger?: Logger;
   recalculateRatingsFn?: typeof recalculateRatings;
   recalculateXpFn?: typeof recalculateXp;
+  mergePlayerAccountsFn?: typeof mergePlayerAccounts;
   ingestMatchFn?: typeof ingestMatch;
   testServerConnectionFn?: typeof testServerConnection;
   deployServerAssetsFn?: typeof deployServerAssets;
@@ -631,6 +634,26 @@ export async function executeClaimedAdminJob(
           xpEventsCreated: summary.xpEventsCreated,
           playersWithXp: summary.playersWithXp,
         };
+        break;
+      }
+
+      case "player.merge": {
+        const parsedMerge = playerAccountMergeSchema.parse({
+          primarySteamId: params.primarySteamId,
+          altSteamId: params.altSteamId,
+          reason: typeof params.reason === "string" ? params.reason : null,
+          banAlt: params.banAlt === true,
+        });
+        const mergeFn = deps.mergePlayerAccountsFn ?? mergePlayerAccounts;
+        const mergeSummary = await mergeFn(db, {
+          primarySteamId: parsedMerge.primarySteamId,
+          altSteamId: parsedMerge.altSteamId,
+          reason: parsedMerge.reason,
+          requestedBySteamId: job.requestedBySteamId,
+          logger,
+        });
+        invalidateRatingsSnapshotCache();
+        result = mergeSummary as unknown as Record<string, unknown>;
         break;
       }
 

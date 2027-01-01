@@ -31,6 +31,7 @@ import {
 } from "./applyDuelRating.js";
 import { recalculateRegionRatingsTx } from "./replayRegion.js";
 import { invalidateRatingsSnapshotCache } from "../http/snapshotCache.js";
+import { resolveCanonicalSteamIds } from "../admin/mergePlayerAccounts.js";
 import { matchIngestedMatchToCups } from "../competitions/cupMatchMatcher.js";
 import { matchIngestedDmToCups } from "../competitions/cupDmMatcher.js";
 import { serializeError, type Logger } from "../logger.js";
@@ -266,9 +267,38 @@ export async function ingestMatch(
       };
     }
 
+    // 3b. Resolve any merged alt SteamID64s to their canonical primary SteamID64
+    // (preserving untouched `match` for `matches.rawJson` audit fidelity)
+    const rawHumanSteamIds: string[] = [];
+    for (const team of match.teams) {
+      for (const p of team.players) {
+        if (!p.isBot && p.steamId !== null) {
+          rawHumanSteamIds.push(p.steamId);
+        }
+      }
+    }
+    const canonicalSteamMap = await resolveCanonicalSteamIds(
+      tx,
+      rawHumanSteamIds,
+    );
+    const resolvedMatch: MatchLog =
+      canonicalSteamMap.size > 0
+        ? {
+            ...match,
+            teams: match.teams.map((team) => ({
+              ...team,
+              players: team.players.map((p) =>
+                !p.isBot && p.steamId !== null && canonicalSteamMap.has(p.steamId)
+                  ? { ...p, steamId: canonicalSteamMap.get(p.steamId)! }
+                  : p,
+              ),
+            })),
+          }
+        : match;
+
     // 4. Eligibility & outcome
-    const eligibility = evaluateDuelEligibility(match);
-    const winnerTeam = determineWinnerTeam(match);
+    const eligibility = evaluateDuelEligibility(resolvedMatch);
+    const winnerTeam = determineWinnerTeam(resolvedMatch);
 
     // 5. Upsert players & player_aliases for every human participant with valid SteamID64
     // in deterministic sorted order to prevent cross-region deadlocks (S5-09).
@@ -278,7 +308,7 @@ export async function ingestMatch(
       rawName: string;
       cleanName: string;
     }> = [];
-    for (const team of match.teams) {
+    for (const team of resolvedMatch.teams) {
       for (const participant of team.players) {
         if (participant.isBot || participant.steamId === null) {
           continue;
@@ -386,7 +416,7 @@ export async function ingestMatch(
       throw new Error(`Failed to insert match "${match.matchUuid}"`);
     }
 
-    const participantRows = match.teams.flatMap((team) =>
+    const participantRows = resolvedMatch.teams.flatMap((team) =>
       team.players.map((player) => ({
         matchId: insertedMatch.id,
         steamId: !player.isBot && player.steamId !== null ? player.steamId : null,
@@ -422,7 +452,7 @@ export async function ingestMatch(
     const normalizedMap = normalizeMapSlug(match.map);
 
     if (eligibility.isRanked) {
-      const sortedTeams = [...match.teams].sort(
+      const sortedTeams = [...resolvedMatch.teams].sort(
         (a, b) => a.teamIndex - b.teamIndex,
       );
       const team0 = sortedTeams[0];

@@ -629,3 +629,41 @@ export const internalModerationEventsBatchSchema = z
 export type InternalModerationEventsBatch = z.output<
   typeof internalModerationEventsBatchSchema
 >;
+
+export const playerAccountMergeSchema = z
+  .object({
+    primarySteamId: steamId64Schema,
+    altSteamId: steamId64Schema,
+    reason: z
+      .string()
+      .trim()
+      .max(500, "Reason must be at most 500 characters")
+      .nullable()
+      .optional()
+      .transform((v) => (!v || v.length === 0 ? null : v)),
+    banAlt: z.boolean().default(false),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.primarySteamId === data.altSteamId) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["altSteamId"],
+        message: "Primary and alt SteamID64 must be different",
+      });
+    }
+  });
+
+export type PlayerAccountMergeInput = z.input<typeof playerAccountMergeSchema>;
+export type PlayerAccountMerge = z.output<typeof playerAccountMergeSchema>;
+
+export const playerAccountUnlinkSchema = z
+  .object({
+    altSteamId: steamId64Schema,
+  })
+  .strict();
+
+export type PlayerAccountUnlinkInput = z.input<
+  typeof playerAccountUnlinkSchema
+>;
+export type PlayerAccountUnlink = z.output<typeof playerAccountUnlinkSchema>;

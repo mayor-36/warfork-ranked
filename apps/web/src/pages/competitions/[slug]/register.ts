@@ -4,6 +4,7 @@ import {
   competitions,
   cupRegistrations,
   cupSettings,
+  playerAccountLinks,
 } from "@warfork-ranked/db";
 import { formString } from "../../../lib/admin/pageHelpers.js";
 import {
@@ -22,6 +23,7 @@ type RegisterOutcome =
       code:
         | "not_found"
         | "banned"
+        | "account_merged"
         | "closed"
         | "bracket_locked"
         | "disqualified"
@@ -148,6 +150,15 @@ export const POST: APIRoute = async (context) => {
         const activeBan = await getActivePlayerBan(tx, player.steamId);
         if (activeBan) {
           return { ok: false, httpStatus: 403, code: "banned" };
+        }
+
+        const mergedLinks = await tx
+          .select({ primarySteamId: playerAccountLinks.primarySteamId })
+          .from(playerAccountLinks)
+          .where(eq(playerAccountLinks.altSteamId, player.steamId))
+          .limit(1);
+        if (mergedLinks.length > 0) {
+          return { ok: false, httpStatus: 403, code: "account_merged" };
         }
 
         if (settings.bracketGeneratedAt !== null) {

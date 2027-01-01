@@ -100,7 +100,7 @@ export function competitionActionErrorResponse(
     return jsonNoStore({ ok: false, code, error: message }, status, extraHeaders);
   }
   if (status === 401 || status === 403 || status === 404) {
-    if (slug && (code === "banned" || code === "disqualified" || code === "closed" || code === "check_in_closed" || code === "not_registered" || code === "bracket_locked")) {
+    if (slug && (code === "banned" || code === "account_merged" || code === "disqualified" || code === "closed" || code === "check_in_closed" || code === "not_registered" || code === "bracket_locked")) {
       const target = sanitizeCompetitionReturnPath(returnTo, slug);
       const res = redirectWithStatus(target, {
         error: code,

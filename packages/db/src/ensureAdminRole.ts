@@ -127,7 +127,8 @@ export async function ensureAdminWebRole(
           'cup_vods',
           'cup_ceremonial_dm',
           'cup_ceremonial_dm_results',
-          'cup_match_vetoes'
+          'cup_match_vetoes',
+          'player_account_links'
         ] LOOP
           IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format(

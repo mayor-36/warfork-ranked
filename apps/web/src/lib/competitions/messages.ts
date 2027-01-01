@@ -27,6 +27,8 @@ export type CompetitionNoticeCode = keyof typeof COMPETITION_NOTICE_MESSAGES;
 
 export const COMPETITION_ERROR_MESSAGES = {
   banned: "Your account is currently banned and cannot register or check in.",
+  account_merged:
+    "This Steam account has been merged into a primary account. Please sign in with your primary Steam account to register.",
   closed: "Registration is not currently open for this cup.",
   check_in_closed: "Check-in is not currently open for this cup.",
   not_registered: "Register for this cup before checking in.",

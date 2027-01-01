@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ADMIN_JOB_TYPES,
   ADMIN_PERMISSIONS,
   getPermissionsForRole,
   getRequiredPermissionForJob,
@@ -8,6 +9,8 @@ import {
   mapUpsertSchema,
   matchModerationSchema,
   parseOwnerSteamIds,
+  playerAccountMergeSchema,
+  playerAccountUnlinkSchema,
   rconCommandSchema,
   resolveEffectiveRole,
   serverEntrySchema,
@@ -103,6 +106,10 @@ describe("Admin RBAC & permissions", () => {
     expect(getRequiredPermissionForJob("rating.recalculate")).toBe(
       "ratings:recalculate",
     );
+    expect(ADMIN_JOB_TYPES).toContain("player.merge");
+    expect(getRequiredPermissionForJob("player.merge")).toBe(
+      "players:moderate",
+    );
     expect(getRequiredPermissionForJob("match.ingest_manual")).toBe(
       "matches:import",
     );
@@ -153,6 +160,55 @@ describe("Admin schemas", () => {
       mapUpsertSchema.safeParse({
         slug: "../evil",
         displayName: "evil",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates player account merge and unlink schemas", () => {
+    const valid = playerAccountMergeSchema.parse({
+      primarySteamId: "76561198346678233",
+      altSteamId: "76561199769178975",
+      reason: "  Smurf account  ",
+    });
+    expect(valid.primarySteamId).toBe("76561198346678233");
+    expect(valid.altSteamId).toBe("76561199769178975");
+    expect(valid.reason).toBe("Smurf account");
+    expect(valid.banAlt).toBe(false);
+
+    const withBan = playerAccountMergeSchema.parse({
+      primarySteamId: "76561198346678233",
+      altSteamId: "76561199769178975",
+      reason: "",
+      banAlt: true,
+    });
+    expect(withBan.reason).toBeNull();
+    expect(withBan.banAlt).toBe(true);
+
+    // Rejects self-merge
+    expect(
+      playerAccountMergeSchema.safeParse({
+        primarySteamId: "76561198346678233",
+        altSteamId: "76561198346678233",
+      }).success,
+    ).toBe(false);
+
+    // Rejects invalid SteamID64
+    expect(
+      playerAccountMergeSchema.safeParse({
+        primarySteamId: "not-a-steam-id",
+        altSteamId: "76561199769178975",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      playerAccountUnlinkSchema.parse({
+        altSteamId: "76561199769178975",
+      }).altSteamId,
+    ).toBe("76561199769178975");
+
+    expect(
+      playerAccountUnlinkSchema.safeParse({
+        altSteamId: "12345",
       }).success,
     ).toBe(false);
   });

@@ -239,6 +239,13 @@
       "when": 1799607600000,
       "tag": "0033_steam_player_summaries",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1799694000000,
+      "tag": "0034_player_account_links",
+      "breakpoints": true
     }
   ]
 }

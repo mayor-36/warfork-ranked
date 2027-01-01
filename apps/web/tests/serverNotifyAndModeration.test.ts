@@ -65,6 +65,15 @@ describe("Milestone C strict CSP & template invariants", () => {
     expect(modPage).toContain("DISCORD_ID MATCH");
     expect(modPage).toContain("data-prefill-ban-steamid");
     expect(modPage).toContain("border-negative bg-negative/15 text-negative");
+    expect(modPage).toContain('id="merge-accounts-section"');
+    expect(modPage).toContain("data-prefill-merge-primary");
+    expect(modPage).toContain("data-swap-merge-steamids");
+    expect(modPage).toContain('id="merge-ban-alt"');
+
+    const playerPage = readWebFile("src/pages/players/[steamId].astro");
+    expect(playerPage).toContain("resolveCanonicalSteamId");
+    expect(playerPage).toContain('id="linked-accounts"');
+    expect(playerPage).toContain("Linked Steam Accounts");
   });
 
   it("wires /servers Notify Me controls, ServerCard markers, and global.css highlight", () => {

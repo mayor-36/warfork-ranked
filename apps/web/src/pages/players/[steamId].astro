@@ -20,7 +20,10 @@ import WarforkName from "../../components/WarforkName.astro";
 import WeaponIcon from "../../components/WeaponIcon.astro";
 import { getDb } from "../../lib/db.js";
 import { getClipsForPlayer } from "../../lib/queries/clips.js";
-import { getPlayerProfile } from "../../lib/queries/players.js";
+import {
+  getPlayerProfile,
+  resolveCanonicalSteamId,
+} from "../../lib/queries/players.js";
 import {
   formatDelta,
   formatDuration,
@@ -40,6 +43,15 @@ const requestedMap = rawMap.length > 0 ? rawMap : undefined;
 const page = parseIntParam(Astro.url.searchParams.get("page"), 1, 1, MAX_PAGE);
 const pageSize = 15;
 const offset = (page - 1) * pageSize;
+
+if (isValidSteamId) {
+  const canonicalSteamId = await resolveCanonicalSteamId(getDb(), steamId);
+  if (canonicalSteamId && canonicalSteamId !== steamId) {
+    const qs = Astro.url.searchParams.toString();
+    const target = `/players/${encodeURIComponent(canonicalSteamId)}`;
+    return Astro.redirect(qs ? `${target}?${qs}` : target, 302);
+  }
+}
 
 const profile = isValidSteamId
   ? await getPlayerProfile(getDb(), steamId, {
@@ -213,6 +225,18 @@ const tierClassMap = {
               </div>
               <div class="text-dim tabular-mono flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
                 <span>{profile.player.steamId}</span>
+                {profile.linkedAccounts.length > 0 && (
+                  <>
+                    <span>·</span>
+                    <a
+                      href="#linked-accounts"
+                      class="border-fork/50 bg-fork/10 text-fork hover:bg-fork/20 border px-1.5 py-0.5 text-xs font-medium no-underline hover:no-underline"
+                    >
+                      +{profile.linkedAccounts.length} linked{" "}
+                      {profile.linkedAccounts.length === 1 ? "alt" : "alts"}
+                    </a>
+                  </>
+                )}
                 <span>·</span>
                 <span>first seen {formatUtcDate(profile.player.firstSeenAt)}</span>
                 <span>·</span>
@@ -619,39 +643,83 @@ const tierClassMap = {
             </div>
           </section>
 
-          <section class="space-y-2 lg:col-span-5">
-            <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
-              Aliases
-            </h2>
-            <div class="border-border bg-surface overflow-hidden border">
-              {profile.aliases.length === 0 ? (
-                <div class="text-muted px-4 py-4 text-xs">
-                  No aliases recorded.
-                </div>
-              ) : (
-                <table class="wf-table">
-                  <thead>
-                    <tr>
-                      <th class="text-left">Name</th>
-                      <th class="text-right">Last Used</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {profile.aliases.map((alias) => (
+          <div class="space-y-6 lg:col-span-5">
+            <section class="space-y-2">
+              <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                Aliases
+              </h2>
+              <div class="border-border bg-surface overflow-hidden border">
+                {profile.aliases.length === 0 ? (
+                  <div class="text-muted px-4 py-4 text-xs">
+                    No aliases recorded.
+                  </div>
+                ) : (
+                  <table class="wf-table">
+                    <thead>
                       <tr>
-                        <td class="max-w-[220px] truncate font-medium">
-                          <WarforkName raw={alias.nameRaw} />
-                        </td>
-                        <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
-                          {formatUtcDate(alias.lastUsedAt)}
-                        </td>
+                        <th class="text-left">Name</th>
+                        <th class="text-right">Last Used</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </section>
+                    </thead>
+                    <tbody>
+                      {profile.aliases.map((alias) => (
+                        <tr>
+                          <td class="max-w-[220px] truncate font-medium">
+                            <WarforkName raw={alias.nameRaw} />
+                          </td>
+                          <td class="tabular-mono text-dim text-right text-sm whitespace-nowrap">
+                            {formatUtcDate(alias.lastUsedAt)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </section>
+
+            {profile.linkedAccounts.length > 0 && (
+              <section id="linked-accounts" class="space-y-2">
+                <h2 class="text-muted text-sm font-semibold tracking-wider uppercase">
+                  Linked Steam Accounts
+                </h2>
+                <div class="border-border bg-surface overflow-hidden border">
+                  <table class="wf-table">
+                    <thead>
+                      <tr>
+                        <th class="text-left">Merged SteamID64</th>
+                        <th class="text-right">Linked</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {profile.linkedAccounts.map((acc) => (
+                        <tr>
+                          <td class="text-xs">
+                            <a
+                              href={`https://steamcommunity.com/profiles/${encodeURIComponent(acc.steamId)}`}
+                              target="_blank"
+                              rel="noopener noreferrer ugc nofollow"
+                              class="tabular-mono text-fork hover:underline"
+                            >
+                              {acc.steamId}
+                            </a>
+                            {acc.lastName && (
+                              <div class="text-muted truncate text-[11px]">
+                                {acc.lastName}
+                              </div>
+                            )}
+                          </td>
+                          <td class="tabular-mono text-dim text-right text-xs whitespace-nowrap">
+                            {formatUtcDate(acc.linkedAt)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+          </div>
         </div>
 
         {/* Lifetime Weapon Accuracy & Damage */}
