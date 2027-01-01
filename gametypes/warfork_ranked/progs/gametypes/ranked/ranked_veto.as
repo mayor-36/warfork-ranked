@@ -121,7 +121,7 @@ const String WF_RANKED_VETO_UI_RML = "ui/porkui/wf_ranked_veto_v1.rml";
 const String WF_RANKED_VETO_UI_NAME = "wf_ranked_veto_v1";
 const String WF_RANKED_LEVELSHOTS_DIR = "gfx/wf_ranked_levelshots/";
 const int64 WF_RANKED_VETO_CS_TICK_MS = 1000;
-const int WF_RANKED_MAPVOTE_MAX_MAPS = 8;
+const int WF_RANKED_MAPVOTE_MAX_MAPS = 16;
 
 int64[] g_wfVetoLastKickWarnTime;
 bool[] g_wfVetoUiPushed;
@@ -1212,18 +1212,27 @@ void WF_Ranked_Veto_OnMatchEnd()
 
     String[] pool;
     WF_Veto_CollectActivePoolMaps( pool );
-    String curMap = WF_Ranked_GetMapName();
+    String curMap = WF_Ranked_GetMapName().tolower();
     String[] candidates;
+    bool curMapInPool = false;
+    bool curMapIncluded = false;
     for ( uint i = 0; i < pool.length(); i++ )
     {
-        if ( pool[i] == curMap && pool.length() > 1 )
-            continue;
-        uint pos = candidates.length();
-        candidates.resize( pos + 1 );
-        candidates[pos] = pool[i];
-        if ( int( candidates.length() ) >= WF_RANKED_MAPVOTE_MAX_MAPS )
-            break;
+        bool isCur = ( !curMap.empty() && pool[i] == curMap );
+        if ( isCur )
+            curMapInPool = true;
+        if ( int( candidates.length() ) < WF_RANKED_MAPVOTE_MAX_MAPS )
+        {
+            uint pos = candidates.length();
+            candidates.resize( pos + 1 );
+            candidates[pos] = pool[i];
+            if ( isCur )
+                curMapIncluded = true;
+        }
     }
+
+    if ( curMapInPool && !curMapIncluded && candidates.length() > 0 )
+        candidates[candidates.length() - 1] = curMap;
 
     if ( candidates.length() < 2 )
         return;
