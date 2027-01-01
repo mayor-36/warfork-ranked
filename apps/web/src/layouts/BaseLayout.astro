@@ -39,6 +39,11 @@ const fullTitle =
     : `Warfork Ranked | ${trimmedTitle}`;
 
 const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
+const loginNext = encodeURIComponent(pathname + Astro.url.search);
+const logoutReturnTo =
+  pathname === "/profile" || pathname.startsWith("/profile/")
+    ? "/leaderboard"
+    : pathname + Astro.url.search;
 ---
 
 <!doctype html>
@@ -65,102 +70,148 @@ const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
     }
   </head>
   <body class="bg-canvas text-ink flex min-h-screen flex-col">
+    <a
+      href="#main-content"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:border focus:border-fork focus:bg-surface focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-ink"
+    >
+      Skip to main content
+    </a>
     <div class="wf-accent-rule h-[2px] w-full" aria-hidden="true"></div>
-    <header class="border-border bg-surface border-b">
-      <div
-        class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 sm:px-6"
-      >
+
+    <header class="wf-site-header">
+      <div class="wf-site-header-inner mx-auto max-w-6xl px-4 sm:px-6">
         <a
-          href="/leaderboard"
-          class="flex items-baseline py-3 tracking-wider no-underline hover:no-underline"
-          aria-label="Warfork Ranked leaderboard"
+          href="/"
+          class="flex items-baseline py-2 tracking-wider no-underline hover:no-underline"
+          aria-label="Warfork Ranked home"
         >
           <span class="text-war text-base font-bold tracking-[0.14em]">WAR</span><span
             class="text-fork text-base font-bold tracking-[0.14em]"
           >FORK</span><span class="text-muted ml-1.5 text-sm font-semibold tracking-[0.12em] uppercase">Ranked</span>
         </a>
 
-        <nav aria-label="Primary" class="flex flex-wrap items-center gap-1">
-          {
-            navItems.map((item) => {
-              const active = isActiveNav(item.href, pathname);
-              return (
-                <a
-                  href={item.href}
-                  aria-current={active ? "page" : undefined}
-                  class:list={[
-                    "border-b-2 px-3 py-3 text-[0.95rem] font-medium no-underline transition-colors hover:no-underline",
-                    active
-                      ? "border-fork text-ink"
-                      : "text-muted hover:text-ink border-transparent",
-                  ]}
-                >
-                  {item.label}
-                </a>
-              );
-            })
-          }
-          <a
-            href="https://jazcash.com/jca/leaderboard"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="border-b-2 border-transparent px-3 py-3 text-[0.95rem] font-medium no-underline transition-opacity hover:opacity-80 hover:no-underline"
-          ><span class="text-war">J</span><span class="text-fork">CA</span></a>
-          <a
-            data-nav-signed-out
-            href={`/auth/steam/login?next=${encodeURIComponent(pathname + Astro.url.search)}`}
-            class="text-muted hover:text-ink border-b-2 border-transparent px-3 py-3 text-[0.95rem] font-medium no-underline hover:no-underline"
-            rel="nofollow">Sign in</a
-          >
-          <a
-            data-nav-signed-in
-            hidden
-            href="/profile"
-            aria-current={isActiveNav("/profile", pathname) ? "page" : undefined}
-            class:list={[
-              "border-b-2 px-3 py-3 text-[0.95rem] font-medium no-underline transition-colors hover:no-underline",
-              isActiveNav("/profile", pathname)
-                ? "border-fork text-ink"
-                : "text-muted hover:text-ink border-transparent",
-            ]}
-          >
-            Profile
-          </a>
-          <a
-            data-nav-my-stats
-            hidden
-            href="/leaderboard"
-            class="text-muted hover:text-ink border-b-2 border-transparent px-3 py-3 text-[0.95rem] font-medium no-underline hover:no-underline"
-          >
-            My Stats
-          </a>
-          <form
-            data-nav-signed-in
-            hidden
-            method="post"
-            action="/auth/logout"
-            class="flex items-center gap-2 px-3"
-          >
-            <input
-              type="hidden"
-              name="return_to"
-              value={
-                pathname === "/profile" || pathname.startsWith("/profile/")
-                  ? "/leaderboard"
-                  : pathname + Astro.url.search
-              }
-            />
+        <div class="flex items-center gap-2">
+          <nav class="wf-site-nav" aria-label="Primary">
             <button
-              type="submit"
-              class="text-muted hover:text-ink cursor-pointer py-3 text-[0.95rem] font-medium"
-              >Sign out</button
+              id="site-menu-btn"
+              type="button"
+              class="wf-menu-button"
+              popovertarget="site-menu"
+              popovertargetaction="toggle"
+              aria-controls="site-menu"
+              aria-expanded="false"
             >
-          </form>
-        </nav>
+              <svg
+                viewBox="0 0 20 20"
+                fill="currentColor"
+                class="h-4 w-4 shrink-0"
+                aria-hidden="true"
+              >
+                <path
+                  fill-rule="evenodd"
+                  d="M3 5.25A.75.75 0 0 1 3.75 4.5h12.5a.75.75 0 0 1 0 1.5H3.75A.75.75 0 0 1 3 5.25Zm0 4.75A.75.75 0 0 1 3.75 9.25h12.5a.75.75 0 0 1 0 1.5H3.75A.75.75 0 0 1 3 10Zm0 4.75a.75.75 0 0 1 .75-.75h12.5a.75.75 0 0 1 0 1.5H3.75a.75.75 0 0 1-.75-.75Z"
+                  clip-rule="evenodd"
+                />
+              </svg>
+              <span>Menu</span>
+            </button>
+
+            <ul id="site-menu" class="wf-site-menu" popover="auto">
+              {
+                navItems.map((item) => {
+                  const active = isActiveNav(item.href, pathname);
+                  return (
+                    <li>
+                      <a
+                        href={item.href}
+                        aria-current={active ? "page" : undefined}
+                        class="wf-nav-link"
+                      >
+                        {item.label}
+                      </a>
+                    </li>
+                  );
+                })
+              }
+              <li>
+                <a
+                  href="https://jazcash.com/jca/leaderboard"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="JCA Leaderboard (opens in new tab)"
+                  class="wf-nav-link gap-1"
+                >
+                  <span><span class="text-war">J</span><span class="text-fork">CA</span></span>
+                  <svg
+                    viewBox="0 0 16 16"
+                    fill="currentColor"
+                    class="text-muted h-3.5 w-3.5 shrink-0"
+                    aria-hidden="true"
+                  >
+                    <path d="M9.5 2.5a.75.75 0 0 0 0 1.5h1.94L6.97 8.47a.75.75 0 1 0 1.06 1.06L12.5 5.06V7a.75.75 0 0 0 1.5 0V3.25a.75.75 0 0 0-.75-.75H9.5Z" />
+                    <path d="M4.25 4A2.25 2.25 0 0 0 2 6.25v5.5A2.25 2.25 0 0 0 4.25 14h5.5A2.25 2.25 0 0 0 12 11.75V9.5a.75.75 0 0 0-1.5 0v2.25a.75.75 0 0 1-.75.75h-5.5a.75.75 0 0 1-.75-.75v-5.5a.75.75 0 0 1 .75-.75H6.5a.75.75 0 0 0 0-1.5H4.25Z" />
+                  </svg>
+                </a>
+              </li>
+            </ul>
+          </nav>
+
+          <div data-nav-account class="wf-account-slot">
+            <a
+              data-nav-signed-out
+              href={`/auth/steam/login?next=${loginNext}`}
+              class="border-border-strong bg-surface-alt text-ink hover:border-fork hover:text-fork inline-flex min-h-9 items-center border px-3 py-1 text-sm font-medium no-underline hover:no-underline"
+              rel="nofollow"
+            >
+              Sign in
+            </a>
+
+            <div data-nav-signed-in hidden class="relative">
+              <button
+                id="nav-account-btn"
+                type="button"
+                class="wf-account-trigger"
+                popovertarget="nav-account-menu"
+                popovertargetaction="toggle"
+                aria-controls="nav-account-menu"
+                aria-expanded="false"
+              >
+                <span>Account</span>
+                <span aria-hidden="true" class="text-muted text-xs">&#9662;</span>
+              </button>
+              <div id="nav-account-menu" class="wf-account-menu" popover="auto">
+                <a
+                  href="/profile"
+                  aria-current={isActiveNav("/profile", pathname) ? "page" : undefined}
+                  class="wf-nav-link"
+                >
+                  Profile
+                </a>
+                <a
+                  data-nav-my-stats
+                  hidden
+                  href="/leaderboard"
+                  class="wf-nav-link"
+                >
+                  My Stats
+                </a>
+                <form method="post" action="/auth/logout" class="border-border mt-1 border-t pt-1">
+                  <input type="hidden" name="return_to" value={logoutReturnTo} />
+                  <button
+                    type="submit"
+                    class="wf-nav-link w-full cursor-pointer text-left text-muted hover:text-ink"
+                  >
+                    Sign out
+                  </button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </header>
 
-    <main class="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
+    <main id="main-content" tabindex="-1" class="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
       <slot />
     </main>
 
@@ -172,16 +223,20 @@ const { analyticsSiteId, analyticsScriptPath } = getWebEnv();
         <div class="flex flex-wrap items-center gap-4">
           <a href="/docs/about" class="text-muted hover:text-fork">About</a>
           <a href="/docs/ratings" class="text-muted hover:text-fork">Ratings</a>
+          <a href="/docs/xp" class="text-muted hover:text-fork">XP</a>
+          <a href="/docs/clips" class="text-muted hover:text-fork">Clips</a>
+          <a href="/docs/competitions" class="text-muted hover:text-fork">Competitions</a>
           <a href="/docs/demos" class="text-muted hover:text-fork">Demos</a>
-          <a
-            href="/api/v1/health"
-            class="text-muted hover:text-fork tabular-mono"
-          >
-            /api/v1/health
-          </a>
+          <a href="/api/v1/health" class="text-muted hover:text-fork">Status</a>
         </div>
       </div>
     </footer>
+
+    <script src="/js/wf-nav.js" defer></script>
     <script src="/js/nav-session.js" defer></script>
+    <script src="/js/wf-confirm.js" defer></script>
+    <script src="/js/wf-copy.js" defer></script>
+    <script src="/js/wf-combobox.js" defer></script>
+    <script src="/js/wf-scroll.js" defer></script>
   </body>
 </html>

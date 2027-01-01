@@ -1,19 +1,23 @@
 ---
 import type { PlayerRatingPoint } from "../lib/queries/players.js";
 import { formatDelta, formatUtcDate, formatUtcTimestamp } from "../lib/format.js";
+import ScrollTable from "./ScrollTable.astro";
 
 interface Props {
   points: PlayerRatingPoint[];
+  uid?: string;
 }
 
-const { points } = Astro.props;
+const { points, uid = "default" } = Astro.props;
+const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, "") || "default";
+const gradientId = `wf-rating-area-${safeUid}`;
 
 const width = 760;
-const height = 220;
-const padLeft = 52;
-const padRight = 20;
+const height = 230;
+const padLeft = 56;
+const padRight = 22;
 const padTop = 18;
-const padBottom = 30;
+const padBottom = 34;
 const plotWidth = width - padLeft - padRight;
 const plotHeight = height - padTop - padBottom;
 
@@ -39,7 +43,7 @@ interface PlottedPoint {
   x: number;
   y: number;
   point: PlayerRatingPoint;
-  color: string;
+  outcome: "win" | "loss" | "draw";
   tooltip: string;
 }
 
@@ -51,12 +55,12 @@ const plotted: PlottedPoint[] = points.map((point, index) => {
   const y =
     padTop + plotHeight - ((point.displayAfter - yMin) / yRange) * plotHeight;
 
-  const color =
+  const outcome =
     point.displayDelta > 0
-      ? "#63C29B"
+      ? "win"
       : point.displayDelta < 0
-        ? "#EEA4A4"
-        : "#9BC0EE";
+        ? "loss"
+        : "draw";
 
   const tooltip = `Rating ${point.displayAfter} (${formatDelta(point.displayDelta)} from ${point.displayBefore}) · ${point.mapName.toLowerCase()} · ${formatUtcTimestamp(point.recordedAt)}`;
 
@@ -64,7 +68,7 @@ const plotted: PlottedPoint[] = points.map((point, index) => {
     x: Number(x.toFixed(2)),
     y: Number(y.toFixed(2)),
     point,
-    color,
+    outcome,
     tooltip,
   };
 });
@@ -85,10 +89,21 @@ const firstDateLabel =
   points.length > 0 ? formatUtcDate(points[0]!.recordedAt) : "";
 const lastDateLabel =
   points.length > 1 ? formatUtcDate(points[points.length - 1]!.recordedAt) : "";
-const midDateLabel =
+const midRaw =
   points.length >= 3
     ? formatUtcDate(points[Math.floor((points.length - 1) / 2)]!.recordedAt)
     : "";
+const midDateLabel =
+  midRaw && midRaw !== firstDateLabel && midRaw !== lastDateLabel ? midRaw : "";
+
+const startRating = points[0]?.displayAfter ?? 0;
+const currentRating = points[points.length - 1]?.displayAfter ?? 0;
+const peakRating = ratings.length > 0 ? Math.max(...ratings) : 0;
+const markerRadius = plotted.length <= 20 ? 4.2 : 3.2;
+const chartDesc =
+  points.length > 0
+    ? `Rating progression across ${points.length} ranked ${points.length === 1 ? "match" : "matches"}: start ${startRating}, peak ${peakRating}, current ${currentRating}.`
+    : "No ranked rating history recorded yet.";
 ---
 
 {
@@ -97,17 +112,18 @@ const midDateLabel =
       No ranked rating history recorded yet.
     </div>
   ) : (
-    <div class="w-full overflow-x-auto">
+    <div class="w-full space-y-2">
       <svg
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label={`Rating progression chart across ${points.length} ranked ${points.length === 1 ? "match" : "matches"}`}
-        class="block h-auto w-full min-w-[420px]"
+        class="block h-auto w-full"
       >
+        <desc>{chartDesc}</desc>
         <defs>
-          <linearGradient id="wf-rating-area" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#9BC0EE" stop-opacity="0.14" />
-            <stop offset="100%" stop-color="#9BC0EE" stop-opacity="0.0" />
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--color-fork)" stop-opacity="0.16" />
+            <stop offset="100%" stop-color="var(--color-fork)" stop-opacity="0.0" />
           </linearGradient>
         </defs>
 
@@ -119,15 +135,15 @@ const midDateLabel =
               y1={tick.y}
               x2={width - padRight}
               y2={tick.y}
-              stroke="#252D3B"
+              stroke="var(--color-border)"
               stroke-width="1"
             />
             <text
               x={padLeft - 8}
-              y={tick.y + 3.5}
+              y={tick.y + 4}
               text-anchor="end"
-              fill="#8893A4"
-              font-size="12"
+              fill="var(--color-muted)"
+              font-size="13"
               font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
             >
               {tick.value}
@@ -142,7 +158,7 @@ const midDateLabel =
             y1={plotted[0].y}
             x2={width - padRight}
             y2={plotted[0].y}
-            stroke="#9BC0EE"
+            stroke="var(--color-fork)"
             stroke-opacity="0.4"
             stroke-width="1"
             stroke-dasharray="3 3"
@@ -150,42 +166,72 @@ const midDateLabel =
         )}
 
         {/* Area and line path for 2+ points */}
-        {areaPath && <path d={areaPath} fill="url(#wf-rating-area)" />}
+        {areaPath && <path d={areaPath} fill={`url(#${gradientId})`} />}
         {linePath && (
           <path
             d={linePath}
             fill="none"
-            stroke="#9BC0EE"
+            stroke="var(--color-fork)"
             stroke-width="1.75"
             stroke-linejoin="miter"
             stroke-linecap="square"
           />
         )}
 
-        {/* Data point markers with native SVG tooltips */}
-        {plotted.map((pt) => (
-          <g>
-            <circle
-              cx={pt.x}
-              cy={pt.y}
-              r={plotted.length <= 20 ? 3.8 : 2.8}
-              fill={pt.color}
-              stroke="#131720"
-              stroke-width="1.25"
+        {/* Data point markers: circle (win), diamond (loss), hollow square (draw) */}
+        {plotted.map((pt) => {
+          if (pt.outcome === "win") {
+            return (
+              <circle
+                cx={pt.x}
+                cy={pt.y}
+                r={markerRadius}
+                fill="var(--color-positive)"
+                stroke="var(--color-surface)"
+                stroke-width="1.25"
+              >
+                <title>{pt.tooltip}</title>
+              </circle>
+            );
+          }
+          if (pt.outcome === "loss") {
+            const d = markerRadius + 0.8;
+            const diamondPoints = `${pt.x},${pt.y - d} ${pt.x + d},${pt.y} ${pt.x},${pt.y + d} ${pt.x - d},${pt.y}`;
+            return (
+              <polygon
+                points={diamondPoints}
+                fill="var(--color-negative)"
+                stroke="var(--color-surface)"
+                stroke-width="1.25"
+              >
+                <title>{pt.tooltip}</title>
+              </polygon>
+            );
+          }
+          const side = markerRadius * 1.8;
+          return (
+            <rect
+              x={pt.x - side / 2}
+              y={pt.y - side / 2}
+              width={side}
+              height={side}
+              fill="var(--color-surface)"
+              stroke="var(--color-fork)"
+              stroke-width="1.75"
             >
               <title>{pt.tooltip}</title>
-            </circle>
-          </g>
-        ))}
+            </rect>
+          );
+        })}
 
         {/* X-axis date labels */}
-        {points.length === 1 ? (
+        {points.length === 1 || firstDateLabel === lastDateLabel ? (
           <text
             x={padLeft + plotWidth / 2}
             y={height - 8}
             text-anchor="middle"
-            fill="#8893A4"
-            font-size="12"
+            fill="var(--color-muted)"
+            font-size="13"
             font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
           >
             {firstDateLabel}
@@ -196,8 +242,8 @@ const midDateLabel =
               x={padLeft}
               y={height - 8}
               text-anchor="start"
-              fill="#8893A4"
-              font-size="12"
+              fill="var(--color-muted)"
+              font-size="13"
               font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
             >
               {firstDateLabel}
@@ -207,8 +253,8 @@ const midDateLabel =
                 x={padLeft + plotWidth / 2}
                 y={height - 8}
                 text-anchor="middle"
-                fill="#8893A4"
-                font-size="12"
+                fill="var(--color-muted)"
+                font-size="13"
                 font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
               >
                 {midDateLabel}
@@ -218,8 +264,8 @@ const midDateLabel =
               x={width - padRight}
               y={height - 8}
               text-anchor="end"
-              fill="#8893A4"
-              font-size="12"
+              fill="var(--color-muted)"
+              font-size="13"
               font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
             >
               {lastDateLabel}
@@ -227,6 +273,59 @@ const midDateLabel =
           </>
         )}
       </svg>
+
+      <div class="text-dim flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <span class="tabular-mono">
+          <span class="text-positive">&#9679;</span> Gain &middot;{" "}
+          <span class="text-negative">&#9670;</span> Loss &middot;{" "}
+          <span class="text-fork">&#9633;</span> Even
+        </span>
+      </div>
+
+      <details class="mt-1">
+        <summary class="text-muted hover:text-ink cursor-pointer text-xs">
+          View rating data table ({points.length})
+        </summary>
+        <ScrollTable label="Rating progression data" class="mt-2">
+          <table class="wf-table wf-table-compact text-left text-xs">
+            <thead>
+              <tr>
+                <th scope="col">Date</th>
+                <th scope="col">Map</th>
+                <th scope="col" class="text-right">Before</th>
+                <th scope="col" class="text-right">Delta</th>
+                <th scope="col" class="text-right">After</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[...points].reverse().map((pt) => (
+                <tr>
+                  <td class="tabular-mono text-muted">
+                    <a href={`/matches/${pt.matchId}`} class="text-fork hover:underline">
+                      {formatUtcTimestamp(pt.recordedAt)}
+                    </a>
+                  </td>
+                  <td class="tabular-mono text-ink">{pt.mapName.toLowerCase()}</td>
+                  <td class="tabular-mono text-muted text-right">{pt.displayBefore}</td>
+                  <td
+                    class:list={[
+                      "tabular-mono text-right font-semibold",
+                      pt.displayDelta > 0
+                        ? "text-positive"
+                        : pt.displayDelta < 0
+                          ? "text-negative"
+                          : "text-fork",
+                    ]}
+                  >
+                    {formatDelta(pt.displayDelta)}
+                  </td>
+                  <td class="tabular-mono text-ink text-right font-semibold">{pt.displayAfter}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </ScrollTable>
+      </details>
     </div>
   )
 }

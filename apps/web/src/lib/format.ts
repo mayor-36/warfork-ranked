@@ -55,6 +55,13 @@ export function formatLeaderboardRank(rank: number | null): string {
   return rank === null ? "—" : `#${rank}`;
 }
 
+export function formatAchievementDetail(detail: string | null | undefined): string {
+  if (!detail) {
+    return "";
+  }
+  return detail.replace(/(-?\d+)--(\d+)/g, "$1 : -$2");
+}
+
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
     return "—";

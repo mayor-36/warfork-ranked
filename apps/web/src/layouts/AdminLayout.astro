@@ -9,13 +9,14 @@ import type { AuthenticatedAdminSession } from "../lib/admin/session.js";
 interface Props {
   title: string;
   session: AuthenticatedAdminSession | null;
+  openFlagCount?: number;
 }
 
-const { title, session } = Astro.props;
+const { title, session, openFlagCount: openFlagCountProp } = Astro.props;
 const pathname = Astro.url.pathname;
 
-let openFlagCount = 0;
-if (session) {
+let openFlagCount = openFlagCountProp ?? 0;
+if (session && openFlagCountProp === undefined) {
   try {
     const rows = await getAdminDb()
       .select({ total: count() })
@@ -27,43 +28,91 @@ if (session) {
   }
 }
 
-const navLinks = [
-  { href: "/admin", label: "Overview", visible: true },
-  { href: "/admin/servers", label: "Servers", visible: true },
-  { href: "/admin/servers/connect", label: "Add Server", visible: true },
-  { href: "/admin/maps", label: "Maps", visible: true },
-  { href: "/admin/matches", label: "Matches", visible: true },
+interface AdminNavItem {
+  href: string;
+  label: string;
+  visible: boolean;
+  nested?: boolean;
+  badgeCount?: number;
+}
+
+interface AdminNavGroup {
+  heading: string;
+  items: AdminNavItem[];
+}
+
+const navGroups: AdminNavGroup[] = [
   {
-    href: "/admin/moderation",
-    label: "Moderation",
-    visible: hasPermission(session?.role, "players:moderate"),
+    heading: "Operations",
+    items: [
+      { href: "/admin", label: "Overview", visible: true },
+      { href: "/admin/servers", label: "Servers", visible: true },
+      {
+        href: "/admin/servers/connect",
+        label: "Add Server",
+        visible: hasPermission(session?.role, "servers:manage"),
+        nested: true,
+      },
+      { href: "/admin/maps", label: "Maps", visible: true },
+    ],
   },
   {
-    href: "/admin/competitions",
-    label: "Competitions",
-    visible: hasPermission(session?.role, "competitions:manage"),
+    heading: "Competitive & Media",
+    items: [
+      {
+        href: "/admin/matches",
+        label: "Matches",
+        visible: true,
+        badgeCount: openFlagCount,
+      },
+      {
+        href: "/admin/competitions",
+        label: "Competitions",
+        visible: hasPermission(session?.role, "competitions:manage"),
+      },
+      {
+        href: "/admin/clips",
+        label: "Clips",
+        visible: hasPermission(session?.role, "clips:manage"),
+      },
+    ],
   },
   {
-    href: "/admin/clips",
-    label: "Clips",
-    visible: hasPermission(session?.role, "clips:manage"),
+    heading: "Trust & Safety",
+    items: [
+      {
+        href: "/admin/moderation",
+        label: "Moderation",
+        visible: hasPermission(session?.role, "players:moderate"),
+      },
+      {
+        href: "/admin/slurs",
+        label: "Slur Filter",
+        visible: hasPermission(session?.role, "admin:read"),
+      },
+    ],
   },
   {
-    href: "/admin/slurs",
-    label: "Slur Filter",
-    visible: hasPermission(session?.role, "admin:read"),
+    heading: "System",
+    items: [
+      {
+        href: "/admin/users",
+        label: "Staff",
+        visible: hasPermission(session?.role, "admin:users"),
+      },
+      {
+        href: "/admin/audit",
+        label: "Audit Log",
+        visible: hasPermission(session?.role, "admin:audit_read"),
+      },
+    ],
   },
-  {
-    href: "/admin/users",
-    label: "Staff",
-    visible: hasPermission(session?.role, "admin:users"),
-  },
-  {
-    href: "/admin/audit",
-    label: "Audit Log",
-    visible: hasPermission(session?.role, "admin:audit_read"),
-  },
-].filter((item) => item.visible);
+]
+  .map((group) => ({
+    ...group,
+    items: group.items.filter((item) => item.visible),
+  }))
+  .filter((group) => group.items.length > 0);
 
 function isActive(href: string, currentPath: string): boolean {
   if (href === "/admin") {
@@ -94,18 +143,28 @@ const errorMsg = Astro.url.searchParams.get("error");
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <meta name="theme-color" content="#0d1015" />
     <title>Warfork Ranked Admin | {title}</title>
+    <script src="/js/wf-nav.js" defer></script>
+    <script src="/js/wf-confirm.js" defer></script>
+    <script src="/js/wf-copy.js" defer></script>
+    <script src="/js/wf-combobox.js" defer></script>
+    <script src="/js/wf-scroll.js" defer></script>
     <script src="/js/admin-ui.js" defer></script>
   </head>
   <body class="bg-canvas text-ink flex min-h-screen flex-col">
+    <a
+      href="#main-content"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:border focus:border-fork focus:bg-surface focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-ink"
+    >
+      Skip to main content
+    </a>
     <div class="wf-accent-rule h-[2px] w-full" aria-hidden="true"></div>
+
     <header class="border-border bg-surface border-b">
-      <div
-        class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 sm:px-6"
-      >
-        <div class="flex items-center gap-4">
+      <div class="flex h-[52px] items-center justify-between gap-3 px-4 sm:px-6">
+        <div class="flex min-w-0 items-center gap-3">
           <a
             href="/admin"
-            class="flex items-baseline py-3 tracking-wider no-underline hover:no-underline"
+            class="flex shrink-0 items-baseline py-2 tracking-wider no-underline hover:no-underline"
           >
             <span class="text-war text-base font-bold tracking-[0.14em]">WAR</span><span
               class="text-fork text-base font-bold tracking-[0.14em]"
@@ -113,7 +172,7 @@ const errorMsg = Astro.url.searchParams.get("error");
           </a>
           <a
             href="/leaderboard"
-            class="text-dim hover:text-fork tabular-mono text-xs no-underline hover:underline"
+            class="text-dim hover:text-fork tabular-mono hidden text-xs no-underline hover:underline sm:inline-block"
           >
             &larr; Public Site
           </a>
@@ -121,85 +180,233 @@ const errorMsg = Astro.url.searchParams.get("error");
 
         {
           session && (
-            <nav aria-label="Admin" class="flex flex-wrap items-center gap-1">
-              {navLinks.map((item) => {
-                const active = isActive(item.href, pathname);
-                return (
-                  <a
-                    href={item.href}
-                    aria-current={active ? "page" : undefined}
-                    class:list={[
-                      "border-b-2 px-3 py-3 text-sm font-medium no-underline transition-colors hover:no-underline",
-                      active
-                        ? "border-fork text-ink"
-                        : "text-muted hover:text-ink border-transparent",
-                    ]}
-                  >
-                    {item.label}
-                    {item.href === "/admin/matches" && openFlagCount > 0 && (
-                      <span
-                        class="border-war/70 bg-war/15 text-war tabular-mono ml-1.5 border px-1.5 py-0.25 text-[11px] font-semibold"
-                        title={`${openFlagCount} open match review flag${openFlagCount === 1 ? "" : "s"}`}
-                      >
-                        {openFlagCount}
-                      </span>
-                    )}
-                  </a>
-                );
-              })}
-
-              <div class="border-border ml-2 flex items-center gap-2 border-l pl-3">
-                <span class="tabular-mono bg-canvas border-border text-fork border px-1.5 py-0.5 text-xs uppercase">
-                  {session.role}
-                </span>
-                <span
-                  class="tabular-mono text-muted text-xs"
-                  title={session.steamId}
+            <div class="flex shrink-0 items-center gap-2">
+              <span class="tabular-mono bg-canvas border-border text-fork border px-1.5 py-0.5 text-xs uppercase">
+                {session.role}
+              </span>
+              <span
+                class="tabular-mono text-muted hidden max-w-[12rem] truncate text-xs lg:inline"
+                title={session.steamId}
+              >
+                {session.label || session.steamId}
+              </span>
+              <form method="post" action="/admin/logout" class="hidden lg:block">
+                <input type="hidden" name="_csrf" value={session.csrfToken} />
+                <input type="hidden" name="return_to" value="/admin/login" />
+                <button
+                  type="submit"
+                  class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2.5 py-1 text-xs transition-colors"
                 >
-                  {session.label || session.steamId}
-                </span>
-                <form method="post" action="/admin/logout">
-                  <input
-                    type="hidden"
-                    name="_csrf"
-                    value={session.csrfToken}
+                  Sign Out
+                </button>
+              </form>
+              <button
+                type="button"
+                command="show-modal"
+                commandfor="admin-nav-drawer"
+                aria-controls="admin-nav-drawer"
+                class="wf-menu-button lg:hidden"
+              >
+                <svg
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  class="h-4 w-4 shrink-0"
+                  aria-hidden="true"
+                >
+                  <path
+                    fill-rule="evenodd"
+                    d="M3 5.25A.75.75 0 0 1 3.75 4.5h12.5a.75.75 0 0 1 0 1.5H3.75A.75.75 0 0 1 3 5.25Zm0 4.75A.75.75 0 0 1 3.75 9.25h12.5a.75.75 0 0 1 0 1.5H3.75A.75.75 0 0 1 3 10Zm0 4.75a.75.75 0 0 1 .75-.75h12.5a.75.75 0 0 1 0 1.5H3.75a.75.75 0 0 1-.75-.75Z"
+                    clip-rule="evenodd"
                   />
-                  <input type="hidden" name="return_to" value="/admin/login" />
-                  <button
-                    type="submit"
-                    class="border-border bg-surface-alt text-muted hover:border-war hover:text-war cursor-pointer border px-2 py-1 text-xs transition-colors"
-                  >
-                    Sign Out
-                  </button>
-                </form>
-              </div>
-            </nav>
+                </svg>
+                <span>Menu</span>
+              </button>
+            </div>
           )
         }
       </div>
     </header>
 
-    <main class="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
+    <div class="wf-admin-shell">
       {
-        notice && (
-          <div class="border-positive/60 bg-positive/10 text-positive mb-4 border px-4 py-2.5 text-sm">
-            {notice}
-          </div>
-        )
-      }
-      {
-        errorMsg && (
-          <div class="border-negative/60 bg-negative/10 text-negative mb-4 border px-4 py-2.5 text-sm">
-            {errorMsg}
-          </div>
-        )
-      }
-      <slot />
-    </main>
+        session && (
+          <>
+            <aside class="wf-admin-sidebar p-3" aria-label="Admin navigation">
+              <nav aria-label="Admin sections" class="space-y-4">
+                {navGroups.map((group) => (
+                  <div>
+                    <h2 class="text-dim mb-1.5 px-2.5 text-[11px] font-semibold tracking-wider uppercase">
+                      {group.heading}
+                    </h2>
+                    <ul class="space-y-0.5">
+                      {group.items.map((item) => {
+                        const active = isActive(item.href, pathname);
+                        return (
+                          <li>
+                            <a
+                              href={item.href}
+                              aria-current={active ? "page" : undefined}
+                              class:list={[
+                                "flex min-h-9 items-center justify-between gap-2 border-l-2 py-1.5 pr-2.5 text-sm font-medium no-underline transition-colors hover:no-underline",
+                                item.nested ? "pl-5 text-xs" : "pl-2.5",
+                                active
+                                  ? "border-fork bg-surface-alt text-ink"
+                                  : "text-muted hover:bg-surface-hover hover:text-ink border-transparent",
+                              ]}
+                            >
+                              <span>{item.label}</span>
+                              {item.badgeCount !== undefined && item.badgeCount > 0 && (
+                                <span
+                                  class="border-war/70 bg-war/15 text-war tabular-mono border px-1.5 py-0.25 text-[11px] font-semibold"
+                                  title={`${item.badgeCount} open match review flag${item.badgeCount === 1 ? "" : "s"}`}
+                                >
+                                  {item.badgeCount}
+                                </span>
+                              )}
+                            </a>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ))}
+              </nav>
+            </aside>
 
-    <footer class="border-border bg-surface mt-10 border-t">
+            <dialog
+              id="admin-nav-drawer"
+              class="wf-dialog wf-drawer"
+              closedby="any"
+              aria-labelledby="admin-drawer-title"
+            >
+              <div class="wf-dialog-header border-border flex items-center justify-between border-b px-4 py-3">
+                <h1 id="admin-drawer-title" class="text-ink text-sm font-semibold tracking-wider uppercase">
+                  Admin Navigation
+                </h1>
+                <button
+                  type="button"
+                  command="close"
+                  commandfor="admin-nav-drawer"
+                  class="border-border bg-surface-alt text-muted hover:text-ink wf-touch-target cursor-pointer border px-2.5 py-1 text-xs"
+                >
+                  Close
+                </button>
+              </div>
+              <div class="space-y-4 p-4">
+                <nav aria-label="Mobile admin sections" class="space-y-4">
+                  {navGroups.map((group) => (
+                    <div>
+                      <h2 class="text-dim mb-1.5 px-2 text-[11px] font-semibold tracking-wider uppercase">
+                        {group.heading}
+                      </h2>
+                      <ul class="space-y-0.5">
+                        {group.items.map((item) => {
+                          const active = isActive(item.href, pathname);
+                          return (
+                            <li>
+                              <a
+                                href={item.href}
+                                aria-current={active ? "page" : undefined}
+                                class:list={[
+                                  "flex min-h-11 items-center justify-between gap-2 border-l-2 py-2 pr-3 text-sm font-medium no-underline hover:no-underline",
+                                  item.nested ? "pl-6 text-xs" : "pl-3",
+                                  active
+                                    ? "border-fork bg-surface-alt text-ink"
+                                    : "text-muted hover:bg-surface-hover hover:text-ink border-transparent",
+                                ]}
+                              >
+                                <span>{item.label}</span>
+                                {item.badgeCount !== undefined && item.badgeCount > 0 && (
+                                  <span class="border-war/70 bg-war/15 text-war tabular-mono border px-1.5 py-0.25 text-[11px] font-semibold">
+                                    {item.badgeCount}
+                                  </span>
+                                )}
+                              </a>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  ))}
+                </nav>
+
+                <div class="border-border space-y-2 border-t pt-3">
+                  <div class="text-muted tabular-mono text-xs">
+                    Signed in as {session.label || session.steamId}
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <a
+                      href="/leaderboard"
+                      class="border-border bg-surface-alt text-muted hover:text-ink wf-touch-target border px-3 py-1.5 text-xs no-underline hover:no-underline"
+                    >
+                      &larr; Public Site
+                    </a>
+                    <form method="post" action="/admin/logout">
+                      <input type="hidden" name="_csrf" value={session.csrfToken} />
+                      <input type="hidden" name="return_to" value="/admin/login" />
+                      <button
+                        type="submit"
+                        class="border-border bg-surface-alt text-muted hover:border-war hover:text-war wf-touch-target cursor-pointer border px-3 py-1.5 text-xs"
+                      >
+                        Sign Out
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              </div>
+            </dialog>
+          </>
+        )
+      }
+
+      <div class="min-w-0 flex-1">
+        <main id="main-content" tabindex="-1" class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6">
+          {
+            notice && (
+              <div
+                data-banner-root
+                role="status"
+                class="border-positive/60 bg-positive/10 text-positive mb-4 flex items-center justify-between gap-3 border px-4 py-2 text-sm"
+              >
+                <span>{notice}</span>
+                <button
+                  type="button"
+                  data-banner-dismiss
+                  aria-label="Dismiss notice"
+                  class="text-positive hover:text-ink wf-touch-target shrink-0 cursor-pointer px-2 text-base leading-none"
+                >
+                  &times;
+                </button>
+              </div>
+            )
+          }
+          {
+            errorMsg && (
+              <div
+                data-banner-root
+                role="alert"
+                class="border-negative/60 bg-negative/10 text-negative mb-4 flex items-center justify-between gap-3 border px-4 py-2 text-sm"
+              >
+                <span>{errorMsg}</span>
+                <button
+                  type="button"
+                  data-banner-dismiss
+                  aria-label="Dismiss error"
+                  class="text-negative hover:text-ink wf-touch-target shrink-0 cursor-pointer px-2 text-base leading-none"
+                >
+                  &times;
+                </button>
+              </div>
+            )
+          }
+          <slot />
+        </main>
+      </div>
+    </div>
+
+    <footer class="border-border bg-surface border-t">
       <div
-        class="text-dim mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs sm:px-6"
+        class="text-dim mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs sm:px-6"
       >
         <span class="tabular-mono">warforkranked.com /admin</span>
         <span>Audited Staff Operations</span>

@@ -8,14 +8,32 @@ interface Props {
 
 const { raw, class: className } = Astro.props;
 const segments = parseWarforkColors(raw);
+const cleanName = segments.map((seg) => seg.text).join("").trim();
 ---
 
 <span class={className}>{
-  segments.map((seg) =>
-    seg.colorCode !== null ? (
-      <span class={`wf-c-${seg.colorCode}`}>{seg.text}</span>
-    ) : (
-      seg.text
-    ),
+  segments.length === 0 || cleanName.length === 0 ? (
+    "Unnamed"
+  ) : segments.length > 1 ? (
+    <>
+      <span class="sr-only">{cleanName}</span>
+      <span aria-hidden="true">
+        {segments.map((seg) =>
+          seg.colorCode !== null ? (
+            <span class={`wf-c-${seg.colorCode}`}>{seg.text}</span>
+          ) : (
+            seg.text
+          ),
+        )}
+      </span>
+    </>
+  ) : (
+    segments.map((seg) =>
+      seg.colorCode !== null ? (
+        <span class={`wf-c-${seg.colorCode}`}>{seg.text}</span>
+      ) : (
+        seg.text
+      ),
+    )
   )
 }</span>

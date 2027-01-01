@@ -1,0 +1,19 @@
+---
+interface Props {
+  label?: string;
+  labelledBy?: string;
+  class?: string;
+}
+
+const { label, labelledBy, class: className } = Astro.props;
+---
+
+<div
+  tabindex="0"
+  role="region"
+  aria-label={labelledBy ? undefined : (label ?? "Data table")}
+  aria-labelledby={labelledBy}
+  class:list={["wf-scroll-table overflow-x-auto", className]}
+>
+  <slot />
+</div>

@@ -6,6 +6,7 @@ export type ItemKey = keyof PlayerItems;
 interface Props {
   itemKey: ItemKey;
   name: string;
+  decorative?: boolean;
   class?: string;
 }
 
@@ -17,14 +18,19 @@ const ITEM_ICON_FILE: Record<ItemKey, string> = {
   armorShards: "armor-shards.png",
 };
 
-const { itemKey, name, class: className } = Astro.props;
+const {
+  itemKey,
+  name,
+  decorative = true,
+  class: className,
+} = Astro.props;
 const src = `/icons/items/${ITEM_ICON_FILE[itemKey]}`;
 ---
 
 <img
   src={src}
-  alt=""
-  aria-hidden="true"
+  alt={decorative ? "" : name}
+  aria-hidden={decorative ? "true" : undefined}
   title={name}
   width="20"
   height="20"

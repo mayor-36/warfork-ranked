@@ -1,4 +1,4 @@
-/* global document */
+/* global document, window, CustomEvent */
 // Strict-CSP progressive enhancement: reveal signed-in nav links (Profile, My Stats,
 // Sign out) and the own-profile Edit Profile link using non-secret hint cookies
 // (`wf_player_hint` and `wf_player_steam`). Never used for server-side authorization.
@@ -41,8 +41,15 @@
     }
   }
   if (steamId && validSteamId) {
+    const profilePath = `/players/${steamId}`;
+    const isMyStats = window.location.pathname === profilePath;
     document.querySelectorAll("[data-nav-my-stats]").forEach((el) => {
-      el.setAttribute("href", `/players/${steamId}`);
+      el.setAttribute("href", profilePath);
+      if (isMyStats) {
+        el.setAttribute("aria-current", "page");
+      } else {
+        el.removeAttribute("aria-current");
+      }
       el.removeAttribute("hidden");
     });
 
@@ -52,4 +59,6 @@
       }
     });
   }
+
+  window.dispatchEvent(new CustomEvent("wf:nav-updated"));
 })();

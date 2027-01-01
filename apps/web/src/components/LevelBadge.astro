@@ -14,5 +14,5 @@ const safeLevel = Number.isFinite(level) ? Math.max(1, Math.floor(level)) : 1;
     className,
   ]}
 >
-  Lv. {safeLevel}
+  <span class="sr-only">Level </span><span aria-hidden="true">Lv. </span>{safeLevel}
 </span>

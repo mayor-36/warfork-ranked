@@ -4,7 +4,9 @@ interface Props {
   currentPage: number;
   totalItems: number;
   pageSize: number;
+  unitLabel?: string;
   queryParams?: Record<string, string | undefined>;
+  showPageNumbers?: boolean;
 }
 
 const {
@@ -12,7 +14,9 @@ const {
   currentPage,
   totalItems,
   pageSize,
+  unitLabel,
   queryParams = {},
+  showPageNumbers = true,
 } = Astro.props;
 
 const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
@@ -33,40 +37,97 @@ function buildHref(page: number): string {
   const qs = params.toString();
   return qs ? `${basePath}?${qs}` : basePath;
 }
+
+type PageToken = number | "ellipsis";
+function buildPageTokens(): PageToken[] {
+  if (!showPageNumbers || totalPages <= 2) {
+    return [];
+  }
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const pages = new Set<number>([1, totalPages, safePage - 1, safePage, safePage + 1]);
+  const sorted = [...pages].filter((p) => p >= 1 && p <= totalPages).sort((a, b) => a - b);
+  const tokens: PageToken[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const p = sorted[i]!;
+    const prev = sorted[i - 1];
+    if (prev !== undefined && p - prev > 1) {
+      tokens.push("ellipsis");
+    }
+    tokens.push(p);
+  }
+  return tokens;
+}
+
+const pageTokens = buildPageTokens();
+const countLabel = unitLabel ? `${totalItems} ${unitLabel}` : String(totalItems);
 ---
 
 {
   totalPages > 1 && (
     <nav
       aria-label="Pagination"
-      class="mt-3 flex items-center justify-between text-sm"
+      class="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm"
     >
       <span class="text-muted tabular-mono">
-        Page {safePage} / {totalPages} ({totalItems})
+        Page {safePage} / {totalPages} ({countLabel})
       </span>
-      <div class="flex items-center gap-1.5">
+      <div class="flex flex-wrap items-center gap-1.5">
         {hasPrev ? (
           <a
             href={buildHref(safePage - 1)}
-            class="border-border bg-surface text-ink hover:border-fork hover:text-fork border px-2.5 py-1 font-medium no-underline hover:no-underline"
+            rel="prev"
+            class="border-border bg-surface text-ink hover:border-fork hover:text-fork wf-touch-target border px-2.5 py-1 font-medium no-underline hover:no-underline"
           >
-            &larr; Prev
+            <span aria-hidden="true">&larr;&nbsp;</span>Prev
           </a>
         ) : (
-          <span class="border-border bg-canvas text-dim border px-2.5 py-1">
-            &larr; Prev
+          <span
+            aria-disabled="true"
+            class="border-border bg-canvas text-dim wf-touch-target border px-2.5 py-1"
+          >
+            <span aria-hidden="true">&larr;&nbsp;</span>Prev
           </span>
         )}
+
+        {pageTokens.map((token) =>
+          token === "ellipsis" ? (
+            <span aria-hidden="true" class="text-dim px-1">
+              &hellip;
+            </span>
+          ) : token === safePage ? (
+            <a
+              href={buildHref(token)}
+              aria-current="page"
+              class="border-fork bg-fork/15 text-fork wf-touch-target tabular-mono border px-2.5 py-1 font-semibold no-underline hover:no-underline"
+            >
+              {token}
+            </a>
+          ) : (
+            <a
+              href={buildHref(token)}
+              class="border-border bg-surface text-ink hover:border-fork hover:text-fork wf-touch-target tabular-mono border px-2.5 py-1 no-underline hover:no-underline"
+            >
+              {token}
+            </a>
+          ),
+        )}
+
         {hasNext ? (
           <a
             href={buildHref(safePage + 1)}
-            class="border-border bg-surface text-ink hover:border-fork hover:text-fork border px-2.5 py-1 font-medium no-underline hover:no-underline"
+            rel="next"
+            class="border-border bg-surface text-ink hover:border-fork hover:text-fork wf-touch-target border px-2.5 py-1 font-medium no-underline hover:no-underline"
           >
-            Next &rarr;
+            Next<span aria-hidden="true">&nbsp;&rarr;</span>
           </a>
         ) : (
-          <span class="border-border bg-canvas text-dim border px-2.5 py-1">
-            Next &rarr;
+          <span
+            aria-disabled="true"
+            class="border-border bg-canvas text-dim wf-touch-target border px-2.5 py-1"
+          >
+            Next<span aria-hidden="true">&nbsp;&rarr;</span>
           </span>
         )}
       </div>

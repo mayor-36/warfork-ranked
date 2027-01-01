@@ -4,16 +4,22 @@ import type { WeaponKey } from "@warfork-ranked/shared";
 interface Props {
   weaponKey: WeaponKey;
   name: string;
+  decorative?: boolean;
   class?: string;
 }
 
-const { weaponKey, name, class: className } = Astro.props;
+const {
+  weaponKey,
+  name,
+  decorative = true,
+  class: className,
+} = Astro.props;
 ---
 
 <img
   src={`/icons/weapons/${weaponKey}.png`}
-  alt=""
-  aria-hidden="true"
+  alt={decorative ? "" : name}
+  aria-hidden={decorative ? "true" : undefined}
   title={name}
   width="24"
   height="24"

@@ -1,6 +1,6 @@
 ---
 import type { PlayerAchievementItem } from "../lib/queries/achievements.js";
-import { formatUtcDate } from "../lib/format.js";
+import { formatAchievementDetail, formatUtcDate } from "../lib/format.js";
 
 interface Props {
   achievement: PlayerAchievementItem;
@@ -31,6 +31,7 @@ const displayDescription = isHiddenSecret
     ? "Undiscovered secret badge — unlock in a ranked duel to reveal."
     : "Hidden badge — unlock in a ranked duel to reveal."
   : achievement.description;
+const formattedDetail = formatAchievementDetail(achievement.detail);
 ---
 
 <article
@@ -38,7 +39,7 @@ const displayDescription = isHiddenSecret
     "flex flex-col justify-between gap-2 border p-3 transition-colors",
     isUnlockedVisual
       ? "border-border-strong bg-surface-alt"
-      : "border-border bg-canvas/70 opacity-75",
+      : "border-border bg-canvas/85 border-dashed",
   ]}
 >
   <div class="space-y-1.5">
@@ -56,7 +57,7 @@ const displayDescription = isHiddenSecret
           "tabular-mono shrink-0 border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider",
           isUnlockedVisual
             ? tierClass
-            : "border-border bg-surface text-dim",
+            : "border-border-strong bg-surface text-muted",
         ]}
       >
         {achievement.tier}
@@ -67,9 +68,9 @@ const displayDescription = isHiddenSecret
       {displayDescription}
     </p>
 
-    {!isCatalog && achievement.unlocked && achievement.detail && (
+    {!isCatalog && achievement.unlocked && formattedDetail && (
       <p class="text-fork tabular-mono text-xs">
-        {achievement.detail}
+        {formattedDetail}
       </p>
     )}
   </div>
@@ -87,7 +88,7 @@ const displayDescription = isHiddenSecret
           {achievement.unlockedByCount === 1 ? "player" : "players"}
         </span>
       ) : (
-        <span>undiscovered</span>
+        <span class="text-muted">Undiscovered</span>
       )
     ) : achievement.unlocked ? (
       achievement.matchId ? (
@@ -104,10 +105,10 @@ const displayDescription = isHiddenSecret
       ) : achievement.unlockedAt ? (
         <span>{formatUtcDate(achievement.unlockedAt)}</span>
       ) : (
-        <span class="text-positive">unlocked</span>
+        <span class="text-positive">Unlocked</span>
       )
     ) : (
-      <span>locked</span>
+      <span class="text-muted">Locked</span>
     )}
   </div>
 </article>

@@ -79,6 +79,13 @@ function formatPct(hits: number, shots: number): string {
   return `${Math.round(calculateAccuracy(hits, shots) * 100)}%`;
 }
 
+function formatScorePair(a: number, b: number): string {
+  if (a < 0 || b < 0) {
+    return `${a} : ${b}`;
+  }
+  return `${a}-${b}`;
+}
+
 /**
  * Evaluates all 58 Warfork Ranked achievements for one player in a single match.
  * Returns only newly unlocked achievements not already in `ctx.alreadyUnlockedIds`.
@@ -268,7 +275,7 @@ export function evaluatePlayerMatchAchievements(
 
   // --- Clutch, Dominance & Grit ---
   if (ctx.won && !ctx.forfeit && p.deaths === 0 && p.suicides === 0) {
-    add("untouchable", `Zero deaths in ${p.score}-${opp.score} win`, {
+    add("untouchable", `Zero deaths in ${formatScorePair(p.score, opp.score)} win`, {
       score: p.score,
       oppScore: opp.score,
     });
@@ -282,7 +289,7 @@ export function evaluatePlayerMatchAchievements(
   }
 
   if (ctx.won && !ctx.forfeit && p.score - opp.score === 1) {
-    add("photo_finish", `Won by 1 frag (${p.score}-${opp.score})`, {
+    add("photo_finish", `Won by 1 frag (${formatScorePair(p.score, opp.score)})`, {
       score: p.score,
       oppScore: opp.score,
     });
@@ -327,7 +334,7 @@ export function evaluatePlayerMatchAchievements(
   if (ctx.won && p.score - opp.score >= 20) {
     add(
       "no_mercy",
-      `Won by ${p.score - opp.score} frags (${p.score}-${opp.score})`,
+      `Won by ${p.score - opp.score} frags (${formatScorePair(p.score, opp.score)})`,
       { margin: p.score - opp.score },
     );
   }

@@ -5,10 +5,17 @@ interface Props {
   hash: string | null | undefined;
   name?: string | null;
   size?: "xs" | "sm" | "md" | "lg";
+  decorative?: boolean;
   class?: string;
 }
 
-const { hash, name, size = "sm", class: className } = Astro.props;
+const {
+  hash,
+  name,
+  size = "sm",
+  decorative = true,
+  class: className,
+} = Astro.props;
 
 const sizeConfig = {
   xs: { px: 18, classes: "h-[18px] w-[18px]", cdn: "md" as const },
@@ -18,7 +25,11 @@ const sizeConfig = {
 }[size];
 
 const avatarUrl = buildSteamAvatarUrl(hash, sizeConfig.cdn);
-const altText = name ? `${name} Steam avatar` : "";
+const altText = decorative
+  ? ""
+  : name
+    ? `${name} Steam avatar`
+    : "Steam avatar";
 ---
 
 {
@@ -26,9 +37,10 @@ const altText = name ? `${name} Steam avatar` : "";
     <img
       src={avatarUrl}
       alt={altText}
+      aria-hidden={decorative ? "true" : undefined}
       width={sizeConfig.px}
       height={sizeConfig.px}
-      loading="lazy"
+      loading={size === "lg" ? "eager" : "lazy"}
       decoding="async"
       referrerpolicy="no-referrer"
       class:list={[

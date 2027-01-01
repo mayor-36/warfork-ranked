@@ -2,9 +2,19 @@
 interface Props {
   status: 401 | 403;
   reason: string;
+  requiredRole?: string;
+  hasSession?: boolean;
 }
 
-const { status, reason } = Astro.props;
+const {
+  status,
+  reason,
+  requiredRole,
+  hasSession = true,
+} = Astro.props;
+
+const nextTarget = `${Astro.url.pathname}${Astro.url.search}`;
+const loginHref = `/auth/steam/login?next=${encodeURIComponent(nextTarget.startsWith("/admin") ? nextTarget : "/admin")}`;
 ---
 
 <section class="border-border bg-surface mx-auto max-w-lg border p-6">
@@ -13,28 +23,35 @@ const { status, reason } = Astro.props;
     {status === 401 ? "Admin Sign-In Required" : "Access Forbidden"}
   </h1>
   <p class="text-muted mt-2 text-sm">{reason}</p>
+  {status === 403 && requiredRole && (
+    <p class="text-dim mt-1.5 text-xs">
+      Requires <span class="tabular-mono text-fork font-semibold">{requiredRole}</span> role or higher.
+    </p>
+  )}
 
   <div class="mt-5 flex flex-wrap items-center gap-3">
     {
       status === 401 ? (
         <a
-          href="/auth/steam/login?next=/admin"
-          class="border-fork bg-fork/15 text-fork hover:bg-fork/25 inline-block border px-4 py-2 text-sm font-semibold no-underline hover:no-underline"
+          href={loginHref}
+          class="border-fork bg-fork/15 text-fork hover:bg-fork/25 wf-touch-target inline-flex items-center border px-4 py-2 text-sm font-semibold no-underline hover:no-underline"
         >
           Sign in with Steam
         </a>
       ) : (
-        <a
-          href="/admin"
-          class="border-border bg-surface-alt text-ink hover:border-fork inline-block border px-4 py-2 text-sm font-medium no-underline hover:no-underline"
-        >
-          Return to Admin Dashboard
-        </a>
+        hasSession && (
+          <a
+            href="/admin"
+            class="border-border bg-surface-alt text-ink hover:border-fork wf-touch-target inline-flex items-center border px-4 py-2 text-sm font-medium no-underline hover:no-underline"
+          >
+            Return to Admin Dashboard
+          </a>
+        )
       )
     }
     <a
       href="/leaderboard"
-      class="text-muted hover:text-ink text-sm no-underline hover:underline"
+      class="text-muted hover:text-ink wf-touch-target inline-flex items-center px-2 text-sm no-underline hover:underline"
     >
       Back to Leaderboard
     </a>
