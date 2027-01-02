@@ -4,6 +4,7 @@ import { validateHudPk3Upload } from "../src/lib/admin/uploads.js";
 import { formatBytes } from "../src/lib/format.js";
 import { extractClientIp } from "../src/lib/rateLimit.js";
 import {
+  canDeleteClip,
   canEditClipTiming,
   canHideClip,
   canViewClipEditor,
@@ -142,6 +143,10 @@ describe("clip permission matrix", () => {
     expect(canEditClipTiming({ steamId: OTHER_ID, isAdmin: false }, sampleClip)).toBe(false);
     expect(canEditClipTiming({ steamId: ADMIN_ID, isAdmin: true }, sampleClip)).toBe(true);
     expect(canHideClip({ steamId: OTHER_ID, isAdmin: false }, sampleClip)).toBe(false);
+    expect(canDeleteClip({ steamId: CREATOR_ID, isAdmin: false }, sampleClip)).toBe(true);
+    expect(canDeleteClip({ steamId: POV_ID, isAdmin: false }, sampleClip)).toBe(true);
+    expect(canDeleteClip({ steamId: ADMIN_ID, isAdmin: true }, sampleClip)).toBe(true);
+    expect(canDeleteClip({ steamId: OTHER_ID, isAdmin: false }, sampleClip)).toBe(false);
   });
 
   it("scopes export tiers by ownership unless canExportAnyClip or admin", () => {

@@ -1047,3 +1047,61 @@ describe("scrollbar stability, layered touch targets, and overflow-aware cup tab
     expect(nextBtn.disabled).toBe(false);
   });
 });
+
+describe("Clip delete, maps region pills, clip frag wording, and server card footer", () => {
+  it("permanently deletes clips from the clip page and grants player DELETE RLS on clips", () => {
+    const clipPage = readFileSync(
+      resolve(WEB_ROOT, "src/pages/clips/[id].astro"),
+      "utf8",
+    );
+    expect(clipPage).toContain('name="action" value="delete"');
+    expect(clipPage).toContain("Delete Clip");
+    expect(clipPage).not.toContain("Hide / Delete Clip");
+
+    const clipActions = readFileSync(
+      resolve(WEB_ROOT, "src/pages/clips/[id]/actions.ts"),
+      "utf8",
+    );
+    expect(clipActions).toContain("tx.delete(clips).where(eq(clips.id, clip.id))");
+    expect(clipActions).toContain('notice: "clip_deleted"');
+
+    const playerRole = readFileSync(
+      resolve(WEB_ROOT, "../../packages/db/src/ensurePlayerRole.ts"),
+      "utf8",
+    );
+    expect(playerRole).toContain("GRANT SELECT, DELETE ON TABLE public.clips TO %I");
+    expect(playerRole).toContain("CREATE POLICY clips_player_delete ON public.clips FOR DELETE");
+  });
+
+  it("removes region badges from /maps cards and uses frag/frags on ClipCard", () => {
+    const mapsPage = readFileSync(
+      resolve(WEB_ROOT, "src/pages/maps/index.astro"),
+      "utf8",
+    );
+    expect(mapsPage).not.toContain("getRegionLabel");
+
+    const clipCard = readFileSync(
+      resolve(WEB_ROOT, "src/components/ClipCard.astro"),
+      "utf8",
+    );
+    expect(clipCard).toContain('{clip.killCount === 1 ? "frag" : "frags"}');
+    expect(clipCard).not.toContain(">K<");
+  });
+
+  it("matches ServerCard lower row to bg-surface without border-t and fades gradient to --color-surface", () => {
+    const serverCard = readFileSync(
+      resolve(WEB_ROOT, "src/components/ServerCard.astro"),
+      "utf8",
+    );
+    expect(serverCard).toContain(
+      'class="bg-surface relative z-10 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"',
+    );
+    expect(serverCard).not.toContain("border-t px-4 py-2.5");
+
+    const css = readFileSync(resolve(WEB_ROOT, "src/styles/global.css"), "utf8");
+    const bottomFadeMatch = css.match(/\.wf-server-card-bottom-fade\s*\{[^}]*\}/);
+    expect(bottomFadeMatch).not.toBeNull();
+    expect(bottomFadeMatch![0]).toContain("var(--color-surface)");
+    expect(bottomFadeMatch![0]).not.toContain("var(--color-canvas)");
+  });
+});

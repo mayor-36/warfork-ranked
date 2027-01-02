@@ -36,5 +36,5 @@ Once the match ends and its `.wfdz22` demo is archived:
 Sign in with Steam on any clip you created or appeared in (POV) to:
 
 - **Trim timing** on the interactive `±60s` event timeline (showing kills, deaths, awards, and your bookmark) and queue a fresh `720p60` public re-render.
-- **Hide accidental clips** from the public gallery.
+- **Delete accidental clips** permanently from the gallery.
 - **Export high-resolution HEVC (`hvc1`)** at `1080p60`, `1440p60`, or `2160p60` (4K) if your account has been granted export tiers. High-resolution exports remain available for download for **7 days**.

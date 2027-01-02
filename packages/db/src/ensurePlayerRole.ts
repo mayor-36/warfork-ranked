@@ -243,9 +243,9 @@ export async function ensurePlayerWebRole(
           );
         END IF;
 
-        -- Players never insert or hard-delete clips; UPDATE is column-scoped and RLS-restricted to creator/POV
+        -- Players never insert clips; UPDATE is column-scoped and DELETE is RLS-restricted to creator/POV
         IF to_regclass('public.clips') IS NOT NULL THEN
-          EXECUTE format('GRANT SELECT ON TABLE public.clips TO %I', v_user);
+          EXECUTE format('GRANT SELECT, DELETE ON TABLE public.clips TO %I', v_user);
           EXECUTE format(
             'GRANT UPDATE (start_sec, end_sec, preview_status, last_error, is_hidden, hidden_by_steam_id, hidden_at, updated_at) ON TABLE public.clips TO %I',
             v_user
@@ -253,12 +253,17 @@ export async function ensurePlayerWebRole(
           EXECUTE 'ALTER TABLE public.clips ENABLE ROW LEVEL SECURITY';
           EXECUTE 'DROP POLICY IF EXISTS clips_player_select ON public.clips';
           EXECUTE 'DROP POLICY IF EXISTS clips_player_update ON public.clips';
+          EXECUTE 'DROP POLICY IF EXISTS clips_player_delete ON public.clips';
           EXECUTE format(
             'CREATE POLICY clips_player_select ON public.clips FOR SELECT TO %I USING (true)',
             v_user
           );
           EXECUTE format(
             'CREATE POLICY clips_player_update ON public.clips FOR UPDATE TO %I USING (creator_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR pov_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''')) WITH CHECK (creator_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR pov_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
+            v_user
+          );
+          EXECUTE format(
+            'CREATE POLICY clips_player_delete ON public.clips FOR DELETE TO %I USING (creator_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), '''') OR pov_steam_id = NULLIF(current_setting(''warfork.steam_id'', true), ''''))',
             v_user
           );
         END IF;

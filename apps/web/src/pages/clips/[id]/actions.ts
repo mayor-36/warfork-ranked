@@ -15,8 +15,8 @@ import {
   requirePlayerClipContext,
 } from "../../../lib/clips/actionAuth.js";
 import {
+  canDeleteClip,
   canEditClipTiming,
-  canHideClip,
 } from "../../../lib/clips/permissions.js";
 import {
   normalizeClipTiming,
@@ -189,38 +189,14 @@ export const POST: APIRoute = async (context) => {
     return clipRedirect(clip.id, { notice: "rerender_queued" });
   }
 
-  if (action === "hide") {
-    if (!canHideClip(viewer, clip)) {
+  if (action === "delete" || action === "hide") {
+    if (!canDeleteClip(viewer, clip)) {
       return clipRedirect(clip.id, {
-        error: "hide_forbidden",
+        error: "delete_forbidden",
       });
     }
-    const now = new Date();
     await runScopedClipTx(async (tx) => {
-      await tx
-        .update(clips)
-        .set({
-          isHidden: true,
-          hiddenBySteamId: player.steamId,
-          hiddenAt: now,
-          updatedAt: now,
-        })
-        .where(eq(clips.id, clip.id));
-
-      await tx
-        .update(clipRenderJobs)
-        .set({
-          status: "cancelled",
-          stageText: "cancelled_clip_hidden",
-          finishedAt: now,
-        })
-        .where(
-          and(
-            eq(clipRenderJobs.clipId, clip.id),
-            eq(clipRenderJobs.jobKind, "public_preview"),
-            eq(clipRenderJobs.status, "queued"),
-          ),
-        );
+      await tx.delete(clips).where(eq(clips.id, clip.id));
     });
 
     if (viewer.isAdmin && !isOwnerOrPov) {
@@ -234,16 +210,20 @@ export const POST: APIRoute = async (context) => {
         await writeAuditLog(adminDb, {
           actorSteamId: adminSession.steamId,
           actorRole: adminSession.role,
-          action: "clip.hide",
+          action: "clip.delete",
           targetType: "clip",
           targetId: String(clip.id),
-          payload: { source: "public_clip_page" },
+          payload: {
+            source: "public_clip_page",
+            povSteamId: clip.povSteamId,
+            mapName: clip.mapName,
+          },
           ipAddress: getAdminClientIp(context, auth.ctx.env),
         });
       }
     }
 
-    return redirectWithStatus("/clips", { notice: "clip_hidden" });
+    return redirectWithStatus("/clips", { notice: "clip_deleted" });
   }
 
   return new Response("Unknown action.", { status: 400 });

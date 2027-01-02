@@ -55,7 +55,7 @@ function buildPlayerHref(steamId: string | null): string | null {
   id={`server-${server.slug}`}
   data-notify-server={server.slug}
   tabindex="-1"
-  class="group border-border bg-canvas hover:border-fork flex flex-col border transition-colors"
+  class="group border-border bg-surface hover:border-fork flex flex-col border transition-colors"
 >
   <div
     class="relative flex min-h-[280px] flex-1 flex-col overflow-hidden md:min-h-[325px]"
@@ -200,7 +200,7 @@ function buildPlayerHref(steamId: string | null): string | null {
   </div>
 
   <div
-    class="border-border bg-canvas relative z-10 flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2.5"
+    class="bg-surface relative z-10 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
   >
     <div class="wf-copy min-w-0">
       <code class="tabular-mono text-ink/95 truncate select-all text-xs sm:text-sm">
@@ -210,7 +210,7 @@ function buildPlayerHref(steamId: string | null): string | null {
         type="button"
         data-copy-text={server.connectAddress}
         aria-label={`Copy server IP ${server.connectAddress}`}
-        class="wf-copy-button border-border bg-surface/80 text-muted hover:border-fork/60 hover:text-ink wf-touch-target shrink-0 cursor-pointer border px-2.5 py-0.5 text-xs font-medium transition-colors"
+        class="wf-copy-button border-border bg-surface-alt text-muted hover:border-fork/60 hover:text-ink wf-touch-target shrink-0 cursor-pointer border px-2.5 py-0.5 text-xs font-medium transition-colors"
       >
         Copy
       </button>

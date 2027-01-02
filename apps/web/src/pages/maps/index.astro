@@ -1,5 +1,5 @@
 ---
-import { DEFAULT_REGION, getRegionLabel } from "@warfork-ranked/shared";
+import { DEFAULT_REGION } from "@warfork-ranked/shared";
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import { getDb } from "../../lib/db.js";
 import { resolveMapImageUrl } from "../../lib/mapImages.js";
@@ -141,16 +141,6 @@ const sortedMapsList = [
                       {m.duelMatchCount === 1 ? "match" : "matches"}
                     </span>
                   </div>
-
-                  {m.rankedRegions.length > 0 && (
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      {m.rankedRegions.map((reg) => (
-                        <span class="border-border bg-canvas text-muted tabular-mono border px-1.5 py-0.5 text-[11px]">
-                          {getRegionLabel(reg)}
-                        </span>
-                      ))}
-                    </div>
-                  )}
 
                   <div class="border-border/70 mt-auto flex flex-wrap items-center gap-3 border-t pt-2 text-xs">
                     <a

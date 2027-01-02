@@ -75,7 +75,7 @@ const CLIP_DETAIL_NOTICES: Readonly<Record<string, string>> = {
 };
 const CLIP_DETAIL_ERRORS: Readonly<Record<string, string>> = {
   edit_forbidden: "You are not allowed to edit this clip.",
-  hide_forbidden: "You are not allowed to hide this clip.",
+  delete_forbidden: "You are not allowed to delete this clip.",
   export_forbidden: "You are not allowed to export this clip.",
   export_tier_forbidden: "You are not allowed to export that quality tier.",
   banned: "Banned accounts cannot edit or export clips.",
@@ -817,15 +817,15 @@ const ogDescription = clip
               <form
                 method="post"
                 action={`/clips/${clip.id}/actions`}
-                data-confirm="Hide this clip from the public gallery?"
-                data-confirm-title="Hide Clip"
-                data-confirm-label="Hide Clip"
+                data-confirm="Permanently delete this clip? This cannot be undone."
+                data-confirm-title="Delete Clip"
+                data-confirm-label="Delete Clip"
                 data-confirm-tone="danger"
               >
                 <input type="hidden" name="_csrf" value={player.csrfToken} />
-                <input type="hidden" name="action" value="hide" />
+                <input type="hidden" name="action" value="delete" />
                 <button type="submit" class="border-negative/60 text-negative hover:bg-negative/10 wf-touch-target cursor-pointer border px-3 py-1 text-sm">
-                  Hide / Delete Clip
+                  Delete Clip
                 </button>
               </form>
             )}

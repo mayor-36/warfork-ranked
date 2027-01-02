@@ -24,7 +24,7 @@ const player = sanitizeSearchQuery(params.get("player"), 64);
 const weapon = sanitizeSearchQuery(params.get("weapon"), 64);
 const region = sanitizeSearchQuery(params.get("region"), 32);
 const CLIP_INDEX_NOTICES: Readonly<Record<string, string>> = {
-  clip_hidden: "Clip hidden.",
+  clip_deleted: "Clip deleted.",
 };
 const rawNotice = params.get("notice");
 const notice =

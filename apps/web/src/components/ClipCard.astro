@@ -90,7 +90,7 @@ const regionLabel = isEnabledRegion(clip.region)
           )
         }
         <span class="tabular-mono border-border text-muted border px-1.5 py-0.5 text-xs">
-          {clip.killCount}<span aria-hidden="true">K</span><span class="sr-only"> kills</span>
+          {clip.killCount} {clip.killCount === 1 ? "frag" : "frags"}
         </span>
       </span>
     </div>

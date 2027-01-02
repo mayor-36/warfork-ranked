@@ -45,6 +45,7 @@ export function canEditClipTiming(
   return viewer.isAdmin || isClipOwner(viewer, clip);
 }
 
+export const canDeleteClip = canEditClipTiming;
 export const canHideClip = canEditClipTiming;
 
 export function getAllowedExportTiers(

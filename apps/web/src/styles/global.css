@@ -137,7 +137,7 @@ a:hover .wf-name-link > span {
     180deg,
     rgba(13, 16, 21, 0.86) 0%,
     rgba(13, 16, 21, 0.78) 48%,
-    rgba(13, 16, 21, 0.82) 100%
+    rgba(19, 23, 32, 0.82) 100%
   );
 }
 
@@ -148,8 +148,8 @@ a:hover .wf-name-link > span {
 .wf-server-card-bottom-fade {
   background: linear-gradient(
     180deg,
-    rgba(13, 16, 21, 0) 0%,
-    var(--color-canvas) 100%
+    rgba(19, 23, 32, 0) 0%,
+    var(--color-surface) 100%
   );
 }
 
