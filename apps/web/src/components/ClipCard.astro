@@ -35,11 +35,11 @@ const regionLabel = isEnabledRegion(clip.region)
   : clip.region.toUpperCase();
 ---
 
-<article class="border-border bg-surface flex flex-col border">
+<article class="group border-border bg-surface hover:border-fork flex flex-col border transition-colors">
   <a
     href={`/clips/${clip.id}`}
     aria-label={`Watch clip: ${clip.povNameClean} on ${mapSlug} (${durationLabel})`}
-    class="bg-canvas relative block aspect-video w-full no-underline hover:no-underline"
+    class="bg-canvas border-border relative block aspect-video w-full overflow-hidden border-b no-underline hover:no-underline"
   >
     {
       clip.thumbnailUrl ? (

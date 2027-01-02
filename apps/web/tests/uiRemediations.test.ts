@@ -1073,12 +1073,14 @@ describe("Clip delete, maps region pills, clip frag wording, and server card foo
     expect(playerRole).toContain("CREATE POLICY clips_player_delete ON public.clips FOR DELETE");
   });
 
-  it("removes region badges from /maps cards and uses frag/frags on ClipCard", () => {
+  it("removes region badges and link divider from /maps cards and updates ClipCard borders, hover, and frag wording", () => {
     const mapsPage = readFileSync(
       resolve(WEB_ROOT, "src/pages/maps/index.astro"),
       "utf8",
     );
     expect(mapsPage).not.toContain("getRegionLabel");
+    expect(mapsPage).not.toContain("border-border/70");
+    expect(mapsPage).not.toContain("border-t pt-2");
 
     const clipCard = readFileSync(
       resolve(WEB_ROOT, "src/components/ClipCard.astro"),
@@ -1086,17 +1088,19 @@ describe("Clip delete, maps region pills, clip frag wording, and server card foo
     );
     expect(clipCard).toContain('{clip.killCount === 1 ? "frag" : "frags"}');
     expect(clipCard).not.toContain(">K<");
+    expect(clipCard).toContain("hover:border-fork");
+    expect(clipCard).toContain("transition-colors");
+    expect(clipCard).toContain("border-border relative block aspect-video w-full overflow-hidden border-b");
   });
 
-  it("matches ServerCard lower row to bg-surface without border-t and fades gradient to --color-surface", () => {
+  it("matches ServerCard lower row to bg-surface with border-t and fades gradient to --color-surface", () => {
     const serverCard = readFileSync(
       resolve(WEB_ROOT, "src/components/ServerCard.astro"),
       "utf8",
     );
     expect(serverCard).toContain(
-      'class="bg-surface relative z-10 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"',
+      'class="border-border bg-surface relative z-10 flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2.5"',
     );
-    expect(serverCard).not.toContain("border-t px-4 py-2.5");
 
     const css = readFileSync(resolve(WEB_ROOT, "src/styles/global.css"), "utf8");
     const bottomFadeMatch = css.match(/\.wf-server-card-bottom-fade\s*\{[^}]*\}/);
